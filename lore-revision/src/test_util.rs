@@ -304,6 +304,9 @@ pub enum BranchStep {
     ArchiveLookedUp,
     /// An archive has swapped the metadata and not yet released the name.
     ArchiveReleasing,
+    /// A scope's removal, or a purge's mark of a scope, has read the scope's metadata and not yet
+    /// settled, released or swapped anything.
+    ArchivedMetadataRead,
     /// A protect without a remote has read the branch's metadata and not yet swapped it.
     ProtectMetadataRead,
     /// A rename of a scope has swapped in the metadata that names it under its new name, and not

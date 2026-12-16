@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use lore_error_set::prelude::*;
 use lore_transport::Repository;
+use lore_transport::ScopeLookup;
 use lore_transport::ScopeQuery;
 use serde::Serialize;
 
@@ -34,10 +35,11 @@ pub struct LoreScopeEventData {
     pub id: ScopeId,
     /// Scope name, empty for an archived scope.
     pub name: LoreString,
-    /// Identifier of the user who created the scope, empty for the default scope and in a dry run.
+    /// Identifier of the user who created the scope, empty for the default scope, for a purged
+    /// scope and in a dry run.
     pub creator: LoreString,
     /// Creation time of the scope, in milliseconds since the Unix epoch, zero for the default
-    /// scope and in a dry run.
+    /// scope, for a purged scope and in a dry run.
     pub created: u64,
     /// Set when the scope has been archived.
     #[serde(with = "u8_as_bool")]
@@ -54,6 +56,20 @@ impl From<Scope> for LoreScopeEventData {
             archived: u8::from(scope.archived),
         }
     }
+}
+
+/// Event data reported for the live latest count of a scope.
+#[repr(C)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreScopeLiveLatestEventData {
+    /// Scope ID.
+    pub id: ScopeId,
+    /// How many latest entries, tombstones and pending marks the remote's lock store holds for the
+    /// scope.
+    pub count: u64,
 }
 
 /// The repository service of the remote of `repository`.
@@ -82,10 +98,15 @@ fn parse_id(text: &str) -> Result<ScopeId, ScopeError> {
 /// [`parse_id`] reads it. The default scope, which takes none of them, fails with
 /// [`InvalidArguments`].
 fn lifecycle_id(repository: &RepositoryContext, text: &str) -> Result<ScopeId, ScopeError> {
-    let id = parse_id(text)?;
+    not_default(repository, parse_id(text)?)
+}
+
+/// `id`, where it isn't the default scope of `repository`. The default scope, which takes no
+/// lifecycle write, fails with [`InvalidArguments`].
+fn not_default(repository: &RepositoryContext, id: ScopeId) -> Result<ScopeId, ScopeError> {
     if id == default_scope_id(repository.id) {
         return Err(ScopeError::from(InvalidArguments {
-            reason: "the default scope can't be renamed, archived or created with its ID"
+            reason: "the default scope can't be renamed, archived, purged or created with its ID"
                 .to_string(),
         }));
     }
@@ -98,7 +119,7 @@ fn dry_run() -> bool {
     execution_context().globals().dry_run()
 }
 
-/// The scope a write of scope `id` under `name` leaves, as a dry run reports it.
+/// The scope a write of scope `id` under `name` leaves, as a dry run and a purge report it.
 fn requested(id: ScopeId, name: &str, archived: bool) -> LoreScopeEventData {
     LoreScopeEventData {
         id,
@@ -144,16 +165,20 @@ pub async fn get(repository: &RepositoryContext, id: ScopeId) -> Result<Scope, S
     lookup(repository, ScopeQuery::Id(id)).await
 }
 
-/// The scope of the repository of `repository` that `scope` names: by its ID, which names an
-/// archived scope too, or otherwise by its name, which names a live scope only. A scope name can't
-/// take the form of an ID ([`check_name`]), so the two never meet. A scope the remote doesn't hold
-/// fails with `NotFound`.
+/// The scope of the repository of `repository` that `scope` names ([`query`]). A scope the remote
+/// doesn't hold fails with `NotFound`.
 pub async fn resolve(repository: &RepositoryContext, scope: &str) -> Result<Scope, ScopeError> {
-    let query = match parse_id(scope) {
+    lookup(repository, query(scope)).await
+}
+
+/// The query of the scope `scope` names: by its ID, which names an archived scope too, or
+/// otherwise by its name, which names a live scope only. A scope name can't take the form of an ID
+/// ([`check_name`]), so the two never meet.
+fn query(scope: &str) -> ScopeQuery<'_> {
+    match parse_id(scope) {
         Ok(id) => ScopeQuery::Id(id),
         Err(_) => ScopeQuery::Name(scope),
-    };
-    lookup(repository, query).await
+    }
 }
 
 /// The scope `query` names in the repository of `repository`.
@@ -168,10 +193,32 @@ async fn lookup(
         .forward::<ScopeError>("looking up the scope")
 }
 
-/// Sends [`LoreEvent::ScopeInfo`] with the scope `scope` names, as [`resolve`] looks it up.
+/// The scope `query` names in the repository of `repository`, with its live latest count where
+/// the remote reports one.
+async fn lookup_counted(
+    repository: &RepositoryContext,
+    query: ScopeQuery<'_>,
+) -> Result<ScopeLookup, ScopeError> {
+    service(repository)
+        .await?
+        .scope_get_counted(repository.id, query)
+        .await
+        .forward::<ScopeError>("looking up the scope")
+}
+
+/// Sends [`LoreEvent::ScopeInfo`] with the scope `scope` names ([`query`]), then
+/// [`LoreEvent::ScopeLiveLatest`] with its live latest count where the remote reports one. A scope
+/// the remote doesn't hold fails with `NotFound`.
 pub async fn info(repository: Arc<RepositoryContext>, scope: &str) -> Result<(), ScopeError> {
-    let scope = resolve(&repository, scope).await?;
+    let ScopeLookup {
+        scope,
+        live_latest_count,
+    } = lookup_counted(&repository, query(scope)).await?;
+    let id = scope.id;
     LoreEvent::ScopeInfo(scope.into()).send();
+    if let Some(count) = live_latest_count {
+        LoreEvent::ScopeLiveLatest(LoreScopeLiveLatestEventData { id, count }).send();
+    }
     Ok(())
 }
 
@@ -212,5 +259,27 @@ pub async fn archive(repository: Arc<RepositoryContext>, id: &str) -> Result<(),
         .await
         .forward::<ScopeError>("archiving the scope")?;
     LoreEvent::ScopeArchive(scope.into()).send();
+    Ok(())
+}
+
+/// Purges the scope `scope` names, by its ID, or by the name of a live scope, which a lookup
+/// resolves to its ID first, and sends [`LoreEvent::ScopePurge`] with the purged scope's ID. The
+/// remote removes the scope's record, its name and every entry its lock store holds in its scope
+/// index for it, and refuses a scope a live branch is in. The default scope fails with
+/// [`InvalidArguments`] before any write.
+pub async fn purge(repository: Arc<RepositoryContext>, scope: &str) -> Result<(), ScopeError> {
+    let id = match parse_id(scope) {
+        Ok(id) => id,
+        Err(_) => lookup(&repository, ScopeQuery::Name(scope)).await?.id,
+    };
+    let id = not_default(&repository, id)?;
+    if !dry_run() {
+        service(&repository)
+            .await?
+            .scope_purge(repository.id, id)
+            .await
+            .forward::<ScopeError>("purging the scope")?;
+    }
+    LoreEvent::ScopePurge(requested(id, "", true)).send();
     Ok(())
 }

@@ -155,3 +155,70 @@ async fn a_rename_that_loses_its_first_swap_yields_to_the_claim_recorded() {
     })
     .await;
 }
+
+/// A purge's mark that finds the scope's metadata changed by a restore since it read it reads it
+/// again and refuses the scope it finds live, so the removal doesn't run, and the restore's name
+/// stays mapped to the scope.
+#[tokio::test]
+async fn a_removal_raced_by_a_restore_reads_the_scope_again_and_refuses_it() {
+    scoped(async {
+        let repository = null_repository().await;
+        Start::Archived.prepare(&repository).await;
+        let mut remove = Racer::new(Op::Remove(RACED));
+        advance_to(&mut remove, &repository, BranchStep::ArchivedMetadataRead).await;
+
+        assert_eq!(
+            Op::Restore(RACED, BEE).run(repository.clone()).await,
+            Outcome::Succeeded
+        );
+        assert_eq!(finish(&mut remove, &repository).await, Outcome::Refused);
+        let model = Model::read(&repository).await;
+        assert_eq!(model.scopes.get(&RACED), Some(&(BEE, false)), "{model:?}");
+        assert_eq!(model.names.get(BEE), Some(&RACED), "{model:?}");
+    })
+    .await;
+}
+
+/// A removal leaves no name mapped to the scope: the name a stopped restore claimed, which it
+/// settles first, and the scope's own name, which an archive that stopped before its release
+/// leaves mapped.
+#[tokio::test]
+async fn a_removal_leaves_no_name_mapped_to_the_scope() {
+    scoped(async {
+        for start in [Start::StoppedRestore, Start::StoppedArchive] {
+            let repository = null_repository().await;
+            start.prepare(&repository).await;
+            assert_eq!(
+                Op::Remove(RACED).run(repository.clone()).await,
+                Outcome::Succeeded,
+                "{start:?}"
+            );
+            assert_eq!(
+                Model::read(&repository).await,
+                Model::default(),
+                "{start:?}"
+            );
+        }
+    })
+    .await;
+}
+
+/// An archive whose metadata swap lands before a removal of the scope answers the scope archived,
+/// as an archive ordered before the removal does, and leaves no name mapped.
+#[tokio::test]
+async fn an_archive_followed_by_a_removal_before_its_release_succeeds() {
+    scoped(async {
+        let repository = null_repository().await;
+        Start::Live.prepare(&repository).await;
+        let mut archive = Racer::new(Op::Archive(RACED));
+        advance_to(&mut archive, &repository, BranchStep::ArchiveReleasing).await;
+
+        assert_eq!(
+            Op::Remove(RACED).run(repository.clone()).await,
+            Outcome::Succeeded
+        );
+        assert_eq!(finish(&mut archive, &repository).await, Outcome::Succeeded);
+        assert_eq!(Model::read(&repository).await, Model::default());
+    })
+    .await;
+}

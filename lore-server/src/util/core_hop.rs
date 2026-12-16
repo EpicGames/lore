@@ -9,9 +9,11 @@
 //! makes the handoff structural: one place per stack rather than a hop at the top
 //! of every handler, which is the only version of this that cannot be silently
 //! regressed by a new endpoint.
+use std::any::Any;
 use std::future::Future;
 use std::panic;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
@@ -52,23 +54,57 @@ pub fn request_is_cancelled() -> bool {
 }
 
 /// Runs `future`, work a request starts that must run to its end whether or not anyone still
-/// waits for the request, under the request's context without its cancellation.
-pub async fn outliving_request<F: Future>(future: F) -> F::Output {
-    let current = LORE_CONTEXT.try_with(std::sync::Arc::clone).ok();
-    let outliving = match current
-        .as_deref()
-        .and_then(|context| context.downcast_ref::<ExecutionContext>())
-    {
-        Some(context) if context.cancellation().is_some() => {
-            Some(std::sync::Arc::new(context.outliving().await))
+/// waits for the request, under the request's context without its cancellation
+/// ([`outliving_context`]). The future is held once, in place.
+pub fn outliving_request<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    OutlivingRequest {
+        context: Some(outliving_context()),
+        outliving: None,
+        future: with_request_cancellation(Cancellation::new(), future),
+    }
+}
+
+/// The context of the request being served without its cancellation
+/// ([`ExecutionContext::outliving`]), and `None` where the current context carries no
+/// cancellation.
+async fn outliving_context() -> Option<Arc<dyn Any + Send + Sync>> {
+    let current = LORE_CONTEXT.try_with(Arc::clone).ok()?;
+    let context = current.downcast_ref::<ExecutionContext>()?;
+    context.cancellation()?;
+    Some(Arc::new(context.outliving().await))
+}
+
+/// The future [`outliving_request`] returns. It makes the outliving context with `context`, then
+/// polls `future`, which runs under a cancellation nothing cancels, under that context.
+#[pin_project]
+struct OutlivingRequest<C, F> {
+    #[pin]
+    context: Option<C>,
+    outliving: Option<Arc<dyn Any + Send + Sync>>,
+    #[pin]
+    future: F,
+}
+
+impl<C, F> Future for OutlivingRequest<C, F>
+where
+    C: Future<Output = Option<Arc<dyn Any + Send + Sync>>>,
+    F: Future,
+{
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let mut this = self.project();
+        if let Some(context) = this.context.as_mut().as_pin_mut() {
+            let Poll::Ready(outliving) = context.poll(cx) else {
+                return Poll::Pending;
+            };
+            this.context.set(None);
+            *this.outliving = outliving;
         }
-        _ => None,
-    };
-    // A cancellation nothing cancels stands in for the request's, which a check reads first.
-    let future = with_request_cancellation(Cancellation::new(), future);
-    match outliving {
-        Some(context) => LORE_CONTEXT.scope(context, future).await,
-        None => future.await,
+        match this.outliving {
+            Some(context) => LORE_CONTEXT.sync_scope(context.clone(), || this.future.poll(cx)),
+            None => this.future.poll(cx),
+        }
     }
 }
 

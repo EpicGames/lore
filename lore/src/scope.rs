@@ -99,6 +99,7 @@ pub struct LoreScopeInfoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::ScopeInfo`](crate::interface::LoreEvent::ScopeInfo) | Emitted with the scope |
+/// | [`LoreEvent::ScopeLiveLatest`](crate::interface::LoreEvent::ScopeLiveLatest) | Emitted after `ScopeInfo` with the scope's live latest count: how many latest entries, tombstones and pending marks the remote's lock store holds for it, where the remote has a causal lock store |
 pub fn info(
     globals: LoreGlobalArgs,
     args: LoreScopeInfoArgs,
@@ -229,5 +230,60 @@ fn archive_local(
         args,
         archive,
         |repository, args| async move { remote::archive(repository, args.id.as_str()).await },
+    )
+}
+
+/// Arguments for purging a scope of the repository.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(purge_local)]
+pub struct LoreScopePurgeArgs {
+    /// ID of the scope, or name of a live scope
+    pub scope: LoreString,
+}
+
+/// Purges a scope of the repository, named by its ID or by the name of a live scope: the remote
+/// removes its record, its name and every latest entry, tombstone and pending mark its lock store
+/// holds for it. The remote refuses a scope that a live branch is in, and leaves it archived. The
+/// default scope fails with the invalid-arguments error before the remote is asked to purge it.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## Scope Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::ScopePurge`](crate::interface::LoreEvent::ScopePurge) | Emitted with the purged scope's ID |
+pub fn purge(
+    globals: LoreGlobalArgs,
+    args: LoreScopePurgeArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, purge_local)
+}
+
+fn purge_local(
+    globals: LoreGlobalArgs,
+    args: LoreScopePurgeArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    repository_call_read(
+        globals,
+        callback,
+        args,
+        purge,
+        |repository, args| async move { remote::purge(repository, args.scope.as_str()).await },
     )
 }

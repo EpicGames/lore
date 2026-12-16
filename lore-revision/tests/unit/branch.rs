@@ -3920,6 +3920,81 @@ async fn a_restore_of_a_branch_without_a_latest_revision_into_another_scope_fail
     .await;
 }
 
+/// A create that inherits its scope as the server gives it ([`CreateScope::InheritedKnown`]) fails
+/// with `NotFound`, and writes nothing, where the scope a restore keeps, or the scope a new branch
+/// inherits from an archived branch, isn't known, as a purge leaves it. A scope inherited from a
+/// live branch isn't checked. The client's local create ([`CreateScope::Inherited`]) doesn't
+/// check, so it restores a branch in a scope the instance doesn't hold.
+#[tokio::test]
+async fn only_a_create_as_the_server_gives_it_refuses_a_purged_scope() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let purged = lore_revision::scope::ScopeId::from([4; 16]);
+        let token = in_memory::token();
+        let create = |branch, name, scope| {
+            create_at(
+                repository.clone(),
+                &token,
+                branch,
+                name,
+                default_category(),
+                "creator",
+                1,
+                vec![branch_point(9, 9)],
+                scope,
+                false,
+                false,
+            )
+        };
+        let server = |from_live_branch| {
+            CreateScope::InheritedKnown(InheritedScope {
+                scope: purged,
+                from_live_branch,
+            })
+        };
+        for (id, name) in [(branch_id(2), "kept"), (branch_id(3), "local")] {
+            create(id, name, CreateScope::Named(Some(purged)))
+                .await
+                .expect("a create in a named scope");
+            lore_revision::branch::delete(repository.clone(), id)
+                .await
+                .expect("the branch is archived");
+        }
+        let archived = metadata_hash(repository.clone(), branch_id(2)).await.ok();
+
+        let restored = create(branch_id(2), "kept", server(true)).await;
+        assert!(
+            restored.as_ref().is_err_and(BranchError::is_not_found),
+            "{:?}",
+            restored.err()
+        );
+        assert_eq!(
+            metadata_hash(repository.clone(), branch_id(2)).await.ok(),
+            archived
+        );
+        assert_eq!(mapped(&repository, "kept").await, None);
+        let inherited = create(branch_id(4), "inherited", server(false)).await;
+        assert!(
+            inherited.as_ref().is_err_and(BranchError::is_not_found),
+            "{:?}",
+            inherited.err()
+        );
+        assert!(
+            metadata_hash(repository.clone(), branch_id(4))
+                .await
+                .is_err()
+        );
+
+        create(branch_id(5), "from-live", server(true))
+            .await
+            .expect("a scope inherited from a live branch isn't checked");
+        create(branch_id(3), "local", CreateScope::Inherited)
+            .await
+            .expect("a local restore keeps its scope unchecked");
+    }))
+    .await;
+}
+
 /// A create of an archived branch under its name, whose mapping names a branch with no metadata,
 /// claims the name from that mapping.
 #[tokio::test]

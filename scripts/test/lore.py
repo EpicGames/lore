@@ -822,6 +822,9 @@ class Lore:
     def scope_archive(self, id: str, **kwargs: Unpack[GlobalOptions]):
         return self.run(["scope", "archive", id], **kwargs)
 
+    def scope_purge(self, scope: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "purge", scope], **kwargs)
+
     def branch_switch(
         self,
         name: str | None = None,

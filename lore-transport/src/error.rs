@@ -220,7 +220,7 @@ pub(crate) fn branch_push_error(status: tonic::Status) -> BranchPushError {
 }
 
 /// The error of the scope request `verb`, such as `scope create`, that the remote answered with
-/// `status`. `UNIMPLEMENTED`, a server that predates scopes, is `NotSupported` naming `verb`, and
+/// `status`. `UNIMPLEMENTED`, a server that predates `verb`, is `NotSupported` naming `verb`, and
 /// `ALREADY_EXISTS` is `AlreadyExists`. `NOT_FOUND` is `NotFound`. `AlreadyExists` and `NotFound`
 /// keep the remote's reason, which names the scope, on their trace. `INVALID_ARGUMENT`, a name or
 /// an ID the remote refuses, and `FAILED_PRECONDITION`, a write the scope's state refuses, such as
@@ -230,7 +230,7 @@ pub(crate) fn branch_push_error(status: tonic::Status) -> BranchPushError {
 pub(crate) fn scope_request_error(status: tonic::Status, verb: &str) -> ScopeRequestError {
     match status.code() {
         tonic::Code::Unimplemented => ScopeRequestError::from(NotSupported {
-            operation: format!("{verb}, as the server doesn't support scopes and needs updating"),
+            operation: format!("{verb}, as the server doesn't support it and needs updating"),
         }),
         tonic::Code::AlreadyExists => {
             with_remote_reason(ScopeRequestError::from(AlreadyExists), &status)

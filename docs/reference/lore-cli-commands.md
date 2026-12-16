@@ -183,6 +183,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore scope info`↴](#lore-scope-info)
 * [`lore scope rename`↴](#lore-scope-rename)
 * [`lore scope archive`↴](#lore-scope-archive)
+* [`lore scope purge`↴](#lore-scope-purge)
 * [`lore service`↴](#lore-service)
 * [`lore service run`↴](#lore-service-run)
 * [`lore service start`↴](#lore-service-start)
@@ -2855,10 +2856,18 @@ Manage the scopes of the repository
 
 * `create` — Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope,
   restore that scope under the name
-* `info` — Show a scope, named by its ID or by the name of a live scope
+* `info` — Show a scope, named by its ID or by the name of a live scope, with its live latest count: how many latest
+  entries, tombstones and pending marks the server's lock store holds for it, where the server has a causal lock store
 * `rename` — Rename a live scope. The default scope can't be renamed
 * `archive` — Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be
   archived
+* `purge` — Purge a scope permanently: remove its record, its name and every latest entry, tombstone and pending mark
+  the server's lock store holds for it. Refused while a live branch is in the scope, which leaves the scope archived, as
+  a purge that is interrupted or fails part way does: purging it again finishes it. Once a purge has passed its check
+  for live branches, the scope can't be restored, and a purge whose scope another purge removed stops before it clears
+  or removes more. A scope already purged isn't found, and its ID can create a fresh scope with `lore scope create
+  --id`. Needs `owner` or `admin` on the repository, or `write` on a server without authentication. The default scope
+  can't be purged
 
 ## `lore scope create`
 
@@ -2878,7 +2887,8 @@ that scope under the name
 
 ## `lore scope info`
 
-Show a scope, named by its ID or by the name of a live scope
+Show a scope, named by its ID or by the name of a live scope, with its live latest count: how many latest entries,
+tombstones and pending marks the server's lock store holds for it, where the server has a causal lock store
 
 **Usage:** `lore scope info <id|name>`
 
@@ -2906,6 +2916,21 @@ Archive a scope: its name stops naming it, and its branches keep working. The de
 ###### **Arguments:**
 
 * `<id>` — ID of the scope
+
+## `lore scope purge`
+
+Purge a scope permanently: remove its record, its name and every latest entry, tombstone and pending mark the server's
+lock store holds for it. Refused while a live branch is in the scope, which leaves the scope archived, as a purge that
+is interrupted or fails part way does: purging it again finishes it. Once a purge has passed its check for live
+branches, the scope can't be restored, and a purge whose scope another purge removed stops before it clears or removes
+more. A scope already purged isn't found, and its ID can create a fresh scope with `lore scope create --id`. Needs
+`owner` or `admin` on the repository, or `write` on a server without authentication. The default scope can't be purged
+
+**Usage:** `lore scope purge <id|name>`
+
+###### **Arguments:**
+
+* `<id|name>` — ID of the scope, or name of a live scope
 
 ## `lore service`
 

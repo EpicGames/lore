@@ -73,6 +73,7 @@ pub type LoreFileResetCountData = lore_revision::file::reset::LoreFileResetCount
 pub type LoreFileUnstageCountData = lore_revision::file::unstage::LoreFileUnstageCountData;
 pub type LoreFileAuditEventData = lore_revision::file::audit::LoreFileAuditEventData;
 pub type LoreScopeEventData = lore_revision::scope::remote::LoreScopeEventData;
+pub type LoreScopeLiveLatestEventData = lore_revision::scope::remote::LoreScopeLiveLatestEventData;
 pub type LoreBranchScopeEventData = lore_revision::branch::scope_report::LoreBranchScopeEventData;
 pub type LoreFileAuditOutcome = lore_revision::file::audit::LoreFileAuditOutcome;
 pub type LorePathIgnoreEventData = lore_revision::path::LorePathIgnoreEventData;
@@ -4265,6 +4266,7 @@ pub type LoreScopeInfoArgs = crate::scope::LoreScopeInfoArgs;
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_SCOPE_INFO` | `lore_scope_event_data_t` | Emitted with the scope |
+/// | `LORE_EVENT_SCOPE_LIVE_LATEST` | `lore_scope_live_latest_event_data_t` | Emitted after `SCOPE_INFO` with the scope's live latest count: how many latest entries, tombstones and pending marks the remote's lock store holds for it, where the remote has a causal lock store |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_scope_info(
     globals: &LoreGlobalArgs,
@@ -4297,6 +4299,7 @@ pub extern "C" fn lore_scope_info(
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
 /// | `LORE_EVENT_SCOPE_INFO` | `lore_scope_event_data_t` | Emitted with the scope |
+/// | `LORE_EVENT_SCOPE_LIVE_LATEST` | `lore_scope_live_latest_event_data_t` | Emitted after `SCOPE_INFO` with the scope's live latest count: how many latest entries, tombstones and pending marks the remote's lock store holds for it, where the remote has a causal lock store |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_scope_info_async(
     globals: &LoreGlobalArgs,
@@ -4436,6 +4439,79 @@ pub extern "C" fn lore_scope_archive(
 pub extern "C" fn lore_scope_archive_async(
     globals: &LoreGlobalArgs,
     args: &LoreScopeArchiveArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
+pub type LoreScopePurgeArgs = crate::scope::LoreScopePurgeArgs;
+
+/// Purge a scope of the repository, named by its ID or by the name of a live scope: the remote
+/// removes its record, its name and every latest entry, tombstone and pending mark its lock store
+/// holds for it. A purge can't be undone. The remote refuses with
+/// `LORE_ERROR_CODE_INVALID_ARGUMENTS` a scope that a live branch is in, and leaves it archived.
+/// A scope the remote holds no record of, as a purge that succeeded before leaves it, fails with
+/// `LORE_ERROR_CODE_NOT_FOUND`, and its ID can create a fresh scope with `lore_scope_create`. The
+/// default scope fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked to
+/// purge it. A dry run asks the remote nothing beyond the lookup of a name.
+///
+/// This call does not take a cancel yet.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Scope Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_SCOPE_PURGE` | `lore_scope_event_data_t` | Emitted with the purged scope's ID, archived, with an empty name, creator and creation time |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_scope_purge(
+    globals: &LoreGlobalArgs,
+    args: &LoreScopePurgeArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_scope_purge`.
+///
+/// This call does not take a cancel yet.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Scope Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_SCOPE_PURGE` | `lore_scope_event_data_t` | Emitted with the purged scope's ID, archived, with an empty name, creator and creation time |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_scope_purge_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreScopePurgeArgs,
     callback: LoreEventCallbackConfig,
 ) {
     run_asynchronously(globals, args, callback, dispatch_command);

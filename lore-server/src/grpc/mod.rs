@@ -333,11 +333,14 @@ pub(crate) struct BranchWriteFollowUp<P> {
 
 /// Creates `branch` in `repository`, as `lore_revision::branch::create_at` does without a dry run
 /// or linked repositories, in the scope [`new_branch_scope`] resolves from `scope`, the scope the
-/// request names, in a task that runs to its end ([`run_detached`]). The create is given that scope
-/// where it isn't the default scope, and `None` for the default scope, so a default-scope branch
+/// request names, in a task that runs to its end ([`run_detached`]). A default-scope branch
 /// stores no `scope` key, whether the request named the default scope or the branch inherited it.
 /// A create that restores the branch records the scope the request names, and keeps the branch's
-/// scope where it names none. The scope is resolved after the create's argument checks
+/// scope where it names none. A create that names no scope is refused with `FailedPrecondition`
+/// where the scope the restored branch keeps, or the scope a new branch inherits from an archived
+/// branch, is purged ([`lore_revision::branch::CreateScope::InheritedKnown`]): that check reads the
+/// scope's metadata key once, and not for the default scope or a scope inherited from a live
+/// branch. The scope is resolved after the create's argument checks
 /// ([`lore_revision::branch::check_create_arguments`]) and before it writes anything: where the
 /// scope is refused, the task answers that refusal and writes nothing. Once the create succeeds,
 /// the task sends its notification, spawns its post hooks and counts it, with what `follow_up`
@@ -361,16 +364,8 @@ pub(crate) fn create_branch_detached(
         if let Err(err) = lore_revision::branch::check_create_arguments(branch, &name) {
             return Ok(Err(err));
         }
-        let named = scope.is_some();
         let scope = new_branch_scope(&repository, scope, &stack).await?;
         let repository_id = repository.id;
-        let scope =
-            (scope != lore_revision::scope::default_scope_id(repository_id)).then_some(scope);
-        let scope = if named {
-            lore_revision::branch::CreateScope::Named(scope)
-        } else {
-            lore_revision::branch::CreateScope::Inherited(scope)
-        };
         let created = lore_revision::branch::create_at(
             repository,
             &get_write_token(),
@@ -387,6 +382,7 @@ pub(crate) fn create_branch_detached(
         .await;
         let branch = match created {
             Ok(created) => created.branch,
+            Err(err) if err.is_not_found() => return Err(purged_scope_status(&err)),
             Err(err) => return Ok(Err(err)),
         };
         follow_up
@@ -407,7 +403,8 @@ pub(crate) fn create_branch_detached(
 
 /// The scope a create with `stack` in `repository` gives its branch: `named`, where the request
 /// names one, which must be a live scope of the repository, as the default scope is, and otherwise
-/// the scope the branch inherits from `stack` ([`lore_revision::branch::inherited_scope`]).
+/// the scope the branch inherits from `stack` ([`lore_revision::branch::inherited_scope`]), which
+/// the create checks isn't purged. The default scope is given as `None`.
 ///
 /// Answers `FailedPrecondition` where `named` is an unknown or archived scope, `ResourceExhausted`
 /// where a read is throttled, and `Internal` where a read fails. Writes nothing.
@@ -415,23 +412,49 @@ async fn new_branch_scope(
     repository: &Arc<lore_revision::repository::RepositoryContext>,
     named: Option<lore_revision::scope::ScopeId>,
     stack: &[lore_base::types::BranchPoint],
-) -> Result<lore_revision::scope::ScopeId, Status> {
+) -> Result<lore_revision::branch::CreateScope, Status> {
     let Some(named) = named else {
         return lore_revision::branch::inherited_scope(repository.clone(), stack)
             .await
             .filter_slow_down()?
+            .map(lore_revision::branch::CreateScope::InheritedKnown)
             .warn_map_err(|err| Status::internal(err.to_string()));
     };
     let live = lore_revision::scope::is_live(repository.clone(), named)
         .await
         .filter_slow_down()?
         .warn_map_err(|err| Status::internal(err.to_string()))?;
-    if live {
-        Ok(named)
-    } else {
-        Err(Status::failed_precondition(format!(
+    if !live {
+        return Err(Status::failed_precondition(format!(
             "The scope {named} is not a live scope of the repository"
-        )))
+        )));
+    }
+    let named = (named != lore_revision::scope::default_scope_id(repository.id)).then_some(named);
+    Ok(lore_revision::branch::CreateScope::Named(named))
+}
+
+/// The status of a create refused with `err` because the branch would be in a purged scope, which
+/// names the scope as `err` describes it ([`described`]).
+fn purged_scope_status(err: &BranchError) -> Status {
+    Status::failed_precondition(format!(
+        "The branch's scope is gone, as it was purged ({}): name another scope to restore or \
+         create the branch, or merge the branch by its ID",
+        described(err)
+    ))
+}
+
+/// The message of `err`, followed by the last context its trace holds: the scope, for the errors
+/// the scope writes and the purged-scope check of a branch create build.
+pub(crate) fn described(err: &(impl lore_error_set::HasTrace + std::fmt::Display)) -> String {
+    match err
+        .trace()
+        .locations()
+        .iter()
+        .rev()
+        .find_map(|location| location.context())
+    {
+        Some(context) => format!("{err}: {context}"),
+        None => err.to_string(),
     }
 }
 
@@ -1132,6 +1155,7 @@ impl_filter_cancelled!(
     DiffError,
     LinkError,
     RepositoryError,
+    ScopeError,
     StateError,
     StorageError
 );

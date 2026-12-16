@@ -2110,6 +2110,24 @@ impl Repository for GRPCRepository {
         .await
     }
 
+    async fn scope_get_counted(
+        &self,
+        repository: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<ScopeLookup, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
+        with_reconnect(
+            &self.connection,
+            || async {
+                self.authorized_client(repository, &auth)
+                    .scope_get_counted(query)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
     async fn scope_rename(
         &self,
         repository: RepositoryId,
@@ -2140,6 +2158,24 @@ impl Repository for GRPCRepository {
             || async {
                 self.authorized_client(repository, &auth)
                     .scope_archive(id)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_purge(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+    ) -> Result<(), ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
+        with_reconnect(
+            &self.connection,
+            || async {
+                self.authorized_client(repository, &auth)
+                    .scope_purge(id)
                     .await
             },
             |reconnect_id| self.reconnect(reconnect_id),

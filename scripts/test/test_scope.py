@@ -102,13 +102,16 @@ def test_scope_create_default_is_refused(new_lore_repo):
 
 @pytest.mark.smoke
 def test_the_default_scope_takes_no_lifecycle_write(new_lore_repo):
-    """The default scope takes no rename, no archive and no create of its id."""
+    """The default scope takes no rename, no archive, no purge, by id or by name, and no create
+    of its id."""
     repo: Lore = new_lore_repo()
     default = scope_event(repo.scope_info("default", json=True), "scopeInfo")
 
     for refused in [
         lambda: repo.scope_rename(default["id"], "renamed"),
         lambda: repo.scope_archive(default["id"]),
+        lambda: repo.scope_purge(default["id"]),
+        lambda: repo.scope_purge("default"),
         lambda: repo.scope_create("restored", id=default["id"]),
     ]:
         assert refused_with(refused) == INVALID_ARGUMENTS
@@ -217,3 +220,46 @@ def test_branch_create_naming_an_archived_scope_is_refused(new_lore_repo):
     repo.scope_create("pending", id=pending["id"])
     repo.branch_push()
     assert repo.branch_list(remote=True).has_remote_branch("waiting")
+
+
+@pytest.mark.smoke
+def test_scope_info_reports_the_live_latest_count(new_lore_repo):
+    """`lore scope info` reports the live latest count of a scope from a server with a causal lock
+    store, in its text and in its JSON output: a count of 0 for a scope nothing has concluded in."""
+    repo: Lore = new_lore_repo()
+    release = scope_event(repo.scope_create("release", json=True), "scopeCreate")
+
+    counted = scope_event(repo.scope_info("release", json=True), "scopeLiveLatest")
+
+    assert counted == {"id": release["id"], "count": 0}
+    assert "Live latest count: 0" in repo.scope_info("release")
+
+
+@pytest.mark.smoke
+def test_scope_purge_waits_for_its_live_branches_and_leaves_their_restore_refused(new_lore_repo):
+    """`lore scope purge` is refused while a live branch is in the scope, which leaves the scope
+    archived, and a dry run purges nothing. Once the branch is archived the purge succeeds by the
+    scope's id: the scope is gone, and restoring the archived branch that names it is refused."""
+    repo = committed_repo(new_lore_repo)
+    release = scope_event(repo.scope_create("release", json=True), "scopeCreate")
+    scope_id = release["id"]
+    branch_id = uuid.uuid4().hex
+    repo.branch_create("release-line", id=branch_id, scope="release")
+    repo.push()
+    repo.branch_switch("main")
+
+    assert refused_with(lambda: repo.scope_purge("release")) == INVALID_ARGUMENTS
+    archived = scope_event(repo.scope_info(scope_id, json=True), "scopeInfo")
+    assert archived == {**release, "name": "", "archived": True}
+
+    repo.branch_archive("release-line")
+    assert f"Would purge scope {scope_id}" in repo.scope_purge(scope_id, dry_run=True)
+    assert scope_event(repo.scope_info(scope_id, json=True), "scopeInfo") == archived
+
+    purged = scope_event(repo.scope_purge(scope_id, json=True), "scopePurge")
+    assert purged["id"] == scope_id
+    assert refused_with(lambda: repo.scope_info(scope_id)) == NOT_FOUND
+
+    repo.branch_create("release-line", id=branch_id)
+    assert refused_with(repo.push) == INTERNAL
+    assert not repo.branch_list(remote=True).has_remote_branch("release-line")

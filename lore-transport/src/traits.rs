@@ -429,6 +429,14 @@ pub trait Repository: Send + Sync {
         query: ScopeQuery<'_>,
     ) -> Result<Scope, ScopeRequestError>;
 
+    /// The scope of `repository` that `query` names, with its live latest count where the remote
+    /// has a causal lock store.
+    async fn scope_get_counted(
+        &self,
+        repository: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<ScopeLookup, ScopeRequestError>;
+
     /// Rename the live scope `id` of `repository` to `name`, and return it.
     async fn scope_rename(
         &self,
@@ -443,6 +451,14 @@ pub trait Repository: Send + Sync {
         repository: RepositoryId,
         id: ScopeId,
     ) -> Result<Scope, ScopeRequestError>;
+
+    /// Purge scope `id` of `repository`: remove its record, its name and every entry the
+    /// remote's lock store holds in its scope index for it.
+    async fn scope_purge(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+    ) -> Result<(), ScopeRequestError>;
 }
 
 /// Admin protocol

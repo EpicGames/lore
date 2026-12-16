@@ -13,10 +13,12 @@
 //! The default scope has an id derived from its repository's ([`default_scope_id`]) and no stored
 //! state. Its name, [`DEFAULT_NAME`], is reserved, and it takes no lifecycle write.
 
+use std::pin::pin;
 use std::sync::Arc;
 
 pub mod remote;
 
+use futures::StreamExt;
 use lore_base::text::fold_eq;
 pub use lore_base::types::Scope;
 pub use lore_base::types::ScopeId;
@@ -58,6 +60,7 @@ use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::errors::WriteRequired;
 use crate::hash;
+use crate::lore::BranchId;
 use crate::lore::Context;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -66,6 +69,7 @@ use crate::lore_warn;
 use crate::metadata::Metadata;
 use crate::repository;
 use crate::repository::RepositoryContext;
+use crate::runtime::check_cancelled;
 
 /// The function of a scope's metadata key.
 pub const METADATA: &str = "scope-metadata";
@@ -85,6 +89,12 @@ const CLAIM: &str = "claim";
 const RESTORING_CLAIM: &str = "restoring-claim";
 /// The key of the generation of the claim a scope's metadata marks [`RELEASED`].
 const RELEASED_CLAIM: &str = "released-claim";
+/// The key of the time a purge marked a scope's metadata as being purged ([`mark_purging`]).
+#[lore_macro::test_pub]
+const PURGING: &str = "purging";
+/// The number of live branches whose metadata [`live_branch_in`] reads at once.
+#[lore_macro::test_pub]
+const BRANCH_SCAN_CONCURRENCY: usize = 64;
 
 #[error_set]
 pub enum ScopeError {
@@ -118,6 +128,14 @@ pub enum Refused {
     /// The scope is archived, which a rename needs a restore for, and which a create leaves to
     /// [`restore`].
     Archived,
+    /// The scope is live, which [`mark_purging`] needs archived.
+    Live,
+    /// The metadata key of the scope a purge marked holds another hash than the mark answered, as
+    /// a removal of the scope and a create of its id leave it ([`check_marked`]).
+    Recreated,
+    /// The scope is being purged ([`mark_purging`]), which a restore refuses: only a purge
+    /// finishes it.
+    Purging,
 }
 
 /// Scopes, whose names map through [`ID`] keys to their [`METADATA`] keys. A mapping value holds
@@ -159,10 +177,6 @@ impl NamedRecord for Scopes {
         metadata
             .set_u64(generation_key(claimed), generation)
             .forward::<ScopeError>("recording a claim generation in scope metadata")
-    }
-
-    fn missing(id: Context) -> Self::Error {
-        missing(id)
     }
 
     fn changed(id: Context) -> Self::Error {
@@ -255,6 +269,18 @@ pub async fn get(
     Ok(stored(repository, id)
         .await?
         .map(|(_, metadata)| scope_of(id, &metadata)))
+}
+
+/// Whether scope `id` of `repository` is known: the default scope, or a scope with metadata, live or
+/// archived. It reads the scope's metadata key and not the metadata, and the default scope's id
+/// answers with no read.
+pub async fn is_known(repository: Arc<RepositoryContext>, id: ScopeId) -> Result<bool, ScopeError> {
+    if id == default_scope_id(repository.id) {
+        return Ok(true);
+    }
+    Ok(record::metadata_key::<Scopes>(repository, id)
+        .await?
+        .is_some())
 }
 
 /// Whether scope `id` of `repository` is live: the default scope, or a scope with metadata that
@@ -553,8 +579,8 @@ async fn swap(
 
 /// Releases the name a settled claim of scope `id` had claimed, which `metadata` marks
 /// [`RELEASED`] with the claim's generation, unless the metadata no longer marks it ([`unmarked`]).
-/// The release swaps from that generation alone, so it leaves the claim of the name the scope holds,
-/// whatever the name.
+/// The release swaps from that generation alone, so it leaves the claim of the name the scope
+/// holds, whatever the name.
 async fn release_marked(
     repository: Arc<RepositoryContext>,
     id: ScopeId,
@@ -577,6 +603,15 @@ enum Claim {
     Rename,
 }
 
+/// A scope as an [`archive`] answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Archived {
+    /// The scope, archived.
+    pub scope: Scope,
+    /// Whether the archive found the scope live and archived it, rather than finding it archived.
+    pub was_live: bool,
+}
+
 /// Archives scope `id` of `repository`, and answers it archived. It swaps the metadata to one
 /// that says the scope is archived, then releases the name ([`record::archive`]); the metadata,
 /// with the scope's name, stays. A scope that is archived already answers itself, once a mapping
@@ -592,7 +627,7 @@ enum Claim {
 pub fn archive(
     repository: Arc<RepositoryContext>,
     id: ScopeId,
-) -> impl Future<Output = Result<Result<Scope, Refused>, ScopeError>> {
+) -> impl Future<Output = Result<Result<Archived, Refused>, ScopeError>> {
     async move {
         if id == default_scope_id(repository.id) {
             return Ok(Err(Refused::Default));
@@ -612,7 +647,10 @@ pub fn archive(
             if is_archived(&metadata) {
                 let generation = Scopes::generation(&metadata, Claimed::Name);
                 record::release_held::<Scopes>(repository, id, &name, generation).await?;
-                return Ok(Ok(scope_of(id, &metadata)));
+                return Ok(Ok(Archived {
+                    scope: scope_of(id, &metadata),
+                    was_live: false,
+                }));
             }
             #[cfg(feature = "test-util")]
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveLookedUp).await;
@@ -622,7 +660,12 @@ pub fn archive(
                 ..scope_of(id, &metadata)
             };
             match record::archive::<Scopes>(repository.clone(), id, &name, read, metadata).await {
-                Ok(_) => return Ok(Ok(scope)),
+                Ok(_) => {
+                    return Ok(Ok(Archived {
+                        scope,
+                        was_live: true,
+                    }));
+                }
                 Err(err) if err.is_already_exists() => {
                     lore_debug!("Scope {id} changed since the archive read it");
                 }
@@ -632,11 +675,218 @@ pub fn archive(
     }
 }
 
+/// Removes the metadata of scope `id` of `repository` that a purge's mark ([`mark_purging`])
+/// answered as `marked`, with a swap of its metadata key from `marked` to zero, which removes the
+/// key. The key is read first, and the removal goes on only while it holds `marked`: a key that
+/// holds no metadata fails with [`NotFound`], and one that holds another hash, as a removal and a
+/// create of the id leave it, is refused with [`Refused::Recreated`], with nothing loaded,
+/// released or removed ([`check_marked`]). The swap answers the same where the key changed since
+/// that read.
+///
+/// The metadata `marked` names is loaded, then a [`RELEASED`] name is released
+/// ([`release_marked`]), and the claim of the scope's own name released, as an archive that
+/// stopped before its release leaves it mapped, so no claim of the scope is left mapped. Marked
+/// metadata holds no pending claim ([`RESTORING`]), since the mark settles one and a restore of a
+/// marked scope is refused before it records one, so the removal settles nothing and reads the
+/// key once. A removal of the scope by another purge and a create of its id under the same name
+/// that both land between the read of the key and the swap can still have this removal release the
+/// new scope's name: the name's mapping names the scope's id and a claim generation, which a new
+/// scope counts from the start again, and no generation of the scope.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn remove(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+    marked: Hash,
+) -> impl Future<Output = Result<Result<(), Refused>, ScopeError>> {
+    async move {
+        if let Err(refused) = check_marked(repository.clone(), id, marked).await? {
+            return Ok(Err(refused));
+        }
+        let metadata = record::load_metadata::<ScopeError>(repository.clone(), marked).await?;
+        #[cfg(feature = "test-util")]
+        crate::test_util::branch_step(crate::test_util::BranchStep::ArchivedMetadataRead).await;
+        release_marked(repository.clone(), id, &metadata).await?;
+        let name = metadata.get_string(NAME).unwrap_or_default();
+        let generation = Scopes::generation(&metadata, Claimed::Name);
+        record::release_held::<Scopes>(repository.clone(), id, name, generation).await?;
+        let held =
+            record::swap_metadata_value::<Scopes>(repository, id, marked, Hash::default()).await?;
+        holds_marked(id, (!held.is_zero()).then_some(held), marked)
+    }
+}
+
+/// Marks the archived scope `id` of `repository` as being purged, with a swap of its metadata to
+/// one that stamps [`PURGING`], so that a restore of it is refused ([`Refused::Purging`]) until a
+/// removal takes the mark away with the metadata, and answers the hash of the marked metadata. A
+/// scope marked already answers the hash its metadata key holds, with nothing written. The mark
+/// reads the metadata as [`archived`] does, which settles a pending claim first, and a metadata key
+/// that changed since the mark read it sends the mark back to its read. A live scope is refused
+/// with [`Refused::Live`], and a scope without metadata fails with [`NotFound`].
+///
+/// No write changes the metadata key of a marked scope other than its removal ([`remove`]), so a
+/// key that holds another hash than the mark answered belongs to a scope a create made again under
+/// the id ([`check_marked`]). The mark acts on the archived scope the id names when it marks: a
+/// scope that another purge removed, that a create made again and that an archive archived since
+/// the caller read the scope is marked, and a live branch in it that the caller's scan didn't see
+/// is left in a scope the purge removes.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn mark_purging(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+) -> impl Future<Output = Result<Result<Hash, Refused>, ScopeError>> {
+    async move {
+        loop {
+            let (read, mut metadata) = match archived(repository.clone(), id).await? {
+                Found::Archived(read, metadata) => (read, metadata),
+                Found::Live => return Ok(Err(Refused::Live)),
+                Found::Absent => return Err(missing(id)),
+            };
+            if is_purging(&metadata) {
+                return Ok(Ok(read));
+            }
+            record::stamp_time::<ScopeError>(&mut metadata, PURGING)?;
+            if let Some(marked) = swap(repository.clone(), id, read, &metadata).await? {
+                return Ok(Ok(marked));
+            }
+            lore_debug!("Scope {id} changed since the purge's mark read it");
+        }
+    }
+}
+
+/// Checks that the metadata key of scope `id` of `repository` still holds `marked`, the hash a
+/// [`mark_purging`] answered, reading the key and not the metadata, as [`holds_marked`] answers.
+///
+/// Returns the read's future with its answer mapped, without a future of its own.
+pub fn check_marked(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+    marked: Hash,
+) -> impl Future<Output = Result<Result<(), Refused>, ScopeError>> {
+    futures::FutureExt::map(record::metadata_key::<Scopes>(repository, id), move |key| {
+        holds_marked(id, key?, marked)
+    })
+}
+
+/// Answers whether `key`, the value the metadata key of scope `id` holds, is `marked`, the hash a
+/// [`mark_purging`] answered. A key that holds no metadata, as the scope's removal leaves it, fails
+/// with [`NotFound`], as an [`archive`] of the scope does. A key that holds another hash, as a
+/// removal and a create of the id leave it, is refused with [`Refused::Recreated`].
+fn holds_marked(
+    id: ScopeId,
+    key: Option<Hash>,
+    marked: Hash,
+) -> Result<Result<(), Refused>, ScopeError> {
+    match key {
+        Some(key) if key == marked => Ok(Ok(())),
+        Some(_) => Ok(Err(Refused::Recreated)),
+        None => Err(missing(id)),
+    }
+}
+
+/// What [`archived`] finds of a scope.
+enum Found {
+    /// The scope has no metadata.
+    Absent,
+    /// The scope is live.
+    Live,
+    /// The scope is archived, with the hash a read found its metadata under, and the metadata.
+    Archived(Hash, Metadata),
+}
+
+/// Scope `id` of `repository` as a purge's mark reads it: a pending claim its metadata records
+/// ([`RESTORING`]) is settled first ([`record::settle`]), and the metadata read again. Only the
+/// settle is boxed: a pending claim, which a stopped restore or rename leaves, is the cold path,
+/// and inline it would make the mark's future as large as the settle's.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn archived(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+) -> impl Future<Output = Result<Found, ScopeError>> {
+    async move {
+        loop {
+            let Some((read, metadata)) = stored(repository.clone(), id).await? else {
+                return Ok(Found::Absent);
+            };
+            #[cfg(feature = "test-util")]
+            crate::test_util::branch_step(crate::test_util::BranchStep::ArchivedMetadataRead).await;
+            if let Some(pending) = restoring(&metadata) {
+                let pending = pending.to_string();
+                Box::pin(record::settle::<Scopes>(
+                    repository.clone(),
+                    id,
+                    read,
+                    true,
+                    metadata,
+                    &pending,
+                ))
+                .await?;
+                continue;
+            }
+            if !is_archived(&metadata) {
+                return Ok(Found::Live);
+            }
+            return Ok(Found::Archived(read, metadata));
+        }
+    }
+}
+
+/// Whether `metadata` marks its scope as being purged ([`mark_purging`]).
+fn is_purging(metadata: &Metadata) -> bool {
+    metadata.get_u64(PURGING).is_ok()
+}
+
+/// A live branch of `repository` in scope `id`, as its metadata records the scope
+/// ([`branch::scope_of`]), and `None` where no live branch is in it. Nothing maps a scope to its
+/// branches, so it reads the metadata of every live branch, a branch a name maps to, up to
+/// [`BRANCH_SCAN_CONCURRENCY`] at once, and stops at the first in the scope. A live branch with
+/// no metadata is in no scope. A listing of the live branches that gives up part way fails the
+/// scan, as a failed read does, since a branch it didn't list may be in the scope. A cancelled
+/// call fails with [`Cancelled`] before its next read of a branch's metadata.
+pub async fn live_branch_in(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+) -> Result<Option<BranchId>, ScopeError> {
+    let branches = branch::list(repository.clone())
+        .await
+        .forward_any::<ScopeError>("listing the live branches")?;
+    let mut scopes = pin!(
+        branches
+            .map(|listed| {
+                let repository = repository.clone();
+                async move {
+                    let branch = listed.forward_any::<ScopeError>("listing the live branches")?;
+                    check_cancelled()?;
+                    let scope = branch::scope_of(repository, branch)
+                        .await
+                        .forward_any::<ScopeError>("reading the scope of a live branch")?;
+                    Ok::<_, ScopeError>((branch, scope))
+                }
+            })
+            .buffer_unordered(BRANCH_SCAN_CONCURRENCY)
+    );
+    loop {
+        let Some(read) = scopes.next().await else {
+            return Ok(None);
+        };
+        let (branch, scope) = read?;
+        if scope == Some(id) {
+            return Ok(Some(branch));
+        }
+    }
+}
+
 /// Restores the archived scope `id` of `repository` under `name`, and answers it live, as
 /// [`claim_name`] describes. A scope live under exactly `name`, with no pending claim, answers
 /// itself, as a repeated create does, so a restore sent again after it succeeded answers the
 /// scope. A scope live under any other name fails with [`AlreadyExists`] naming the scope, as a
-/// create of it under that name does.
+/// create of it under that name does. A scope a purge marks as being purged ([`mark_purging`]) is
+/// refused with [`Refused::Purging`].
 ///
 /// Returns the claim's future, without a future of its own.
 pub fn restore(
@@ -686,7 +936,8 @@ pub fn rename(
 /// claim, and fails with [`AlreadyExists`] naming the scope.
 ///
 /// A name that isn't valid fails with [`InvalidArguments`], the default scope is refused with
-/// [`Refused::Default`], and a scope without metadata fails with [`NotFound`].
+/// [`Refused::Default`], a restore of a scope being purged with [`Refused::Purging`], and a scope
+/// without metadata fails with [`NotFound`].
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -725,6 +976,9 @@ fn claim_name(
                     return Err(exists(id));
                 }
                 (Claim::Rename, true) => return Ok(Err(Refused::Archived)),
+                (Claim::Restore, true) if is_purging(&metadata) => {
+                    return Ok(Err(Refused::Purging));
+                }
                 (Claim::Rename, false) if fold_eq(&held, name) => {
                     if let Some(renamed) =
                         rename_case(repository.clone(), id, read, metadata, name).await?

@@ -24,6 +24,8 @@ use lore_proto::lore::repository::v1::ScopeCreateRequest;
 use lore_proto::lore::repository::v1::ScopeCreateResponse;
 use lore_proto::lore::repository::v1::ScopeGetRequest;
 use lore_proto::lore::repository::v1::ScopeGetResponse;
+use lore_proto::lore::repository::v1::ScopePurgeRequest;
+use lore_proto::lore::repository::v1::ScopePurgeResponse;
 use lore_proto::lore::repository::v1::ScopeRenameRequest;
 use lore_proto::lore::repository::v1::ScopeRenameResponse;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService;
@@ -44,6 +46,7 @@ use super::repository_rename;
 use super::scope_archive;
 use super::scope_create;
 use super::scope_get;
+use super::scope_purge;
 use super::scope_rename;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_catalog::RepositoryCatalog;
@@ -84,10 +87,6 @@ pub struct LoreRepositoryV1Service {
     rpc_timeout: Duration,
     instrument_provider: RepositoryServiceInstrumentProvider,
     /// The causal lock store, where the server's lock-store mode builds one.
-    #[expect(
-        dead_code,
-        reason = "held for the scope handlers that read the causal lock store"
-    )]
     causal_lock_store: Option<CausalStore>,
 }
 
@@ -272,6 +271,7 @@ impl RepositoryService for LoreRepositoryV1Service {
                 &self.authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
+                self.causal_lock_store.as_ref(),
             ),
         )
         .await
@@ -305,6 +305,24 @@ impl RepositoryService for LoreRepositoryV1Service {
                 &self.authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
+    }
+
+    async fn scope_purge(
+        &self,
+        request: Request<ScopePurgeRequest>,
+    ) -> Result<Response<ScopePurgeResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_purge::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                self.causal_lock_store.as_ref(),
                 &self.instrument_provider,
             ),
         )

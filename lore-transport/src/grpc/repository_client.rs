@@ -28,6 +28,7 @@ use crate::error::repository_rename_error;
 use crate::error::scope_request_error;
 use crate::types::MetadataSetResult;
 use crate::types::RepositoryData;
+use crate::types::ScopeLookup;
 use crate::types::ScopeQuery;
 
 /// The repository service, sending the token its interceptor injects: by default the login
@@ -311,20 +312,42 @@ impl<I: Interceptor + Clone + Send + Sync + 'static> RepositoryService<I> {
 
     /// The scope `query` names in the repository the requests name.
     pub async fn scope_get(&self, query: ScopeQuery<'_>) -> Result<Scope, ScopeRequestError> {
-        const VERB: &str = "scope lookup";
         let response = self
-            .scope_call(VERB, |mut client| {
-                let query = match query {
-                    ScopeQuery::Id(id) => repository_v1::scope_get_request::Query::Id(id.into()),
-                    ScopeQuery::Name(name) => {
-                        repository_v1::scope_get_request::Query::Name(name.to_string())
-                    }
-                };
-                let request = repository_v1::ScopeGetRequest { query: Some(query) };
-                async move { client.scope_get(request).await }
+            .scope_lookup(|| repository_v1::ScopeGetRequest {
+                query: Some(query_v1(query)),
+                live_latest_count: false,
             })
             .await?;
-        scope_from_v1(response.scope, VERB)
+        scope_from_v1(response.scope, SCOPE_LOOKUP)
+    }
+
+    /// The scope `query` names in the repository the requests name, with its live latest count
+    /// where the remote has a causal lock store.
+    pub async fn scope_get_counted(
+        &self,
+        query: ScopeQuery<'_>,
+    ) -> Result<ScopeLookup, ScopeRequestError> {
+        let response = self
+            .scope_lookup(|| repository_v1::ScopeGetRequest {
+                query: Some(query_v1(query)),
+                live_latest_count: true,
+            })
+            .await?;
+        Ok(ScopeLookup {
+            scope: scope_from_v1(response.scope, SCOPE_LOOKUP)?,
+            live_latest_count: response.live_latest_count,
+        })
+    }
+
+    /// Sends the scope lookup `request` builds for each attempt, as [`Self::scope_call`] sends it.
+    fn scope_lookup(
+        &self,
+        request: impl Fn() -> repository_v1::ScopeGetRequest,
+    ) -> impl Future<Output = Result<repository_v1::ScopeGetResponse, ScopeRequestError>> {
+        self.scope_call(SCOPE_LOOKUP, move |mut client| {
+            let request = request();
+            async move { client.scope_get(request).await }
+        })
     }
 
     /// Renames the live scope `id` to `name`, and answers it.
@@ -352,6 +375,16 @@ impl<I: Interceptor + Clone + Send + Sync + 'static> RepositoryService<I> {
             })
             .await?;
         scope_from_v1(response.scope, VERB)
+    }
+
+    /// Purges scope `id`.
+    pub async fn scope_purge(&self, id: ScopeId) -> Result<(), ScopeRequestError> {
+        self.scope_call("scope purge", |mut client| {
+            let request = repository_v1::ScopePurgeRequest { id: id.into() };
+            async move { client.scope_purge(request).await }
+        })
+        .await
+        .map(|_: repository_v1::ScopePurgeResponse| ())
     }
 
     /// The response to the unary scope request `verb` that `send` makes on a copy of the client,
@@ -387,6 +420,17 @@ async fn slow_down_or_fail(
         return Ok(());
     }
     Err(scope_request_error(status, verb))
+}
+
+/// The verb of a scope lookup in its errors.
+const SCOPE_LOOKUP: &str = "scope lookup";
+
+/// `query` as a scope lookup request carries it.
+fn query_v1(query: ScopeQuery<'_>) -> repository_v1::scope_get_request::Query {
+    match query {
+        ScopeQuery::Id(id) => repository_v1::scope_get_request::Query::Id(id.into()),
+        ScopeQuery::Name(name) => repository_v1::scope_get_request::Query::Name(name.to_string()),
+    }
 }
 
 /// The scope a response to the scope request `verb` carries, which a response without one fails.

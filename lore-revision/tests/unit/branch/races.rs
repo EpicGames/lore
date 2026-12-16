@@ -320,6 +320,26 @@ async fn an_archive_leaves_the_name_to_a_restore_that_claimed_it_after_its_swap(
     .await;
 }
 
+/// An archive whose metadata swap lands before a removal of the branch's records
+/// ([`branch::purge_mapped_branches`]) answers success, as an archive ordered before the removal
+/// does, and leaves the name unmapped.
+#[tokio::test]
+async fn an_archive_followed_by_a_removal_before_its_release_succeeds() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        Start::Live.prepare(&repository).await;
+        let mut archiver = Racer::new(archive(RACED));
+        advance_to(&mut archiver, &repository, BranchStep::ArchiveReleasing).await;
+
+        branch::purge_mapped_branches(repository.clone()).await;
+        let archived = finish(&mut archiver, &repository).await;
+
+        assert!(archived.is_ok(), "got {archived:?}");
+        assert_eq!(mapped(&repository, OLD).await, None);
+    }))
+    .await;
+}
+
 /// A restore under a name in one case that records itself and stalls, while an archive settles it
 /// and a restore under the name in another case restores the branch, finds its final swap refused
 /// and leaves the name, which maps to the branch through the same key, to the restore that holds

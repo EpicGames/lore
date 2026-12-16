@@ -93,9 +93,6 @@ pub trait NamedRecord {
     /// The function of a name's mapping key.
     const NAME_MAPPING: &'static str;
 
-    /// The error that says the record `id` has no metadata.
-    fn missing(id: Context) -> Self::Error;
-
     /// The error that says the metadata key of the record `id` holds a value other than the one a
     /// swap of it expected.
     fn changed(id: Context) -> Self::Error;
@@ -446,7 +443,8 @@ pub fn archive<R: NamedRecord>(
 /// value, the metadata it holds records a claim of `name` or names the record live under it
 /// ([`holds_name`]). A claim that read the archive's metadata claims the name only where it no
 /// longer maps to the record. A key that still holds `archived` is released from without a metadata
-/// read. A read that fails fails, and an absent key fails with [`NamedRecord::missing`].
+/// read. An absent key answers `true`: a removal of the record followed the archive, and released
+/// the name. A read that fails fails.
 async fn release_archived_name<R: NamedRecord>(
     repository: Arc<RepositoryContext>,
     id: Context,
@@ -454,9 +452,9 @@ async fn release_archived_name<R: NamedRecord>(
     archived: Hash,
     generation: R::Generation,
 ) -> Result<bool, R::Error> {
-    let current = metadata_key::<R>(repository.clone(), id)
-        .await?
-        .ok_or_else(|| R::missing(id))?;
+    let Some(current) = metadata_key::<R>(repository.clone(), id).await? else {
+        return Ok(true);
+    };
     if current != archived
         && holds_name(
             &load_metadata::<R::Error>(repository.clone(), current).await?,
@@ -482,12 +480,6 @@ impl NamedRecord for Branches {
     const STOPS_AT_RELEASE: bool = false;
     const METADATA: &'static str = super::METADATA;
     const NAME_MAPPING: &'static str = super::ID;
-
-    fn missing(id: Context) -> Self::Error {
-        Self::Error::from(crate::errors::BranchNotFound {
-            branch: id.to_string(),
-        })
-    }
 
     fn changed(id: Context) -> Self::Error {
         Self::Error::from(crate::errors::BranchAlreadyExists {

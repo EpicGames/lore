@@ -12,6 +12,7 @@ use lore::interface::LoreScopeArchiveArgs;
 use lore::interface::LoreScopeCreateArgs;
 use lore::interface::LoreScopeEventData;
 use lore::interface::LoreScopeInfoArgs;
+use lore::interface::LoreScopePurgeArgs;
 use lore::interface::LoreScopeRenameArgs;
 use lore::interface::LoreString;
 use parking_lot::Mutex;
@@ -36,7 +37,9 @@ pub enum ScopeCommands {
     /// archived scope, restore that scope under the name
     Create(ScopeCreateArgs),
 
-    /// Show a scope, named by its ID or by the name of a live scope
+    /// Show a scope, named by its ID or by the name of a live scope, with its live latest count:
+    /// how many latest entries, tombstones and pending marks the server's lock store holds for it,
+    /// where the server has a causal lock store
     Info(ScopeInfoArgs),
 
     /// Rename a live scope. The default scope can't be renamed
@@ -45,6 +48,16 @@ pub enum ScopeCommands {
     /// Archive a scope: its name stops naming it, and its branches keep working. The default
     /// scope can't be archived
     Archive(ScopeArchiveArgs),
+
+    /// Purge a scope permanently: remove its record, its name and every latest entry, tombstone
+    /// and pending mark the server's lock store holds for it. Refused while a live branch is in
+    /// the scope, which leaves the scope archived, as a purge that is interrupted or fails part
+    /// way does: purging it again finishes it. Once a purge has passed its check for live
+    /// branches, the scope can't be restored, and a purge whose scope another purge removed stops
+    /// before it clears or removes more. A scope already purged isn't found, and its ID can create
+    /// a fresh scope with `lore scope create --id`. Needs `owner` or `admin` on the repository, or
+    /// `write` on a server without authentication. The default scope can't be purged
+    Purge(ScopePurgeArgs),
 }
 
 #[derive(Args)]
@@ -83,12 +96,20 @@ pub struct ScopeArchiveArgs {
     id: String,
 }
 
+#[derive(Args)]
+pub struct ScopePurgeArgs {
+    /// ID of the scope, or name of a live scope
+    #[clap(value_name = "id|name")]
+    scope: String,
+}
+
 pub fn handle_scope_commands(cmd: &ScopeCommands, globals: LoreGlobalArgs) -> u8 {
     match cmd {
         ScopeCommands::Create(args) => handle_scope_create(globals, args),
         ScopeCommands::Info(args) => handle_scope_info(globals, args),
         ScopeCommands::Rename(args) => handle_scope_rename(globals, args),
         ScopeCommands::Archive(args) => handle_scope_archive(globals, args),
+        ScopeCommands::Purge(args) => handle_scope_purge(globals, args),
     }
 }
 
@@ -198,16 +219,37 @@ fn handle_scope_archive(globals: LoreGlobalArgs, args: &ScopeArchiveArgs) -> u8 
     )
 }
 
+fn handle_scope_purge(globals: LoreGlobalArgs, args: &ScopePurgeArgs) -> u8 {
+    let purge_args = LoreScopePurgeArgs {
+        scope: LoreString::from(&args.scope),
+    };
+    run_scope_command(
+        globals,
+        purge_args,
+        |event| match event {
+            LoreEvent::ScopePurge(data) => Some(data),
+            _ => None,
+        },
+        |data, dry_run| {
+            let verb = if dry_run { "Would purge" } else { "Purged" };
+            format!("{verb} scope {}", data.id)
+        },
+    )
+}
+
 fn handle_scope_info(globals: LoreGlobalArgs, args: &ScopeInfoArgs) -> u8 {
     let info_args = LoreScopeInfoArgs {
         scope: LoreString::from(&args.scope),
     };
-    let reported = Arc::new(Mutex::new(None));
+    let reported = Arc::new(Mutex::new((None, None)));
     let reported_cb = reported.clone();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::ScopeInfo(data) => {
-                *reported_cb.lock() = Some(data.clone());
+                reported_cb.lock().0 = Some(data.clone());
+            }
+            LoreEvent::ScopeLiveLatest(data) => {
+                reported_cb.lock().1 = Some(data.count);
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -221,7 +263,7 @@ fn handle_scope_info(globals: LoreGlobalArgs, args: &ScopeInfoArgs) -> u8 {
     if status != 0 {
         return status;
     }
-    let Some(data) = reported.lock().take() else {
+    let (Some(data), live_latest) = std::mem::take(&mut *reported.lock()) else {
         return status;
     };
 
@@ -257,6 +299,13 @@ fn handle_scope_info(globals: LoreGlobalArgs, args: &ScopeInfoArgs) -> u8 {
     {
         println!(
             "  {}Created:{} {created}",
+            CommonStyles::HEADERS,
+            anstyle::Reset
+        );
+    }
+    if let Some(count) = live_latest {
+        println!(
+            "  {}Live latest count:{} {count}",
             CommonStyles::HEADERS,
             anstyle::Reset
         );

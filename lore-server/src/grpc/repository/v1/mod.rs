@@ -10,6 +10,7 @@ pub mod repository_rename;
 pub mod scope_archive;
 pub mod scope_create;
 pub mod scope_get;
+pub mod scope_purge;
 pub mod scope_rename;
 pub mod service;
 

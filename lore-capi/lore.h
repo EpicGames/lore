@@ -4028,10 +4028,11 @@ typedef struct lore_scope_event_data_t {
   lore_scope_id_t id;
   // Scope name, empty for an archived scope.
   struct lore_string_t name;
-  // Identifier of the user who created the scope, empty for the default scope and in a dry run.
+  // Identifier of the user who created the scope, empty for the default scope, for a purged
+  // scope and in a dry run.
   struct lore_string_t creator;
   // Creation time of the scope, in milliseconds since the Unix epoch, zero for the default
-  // scope and in a dry run.
+  // scope, for a purged scope and in a dry run.
   uint64_t created;
   // Set when the scope has been archived.
   uint8_t archived;
@@ -4073,6 +4074,15 @@ typedef struct lore_file_unmergeable_event_data_t {
   // What decided it.
   enum lore_unmergeable_source_t source;
 } lore_file_unmergeable_event_data_t;
+
+// Event data reported for the live latest count of a scope.
+typedef struct lore_scope_live_latest_event_data_t {
+  // Scope ID.
+  lore_scope_id_t id;
+  // How many latest entries, tombstones and pending marks the remote's lock store holds for the
+  // scope.
+  uint64_t count;
+} lore_scope_live_latest_event_data_t;
 
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
@@ -4607,6 +4617,10 @@ enum lore_event_id_t {
   // One file's unmergeability, and what decided it: one a show reports, or one a set gave a
   // decision, with the state the set leaves.
   LORE_EVENT_FILE_UNMERGEABLE,
+  // A scope was purged.
+  LORE_EVENT_SCOPE_PURGE,
+  // The live latest count of a scope, which a scope info reports after the scope.
+  LORE_EVENT_SCOPE_LIVE_LATEST,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -4875,6 +4889,8 @@ typedef struct lore_event_t {
     struct lore_branch_scope_event_data_t branch_scope;
     struct lore_notification_repository_renamed_event_data_t notification_repository_renamed;
     struct lore_file_unmergeable_event_data_t file_unmergeable;
+    struct lore_scope_event_data_t scope_purge;
+    struct lore_scope_live_latest_event_data_t scope_live_latest;
   };
 } lore_event_t;
 
@@ -5704,6 +5720,12 @@ typedef struct lore_scope_archive_args_t {
   // ID of the scope
   struct lore_string_t id;
 } lore_scope_archive_args_t;
+
+// Arguments for purging a scope of the repository.
+typedef struct lore_scope_purge_args_t {
+  // ID of the scope, or name of a live scope
+  struct lore_string_t scope;
+} lore_scope_purge_args_t;
 
 // Arguments for adding a new link to a linked repository at the given path.
 typedef struct lore_link_add_args_t {
@@ -11009,6 +11031,7 @@ void lore_scope_create_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_SCOPE_INFO` | `lore_scope_event_data_t` | Emitted with the scope |
+// | `LORE_EVENT_SCOPE_LIVE_LATEST` | `lore_scope_live_latest_event_data_t` | Emitted after `SCOPE_INFO` with the scope's live latest count: how many latest entries, tombstones and pending marks the remote's lock store holds for it, where the remote has a causal lock store |
 int32_t lore_scope_info(const struct lore_global_args_t *globals,
                         const struct lore_scope_info_args_t *args,
                         struct lore_event_callback_config_t callback);
@@ -11036,6 +11059,7 @@ int32_t lore_scope_info(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_SCOPE_INFO` | `lore_scope_event_data_t` | Emitted with the scope |
+// | `LORE_EVENT_SCOPE_LIVE_LATEST` | `lore_scope_live_latest_event_data_t` | Emitted after `SCOPE_INFO` with the scope's live latest count: how many latest entries, tombstones and pending marks the remote's lock store holds for it, where the remote has a causal lock store |
 void lore_scope_info_async(const struct lore_global_args_t *globals,
                            const struct lore_scope_info_args_t *args,
                            struct lore_event_callback_config_t callback);
@@ -11150,6 +11174,67 @@ int32_t lore_scope_archive(const struct lore_global_args_t *globals,
 void lore_scope_archive_async(const struct lore_global_args_t *globals,
                               const struct lore_scope_archive_args_t *args,
                               struct lore_event_callback_config_t callback);
+
+// Purge a scope of the repository, named by its ID or by the name of a live scope: the remote
+// removes its record, its name and every latest entry, tombstone and pending mark its lock store
+// holds for it. A purge can't be undone. The remote refuses with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` a scope that a live branch is in, and leaves it archived.
+// A scope the remote holds no record of, as a purge that succeeded before leaves it, fails with
+// `LORE_ERROR_CODE_NOT_FOUND`, and its ID can create a fresh scope with `lore_scope_create`. The
+// default scope fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked to
+// purge it. A dry run asks the remote nothing beyond the lookup of a name.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_PURGE` | `lore_scope_event_data_t` | Emitted with the purged scope's ID, archived, with an empty name, creator and creation time |
+int32_t lore_scope_purge(const struct lore_global_args_t *globals,
+                         const struct lore_scope_purge_args_t *args,
+                         struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_scope_purge`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_PURGE` | `lore_scope_event_data_t` | Emitted with the purged scope's ID, archived, with an empty name, creator and creation time |
+void lore_scope_purge_async(const struct lore_global_args_t *globals,
+                            const struct lore_scope_purge_args_t *args,
+                            struct lore_event_callback_config_t callback);
 
 // Add a link to another repository.
 //

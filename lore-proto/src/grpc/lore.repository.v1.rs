@@ -345,6 +345,11 @@ impl ::prost::Name for ScopeCreateResponse {
 /// Request to look up a scope by id or by name.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ScopeGetRequest {
+    /// Whether the response carries the scope's live latest count. Counting reads
+    /// the lock store's scope index for the scope, so a lookup that doesn't need
+    /// the count leaves this unset.
+    #[prost(bool, tag = "3")]
+    pub live_latest_count: bool,
     /// Lookup mode.
     #[prost(oneof = "scope_get_request::Query", tags = "1, 2")]
     pub query: ::core::option::Option<scope_get_request::Query>,
@@ -378,6 +383,11 @@ pub struct ScopeGetResponse {
     /// Scope record matching the lookup.
     #[prost(message, optional, tag = "1")]
     pub scope: ::core::option::Option<crate::lore::model::v1::Scope>,
+    /// How many entries the lock store's scope index holds for the scope: latest
+    /// entries, tombstones and pending marks. Present only where the request sets
+    /// `live_latest_count` and the server has a causal lock store.
+    #[prost(uint64, optional, tag = "2")]
+    pub live_latest_count: ::core::option::Option<u64>,
 }
 impl ::prost::Name for ScopeGetResponse {
     const NAME: &'static str = "ScopeGetResponse";
@@ -458,6 +468,36 @@ impl ::prost::Name for ScopeArchiveResponse {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lore.repository.v1.ScopeArchiveResponse".into()
+    }
+}
+/// Request to purge a scope.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ScopePurgeRequest {
+    /// Scope id. The default scope's id is refused.
+    #[prost(bytes = "bytes", tag = "1")]
+    pub id: ::prost::bytes::Bytes,
+}
+impl ::prost::Name for ScopePurgeRequest {
+    const NAME: &'static str = "ScopePurgeRequest";
+    const PACKAGE: &'static str = "lore.repository.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lore.repository.v1.ScopePurgeRequest".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lore.repository.v1.ScopePurgeRequest".into()
+    }
+}
+/// Response to a scope purge. Empty: the purged scope has no record left.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ScopePurgeResponse {}
+impl ::prost::Name for ScopePurgeResponse {
+    const NAME: &'static str = "ScopePurgeResponse";
+    const PACKAGE: &'static str = "lore.repository.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lore.repository.v1.ScopePurgeResponse".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lore.repository.v1.ScopePurgeResponse".into()
     }
 }
 /// Generated client implementations.
@@ -900,6 +940,49 @@ pub mod repository_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Purge a scope: archive it where it is live, then remove every entry the
+        /// lock store's scope index holds for it, and its record. Irreversible.
+        /// Refused with FAILED_PRECONDITION for the default scope and while a live
+        /// branch is in the scope. A request that is cancelled, or that reaches the
+        /// server's handler timeout, which answers DEADLINE_EXCEEDED, stops before
+        /// its next read of a live branch or its next batch of entries, never within
+        /// its archive or the removal of its record. A purge that a live branch
+        /// refuses, or that fails or stops after its archive, leaves the scope
+        /// archived, with the entries it cleared removed, and purging it again
+        /// finishes it. Before its first clear, a purge marks the scope as being
+        /// purged: a ScopeCreate that would restore a marked scope is refused with
+        /// FAILED_PRECONDITION, and a restore before the mark makes the purge refuse
+        /// with FAILED_PRECONDITION, with nothing cleared. A scope with no record
+        /// answers NOT_FOUND, as a purge sent again after it succeeded finds it. A
+        /// purged scope's id can take a ScopeCreate again, which creates a fresh
+        /// scope under it. Needs repository administration: `owner` or `admin`, or
+        /// `write` without authentication, and never the scope's creator alone.
+        pub async fn scope_purge(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ScopePurgeRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ScopePurgeResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/lore.repository.v1.RepositoryService/ScopePurge",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("lore.repository.v1.RepositoryService", "ScopePurge"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -1024,6 +1107,30 @@ pub mod repository_service_server {
             request: tonic::Request<super::ScopeArchiveRequest>,
         ) -> std::result::Result<
             tonic::Response<super::ScopeArchiveResponse>,
+            tonic::Status,
+        >;
+        /// Purge a scope: archive it where it is live, then remove every entry the
+        /// lock store's scope index holds for it, and its record. Irreversible.
+        /// Refused with FAILED_PRECONDITION for the default scope and while a live
+        /// branch is in the scope. A request that is cancelled, or that reaches the
+        /// server's handler timeout, which answers DEADLINE_EXCEEDED, stops before
+        /// its next read of a live branch or its next batch of entries, never within
+        /// its archive or the removal of its record. A purge that a live branch
+        /// refuses, or that fails or stops after its archive, leaves the scope
+        /// archived, with the entries it cleared removed, and purging it again
+        /// finishes it. Before its first clear, a purge marks the scope as being
+        /// purged: a ScopeCreate that would restore a marked scope is refused with
+        /// FAILED_PRECONDITION, and a restore before the mark makes the purge refuse
+        /// with FAILED_PRECONDITION, with nothing cleared. A scope with no record
+        /// answers NOT_FOUND, as a purge sent again after it succeeded finds it. A
+        /// purged scope's id can take a ScopeCreate again, which creates a fresh
+        /// scope under it. Needs repository administration: `owner` or `admin`, or
+        /// `write` without authentication, and never the scope's creator alone.
+        async fn scope_purge(
+            &self,
+            request: tonic::Request<super::ScopePurgeRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ScopePurgeResponse>,
             tonic::Status,
         >;
     }
@@ -1605,6 +1712,51 @@ pub mod repository_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ScopeArchiveSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/lore.repository.v1.RepositoryService/ScopePurge" => {
+                    #[allow(non_camel_case_types)]
+                    struct ScopePurgeSvc<T: RepositoryService>(pub Arc<T>);
+                    impl<
+                        T: RepositoryService,
+                    > tonic::server::UnaryService<super::ScopePurgeRequest>
+                    for ScopePurgeSvc<T> {
+                        type Response = super::ScopePurgeResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ScopePurgeRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as RepositoryService>::scope_purge(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ScopePurgeSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

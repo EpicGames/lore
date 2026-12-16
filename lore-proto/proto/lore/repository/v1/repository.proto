@@ -49,6 +49,24 @@ service RepositoryService {
   // archived scope answers itself. Needs repository administration, or to be
   // the scope's creator.
   rpc ScopeArchive         (ScopeArchiveRequest)         returns (ScopeArchiveResponse);
+  // Purge a scope: archive it where it is live, then remove every entry the
+  // lock store's scope index holds for it, and its record. Irreversible.
+  // Refused with FAILED_PRECONDITION for the default scope and while a live
+  // branch is in the scope. A request that is cancelled, or that reaches the
+  // server's handler timeout, which answers DEADLINE_EXCEEDED, stops before
+  // its next read of a live branch or its next batch of entries, never within
+  // its archive or the removal of its record. A purge that a live branch
+  // refuses, or that fails or stops after its archive, leaves the scope
+  // archived, with the entries it cleared removed, and purging it again
+  // finishes it. Before its first clear, a purge marks the scope as being
+  // purged: a ScopeCreate that would restore a marked scope is refused with
+  // FAILED_PRECONDITION, and a restore before the mark makes the purge refuse
+  // with FAILED_PRECONDITION, with nothing cleared. A scope with no record
+  // answers NOT_FOUND, as a purge sent again after it succeeded finds it. A
+  // purged scope's id can take a ScopeCreate again, which creates a fresh
+  // scope under it. Needs repository administration: `owner` or `admin`, or
+  // `write` without authentication, and never the scope's creator alone.
+  rpc ScopePurge           (ScopePurgeRequest)           returns (ScopePurgeResponse);
 }
 
 // A service to receive requests forwarded on from another Lore Server,
@@ -219,12 +237,20 @@ message ScopeGetRequest {
     // Lookup by scope name, regardless of case. Answers live scopes only.
     string name = 2;
   }
+  // Whether the response carries the scope's live latest count. Counting reads
+  // the lock store's scope index for the scope, so a lookup that doesn't need
+  // the count leaves this unset.
+  bool live_latest_count = 3;
 }
 
 // Response containing the resolved scope record.
 message ScopeGetResponse {
   // Scope record matching the lookup.
   lore.model.v1.Scope scope = 1;
+  // How many entries the lock store's scope index holds for the scope: latest
+  // entries, tombstones and pending marks. Present only where the request sets
+  // `live_latest_count` and the server has a causal lock store.
+  optional uint64 live_latest_count = 2;
 }
 
 // Request to give a live scope another name.
@@ -252,3 +278,12 @@ message ScopeArchiveResponse {
   // Scope record as archived, with an empty name.
   lore.model.v1.Scope scope = 1;
 }
+
+// Request to purge a scope.
+message ScopePurgeRequest {
+  // Scope id. The default scope's id is refused.
+  bytes id = 1;
+}
+
+// Response to a scope purge. Empty: the purged scope has no record left.
+message ScopePurgeResponse {}

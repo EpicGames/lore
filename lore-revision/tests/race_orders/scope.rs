@@ -160,6 +160,7 @@ fn explained(initial: &Model, finished: &[Finished], end: &Model) -> bool {
                 && model.names == end.names
                 && model.scopes == end.scopes
                 && model.pending == end.pending
+                && model.purging == end.purging
         })
     })
 }
@@ -189,12 +190,14 @@ fn orders(items: &[usize]) -> Vec<Vec<usize>> {
 
 /// Each operation that writes the raced scope, and a create of another scope that takes a name
 /// the raced scope's writes claim.
-const OPS: [Op; 9] = [
+const OPS: [Op; 11] = [
     Op::Create(RACED, OLD),
     Op::Create(OTHER, BEE),
     Op::Rename(RACED, BEE),
     Op::Rename(RACED, SEA),
     Op::Archive(RACED),
+    Op::Remove(RACED),
+    Op::MarkPurging(RACED),
     Op::Restore(RACED, OLD),
     Op::Restore(RACED, BEE),
     Op::Restore(RACED, SEA),

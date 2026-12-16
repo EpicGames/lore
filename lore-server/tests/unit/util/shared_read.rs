@@ -46,7 +46,9 @@ type Reads = SharedReads<u32, Arc<u32>, Failure>;
 /// The future of a test read.
 type ReadFuture = std::pin::Pin<Box<dyn Future<Output = Result<Arc<u32>, Failure>> + Send>>;
 
-/// An instrument provider whose instruments a test collects.
+/// An instrument provider whose instruments a test collects. A clone records into the same
+/// instruments.
+#[derive(Clone)]
 pub(crate) struct Recorder {
     provider: SdkMeterProvider,
     exporter: InMemoryMetricExporter,
@@ -71,21 +73,24 @@ impl Recorder {
         Self { provider, exporter }
     }
 
-    /// The value of each data point of the counter `name`, by its `served` label.
-    fn counter_by_served(&self, name: &str) -> Vec<(String, u64)> {
-        let mut points = self.collect(name, |data| match data {
-            AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
-                .data_points()
-                .map(|point| {
-                    let served = point
-                        .attributes()
-                        .find(|attribute| attribute.key.as_str() == "served")
-                        .map_or_else(String::new, |attribute| attribute.value.to_string());
-                    (served, point.value())
-                })
-                .collect::<Vec<_>>(),
-            other => panic!("{name} is not a u64 sum: {other:?}"),
-        });
+    /// The value of each data point of the counter `name`, by its `key` label, sorted, and none
+    /// where nothing was counted.
+    pub(crate) fn counter_by(&self, name: &str, key: &str) -> Vec<(String, u64)> {
+        let mut points = self
+            .collected(name, |data| match data {
+                AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
+                    .data_points()
+                    .map(|point| {
+                        let label = point
+                            .attributes()
+                            .find(|attribute| attribute.key.as_str() == key)
+                            .map_or_else(String::new, |attribute| attribute.value.to_string());
+                        (label, point.value())
+                    })
+                    .collect::<Vec<_>>(),
+                other => panic!("{name} is not a u64 sum: {other:?}"),
+            })
+            .unwrap_or_default();
         points.sort();
         points
     }
@@ -140,19 +145,23 @@ impl Recorder {
     }
 
     fn collect<T>(&self, name: &str, read: impl FnOnce(&AggregatedMetrics) -> T) -> T {
+        self.collected(name, read)
+            .unwrap_or_else(|| panic!("no {name} metric was exported"))
+    }
+
+    /// What `read` reads of the metric `name`, `None` where no such metric was exported.
+    fn collected<T>(&self, name: &str, read: impl FnOnce(&AggregatedMetrics) -> T) -> Option<T> {
         self.provider.force_flush().expect("flush metrics");
         let snapshots = self
             .exporter
             .get_finished_metrics()
             .expect("exported metrics");
         let metric = snapshots
-            .last()
-            .expect("a metrics snapshot")
+            .last()?
             .scope_metrics()
             .flat_map(|scope| scope.metrics())
-            .find(|metric| metric.name() == name)
-            .unwrap_or_else(|| panic!("no {name} metric was exported"));
-        read(metric.data())
+            .find(|metric| metric.name() == name)?;
+        Some(read(metric.data()))
     }
 }
 
@@ -503,7 +512,7 @@ async fn the_metrics_count_reads_and_callers_by_how_they_were_served() {
 
     assert_eq!(recorder.counter("test.read.started"), 2);
     assert_eq!(
-        recorder.counter_by_served("test.read.callers"),
+        recorder.counter_by("test.read.callers", "served"),
         [
             ("joined_running".to_string(), 1),
             ("kept_error".to_string(), 2),

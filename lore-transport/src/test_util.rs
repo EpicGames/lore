@@ -35,6 +35,7 @@ use crate::traits::Repository;
 use crate::traits::Storage;
 use crate::types::MetadataSetResult;
 use crate::types::RepositoryData;
+use crate::types::ScopeLookup;
 use crate::types::ScopeQuery;
 
 /// A peer that tracks fragments without storing their payloads and uses them to answer metadata
@@ -478,27 +479,52 @@ pub enum ScopeAnswer {
 }
 
 /// A repository service that answers the scope requests as its [`ScopeAnswer`] says, and counts
-/// the lookups and the writes it answers. A repository query fails with its query failure,
-/// `NotFound` unless [`Self::querying`] names another, and every other request fails.
+/// the lookups and the writes it answers, a purge included. A repository query fails with its
+/// query failure, `NotFound` unless [`Self::querying`] names another, and every other request
+/// fails.
 pub struct ScopeService {
     answer: ScopeAnswer,
+    live_latest_count: Option<u64>,
     query_failure: ProtocolError,
     lookups: AtomicUsize,
+    counted_lookups: AtomicUsize,
     writes: AtomicUsize,
 }
 
 impl ScopeService {
-    /// A service that answers as `answer` says.
+    /// A service that answers as `answer` says, with no live latest count.
     pub fn new(answer: ScopeAnswer) -> Arc<Self> {
         Self::querying(answer, ProtocolError::from(NotFound))
     }
 
-    /// A service that answers as `answer` says, and fails every repository query with `failure`.
+    /// A service that answers as `answer` says, with no live latest count, and fails every
+    /// repository query with `failure`.
     pub fn querying(answer: ScopeAnswer, failure: ProtocolError) -> Arc<Self> {
+        Self::answering(answer, None, failure)
+    }
+
+    /// A service that answers as `answer` says, and gives each scope a lookup that asks for the
+    /// count answers the live latest count `live_latest_count`.
+    pub fn with_live_latest_count(
+        answer: ScopeAnswer,
+        live_latest_count: Option<u64>,
+    ) -> Arc<Self> {
+        Self::answering(answer, live_latest_count, ProtocolError::from(NotFound))
+    }
+
+    /// A service that answers as `answer` says, with the live latest count `live_latest_count`,
+    /// and fails every repository query with `query_failure`.
+    fn answering(
+        answer: ScopeAnswer,
+        live_latest_count: Option<u64>,
+        query_failure: ProtocolError,
+    ) -> Arc<Self> {
         Arc::new(Self {
             answer,
-            query_failure: failure,
+            live_latest_count,
+            query_failure,
             lookups: AtomicUsize::new(0),
+            counted_lookups: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
         })
     }
@@ -506,6 +532,31 @@ impl ScopeService {
     /// The number of scope lookups the service answered.
     pub fn lookups(&self) -> usize {
         self.lookups.load(Ordering::SeqCst)
+    }
+
+    /// The number of scope lookups that asked for the live latest count.
+    pub fn counted_lookups(&self) -> usize {
+        self.counted_lookups.load(Ordering::SeqCst)
+    }
+
+    /// The scope `query` names, as the service's answer holds it, counted as a lookup.
+    fn lookup(&self, query: ScopeQuery<'_>) -> Result<&Scope, ScopeRequestError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        if let Some(refusal) = self.refusal("scope lookup") {
+            return Err(refusal);
+        }
+        let ScopeAnswer::Scopes(scopes) = &self.answer else {
+            return Err(ScopeRequestError::internal(
+                "the scope service holds no scopes",
+            ));
+        };
+        scopes
+            .iter()
+            .find(|scope| match query {
+                ScopeQuery::Id(id) => scope.id == id,
+                ScopeQuery::Name(name) => scope.name == name,
+            })
+            .ok_or_else(|| ScopeRequestError::from(NotFound))
     }
 
     /// The number of scope writes the service answered with success.
@@ -619,23 +670,19 @@ impl Repository for ScopeService {
         _: RepositoryId,
         query: ScopeQuery<'_>,
     ) -> Result<Scope, ScopeRequestError> {
-        self.lookups.fetch_add(1, Ordering::SeqCst);
-        if let Some(refusal) = self.refusal("scope lookup") {
-            return Err(refusal);
-        }
-        let ScopeAnswer::Scopes(scopes) = &self.answer else {
-            return Err(ScopeRequestError::internal(
-                "the scope service holds no scopes",
-            ));
-        };
-        scopes
-            .iter()
-            .find(|scope| match query {
-                ScopeQuery::Id(id) => scope.id == id,
-                ScopeQuery::Name(name) => scope.name == name,
-            })
-            .cloned()
-            .ok_or_else(|| ScopeRequestError::from(NotFound))
+        self.lookup(query).cloned()
+    }
+
+    async fn scope_get_counted(
+        &self,
+        _: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<ScopeLookup, ScopeRequestError> {
+        self.counted_lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(ScopeLookup {
+            scope: self.lookup(query)?.clone(),
+            live_latest_count: self.live_latest_count,
+        })
     }
 
     async fn scope_rename(
@@ -653,5 +700,10 @@ impl Repository for ScopeService {
         id: ScopeId,
     ) -> Result<Scope, ScopeRequestError> {
         self.write("scope archive", written_scope(id, "", true))
+    }
+
+    async fn scope_purge(&self, _: RepositoryId, id: ScopeId) -> Result<(), ScopeRequestError> {
+        self.write("scope purge", written_scope(id, "", true))
+            .map(drop)
     }
 }

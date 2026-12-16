@@ -5,6 +5,8 @@
 //! recorded in the branch's metadata where it isn't the default scope, and carried by every
 //! `lore.revision.v1` branch record.
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchPoint;
@@ -21,6 +23,9 @@ use lore_revision::state::allow_all_repositories;
 use lore_server::grpc::handlers;
 use lore_server::grpc::revision;
 use lore_server::hooks::HookDispatcher;
+use lore_storage::KeyType;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use rand::random;
@@ -267,6 +272,19 @@ impl Fixture {
             .await
             .expect("the archive succeeds")
             .expect("the scope is archived");
+    }
+
+    /// Purges scope `id` as a purge leaves it: archived, then with no metadata.
+    async fn purge_scope(&self, id: ScopeId) {
+        self.archive_scope(id).await;
+        let marked = scope::mark_purging(self.context(), id)
+            .await
+            .expect("the mark succeeds")
+            .expect("the archived scope is marked");
+        scope::remove(self.context(), id, marked)
+            .await
+            .expect("the removal succeeds")
+            .expect("the archived scope is removed");
     }
 
     /// Creates a root branch named `main`, which an archived branch can stack on.
@@ -522,6 +540,67 @@ async fn a_branch_inherits_its_parents_scope_through_both_surfaces() {
                 Some(named.data().as_slice()),
                 "{surface:?}"
             );
+        }
+    })
+    .await;
+}
+
+/// A branch off a live parent in a scope other than the default inherits the scope with no read of
+/// the scope's metadata, through either surface: a purge is refused while a live branch is in the
+/// scope. A branch off an archived parent in that scope reads the scope's metadata key once.
+#[tokio::test]
+async fn a_branch_off_a_live_parent_makes_no_scope_read() {
+    with_fixture(|mut fixture| async move {
+        let named = fixture.scope(1, "release").await;
+        let stack = [point(fixture.main().await)];
+        let live = new_branch();
+        fixture
+            .create_v1(live, "release-line", &stack, Some(named.data().as_slice()))
+            .await
+            .expect("the live parent is created");
+        let archived = new_branch();
+        fixture
+            .create_v1(
+                archived,
+                "retired-line",
+                &stack,
+                Some(named.data().as_slice()),
+            )
+            .await
+            .expect("the archived parent is created");
+        fixture.archive(archived).await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        fixture.mutable_store = HookedStore::wrap(
+            fixture.mutable_store.clone(),
+            move |call, _key, key_type| {
+                if (call, key_type) == (StoreCall::Load, KeyType::ScopeMetadata) {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+            None,
+        );
+        for (parent, expected) in [(live, 0), (archived, 1)] {
+            for surface in SURFACES {
+                reads.store(0, Ordering::Relaxed);
+                let child = new_branch();
+                fixture
+                    .create(
+                        surface,
+                        child,
+                        &format!("child-{parent}-{surface:?}"),
+                        &[point(parent)],
+                    )
+                    .await
+                    .expect("the child is created");
+                assert_eq!(fixture.scope_of(child).await, named, "{surface:?}");
+                assert_eq!(
+                    reads.load(Ordering::Relaxed),
+                    expected,
+                    "{parent} {surface:?}"
+                );
+            }
         }
     })
     .await;
@@ -926,6 +1005,136 @@ async fn invalid_create_arguments_are_refused_before_the_scope() {
                 Code::InvalidArgument,
                 "{branch} {name:?}"
             );
+        }
+    })
+    .await;
+}
+
+/// A restore of an archived branch whose scope was purged, naming no scope, is refused through
+/// both surfaces, and leaves the branch archived.
+#[tokio::test]
+async fn a_restore_into_a_purged_scope_is_refused() {
+    with_fixture(|fixture| async move {
+        let release = fixture.scope(1, "release").await;
+        let stack = [point(fixture.main().await)];
+        let branch = new_branch();
+        fixture
+            .create_v1(branch, "feature", &stack, Some(release.data().as_slice()))
+            .await
+            .expect("the branch is created");
+        fixture.archive(branch).await;
+        fixture.purge_scope(release).await;
+        for surface in SURFACES {
+            assert_eq!(
+                code(fixture.create(surface, branch, "feature", &stack).await),
+                Code::FailedPrecondition,
+                "{surface:?}"
+            );
+            assert!(
+                !fixture.name_is_claimed("feature").await,
+                "{surface:?}: the branch stays archived"
+            );
+        }
+    })
+    .await;
+}
+
+/// Once a purged scope's id creates a scope again, an archived branch that names it restores into
+/// that scope, through both surfaces.
+#[tokio::test]
+async fn a_restore_into_a_purged_scope_created_again_succeeds() {
+    with_fixture(|fixture| async move {
+        let release = fixture.scope(1, "release").await;
+        let stack = [point(fixture.main().await)];
+        for surface in SURFACES {
+            let branch = new_branch();
+            fixture
+                .create_v1(branch, "feature", &stack, Some(release.data().as_slice()))
+                .await
+                .expect("the branch is created");
+            fixture.archive(branch).await;
+            fixture.purge_scope(release).await;
+            fixture.scope(1, "release-again").await;
+            fixture
+                .create(surface, branch, "feature", &stack)
+                .await
+                .unwrap_or_else(|err| panic!("{surface:?}: {err}"));
+            assert_eq!(fixture.scope_of(branch).await, release, "{surface:?}");
+            fixture.archive(branch).await;
+        }
+    })
+    .await;
+}
+
+/// A restore of an archived branch whose scope was purged, and a branch off it, each naming another
+/// live scope, take that scope.
+#[tokio::test]
+async fn a_create_naming_a_live_scope_leaves_a_purged_scope() {
+    with_fixture(|fixture| async move {
+        let release = fixture.scope(1, "release").await;
+        let hotfix = fixture.scope(2, "hotfix").await;
+        let stack = [point(fixture.main().await)];
+        let branch = new_branch();
+        fixture
+            .create_v1(branch, "feature", &stack, Some(release.data().as_slice()))
+            .await
+            .expect("the branch is created");
+        fixture.archive(branch).await;
+        fixture.purge_scope(release).await;
+
+        fixture
+            .create_v1(branch, "feature", &stack, Some(hotfix.data().as_slice()))
+            .await
+            .expect("the branch is restored in the scope it names");
+        assert_eq!(fixture.scope_of(branch).await, hotfix);
+        fixture.archive(branch).await;
+
+        let child = new_branch();
+        fixture
+            .create_v1(
+                child,
+                "child",
+                &[point(branch), stack[0].clone()],
+                Some(hotfix.data().as_slice()),
+            )
+            .await
+            .expect("the branch off it is created in the scope it names");
+        assert_eq!(fixture.scope_of(child).await, hotfix);
+    })
+    .await;
+}
+
+/// A branch off a parent whose scope was purged, naming no scope, is refused through both
+/// surfaces, and nothing is written.
+#[tokio::test]
+async fn a_branch_inheriting_a_purged_scope_is_refused() {
+    with_fixture(|fixture| async move {
+        let release = fixture.scope(1, "release").await;
+        let parent = new_branch();
+        let stack = [point(fixture.main().await)];
+        fixture
+            .create_v1(
+                parent,
+                "release-line",
+                &stack,
+                Some(release.data().as_slice()),
+            )
+            .await
+            .expect("the parent is created");
+        fixture.archive(parent).await;
+        fixture.purge_scope(release).await;
+        for surface in SURFACES {
+            let child = new_branch();
+            assert_eq!(
+                code(
+                    fixture
+                        .create(surface, child, "child", &[point(parent), stack[0].clone()])
+                        .await
+                ),
+                Code::FailedPrecondition,
+                "{surface:?}"
+            );
+            assert!(fixture.metadata(child).await.is_none(), "{surface:?}");
         }
     })
     .await;

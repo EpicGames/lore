@@ -347,7 +347,7 @@ async fn named_scope(
 /// `inherited` its scope, which names none.
 fn create_scope(inherited: bool, scope: ScopeId) -> CreateScope {
     if inherited {
-        CreateScope::Inherited(None)
+        CreateScope::Inherited
     } else {
         CreateScope::Named(Some(scope))
     }

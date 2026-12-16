@@ -7,6 +7,7 @@ use std::sync::Arc;
 use lore_base::types::BranchId;
 use lore_revision::branch;
 use lore_revision::instance::InstanceId;
+use lore_revision::interface::LoreEvent;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RemoteState;
@@ -15,12 +16,15 @@ use lore_revision::scope;
 use lore_revision::scope::Scope;
 use lore_revision::scope::ScopeId;
 use lore_revision::scope::remote;
+use lore_revision::scope::remote::LoreScopeEventData;
+use lore_revision::scope::remote::LoreScopeLiveLatestEventData;
 use lore_transport::Revision;
 use lore_transport::test_util::ScopeAnswer;
 use lore_transport::test_util::ScopeService;
 
 use crate::helper::committed_repository;
 use crate::helper::in_memory;
+use crate::helper::recorded;
 use crate::helper::test_execution_with;
 use crate::refusal::CachedConnection;
 use crate::refusal::RefusingProtocol;
@@ -101,6 +105,9 @@ async fn a_dry_run_of_a_scope_write_sends_no_request() {
         remote::archive(repository.clone(), &scope)
             .await
             .expect("a dry run of an archive");
+        remote::purge(repository.clone(), &scope)
+            .await
+            .expect("a dry run of a purge");
 
         assert_eq!(service.writes(), 0);
     })
@@ -170,14 +177,16 @@ async fn a_branch_create_naming_a_scope_it_cannot_create_in_creates_nothing() {
     .await;
 }
 
-/// A rename, an archive and a create of the default scope's ID, or of an ID that isn't the
-/// hexadecimal form of a non-zero 16-byte ID, and a create or a rename to a name a scope can't
-/// take, fail with `InvalidArguments` before any request.
+/// A rename, an archive, a purge and a create of the default scope's ID, or of an ID that isn't
+/// the hexadecimal form of a non-zero 16-byte ID, a purge of the default scope by its name, and a
+/// create or a rename to a name a scope can't take, fail with `InvalidArguments` before any write.
 #[tokio::test]
 async fn invalid_scope_writes_are_refused_before_any_request() {
     with_globals(LoreGlobalArgs::default(), async {
         let id = RepositoryId::from(uuid::Uuid::now_v7());
-        let (remote, service) = scope_remote(id, ScopeAnswer::Scopes(Vec::new()), None).await;
+        let default_scope = scope_named(scope::default_scope_id(id), "default");
+        let (remote, service) =
+            scope_remote(id, ScopeAnswer::Scopes(vec![default_scope]), None).await;
         let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
             .await
             .expect("in-memory stores should be creatable");
@@ -199,6 +208,8 @@ async fn invalid_scope_writes_are_refused_before_any_request() {
         let refusals = [
             remote::rename(repository.clone(), &default, "renamed").await,
             remote::archive(repository.clone(), &default).await,
+            remote::purge(repository.clone(), &default).await,
+            remote::purge(repository.clone(), "default").await,
             remote::create(repository.clone(), "restored", &default).await,
             remote::rename(repository.clone(), &zero, "renamed").await,
             remote::archive(repository.clone(), &zero).await,
@@ -337,4 +348,122 @@ async fn a_create_records_the_scope_it_names_and_none_otherwise() {
         }
     })
     .await;
+}
+
+/// A scope event a scope info sends.
+#[derive(Debug, PartialEq)]
+enum Reported {
+    Scope(LoreScopeEventData),
+    LiveLatest(LoreScopeLiveLatestEventData),
+}
+
+/// A scope info asks for the live latest count, and sends the scope, then the count where the
+/// remote reports one, and nothing more where it reports none. A lookup by ID and a resolve of a
+/// name don't ask for the count.
+#[tokio::test]
+async fn a_scope_info_reports_the_live_latest_count_the_remote_reports() {
+    for count in [Some(3), None] {
+        let id = RepositoryId::from(uuid::Uuid::now_v7());
+        let release = scope_named(ScopeId::from([4u8; 16]), "release");
+        let service =
+            ScopeService::with_live_latest_count(ScopeAnswer::Scopes(vec![release.clone()]), count);
+        let protocol = RefusingProtocol::serving_repository(service.clone());
+        let (result, events) = recorded(LoreGlobalArgs::default(), async {
+            let remote = connected(Arc::new(protocol), id).await;
+            let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+                .await
+                .expect("in-memory stores should be creatable");
+            let repository = Arc::new(RepositoryContext::new_with_state(
+                None,
+                immutable,
+                mutable,
+                id,
+                InstanceId::default(),
+                RemoteState::Connected(remote.0.clone()),
+                Arc::default(),
+                None,
+            ));
+            remote::get(&repository, release.id)
+                .await
+                .expect("the lookup by ID");
+            remote::resolve(&repository, "release")
+                .await
+                .expect("the resolve of the name");
+            remote::info(repository, "release").await
+        })
+        .await;
+
+        result.expect("the scope info");
+        assert_eq!(service.counted_lookups(), 1, "{count:?}");
+        let reported: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                LoreEvent::ScopeInfo(data) => Some(Reported::Scope(data)),
+                LoreEvent::ScopeLiveLatest(data) => Some(Reported::LiveLatest(data)),
+                _ => None,
+            })
+            .collect();
+        let mut expected = vec![Reported::Scope(release.clone().into())];
+        if let Some(count) = count {
+            expected.push(Reported::LiveLatest(LoreScopeLiveLatestEventData {
+                id: release.id,
+                count,
+            }));
+        }
+        assert_eq!(reported, expected, "{count:?}");
+    }
+}
+
+/// A purge by the name of a live scope looks the scope up and sends [`LoreEvent::ScopePurge`] with
+/// the ID the lookup answers, having purged it, and a dry run of it writes nothing.
+#[tokio::test]
+async fn a_purge_by_name_purges_the_scope_the_lookup_answers() {
+    for dry_run in [0, 1] {
+        let id = RepositoryId::from(uuid::Uuid::now_v7());
+        let release = scope_named(ScopeId::from([4u8; 16]), "release");
+        let globals = LoreGlobalArgs {
+            dry_run,
+            ..LoreGlobalArgs::default()
+        };
+        let (service, events) = {
+            let (result, events) = recorded(globals, async {
+                let (remote, service) =
+                    scope_remote(id, ScopeAnswer::Scopes(vec![release.clone()]), None).await;
+                let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+                    .await
+                    .expect("in-memory stores should be creatable");
+                let repository = Arc::new(
+                    RepositoryContext::new_with_state(
+                        None,
+                        immutable,
+                        mutable,
+                        id,
+                        InstanceId::default(),
+                        RemoteState::Connected(remote.0.clone()),
+                        Arc::default(),
+                        None,
+                    )
+                    .with_write_token(in_memory::token()),
+                );
+                remote::purge(repository, "release").await.map(|()| service)
+            })
+            .await;
+            (result.expect("the purge by name"), events)
+        };
+
+        assert_eq!(service.lookups(), 1, "dry run {dry_run}");
+        assert_eq!(
+            service.writes(),
+            usize::from(dry_run == 0),
+            "dry run {dry_run}"
+        );
+        let purged: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                LoreEvent::ScopePurge(data) => Some(data.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(purged, [release.id], "dry run {dry_run}");
+    }
 }

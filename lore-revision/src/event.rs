@@ -239,6 +239,7 @@ use crate::revision::sync::LoreRevisionSyncProgressEventData;
 use crate::revision::sync::LoreRevisionSyncRevisionEventData;
 use crate::revision::sync::LoreRevisionSyncTargetEventData;
 use crate::scope::remote::LoreScopeEventData;
+use crate::scope::remote::LoreScopeLiveLatestEventData;
 use crate::shared_store::LoreSharedStoreCreateEventData;
 use crate::shared_store::LoreSharedStoreInfoEventData;
 use crate::shared_store::LoreSharedStoreListEventData;
@@ -1409,6 +1410,10 @@ pub enum LoreEvent {
     /// One file's unmergeability, and what decided it: one a show reports, or one a set gave a
     /// decision, with the state the set leaves.
     FileUnmergeable(LoreFileUnmergeableEventData),
+    /// A scope was purged.
+    ScopePurge(LoreScopeEventData),
+    /// The live latest count of a scope, which a scope info reports after the scope.
+    ScopeLiveLatest(LoreScopeLiveLatestEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

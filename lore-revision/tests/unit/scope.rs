@@ -15,6 +15,7 @@ use lore_revision::branch::record::NamedRecord;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::scope;
+use lore_revision::scope::Archived;
 use lore_revision::scope::Refused;
 use lore_revision::scope::Scope;
 use lore_revision::scope::ScopeError;
@@ -380,6 +381,8 @@ async fn a_rename_to_a_taken_name_is_refused_and_changes_nothing() {
     .await;
 }
 
+/// An archive removes the name and keeps the record, and answers that it found the scope live;
+/// a repeat answers that it found the scope archived.
 #[tokio::test]
 async fn an_archive_removes_the_name_and_keeps_the_record() {
     scoped(async {
@@ -389,7 +392,10 @@ async fn an_archive_removes_the_name_and_keeps_the_record() {
             scope::archive(repository.clone(), scope_id(1))
                 .await
                 .unwrap(),
-            Ok(archived(1))
+            Ok(Archived {
+                scope: archived(1),
+                was_live: true
+            })
         );
         assert_eq!(by_id(&repository, 1).await, Some(archived(1)));
         assert_eq!(by_name(&repository, "release").await, None);
@@ -397,7 +403,10 @@ async fn an_archive_removes_the_name_and_keeps_the_record() {
             scope::archive(repository.clone(), scope_id(1))
                 .await
                 .unwrap(),
-            Ok(archived(1))
+            Ok(Archived {
+                scope: archived(1),
+                was_live: false
+            })
         );
         assert_eq!(
             create(&repository, 2, "release").await.unwrap(),
@@ -683,7 +692,8 @@ async fn an_archive_releases_the_name_a_settled_restore_under_it_claimed() {
         assert_eq!(
             scope::archive(repository.clone(), scope_id(1))
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|archived| archived.scope),
             Ok(archived(1))
         );
         assert_eq!(
@@ -751,6 +761,125 @@ async fn the_scope_writes_store_under_the_scope_key_types() {
         written.sort_by_key(|key_type| *key_type as u8);
         written.dedup();
         assert_eq!(written, [KeyType::ScopeMetadata, KeyType::ScopeId]);
+    })
+    .await;
+}
+
+/// A mark of a scope as being purged refuses a live scope with nothing written, marks an archived
+/// one, which refuses a restore and a create of it from then on, and answers the hash of the marked
+/// metadata, which a mark of the scope marked already answers with nothing written. A removal takes
+/// the mark away with the metadata, so a create of the id makes a fresh scope.
+#[tokio::test]
+async fn a_mark_as_being_purged_refuses_a_restore_until_the_removal() {
+    scoped(async {
+        let repository = null_repository().await;
+        create(&repository, 1, "release").await.unwrap();
+        let key = || record::metadata_key::<Scopes>(repository.clone(), scope_id(1));
+        let live_key = key().await.unwrap();
+        assert_eq!(
+            scope::mark_purging(repository.clone(), scope_id(1))
+                .await
+                .unwrap(),
+            Err(Refused::Live)
+        );
+        assert_eq!(key().await.unwrap(), live_key);
+        scope::archive(repository.clone(), scope_id(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let marked = scope::mark_purging(repository.clone(), scope_id(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(key().await.unwrap(), Some(marked));
+        assert_eq!(
+            scope::mark_purging(repository.clone(), scope_id(1))
+                .await
+                .unwrap(),
+            Ok(marked)
+        );
+        assert_eq!(key().await.unwrap(), Some(marked));
+        assert_eq!(
+            scope::restore(repository.clone(), scope_id(1), "release")
+                .await
+                .unwrap(),
+            Err(Refused::Purging)
+        );
+        assert_eq!(
+            scope::create(repository.clone(), scope_id(1), "release", "creator", 7)
+                .await
+                .unwrap(),
+            Err(Refused::Archived)
+        );
+        assert_eq!(by_id(&repository, 1).await, Some(archived(1)));
+        scope::remove(repository.clone(), scope_id(1), marked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            create(&repository, 1, "again").await.unwrap(),
+            live(1, "again")
+        );
+    })
+    .await;
+}
+
+/// A check of a purge's mark answers while the scope's metadata key holds the hash the mark
+/// answered, fails with `NotFound` once the scope is removed, and refuses a scope a create made
+/// again under the id as recreated.
+#[tokio::test]
+async fn a_check_of_a_mark_refuses_a_scope_removed_or_created_again() {
+    scoped(async {
+        let repository = null_repository().await;
+        create(&repository, 1, "release").await.unwrap();
+        scope::archive(repository.clone(), scope_id(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let marked = scope::mark_purging(repository.clone(), scope_id(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let check = || scope::check_marked(repository.clone(), scope_id(1), marked);
+        assert_eq!(check().await.unwrap(), Ok(()));
+        scope::remove(repository.clone(), scope_id(1), marked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(check().await.unwrap_err().is_not_found());
+        create(&repository, 1, "release").await.unwrap();
+        assert_eq!(check().await.unwrap(), Err(Refused::Recreated));
+    })
+    .await;
+}
+
+/// A removal takes the scope's metadata while its key holds the hash the mark answered, and fails
+/// with `NotFound` once the scope has no metadata. A scope a create made again under the id is
+/// refused as recreated, with its metadata and its name's mapping left as they are.
+#[tokio::test]
+async fn a_removal_takes_only_the_metadata_its_mark_answered() {
+    scoped(async {
+        let repository = null_repository().await;
+        create(&repository, 1, "release").await.unwrap();
+        scope::archive(repository.clone(), scope_id(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let marked = scope::mark_purging(repository.clone(), scope_id(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let remove = || scope::remove(repository.clone(), scope_id(1), marked);
+        assert_eq!(remove().await.unwrap(), Ok(()));
+        assert_eq!(by_id(&repository, 1).await, None);
+        assert!(remove().await.unwrap_err().is_not_found());
+        create(&repository, 1, "release").await.unwrap();
+        assert_eq!(remove().await.unwrap(), Err(Refused::Recreated));
+        assert_eq!(by_id(&repository, 1).await, Some(live(1, "release")));
+        assert_eq!(
+            by_name(&repository, "release").await,
+            Some(live(1, "release"))
+        );
     })
     .await;
 }

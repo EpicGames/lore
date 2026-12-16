@@ -387,7 +387,8 @@ async fn lock_as_user(
     Ok(locks.into_iter().map(Into::into).collect())
 }
 
-fn handle_lock_error(error: LockError) -> Status {
+/// The status a failed lock store call answers.
+pub(crate) fn handle_lock_error(error: LockError) -> Status {
     match error {
         LockError::LockNotFound(_) => Status::not_found(error.to_string()),
         LockError::LockNotOwned(_) => Status::failed_precondition(error.to_string()),

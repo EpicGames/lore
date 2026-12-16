@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The operations, model and racers of the scope races: creates, renames, archives and restores
-//! of scopes, each run as a task that stops at the steps [`BranchStep`] marks between their reads
-//! and writes. Shared by the unit tests' targeted races and the exhaustive races of
-//! `tests/race_orders`.
+//! The operations, model and racers of the scope races: creates, renames, archives, restores,
+//! marks as being purged and removals of scopes, each run as a task that stops at the steps
+//! [`BranchStep`] marks between their reads and writes. Shared by the unit tests' targeted races
+//! and the exhaustive races of `tests/race_orders`.
 // Each binary that includes this uses a part of it the other doesn't.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use lore_base::lore_spawn;
@@ -43,6 +44,10 @@ pub(crate) enum Op {
     Rename(u8, &'static str),
     Archive(u8),
     Restore(u8, &'static str),
+    /// A purge's mark of the scope ([`scope::mark_purging`]), then its removal of the metadata the
+    /// mark answered ([`scope::remove`]).
+    Remove(u8),
+    MarkPurging(u8),
 }
 
 /// How an operation ended: the error variants a race allows, and a refusal by the scope's state.
@@ -57,12 +62,25 @@ pub(crate) enum Outcome {
 impl Op {
     pub(crate) async fn run(self, repository: Arc<RepositoryContext>) -> Outcome {
         let written = match self {
-            Op::Create(id, name) => {
-                scope::create(repository, scope_id(id), name, "creator", 7).await
-            }
-            Op::Rename(id, name) => scope::rename(repository, scope_id(id), name).await,
-            Op::Archive(id) => scope::archive(repository, scope_id(id)).await,
-            Op::Restore(id, name) => scope::restore(repository, scope_id(id), name).await,
+            Op::Create(id, name) => scope::create(repository, scope_id(id), name, "creator", 7)
+                .await
+                .map(|created| created.map(drop)),
+            Op::Rename(id, name) => scope::rename(repository, scope_id(id), name)
+                .await
+                .map(|renamed| renamed.map(drop)),
+            Op::Archive(id) => scope::archive(repository, scope_id(id))
+                .await
+                .map(|archived| archived.map(drop)),
+            Op::Restore(id, name) => scope::restore(repository, scope_id(id), name)
+                .await
+                .map(|restored| restored.map(drop)),
+            Op::Remove(id) => match scope::mark_purging(repository.clone(), scope_id(id)).await {
+                Ok(Ok(marked)) => scope::remove(repository, scope_id(id), marked).await,
+                marked => marked.map(|marked| marked.map(drop)),
+            },
+            Op::MarkPurging(id) => scope::mark_purging(repository, scope_id(id))
+                .await
+                .map(|marked| marked.map(drop)),
         };
         match written {
             Ok(Ok(_)) => Outcome::Succeeded,
@@ -164,6 +182,8 @@ pub(crate) struct Model {
     /// A scope whose metadata records a claim that stopped, and the name it claimed, which maps
     /// to the scope.
     pub(crate) pending: Option<(u8, &'static str)>,
+    /// The scopes whose metadata marks them as being purged.
+    pub(crate) purging: BTreeSet<u8>,
 }
 
 impl Model {
@@ -171,7 +191,12 @@ impl Model {
     /// pending claim settles it first, which releases the name the claim held.
     pub(crate) fn apply(&mut self, op: Op) -> bool {
         let id = match op {
-            Op::Create(id, _) | Op::Rename(id, _) | Op::Archive(id) | Op::Restore(id, _) => id,
+            Op::Create(id, _)
+            | Op::Rename(id, _)
+            | Op::Archive(id)
+            | Op::Restore(id, _)
+            | Op::Remove(id)
+            | Op::MarkPurging(id) => id,
         };
         if !matches!(op, Op::Create(..)) {
             self.settle(id);
@@ -208,6 +233,7 @@ impl Model {
                 self.scopes.insert(id, (name, false));
                 true
             }
+            (Op::Restore(..), Some((_, true))) if self.purging.contains(&id) => false,
             (Op::Restore(_, name), Some((old, true))) => {
                 if old != name && self.names.get(old) == Some(&id) {
                     self.names.remove(old);
@@ -220,7 +246,21 @@ impl Model {
                 true
             }
             (Op::Restore(_, name), Some((held, false))) => held == name,
-            (Op::Rename(..) | Op::Restore(..), _) | (Op::Archive(_), None) => false,
+            (Op::Remove(_), Some((name, true))) => {
+                if self.names.get(name) == Some(&id) {
+                    self.names.remove(name);
+                }
+                self.scopes.remove(&id);
+                self.purging.remove(&id);
+                true
+            }
+            (Op::MarkPurging(_), Some((_, true))) => {
+                self.purging.insert(id);
+                true
+            }
+            (Op::Remove(_), Some((_, false)) | None)
+            | (Op::Rename(..) | Op::Restore(..) | Op::MarkPurging(_), _)
+            | (Op::Archive(_), None) => false,
         }
     }
 
@@ -262,6 +302,9 @@ impl Model {
             let archived = metadata.get_u64(branch::ARCHIVED).is_ok()
                 && metadata.get_u64(branch::RESTORED).is_err();
             model.scopes.insert(id, (name, archived));
+            if metadata.get_u64(scope::PURGING).is_ok() {
+                model.purging.insert(id);
+            }
             if let Some(pending) = known(branch::RESTORING) {
                 model.pending = Some((id, pending));
             }

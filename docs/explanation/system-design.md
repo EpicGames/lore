@@ -1067,14 +1067,34 @@ use the name and let the mutable store resolve it.
 
 A scope has the same two identifiers and the same lifecycle: archiving it removes its name's
 mapping and keeps its metadata, and restoring it puts a mapping back. A scope can also be
-renamed, which claims the new name's mapping and then releases the old one.
+renamed, which claims the new name's mapping and then releases the old one. Unlike a branch, a
+scope can be purged, which can't be undone: the scope is archived, then its latest entries are
+cleared from the lock store and its metadata removed. A purge is refused while a live branch is in
+the scope, and archived branches don't block it. Before it clears anything, the purge marks the
+archived scope's metadata as being purged, with a swap that fails where a restore came first, and
+the purge is then refused with nothing cleared. A marked scope refuses a restore, so a purge that
+stops part way is finished by purging the scope again. Before each batch of entries it clears, the
+purge checks that the scope's metadata key still holds the marked metadata, so of two purges at
+once, the one that finds the scope removed by the other stops, and clears nothing more of a scope
+created again with the ID. Its removal swaps the metadata key from the marked metadata alone, so
+it never removes a scope created again with the ID. Entries and name mappings carry the scope's ID
+and no generation of the scope, so a new scope's entry written while one batch is being cleared,
+after the removal and the new create, can still be cleared, and the name of a scope created again
+under the same name between the removal's read of the metadata key and its swap can still be
+released. Nothing maps a scope to its branches, so the check reads every live branch's metadata,
+and a branch create that checks the scope while the purge runs can still put a branch in the
+purged scope. Once purged, the scope's ID is free, and creating a scope with it makes a fresh one.
 
 Every branch belongs to one scope, which the server assigns when it creates the branch. A create
 that names a scope must name a live scope of the repository. One that names none takes the scope
 of the branch's nearest ancestor the server holds, live or archived, and a branch with no such
 ancestor is in the default scope. Restoring an archived branch is a create too: it takes the scope
-it names, and keeps the branch's scope where it names none. No other write changes a branch's
-scope.
+it names, and keeps the branch's scope where it names none. A create that names no scope is
+refused where the scope it would keep, or inherit from an archived branch, has been purged. A
+scope a purge has marked still has its metadata, so a create that names no scope can still put a
+branch in it, whether the purge is running or stopped. That branch refuses the next purge until
+it is archived, and the mark refuses every restore of the scope. No other write changes a
+branch's scope.
 
 A branch created or restored on an instance reaches the server on its next push, which names the
 scope the create named, or names none, so that the server has a new branch inherit its scope and a

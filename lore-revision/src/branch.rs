@@ -27,6 +27,7 @@ use dashmap::DashMap;
 use dashmap::Entry;
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::TryFutureExt;
 use lore_base::lore_spawn;
 use lore_base::text::fold_eq;
 use lore_base::types::BranchMetadata;
@@ -2281,23 +2282,50 @@ fn scope_id(value: &[u8]) -> Option<scope::ScopeId> {
     Some(scope::ScopeId::from(value)).filter(|scope| !scope.is_zero())
 }
 
-/// The scope of `branch` in `repository`, as [`scope`] reads it from the branch's metadata, whose
-/// key is read from the mutable store of `repository`. `None` where the branch has no metadata.
-/// Every call reads the metadata.
+/// The scope of `branch` in `repository`, as [`scope_and_liveness_of`] reads it. `None` where the
+/// branch has no metadata. Every call reads the metadata.
 ///
 /// # Errors
 ///
 /// A failed or corrupt read, and a metadata blob the immutable store doesn't hold.
-pub async fn scope_of(
+pub fn scope_of(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
-) -> Result<Option<scope::ScopeId>, BranchError> {
+) -> impl Future<Output = Result<Option<scope::ScopeId>, BranchError>> {
+    scope_and_liveness_of(repository, branch).map_ok(|probed| probed.map(|probed| probed.scope))
+}
+
+/// The scope of `branch` in `repository`, as [`scope`] reads it from the branch's metadata, whose
+/// key is read from the mutable store of `repository`, and whether the metadata says the branch is
+/// live ([`is_archived`]). `None` where the branch has no metadata. Every call reads the metadata.
+///
+/// # Errors
+///
+/// A failed or corrupt read, and a metadata blob the immutable store doesn't hold.
+async fn scope_and_liveness_of(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<Option<InheritedScope>, BranchError> {
     let repository_id = repository.id;
     let Some(hash) = mutable_value(repository.clone(), METADATA, branch).await? else {
         return Ok(None);
     };
     let metadata = load_metadata(repository, hash).await?;
-    scope(&metadata, repository_id).map(Some)
+    Ok(Some(InheritedScope {
+        scope: scope(&metadata, repository_id)?,
+        from_live_branch: !is_archived(&metadata),
+    }))
+}
+
+/// The scope a new branch inherits from its stack ([`inherited_scope`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InheritedScope {
+    /// The scope.
+    pub scope: scope::ScopeId,
+    /// Whether the branch of the stack the scope is taken from is live. A purge is refused while
+    /// a live branch is in the scope, apart from a create while the purge runs. For a stack
+    /// with no branch the server holds, the scope is the default scope, which no branch gives.
+    pub from_live_branch: bool,
 }
 
 /// The number of branches of a stack, parent first, that [`inherited_scope`] and
@@ -2305,11 +2333,11 @@ pub async fn scope_of(
 pub const INHERITED_SCOPE_PROBES: usize = 64;
 
 /// The scope a new branch of `repository` with `stack` inherits: that of the first branch of the
-/// stack, parent first, that has metadata, live or archived ([`scope_of`]), as
-/// [`first_scope_in_stack`] walks the stack. A stacked branch's stack is its parent's stack with
-/// the parent in front, so a branch that reaches the server before its parent takes the scope of
-/// its nearest ancestor the server holds. Each branch without metadata costs one read, so
-/// [`INHERITED_SCOPE_PROBES`] caps the reads a client's stack can make.
+/// stack, parent first, that has metadata, live or archived ([`scope_and_liveness_of`]), as
+/// [`first_scope_in_stack`] walks the stack, and whether that branch is live. A stacked branch's
+/// stack is its parent's stack with the parent in front, so a branch that reaches the server before
+/// its parent takes the scope of its nearest ancestor the server holds. Each branch without
+/// metadata costs one read, so [`INHERITED_SCOPE_PROBES`] caps the reads a client's stack can make.
 ///
 /// # Errors
 ///
@@ -2317,10 +2345,13 @@ pub const INHERITED_SCOPE_PROBES: usize = 64;
 pub fn inherited_scope(
     repository: Arc<RepositoryContext>,
     stack: &[BranchPoint],
-) -> impl Future<Output = Result<scope::ScopeId, BranchError>> + '_ {
-    let repository_id = repository.id;
-    first_scope_in_stack(repository_id, stack, move |branch| {
-        scope_of(repository.clone(), branch)
+) -> impl Future<Output = Result<InheritedScope, BranchError>> + '_ {
+    let default = InheritedScope {
+        scope: scope::default_scope_id(repository.id),
+        from_live_branch: false,
+    };
+    first_scope_in_stack(stack, default, move |branch| {
+        scope_and_liveness_of(repository.clone(), branch)
     })
 }
 
@@ -2340,8 +2371,8 @@ pub fn local_inherited_scope(
     repository: Arc<RepositoryContext>,
     stack: &[BranchPoint],
 ) -> impl Future<Output = Result<scope::ScopeId, BranchError>> + '_ {
-    let repository_id = repository.id;
-    first_scope_in_stack(repository_id, stack, move |branch| {
+    let default = scope::default_scope_id(repository.id);
+    first_scope_in_stack(stack, default, move |branch| {
         local_known_scope(repository.clone(), branch)
     })
 }
@@ -2364,27 +2395,26 @@ async fn local_known_scope(
 }
 
 /// The first scope `probe` answers for a branch of `stack`, parent first, among the first
-/// [`INHERITED_SCOPE_PROBES`], and the default scope of `repository` where it answers none of
-/// those.
+/// [`INHERITED_SCOPE_PROBES`], and `default` where it answers none of those.
 ///
 /// # Errors
 ///
 /// The first error `probe` answers.
-async fn first_scope_in_stack<Probe, Probed>(
-    repository: RepositoryId,
+async fn first_scope_in_stack<Scope, Probe, Probed>(
     stack: &[BranchPoint],
+    default: Scope,
     mut probe: Probe,
-) -> Result<scope::ScopeId, BranchError>
+) -> Result<Scope, BranchError>
 where
     Probe: FnMut(BranchId) -> Probed,
-    Probed: Future<Output = Result<Option<scope::ScopeId>, BranchError>>,
+    Probed: Future<Output = Result<Option<Scope>, BranchError>>,
 {
     for point in stack.iter().take(INHERITED_SCOPE_PROBES) {
         if let Some(scope) = probe(point.branch).await? {
             return Ok(scope);
         }
     }
-    Ok(scope::default_scope_id(repository))
+    Ok(default)
 }
 
 /// Records `scope` in `metadata` under [`SCOPE`], the default scope included, and removes the key
@@ -2507,7 +2537,7 @@ pub fn create(
             creator,
             created,
             stack,
-            CreateScope::Inherited(None),
+            CreateScope::Inherited,
             dry_run,
             create_linked,
         ),
@@ -2521,17 +2551,46 @@ pub fn create(
 pub enum CreateScope {
     /// A scope the create names, which a restore records as a new branch does.
     Named(Option<scope::ScopeId>),
-    /// The scope a new branch inherits. A restore keeps the scope the branch holds.
-    Inherited(Option<scope::ScopeId>),
+    /// The scope a new branch inherits, recorded as none. A restore keeps the scope the branch
+    /// holds.
+    Inherited,
+    /// The scope a new branch inherits on the server, which holds the scopes
+    /// ([`inherited_scope`]). A restore keeps the scope the branch holds. A create fails with
+    /// [`NotFound`] where the scope a restore keeps, or the scope a new branch inherits from an
+    /// archived branch, isn't known ([`scope::is_known`]), as a purge leaves it. A scope a purge
+    /// has marked and not yet removed is known, so it passes the check.
+    InheritedKnown(InheritedScope),
 }
 
 impl CreateScope {
-    /// The scope the record of a new branch holds.
-    fn recorded(self) -> Option<scope::ScopeId> {
+    /// The scope the record of a new branch of `repository` holds, `None` for the default scope.
+    fn recorded(self, repository: RepositoryId) -> Option<scope::ScopeId> {
         match self {
-            Self::Named(scope) | Self::Inherited(scope) => scope,
+            Self::Named(scope) => scope,
+            Self::Inherited => None,
+            Self::InheritedKnown(inherited) => {
+                (inherited.scope != scope::default_scope_id(repository)).then_some(inherited.scope)
+            }
         }
     }
+}
+
+/// Fails with [`NotFound`] naming scope `id` of `repository` where the scope isn't known
+/// ([`scope::is_known`]), as a purge leaves it. A scope a purge has marked and not yet removed is
+/// known, so it passes. The default scope answers with no read.
+async fn refuse_purged_scope(
+    repository: Arc<RepositoryContext>,
+    id: scope::ScopeId,
+) -> Result<(), BranchError> {
+    if scope::is_known(repository, id)
+        .await
+        .forward_any::<BranchError>("checking that the branch's scope isn't purged")?
+    {
+        return Ok(());
+    }
+    let mut err = BranchError::from(NotFound);
+    err.push_context(format!("scope {id}"));
+    Err(err)
 }
 
 /// A branch [`create_at`] made, and where it left the instance.
@@ -2559,7 +2618,10 @@ pub struct CreatedBranch {
 ///
 /// The record holds the scope `scope` gives the new branch, as `create_record` records it. A
 /// restore records a scope the create names ([`CreateScope::Named`]), and keeps the scope the
-/// branch holds otherwise.
+/// branch holds otherwise. With [`CreateScope::InheritedKnown`], a restore whose kept scope is
+/// purged, and a new branch that inherits a purged scope from an archived branch, fail with
+/// [`NotFound`] before anything is written ([`refuse_purged_scope`]); a scope a purge has marked
+/// and not yet removed passes.
 ///
 /// A name that isn't valid, or a zero `branch`, fails with [`InvalidArguments`] before anything is
 /// written. In step 3, a parent that is zero, the branch itself, or a personal branch, or a zero
@@ -2598,6 +2660,11 @@ pub async fn create_at(
             staged: None,
             restored: true,
         });
+    }
+    if let CreateScope::InheritedKnown(inherited) = scope
+        && !inherited.from_live_branch
+    {
+        refuse_purged_scope(repository.clone(), inherited.scope).await?;
     }
 
     let name_expected = name_claim_expected(repository.clone(), name, BranchId::default()).await?;
@@ -2750,7 +2817,7 @@ pub async fn create_at(
             creator,
             created,
             stack,
-            scope.recorded(),
+            scope.recorded(repository.id),
             head,
             BranchLatestStatus::Divergent,
             name_expected,
@@ -2908,7 +2975,10 @@ async fn has_value(
 /// landed, and is left for a later restore or archive to settle. A dry run makes the checks alone,
 /// and stores nothing.
 ///
-/// The first swap records a scope `scope` names ([`CreateScope::Named`]) as the branch's.
+/// The first swap records a scope `scope` names ([`CreateScope::Named`]) as the branch's. With
+/// [`CreateScope::InheritedKnown`], a restore whose kept scope is purged fails with [`NotFound`]
+/// before it writes anything ([`refuse_purged_scope`]); a scope a purge has marked and not yet
+/// removed passes.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
@@ -2939,6 +3009,13 @@ fn restore_existing_branch(
                 return Err(BranchError::from(BranchAlreadyExists {
                     branch: branch.to_string(),
                 }));
+            }
+            if matches!(scope, CreateScope::InheritedKnown(_)) {
+                refuse_purged_scope(
+                    repository.clone(),
+                    self::scope(&plan.metadata, repository.id)?,
+                )
+                .await?;
             }
             if dry_run {
                 return Ok(true);

@@ -188,4 +188,21 @@ mod outliving_request {
         checked.0.expect("the context carries no cancellation");
         checked.1.expect("the task serves no cancelled request");
     }
+
+    /// The work is held once, in place, rather than beside a copy that awaits it.
+    #[test]
+    fn the_work_is_held_once() {
+        let work = async {
+            let held = [0u8; 4096];
+            tokio::task::yield_now().await;
+            held.len()
+        };
+        let work_size = size_of_val(&work);
+        let outliving = outliving_request(work);
+        assert!(
+            size_of_val(&outliving) < 2 * work_size,
+            "the outliving work holds {} bytes for work of {work_size}",
+            size_of_val(&outliving)
+        );
+    }
 }

@@ -277,6 +277,16 @@ pub enum ScopeQuery<'a> {
     Name(&'a str),
 }
 
+/// A scope as a scope lookup answers it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeLookup {
+    /// The scope the lookup names, live or archived.
+    pub scope: Scope,
+    /// How many latest entries, tombstones and pending marks the remote's lock store holds for the
+    /// scope. Absent where the remote has no causal lock store or predates the count.
+    pub live_latest_count: Option<u64>,
+}
+
 // ---------------------------------------------------------------------------
 // Authentication types
 // ---------------------------------------------------------------------------

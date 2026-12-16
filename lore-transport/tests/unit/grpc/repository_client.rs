@@ -86,6 +86,7 @@ async fn a_server_without_scopes_fails_every_scope_request_as_not_supported() {
             service.scope_rename(id, "release").await.map(|_| ()),
         ),
         ("scope archive", service.scope_archive(id).await.map(|_| ())),
+        ("scope purge", service.scope_purge(id).await),
     ];
 
     for (verb, result) in failures {
@@ -97,11 +98,14 @@ async fn a_server_without_scopes_fails_every_scope_request_as_not_supported() {
 }
 
 /// A repository server that answers each scope lookup with the next of its lookups, and counts
-/// them. It refuses every other request.
+/// them, and answers each scope purge, recording the ID it names. It refuses every other request.
 #[derive(Default)]
 struct ScriptedScopes {
     lookups: Mutex<VecDeque<Result<proto::ScopeGetResponse, Status>>>,
     looked_up: AtomicUsize,
+    /// Whether each lookup asked for the live latest count.
+    counts_asked: Mutex<Vec<bool>>,
+    purged: Mutex<Vec<ScopeId>>,
 }
 
 /// The refusal of a request no scripted test sends.
@@ -172,9 +176,13 @@ impl RepositoryServiceV1 for ScriptedScopes {
 
     async fn scope_get(
         &self,
-        _: Request<proto::ScopeGetRequest>,
+        request: Request<proto::ScopeGetRequest>,
     ) -> Result<Response<proto::ScopeGetResponse>, Status> {
         self.looked_up.fetch_add(1, Ordering::SeqCst);
+        self.counts_asked
+            .lock()
+            .expect("the asked counts' lock")
+            .push(request.get_ref().live_latest_count);
         let answer = self
             .lookups
             .lock()
@@ -196,6 +204,17 @@ impl RepositoryServiceV1 for ScriptedScopes {
         _: Request<proto::ScopeArchiveRequest>,
     ) -> Result<Response<proto::ScopeArchiveResponse>, Status> {
         not_scripted()
+    }
+
+    async fn scope_purge(
+        &self,
+        request: Request<proto::ScopePurgeRequest>,
+    ) -> Result<Response<proto::ScopePurgeResponse>, Status> {
+        self.purged
+            .lock()
+            .expect("the purges' lock")
+            .push(ScopeId::from(&request.get_ref().id[..]));
+        Ok(Response::new(proto::ScopePurgeResponse {}))
     }
 }
 
@@ -233,6 +252,7 @@ async fn a_throttled_scope_request_is_sent_again() {
                 Err(Status::resource_exhausted("slow down")),
                 Ok(proto::ScopeGetResponse {
                     scope: Some(scope_message("release")),
+                    live_latest_count: None,
                 }),
             ]
             .into(),
@@ -241,13 +261,60 @@ async fn a_throttled_scope_request_is_sent_again() {
     })
     .await;
 
-    let scope = service
+    let lookup = service
         .scope_get(ScopeQuery::Name("release"))
         .await
         .expect("the answer after the throttled one");
 
-    assert_eq!(scope.name, "release");
+    assert_eq!(lookup.name, "release");
     assert_eq!(server.looked_up.load(Ordering::SeqCst), 2);
+}
+
+/// A counted lookup asks for the live latest count, and answers the count the remote sends with
+/// the scope, and none where the remote sends none. A plain lookup doesn't ask for it.
+#[tokio::test]
+async fn a_scope_lookup_answers_the_live_latest_count_the_remote_sends() {
+    let (service, server) = scripted(ScriptedScopes {
+        lookups: Mutex::new(
+            [Some(7), None, None]
+                .map(|live_latest_count| {
+                    Ok(proto::ScopeGetResponse {
+                        scope: Some(scope_message("release")),
+                        live_latest_count,
+                    })
+                })
+                .into(),
+        ),
+        ..ScriptedScopes::default()
+    })
+    .await;
+
+    for expected in [Some(7), None] {
+        let lookup = service
+            .scope_get_counted(ScopeQuery::Name("release"))
+            .await
+            .expect("the scripted lookup");
+        assert_eq!(lookup.live_latest_count, expected);
+    }
+    service
+        .scope_get(ScopeQuery::Name("release"))
+        .await
+        .expect("the scripted lookup");
+    assert_eq!(
+        *server.counts_asked.lock().expect("the asked counts' lock"),
+        [true, true, false]
+    );
+}
+
+/// A purge sends the ID of the scope it names.
+#[tokio::test]
+async fn a_scope_purge_sends_the_scope_id() {
+    let (service, server) = scripted(ScriptedScopes::default()).await;
+    let id = ScopeId::from([5u8; 16]);
+
+    service.scope_purge(id).await.expect("the scripted purge");
+
+    assert_eq!(*server.purged.lock().expect("the purges' lock"), [id]);
 }
 
 /// A cancel stops a scope lookup in the wait between two connect attempts of the reconnect after
@@ -262,6 +329,7 @@ async fn a_cancel_stops_a_scope_lookup_between_the_connect_attempts_of_its_recon
                 Err(Status::unavailable("going away")),
                 Ok(proto::ScopeGetResponse {
                     scope: Some(scope_message("release")),
+                    live_latest_count: None,
                 }),
             ]
             .into(),
@@ -295,11 +363,11 @@ async fn a_cancel_stops_a_scope_lookup_between_the_connect_attempts_of_its_recon
     assert!(super::one_wait_in_the_grpc_client(&sites), "{sites:?}");
     assert_eq!(connection.reconnector.available_permits(), 1);
     assert_eq!(connection.reconnect_epoch(), epoch);
-    let scope = repository
+    let lookup = repository
         .scope_get(RepositoryId::from([1u8; 16]), ScopeQuery::Name("release"))
         .await
         .expect("the next lookup");
-    assert_eq!(scope.name, "release");
+    assert_eq!(lookup.name, "release");
 }
 
 /// A scope response without a scope fails as internal, rather than answering a scope with a zero
@@ -307,7 +375,13 @@ async fn a_cancel_stops_a_scope_lookup_between_the_connect_attempts_of_its_recon
 #[tokio::test]
 async fn a_scope_response_without_a_scope_fails() {
     let (service, _) = scripted(ScriptedScopes {
-        lookups: Mutex::new([Ok(proto::ScopeGetResponse { scope: None })].into()),
+        lookups: Mutex::new(
+            [Ok(proto::ScopeGetResponse {
+                scope: None,
+                live_latest_count: None,
+            })]
+            .into(),
+        ),
         ..ScriptedScopes::default()
     })
     .await;
@@ -418,6 +492,13 @@ impl RepositoryServiceV1 for CountingRepositoryServer {
         &self,
         request: Request<proto::ScopeArchiveRequest>,
     ) -> Result<Response<proto::ScopeArchiveResponse>, Status> {
+        self.reject(&request)
+    }
+
+    async fn scope_purge(
+        &self,
+        request: Request<proto::ScopePurgeRequest>,
+    ) -> Result<Response<proto::ScopePurgeResponse>, Status> {
         self.reject(&request)
     }
 }
@@ -532,6 +613,13 @@ async fn oidc_repository_calls_report_not_authorized_when_exchange_is_refused() 
         fixture
             .repository
             .scope_archive(repo_id, scope_id)
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert!(
+        fixture
+            .repository
+            .scope_purge(repo_id, scope_id)
             .await
             .is_err_and(|err| err.is_not_authorized())
     );
