@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::future::Either;
+use lore_base::cancellation::check_cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_error_set::prelude::*;
@@ -51,6 +52,7 @@ use lore_storage::local::mutable_store::MutableStoreSettings;
 use lore_storage::local::store_lock::StoreHold;
 
 use crate::call::PreparedStoreOpen;
+use crate::call::armed;
 use crate::call::no_repository_call;
 use crate::call::open_without_waiting;
 use crate::call::setup_execution;
@@ -203,19 +205,21 @@ fn open_local(
     args: LoreStorageOpenArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    if globals.no_block() && args.in_memory == 0 && !args.repository_path.is_empty() {
-        Either::Right(Box::pin(open_local_without_waiting(
-            globals, args, callback,
-        )))
-    } else {
-        Either::Left(no_repository_call(
-            globals,
-            callback,
-            args,
-            open,
-            open_stores,
-        ))
-    }
+    armed(
+        if globals.no_block() && args.in_memory == 0 && !args.repository_path.is_empty() {
+            Either::Right(Box::pin(open_local_without_waiting(
+                globals, args, callback,
+            )))
+        } else {
+            Either::Left(no_repository_call(
+                globals,
+                callback,
+                args,
+                open,
+                open_stores,
+            ))
+        },
+    )
 }
 
 /// [`open_local`] for a call made with `no_block` that opens the stores of an instance: the open
@@ -458,7 +462,10 @@ type OpenedHandleStores = (Arc<dyn ImmutableStore>, Arc<dyn MutableStore>, Store
 /// each call made through it. Every operation through the handle then joins this claim instead of
 /// taking a lock and reading the epoch of its own. A store in memory takes no claim.
 ///
-/// Each kind of stores opens in a future of its own, holding only what that kind needs.
+/// Each kind of stores opens in a future of its own, holding only what that kind needs. The stores
+/// of an instance open only where the call had not been cancelled at the check before them, and a
+/// cancel while the open waits for another open or another process to let go of one of them, as it
+/// opens or claims them, stops it, leaving neither open nor claimed for it.
 fn open_handle_stores(
     stores: HandleStores,
 ) -> impl Future<Output = Result<OpenedHandleStores, StorageError>> {
@@ -490,6 +497,7 @@ fn open_handle_stores(
             directory,
             options,
         } => Either::Right(async move {
+            check_cancelled()?;
             let (immutable, opening) =
                 repository::create_immutable_store_at_path(directory, options, false)
                     .await

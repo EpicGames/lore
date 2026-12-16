@@ -3448,6 +3448,25 @@ async fn a_stale_stamp_dirties_the_bucket_holding_it() {
     );
 }
 
+/// The future of `LocalImmutableStore::new_claimed`, which runs the upgrade of a store an earlier
+/// release created in a box of its own, is smaller than that upgrade's.
+#[tokio::test]
+async fn the_open_of_a_store_does_not_hold_the_upgrade_of_an_earlier_release_inline() {
+    let store = LocalImmutableStore::new(None, ImmutableStoreSettings::default())
+        .await
+        .unwrap();
+    let path = std::path::Path::new("immutable");
+    let old_packpath = path.join("pack");
+    let upgrade = store.clone().upgrade_global_packfiles(path, &old_packpath);
+    let open = LocalImmutableStore::new_claimed(None, ImmutableStoreSettings::default());
+    assert!(
+        size_of_val(&open) < size_of_val(&upgrade),
+        "the open holds {} bytes for an upgrade of {}",
+        size_of_val(&open),
+        size_of_val(&upgrade)
+    );
+}
+
 /// **The legacy packfile upgrade runs under a claim, and only it pays for one.**
 ///
 /// The upgrade rewrites every entry's packfile reference, writes new per-group

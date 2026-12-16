@@ -254,7 +254,7 @@ async fn stored(root: &Path, handle: LoreStore, contents: &[&'static [u8]]) -> V
 
 /// The calls the process makes on `handle` after the stop at check `stop`, each of which succeeds:
 /// a put of content new to the handle, a get of it into a buffer, and a flush.
-async fn carry_on(root: &Path, handle: LoreStore, stop: usize) {
+pub(super) async fn carry_on(root: &Path, handle: LoreStore, stop: usize) {
     let content: &'static [u8] = format!("stored after the stop at check {stop}")
         .into_bytes()
         .leak();

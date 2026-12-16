@@ -48,6 +48,7 @@ use crate::call::test_support::without_log_lines;
 
 mod flush_and_gc;
 mod storage;
+mod storage_open;
 
 /// How many times the sweep tries to stop the call at a site it has not stopped it at before it
 /// gives up: a wait counts only where it is pending, so a run can pass a site without waiting
@@ -573,8 +574,8 @@ async fn until(mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// A call of `token` held where the sweep of its token found it waiting, at the first check or
-/// wait that waits, until the test cancels it.
+/// A call of `token` held where the sweep of its token found it, at the check or wait the sweep
+/// stops it at, until the test cancels it.
 struct Queued {
     sweep: Arc<lore_base::cancellation::test_util::Sweep>,
     call: Arc<Mutex<Option<lore_revision::runtime::Cancellation>>>,
@@ -584,11 +585,17 @@ struct Queued {
 impl Queued {
     /// Starts the sweep over the calls of `token`, before the call starts.
     fn sweep(token: u32) -> Self {
+        Self::sweep_from(token, 1)
+    }
+
+    /// [`Self::sweep`], finding the call at the `stop_at`th check or wait it counts, from one, in
+    /// place of the first.
+    fn sweep_from(token: u32, stop_at: usize) -> Self {
         let within = lore::cancel::find(token).expect("the token exists");
         let call = Arc::new(Mutex::new(None));
         let reached = Arc::new(tokio::sync::Notify::new());
         let (at, notify) = (call.clone(), reached.clone());
-        let sweep = start_sweep_with(&within, 1, move |cancellation| {
+        let sweep = start_sweep_with(&within, stop_at, move |cancellation| {
             *at.lock().unwrap() = Some(cancellation.clone());
             notify.notify_one();
         });

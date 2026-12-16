@@ -39,6 +39,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::allocator::GrowVec;
 use lore_base::cancellation::CancellationCheck;
+use lore_base::cancellation::no_cancel;
 use lore_base::cancellation::unless_cancelled;
 use lore_error_set::Internal;
 use lore_error_set::prelude::*;
@@ -2403,6 +2404,11 @@ impl LocalImmutableStore {
     /// The flock is then held throughout, so that claim finds the store current, where one
     /// taken after this was dropped would find the flock released and the store reloads.
     ///
+    /// The upgrade of a store an earlier release created, with a top-level `pack` directory, takes
+    /// no cancel ([`no_cancel`]): once started, it runs to its end. It reads each entry's payload
+    /// from the old packfiles and writes it to its group's, so its length follows the entries the
+    /// store holds.
+    ///
     /// # Errors
     ///
     /// [`LocalImmutableStoreError`] if the store cannot be claimed or read, `Cancelled` where the
@@ -2561,10 +2567,12 @@ impl LocalImmutableStore {
                     .await
                     .is_ok_and(|metadata| metadata.is_dir())
                 {
-                    store
-                        .clone()
-                        .upgrade_global_packfiles(path, old_packpath.as_path())
-                        .await?;
+                    Box::pin(
+                        store
+                            .clone()
+                            .upgrade_global_packfiles(path, old_packpath.as_path()),
+                    )
+                    .await?;
                 }
             }
         }
@@ -2683,11 +2691,17 @@ impl LocalImmutableStore {
         Ok(())
     }
 
+    /// Moves the payloads of the top-level packfiles in `old_packpath`, of a store an earlier
+    /// release created, to the packfiles of their groups, and removes `old_packpath`. Takes no
+    /// cancel, under a [`no_cancel`] guard, so once started it runs to its end. Boxed by its caller,
+    /// as only a store an earlier release created is upgraded.
+    #[lore_macro::test_pub]
     async fn upgrade_global_packfiles(
         self: Arc<Self>,
         path: &Path,
         old_packpath: &Path,
     ) -> Result<(), LocalImmutableStoreError> {
+        let _runs_to_its_end = no_cancel();
         self.deserialize_all_buckets().await?;
         let start = std::time::Instant::now();
         // Don't care about minimum number of packfiles, just pass 1

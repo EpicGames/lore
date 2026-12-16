@@ -7771,7 +7771,17 @@ pub type LoreStorageOpenArgs = crate::storage::open::LoreStorageOpenArgs;
 
 /// Open a content-addressed storage handle.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED` and delivers no `LORE_EVENT_STORAGE_OPENED`: the call opens a handle
+/// or none, never a handle half open. The call stops before it opens the stores of an instance, and
+/// while it waits for another call or process to let go of one of them as it opens or claims them.
+/// A stopped call keeps no claim on either store, and leaves the stores as an open that failed
+/// there leaves them. A stop before the immutable store opens leaves the upgrade of an immutable
+/// store an earlier release created to the next open. Once that upgrade starts, it runs to its end,
+/// and its length follows the entries the store holds. That upgrade and the read of a store in
+/// flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. Once the call has claimed both
+/// stores, and for a handle on stores in memory once it starts, the call runs to its end. A call
+/// relayed to the service process runs to its end once relayed.
 ///
 /// A disk-backed handle claims its stores for this process until it is released, so
 /// another process using the same stores waits until then. The claim ends once
@@ -7795,7 +7805,17 @@ pub extern "C" fn lore_storage_open(
 
 /// Open a content-addressed storage handle (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED` and delivers no `LORE_EVENT_STORAGE_OPENED`: the call opens a handle
+/// or none, never a handle half open. The call stops before it opens the stores of an instance, and
+/// while it waits for another call or process to let go of one of them as it opens or claims them.
+/// A stopped call keeps no claim on either store, and leaves the stores as an open that failed
+/// there leaves them. A stop before the immutable store opens leaves the upgrade of an immutable
+/// store an earlier release created to the next open. Once that upgrade starts, it runs to its end,
+/// and its length follows the entries the store holds. That upgrade and the read of a store in
+/// flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. Once the call has claimed both
+/// stores, and for a handle on stores in memory once it starts, the call runs to its end. A call
+/// relayed to the service process runs to its end once relayed.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_open_async(
     globals: &LoreGlobalArgs,
