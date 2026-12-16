@@ -8,6 +8,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lore_base::cancellation::CancellationCheck;
+use lore_base::cancellation::no_cancel;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::SlowDown;
 use lore_base::lore_spawn;
@@ -20,6 +24,7 @@ use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeBatchCompleteEventData;
 use lore_revision::event::revision_tree::LoreRevisionTreeModifyCompleteEventData;
+use lore_revision::file::stage::stage_queued_promoted_moves;
 use lore_revision::interface::LoreArray;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::NodeFileMode;
@@ -31,10 +36,12 @@ use lore_revision::state::State;
 use lore_revision::subtask;
 use tokio::task::JoinSet;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::revision_tree::call::EntryFailure;
+use crate::revision_tree::call::cancel_entries;
 use crate::revision_tree::call::revision_tree_call;
 use crate::revision_tree::handle::LoreRevisionTree;
 use crate::revision_tree::handle::RevisionTreeInternal;
@@ -95,6 +102,7 @@ pub struct LoreRevisionTreeModifyArgs {
 enum ModifyError {
     InvalidArguments,
     SlowDown,
+    Cancelled,
 }
 
 impl ModifyError {
@@ -119,6 +127,17 @@ fn emit_modify_complete(entry_id: u64, node_id: NodeID, error_code: LoreErrorCod
 /// Emit the `entry_id`-carrying terminal for a failed entry.
 fn emit_modify_error(entry_id: u64, error_code: LoreErrorCode) {
     emit_modify_complete(entry_id, INVALID_NODE, error_code);
+}
+
+/// Report every entry of the batch cancelled, for a cancel that came before the checks ended, and
+/// fail the call with `Cancelled`, the count on its trace.
+#[track_caller]
+fn cancel_modifies(entries: &[LoreRevisionTreeModifyEntry]) -> ModifyError {
+    cancel_entries(
+        entries,
+        |entry, code| emit_modify_error(entry.entry_id, code),
+        "node modifies",
+    )
 }
 
 /// Emit the terminal for the call as a whole, carrying its `batch_id`.
@@ -159,17 +178,25 @@ struct Planned {
 /// the kind check, which would report the wrong reason. Since every allocated
 /// node has a name, a zero name length is what separates the second from a real
 /// node.
+///
+/// Checks `cancellation` before each entry, and at a cancel reports every entry cancelled and fails
+/// with `Cancelled`. A read of the tree takes no cancel, and a node it cannot read is refused as
+/// unknown.
 #[lore_macro::test_pub]
 async fn plan_entries(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     entries: &[LoreRevisionTreeModifyEntry],
+    cancellation: &CancellationCheck,
 ) -> Result<Vec<Planned>, ModifyError> {
     let mut planned: Vec<Planned> = Vec::with_capacity(entries.len());
     let mut targets: HashSet<NodeID> = HashSet::with_capacity(entries.len());
     let mut ids: HashSet<u64> = HashSet::with_capacity(entries.len());
 
     for (index, entry) in entries.iter().enumerate() {
+        if cancellation.check().is_err() {
+            return Err(cancel_modifies(entries));
+        }
         let entry_id = entry.entry_id;
         if entry_id != 0 && !ids.insert(entry_id) {
             return Err(reject(entry_id, index, "two entries share one caller id"));
@@ -235,13 +262,23 @@ async fn plan_entries(
 /// The plan is shared with the tasks rather than handed out piecewise, and a task
 /// takes a contiguous range of it, so dividing the work moves no entry data and
 /// allocates nothing per entry. Each task holds a share of the call's claim
-/// ([`SharedClaim`]), so none outlives it. A call with an entry that failed
-/// reports `SLOW_DOWN` where every failure was a `SlowDown` of the State,
-/// `INTERNAL` otherwise, as it does where a task died.
+/// ([`SharedClaim`]), so none outlives it. A call with an entry that failed other
+/// than by a cancel reports `SLOW_DOWN` where every such failure was a `SlowDown`
+/// of the State, `INTERNAL` otherwise, as it does where a task died.
+///
+/// Each task checks `cancellation` before each entry it starts, and once it is
+/// cancelled starts no more and reports the rest of its entries cancelled; an entry
+/// it started runs to its end. The call then stages the moves queued on the tree,
+/// by its entries' climbs or another call's. This takes no cancel and is bounded by
+/// the wait for the moves permit, the directories queued and the nodes below them.
+/// The call fails with `Cancelled`, with `Internal` where the staging failed and no
+/// entry failed otherwise, or with the call's error for an entry that failed
+/// otherwise.
 #[lore_macro::test_pub]
 async fn apply_plan(
     claim: SharedClaim,
     context: Arc<RepositoryContext>,
+    cancellation: &CancellationCheck,
     planned: Vec<Planned>,
 ) -> Result<(), ModifyError> {
     let total = planned.len();
@@ -255,6 +292,7 @@ async fn apply_plan(
         let planned = planned.clone();
         let claim = claim.clone();
         let context = context.clone();
+        let cancellation = cancellation.clone();
         lore_spawn!(
             tasks,
             subtask!(async move {
@@ -265,7 +303,14 @@ async fn apply_plan(
                 let state: &State = claim.state();
                 let mut applied = 0;
                 let mut strongest = EntryFailure::NONE;
+                let mut stopped = false;
                 for item in &planned[start..end] {
+                    stopped = stopped || cancellation.check().is_err();
+                    if stopped {
+                        emit_modify_error(item.entry_id, EntryFailure::CANCELLED.code());
+                        strongest.merge(EntryFailure::CANCELLED);
+                        continue;
+                    }
                     let outcome = state
                         .node_modify_staged(&context, item.node_id, &item.content)
                         .await;
@@ -297,26 +342,11 @@ async fn apply_plan(
             Err(_) => strongest.merge(EntryFailure::INTERNAL),
         }
     }
-    let state: &State = claim.state();
-    let drained = if state.holds_promoted_moves() {
-        Box::pin(lore_revision::file::stage::stage_promoted_moves_of_call(
-            &context, state, None,
-        ))
-        .await
-        .map(drop)
-    } else {
-        Ok(())
+    let staged = {
+        let _no_cancel = no_cancel();
+        stage_queued_promoted_moves(&context, claim.state()).await
     };
-    if applied < total {
-        let failed = total - applied;
-        return Err(strongest.call_error(&format!("{failed}/{total} node modifies failed")));
-    }
-    drained.map_err(|error| {
-        ModifyError::internal_with_context(
-            error,
-            "stage the moves of directories the modifies were in",
-        )
-    })
+    strongest.batch_outcome(applied, total, staged, "node modifies")
 }
 
 /// Rewrite a batch of file nodes' content fields.
@@ -371,6 +401,15 @@ async fn apply_plan(
 /// Concurrency covers entries in different node blocks: each rewrite takes its
 /// target's block write lock for the field write, so entries sharing a block —
 /// which sequentially allocated node ids usually do — serialize on it.
+///
+/// A cancel stops the call while it waits for a commit on the handle, before it checks the next
+/// entry, and before the next entry an apply task would start. Stopped while it waits for the
+/// commit or checks the entries, it reports every entry cancelled and leaves the tree untouched.
+/// Stopped after the checks, it waits for the entries it started, which run to their end and
+/// report their own outcome, reports each other entry cancelled, and stages the moves queued on
+/// the tree, which takes no cancel. It fails with `Cancelled`, with `Internal` where that staging
+/// failed and no entry failed otherwise, or with the call's error for an entry that failed
+/// otherwise, `SlowDown` or `Internal`.
 pub fn modify(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeModifyArgs,
@@ -389,9 +428,18 @@ async fn modify_batch(
         return Ok(());
     }
     let context = internal.repository_context.clone();
-    let claim = internal.claim_shared().await;
-    let planned = plan_entries(claim.state(), &context, args.entries.as_slice()).await?;
-    apply_plan(claim, context, planned).await
+    let Ok(claim) = unless_cancelled(internal.claim_shared()).await else {
+        return Err(cancel_modifies(args.entries.as_slice()));
+    };
+    let cancellation = CancellationCheck::current();
+    let planned = plan_entries(
+        claim.state(),
+        &context,
+        args.entries.as_slice(),
+        &cancellation,
+    )
+    .await?;
+    apply_plan(claim, context, &cancellation, planned).await
 }
 
 async fn modify_impl(
@@ -400,7 +448,7 @@ async fn modify_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -415,6 +463,6 @@ async fn modify_impl(
             emit_batch_complete(call_id, LoreErrorCode::of(&result));
             result
         },
-    )
+    ))
     .await
 }

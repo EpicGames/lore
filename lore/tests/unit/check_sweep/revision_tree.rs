@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The sweep that stops a revision tree add at each of its checks, the add cancelled while it
-//! waits for an exclusive hold on its handle, as a commit takes, and the add cancelled after an
-//! entry failed.
+//! The sweeps that stop a revision tree add and a modify at each of their checks, the add, the
+//! modify and a metadata set and clear cancelled while they wait for an exclusive hold on their
+//! handle, as a commit takes, and the add and the modify cancelled after an entry failed.
 //!
-//! Stopped at a check, the add reports each entry once, with its own result where it started and
-//! as cancelled where it did not, then the batch terminal, `COMPLETE` with the cancelled status and
-//! `END`. The tree then holds exactly the entries reported added, with as many free node slots as a
-//! tree the same entries were added to with no cancel, and an add, a listing and a commit on the
-//! handle succeed.
+//! Stopped at a check, the add or the modify reports each entry once, with its own result where it
+//! started and as cancelled where it did not, then the batch terminal, `COMPLETE` with the
+//! cancelled status and `END`. The tree then holds exactly the entries reported applied, an add
+//! with as many free node slots as a tree the same entries were added to with no cancel, and the
+//! same call, a listing and a commit on the handle succeed.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -26,18 +26,31 @@ use lore::revision_tree::delete::LoreRevisionTreeDeleteEntry;
 use lore::revision_tree::delete::delete;
 use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
+use lore::revision_tree::metadata_clear::LoreRevisionTreeMetadataClearArgs;
+use lore::revision_tree::metadata_clear::LoreRevisionTreeMetadataClearEntry;
+use lore::revision_tree::metadata_clear::metadata_clear;
+use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetArgs;
+use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetEntry;
+use lore::revision_tree::metadata_set::metadata_set;
+use lore::revision_tree::modify::LoreRevisionTreeModifyArgs;
+use lore::revision_tree::modify::LoreRevisionTreeModifyEntry;
+use lore::revision_tree::modify::modify;
 use lore_base::cancellation::test_util::Sweep;
 use lore_base::cancellation::test_util::end_sweep;
 use lore_base::cancellation::test_util::start_sweep;
 use lore_base::cancellation::test_util::start_sweep_with;
 use lore_base::error::Cancelled;
+use lore_base::runtime::processor_count;
+use lore_base::types::Address;
 use lore_base::types::Context;
+use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_error_set::FfiError;
 use lore_error_set::Internal;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
+use lore_revision::interface::LoreMetadata;
 use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
@@ -253,9 +266,9 @@ fn kept(entries: &[LoreRevisionTreeAddEntry], keep: &[bool]) -> Vec<LoreRevision
     kept
 }
 
-/// Every path the tree of `handle` holds, with its kind and staged action, read through listings
-/// from the root.
-async fn tree_paths(handle: LoreRevisionTree) -> BTreeSet<(String, u32, u32)> {
+/// Every path the tree of `handle` holds, with its kind, staged action and size, read through
+/// listings from the root.
+async fn tree_paths(handle: LoreRevisionTree) -> BTreeSet<(String, u32, u32, u64)> {
     let mut paths = BTreeSet::new();
     let mut pending = vec![(ROOT_NODE, String::new())];
     while let Some((parent, prefix)) = pending.pop() {
@@ -264,7 +277,7 @@ async fn tree_paths(handle: LoreRevisionTree) -> BTreeSet<(String, u32, u32)> {
             if child.kind == LoreNodeType::Directory as u32 {
                 pending.push((child.node_id, path.clone()));
             }
-            paths.insert((path, child.kind, child.staged_action));
+            paths.insert((path, child.kind, child.staged_action, child.size));
         }
     }
     paths
@@ -290,23 +303,34 @@ async fn free_slots(handle: LoreRevisionTree) -> usize {
 /// The code each entry of the batch reported, by entry id from 1. Takes the events, and asserts that
 /// each entry reported once, then the one batch terminal reporting `batch`, then `COMPLETE`.
 fn entry_codes(events: &Recorded, batch: LoreErrorCode) -> Vec<LoreErrorCode> {
+    codes_of(events, BATCH.len(), batch, |event| match event {
+        LoreEvent::RevisionTreeAddComplete(data) => Some((data.entry_id, data.error_code)),
+        _ => None,
+    })
+}
+
+/// The code each of `count` entries reported, by entry id from 1, through the terminals `outcome`
+/// reads as `(entry_id, code)`. Takes the events, and asserts that each entry reported once, then
+/// the one batch terminal reporting `batch`, then `COMPLETE`.
+fn codes_of(
+    events: &Recorded,
+    count: usize,
+    batch: LoreErrorCode,
+    outcome: fn(&LoreEvent) -> Option<(u64, LoreErrorCode)>,
+) -> Vec<LoreErrorCode> {
     let events = take_recorded(events);
-    let mut codes = vec![None; BATCH.len()];
-    for event in events.iter() {
-        if let LoreEvent::RevisionTreeAddComplete(data) = event {
-            let slot = &mut codes[data.entry_id as usize - 1];
-            assert!(slot.is_none(), "entry {} reports once", data.entry_id);
-            *slot = Some(data.error_code);
-        }
+    let mut codes = vec![None; count];
+    for (entry_id, code) in events.iter().filter_map(outcome) {
+        let slot = &mut codes[entry_id as usize - 1];
+        assert!(slot.is_none(), "entry {entry_id} reports once");
+        *slot = Some(code);
     }
     assert_eq!(
         batch_outcomes(&events),
         [(BATCH_ID, batch)],
         "one batch terminal"
     );
-    assert_entries_then_batch_then_complete(&events, |event| {
-        matches!(event, LoreEvent::RevisionTreeAddComplete(_))
-    });
+    assert_entries_then_batch_then_complete(&events, |event| outcome(event).is_some());
     codes
         .into_iter()
         .map(|code| code.expect("each entry reports"))
@@ -340,7 +364,8 @@ async fn an_add_stopped_at_each_check_holds_exactly_the_entries_it_reports_added
         paths.contains(&(
             "/moved".to_string(),
             LoreNodeType::Directory as u32,
-            LoreNodeStagedAction::Move as u32
+            LoreNodeStagedAction::Move as u32,
+            0
         )),
         "an entry added below the moved directory stages its move: {paths:?}"
     );
@@ -348,7 +373,8 @@ async fn an_add_stopped_at_each_check_holds_exactly_the_entries_it_reports_added
         paths.contains(&(
             "/moved/x".to_string(),
             LoreNodeType::File as u32,
-            LoreNodeStagedAction::Move as u32
+            LoreNodeStagedAction::Move as u32,
+            0
         )),
         "the staged move takes the children that moved with the directory: {paths:?}"
     );
@@ -356,7 +382,8 @@ async fn an_add_stopped_at_each_check_holds_exactly_the_entries_it_reports_added
         paths.contains(&(
             format!("/{DELETED}"),
             LoreNodeType::File as u32,
-            LoreNodeStagedAction::Modify as u32
+            LoreNodeStagedAction::Modify as u32,
+            0
         )),
         "the deleted file is restored: {paths:?}"
     );
@@ -534,5 +561,551 @@ async fn an_add_with_a_failed_entry_cancelled_later_reports_the_failure() {
         "a and b fail, a1 fails as a did, and c1 and c11 do not start"
     );
     lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// The file the modify checks in.
+const MODIFY_FILE: &str = "lore/src/revision_tree/modify.rs";
+
+/// The names of the files every swept modify rewrites beside `/moved/x` and `/moved/y`, under the
+/// root, added and not committed.
+const MODIFIED_FILES: [&str; 4] = ["m0", "m1", "m2", "m3"];
+
+/// How many entries the swept modify has: the children of `base` and [`MODIFIED_FILES`].
+const MODIFY_ENTRIES: usize = BASE_CHILDREN.len() + MODIFIED_FILES.len();
+
+/// The checks of the swept modify run to its end: before each entry it plans, and before each
+/// entry it rewrites.
+const MODIFY_CHECKS: usize = 2 * MODIFY_ENTRIES;
+
+/// A tree as [`seeded_tree`] makes it, with `files` added under the root, and the files the swept
+/// modify rewrites in it: the children of the moved `base`, then `files`, in order.
+async fn modify_tree(label: &str, files: &[String]) -> (LoreRevisionTree, u64, Vec<NodeID>) {
+    let (handle, store_handle_id, base) = seeded_tree(label).await;
+    let mut targets = Vec::with_capacity(BASE_CHILDREN.len() + files.len());
+    let children = listed_children(handle, base).await;
+    for name in BASE_CHILDREN {
+        let child = children
+            .iter()
+            .find(|child| child.name.as_str() == name)
+            .expect("base holds the child");
+        targets.push(child.node_id);
+    }
+    let added_files = (1..)
+        .zip(files)
+        .map(|(id, name)| entry(id, (ROOT_NODE, 0), name, LoreNodeType::File))
+        .collect();
+    targets.extend(added(handle, added_files).await);
+    (handle, store_handle_id, targets)
+}
+
+/// The names of [`MODIFIED_FILES`].
+fn modified_files() -> Vec<String> {
+    MODIFIED_FILES.iter().map(|name| name.to_string()).collect()
+}
+
+/// An entry of the swept modify, by entry id from 1, rewriting `node_id` to a size and an address of
+/// its own, keeping its file id.
+fn modify_entry(entry_id: u64, node_id: NodeID) -> LoreRevisionTreeModifyEntry {
+    LoreRevisionTreeModifyEntry {
+        entry_id,
+        node_id,
+        mode: 0o755,
+        size: 1000 + entry_id,
+        address: Address {
+            hash: Hash::from_u64(entry_id),
+            context: Context::default(),
+        },
+    }
+}
+
+/// The entries of the swept modify for `targets` that `keep` keeps, each with its own entry id.
+fn modify_entries(targets: &[NodeID], keep: &[bool]) -> Vec<LoreRevisionTreeModifyEntry> {
+    (1..)
+        .zip(targets)
+        .zip(keep)
+        .filter(|(_, keep)| **keep)
+        .map(|((id, &node_id), _)| modify_entry(id, node_id))
+        .collect()
+}
+
+/// The modify of `entries` on `handle`, carrying `token`.
+fn modify_with(
+    handle: LoreRevisionTree,
+    entries: Vec<LoreRevisionTreeModifyEntry>,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    modify(
+        LoreGlobalArgs {
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        LoreRevisionTreeModifyArgs {
+            batch_id: BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(entries),
+        },
+        callback,
+    )
+}
+
+/// Modifies `entries` on `handle` with no token, asserting that the call succeeds.
+async fn modified(handle: LoreRevisionTree, entries: Vec<LoreRevisionTreeModifyEntry>) {
+    let (events, callback) = recording_callback();
+    let status = modify_with(handle, entries, 0, callback).await;
+    assert_eq!(status, 0, "the modify: {:?}", take_recorded(&events));
+}
+
+/// The code each of `count` entries of a modify reported, as [`codes_of`] reads them.
+fn modify_codes(events: &Recorded, count: usize, batch: LoreErrorCode) -> Vec<LoreErrorCode> {
+    codes_of(events, count, batch, |event| match event {
+        LoreEvent::RevisionTreeModifyComplete(data) => Some((data.entry_id, data.error_code)),
+        _ => None,
+    })
+}
+
+/// The modify makes the checks it is documented to, and stopped at each of them reports each entry
+/// once, its own result or the cancel, then the batch terminal and `COMPLETE` with the cancelled
+/// status. The tree then holds exactly the entries reported rewritten, with the move of the
+/// directory a rewritten entry lies in staged as a modify with only those entries stages it, and a
+/// modify, a listing and a commit on the handle succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_modify_stopped_at_each_check_holds_exactly_the_entries_it_reports_rewritten() {
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let every = [true; MODIFY_ENTRIES];
+
+    let (handle, store_handle_id, targets) =
+        modify_tree("check-sweep-modify-count", &modified_files()).await;
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = modify_with(handle, modify_entries(&targets, &every), token, callback).await;
+    end_sweep(&counting);
+    assert_eq!(status, 0, "the modify run to its end");
+    assert_completed_once(&events, 0);
+    assert!(
+        modify_codes(&events, MODIFY_ENTRIES, LoreErrorCode::None)
+            .iter()
+            .all(|code| *code == LoreErrorCode::None)
+    );
+    let paths = tree_paths(handle).await;
+    assert!(
+        paths.contains(&(
+            "/moved".to_string(),
+            LoreNodeType::Directory as u32,
+            LoreNodeStagedAction::Move as u32,
+            0
+        )),
+        "a rewrite below the moved directory stages its move: {paths:?}"
+    );
+    assert_eq!(
+        by_file(&counting.sites()),
+        BTreeMap::from([(MODIFY_FILE.to_string(), MODIFY_CHECKS)]),
+        "the modify checks where it is documented to"
+    );
+    release(handle, store_handle_id);
+
+    for stop in 1..=MODIFY_CHECKS {
+        let (handle, store_handle_id, targets) = modify_tree(
+            &format!("check-sweep-modify-stop-{stop}"),
+            &modified_files(),
+        )
+        .await;
+        let sweep = start_sweep(&within, stop);
+        let (events, callback) = recording_callback();
+        let status = modify_with(handle, modify_entries(&targets, &every), token, callback).await;
+        end_sweep(&sweep);
+        assert!(sweep.stopped_at().is_some(), "stopped at check {stop}");
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at check {stop}");
+        assert_completed_once(&events, status);
+
+        let codes = modify_codes(&events, MODIFY_ENTRIES, LoreErrorCode::Cancelled);
+        assert!(
+            codes
+                .iter()
+                .all(|code| matches!(code, LoreErrorCode::None | LoreErrorCode::Cancelled)),
+            "an entry reports its own result or the cancel, stopped at check {stop}: {codes:?}"
+        );
+        assert!(
+            codes.contains(&LoreErrorCode::Cancelled),
+            "an entry is reported cancelled, stopped at check {stop}"
+        );
+        if stop <= MODIFY_ENTRIES {
+            assert!(
+                codes.iter().all(|code| *code == LoreErrorCode::Cancelled),
+                "stopped in its checks, the modify rewrites nothing, stopped at check {stop}"
+            );
+        }
+
+        let applied: Vec<bool> = codes
+            .iter()
+            .map(|code| *code == LoreErrorCode::None)
+            .collect();
+        let (expected, expected_store, expected_targets) = modify_tree(
+            &format!("check-sweep-modify-expected-{stop}"),
+            &modified_files(),
+        )
+        .await;
+        let subset = modify_entries(&expected_targets, &applied);
+        if !subset.is_empty() {
+            modified(expected, subset).await;
+        }
+        assert_eq!(
+            tree_paths(handle).await,
+            tree_paths(expected).await,
+            "the tree holds exactly the entries reported rewritten, stopped at check {stop}"
+        );
+        release(expected, expected_store);
+
+        modified(handle, modify_entries(&targets, &every)).await;
+        assert_eq!(
+            listed_children(handle, ROOT_NODE)
+                .await
+                .iter()
+                .filter(|child| child.size > 1000)
+                .count(),
+            MODIFIED_FILES.len(),
+            "a modify after the stop lists, stopped at check {stop}"
+        );
+        run_commit(handle, 2).await;
+        release(handle, store_handle_id);
+    }
+    lore::cancel::destroy(token);
+}
+
+/// A modify waiting for an exclusive hold on its handle, as a commit takes, stops at a cancel,
+/// reports every entry cancelled and rewrites none, and the modify made again once the hold ends
+/// rewrites every entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_modify_cancelled_while_its_handle_is_held_exclusively_rewrites_nothing() {
+    let (handle, store_handle_id, targets) =
+        modify_tree("check-sweep-modify-held", &modified_files()).await;
+    let every = [true; MODIFY_ENTRIES];
+    let before = tree_paths(handle).await;
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    let exclusive = internal.access_exclusive().await;
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(modify_with(
+        handle,
+        modify_entries(&targets, &every),
+        token,
+        callback
+    ));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel(),
+        MODIFY_FILE,
+        "the modify waits for the handle"
+    );
+    let status = within_ten_seconds(call).await;
+    drop(exclusive);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert!(
+        modify_codes(&events, MODIFY_ENTRIES, LoreErrorCode::Cancelled)
+            .iter()
+            .all(|code| *code == LoreErrorCode::Cancelled),
+        "every entry is reported cancelled"
+    );
+    assert_eq!(
+        tree_paths(handle).await,
+        before,
+        "the modify rewrites nothing"
+    );
+
+    modified(handle, modify_entries(&targets, &every)).await;
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// A modify whose entries fail for real, the State refusing a target staged for deletion once the
+/// checks pass, and that is cancelled at the check after the first rewrite it starts, reports the
+/// failure, not the cancel, for the batch and the call. Each entry reports once, its own result,
+/// the State's refusal or the cancel: the entry started first fails, and an entry checked after
+/// that is cancelled. Two entries per apply task, so the task that started first checks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_modify_with_a_failed_entry_cancelled_later_reports_the_failure() {
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let files: Vec<String> = (0..2 * processor_count() - BASE_CHILDREN.len())
+        .map(|index| format!("f{index}"))
+        .collect();
+    let (handle, store_handle_id, targets) =
+        modify_tree("check-sweep-modify-failed-then-cancelled", &files).await;
+    let count = targets.len();
+    let (state, repository) = handle_state(handle);
+    let mut blocks = Vec::with_capacity(count);
+    for &node_id in &targets {
+        let block = state
+            .block(repository.clone(), NodeBlock::index(node_id))
+            .await
+            .expect("the block of a target");
+        blocks.push((block, node_id));
+    }
+
+    let failing: Arc<OnceLock<Arc<Sweep>>> = Arc::default();
+    let cancelling: Arc<Mutex<Option<Arc<Sweep>>>> = Arc::default();
+    let sweep = start_sweep_with(&within, count + 1, {
+        let (failing, cancelling, within) = (failing.clone(), cancelling.clone(), within.clone());
+        move |_| {
+            for (block, node_id) in &blocks {
+                block.write_for_tests().node(Node::index(*node_id)).flags |=
+                    NodeFlags::StagedDelete.bits();
+            }
+            end_sweep(failing.get().expect("the sweep is set"));
+            *cancelling.lock().unwrap() = Some(start_sweep(&within, 1));
+        }
+    });
+    assert!(failing.set(sweep.clone()).is_ok(), "set once");
+    let (events, callback) = recording_callback();
+    let status = modify_with(
+        handle,
+        modify_entries(&targets, &vec![true; count]),
+        token,
+        callback,
+    )
+    .await;
+    end_sweep(&sweep);
+    let cancelled = cancelling
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the targets are staged for deletion at the first rewrite");
+    end_sweep(&cancelled);
+    assert!(
+        cancelled.stopped_at().is_some(),
+        "cancelled after the first rewrite"
+    );
+
+    assert_eq!(status, Internal::FFI_CODE, "the call reports the failure");
+    assert_completed_once(&events, status);
+    let codes = modify_codes(&events, count, LoreErrorCode::Internal);
+    assert!(
+        codes.iter().all(|code| matches!(
+            code,
+            LoreErrorCode::None | LoreErrorCode::InvalidArguments | LoreErrorCode::Cancelled
+        )),
+        "an entry reports its own result, the refusal or the cancel: {codes:?}"
+    );
+    assert!(
+        codes.contains(&LoreErrorCode::InvalidArguments),
+        "an entry fails: {codes:?}"
+    );
+    assert!(
+        codes.contains(&LoreErrorCode::Cancelled),
+        "an entry is cancelled: {codes:?}"
+    );
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// The key every metadata test sets and clears.
+const KEY: &str = "cancel-test";
+
+/// The metadata set of [`KEY`] on `handle`, carrying `token`.
+fn set_key(
+    handle: LoreRevisionTree,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    metadata_set(
+        LoreGlobalArgs {
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        LoreRevisionTreeMetadataSetArgs {
+            batch_id: BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(vec![
+                LoreRevisionTreeMetadataSetEntry {
+                    entry_id: 1,
+                    key: LoreString::from_str(KEY),
+                    value: LoreMetadata::Numeric(1),
+                },
+                LoreRevisionTreeMetadataSetEntry {
+                    entry_id: 2,
+                    key: LoreString::from_str("cancel-test-other"),
+                    value: LoreMetadata::Numeric(2),
+                },
+            ]),
+        },
+        callback,
+    )
+}
+
+/// The metadata clear of [`KEY`] on `handle`, carrying `token`.
+fn clear_key(
+    handle: LoreRevisionTree,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    metadata_clear(
+        LoreGlobalArgs {
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        LoreRevisionTreeMetadataClearArgs {
+            batch_id: BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(vec![LoreRevisionTreeMetadataClearEntry {
+                entry_id: 1,
+                key: LoreString::from_str(KEY),
+            }]),
+        },
+        callback,
+    )
+}
+
+/// The code each entry of a metadata set reported, as [`codes_of`] reads them.
+fn set_codes(events: &Recorded, batch: LoreErrorCode) -> Vec<LoreErrorCode> {
+    codes_of(events, 2, batch, |event| match event {
+        LoreEvent::RevisionTreeMetadataSetComplete(data) => Some((data.entry_id, data.error_code)),
+        _ => None,
+    })
+}
+
+/// Whether a clear of [`KEY`] on `handle` with no token removes it, asserting that it succeeds.
+async fn clears_the_key(handle: LoreRevisionTree) -> bool {
+    let (events, callback) = recording_callback();
+    assert_eq!(clear_key(handle, 0, callback).await, 0, "the clear");
+    let events = take_recorded(&events);
+    let removed: Vec<u8> = events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::RevisionTreeMetadataClearComplete(data) => Some(data.removed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed.len(), 1, "the clear reports its entry");
+    removed[0] == 1
+}
+
+/// A metadata set waiting for an exclusive hold on its handle, as a commit takes, stops at a cancel,
+/// reports every entry cancelled and records nothing, and the set made again once the hold ends
+/// records the batch, and a commit then succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_metadata_set_cancelled_while_its_handle_is_held_exclusively_records_nothing() {
+    let (handle, store_handle_id, _) = seeded_tree("check-sweep-metadata-set-held").await;
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    let exclusive = internal.access_exclusive().await;
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(set_key(handle, token, callback));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel(),
+        "lore/src/revision_tree/metadata_set.rs",
+        "the set waits for the handle"
+    );
+    let status = within_ten_seconds(call).await;
+    drop(exclusive);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(
+        set_codes(&events, LoreErrorCode::Cancelled),
+        [LoreErrorCode::Cancelled, LoreErrorCode::Cancelled],
+        "every entry is reported cancelled"
+    );
+    assert!(!clears_the_key(handle).await, "the set records nothing");
+
+    let (events, callback) = recording_callback();
+    assert_eq!(set_key(handle, 0, callback).await, 0, "the set made again");
+    assert_eq!(
+        set_codes(&events, LoreErrorCode::None),
+        [LoreErrorCode::None, LoreErrorCode::None]
+    );
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// A metadata clear waiting for an exclusive hold on its handle, as a commit takes, stops at a
+/// cancel, reports its entry cancelled, removing nothing, and the clear made again once the hold
+/// ends removes the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_metadata_clear_cancelled_while_its_handle_is_held_exclusively_removes_nothing() {
+    let (handle, store_handle_id, _) = seeded_tree("check-sweep-metadata-clear-held").await;
+    assert_eq!(set_key(handle, 0, None).await, 0, "the set");
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    let exclusive = internal.access_exclusive().await;
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(clear_key(handle, token, callback));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel(),
+        "lore/src/revision_tree/metadata_clear.rs",
+        "the clear waits for the handle"
+    );
+    let status = within_ten_seconds(call).await;
+    drop(exclusive);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    let events = take_recorded(&events);
+    let outcomes: Vec<(u64, u8, LoreErrorCode)> = events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::RevisionTreeMetadataClearComplete(data) => {
+                Some((data.entry_id, data.removed, data.error_code))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [(1, 0, LoreErrorCode::Cancelled)],
+        "the entry reports once, cancelled, removing nothing"
+    );
+    assert_eq!(
+        batch_outcomes(&events),
+        [(BATCH_ID, LoreErrorCode::Cancelled)]
+    );
+    assert_entries_then_batch_then_complete(&events, |event| {
+        matches!(event, LoreEvent::RevisionTreeMetadataClearComplete(_))
+    });
+    assert!(
+        clears_the_key(handle).await,
+        "the key stays until the clear made again"
+    );
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// An empty metadata set and an empty metadata clear on a handle held exclusively, as a commit
+/// holds it, succeed at once: an empty batch has nothing to wait for the handle for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_metadata_set_or_clear_does_not_wait_for_its_handle() {
+    let (handle, store_handle_id) =
+        load_handle("check-sweep-metadata-empty", Partition::from(REPOSITORY)).await;
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    let exclusive = internal.access_exclusive().await;
+    let set = lore_base::lore_spawn!(metadata_set(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeMetadataSetArgs {
+            batch_id: BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(Vec::new()),
+        },
+        None,
+    ));
+    let clear = lore_base::lore_spawn!(metadata_clear(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeMetadataClearArgs {
+            batch_id: BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(Vec::new()),
+        },
+        None,
+    ));
+    assert_eq!(within_ten_seconds(set).await, 0, "the empty set");
+    assert_eq!(within_ten_seconds(clear).await, 0, "the empty clear");
+    drop(exclusive);
     release(handle, store_handle_id);
 }

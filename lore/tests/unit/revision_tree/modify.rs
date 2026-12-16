@@ -11,6 +11,7 @@ use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
 use lore::revision_tree::handle::RevisionTreeInternal;
 use lore::revision_tree::modify::*;
+use lore_base::cancellation::CancellationCheck;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
@@ -565,6 +566,7 @@ async fn a_target_deleted_after_validation_fails_the_batch_as_internal() {
                 &internal.state_for_tests(),
                 &internal.repository_context,
                 &entries,
+                &CancellationCheck::current(),
             )
             .await?;
 
@@ -581,6 +583,7 @@ async fn a_target_deleted_after_validation_fails_the_batch_as_internal() {
             let result = apply_plan(
                 internal.claim_shared().await,
                 internal.repository_context.clone(),
+                &CancellationCheck::current(),
                 planned,
             )
             .await;
@@ -639,6 +642,7 @@ async fn a_target_staged_for_deletion_after_validation_fails_the_batch_as_intern
                 &internal.state_for_tests(),
                 &internal.repository_context,
                 &entries,
+                &CancellationCheck::current(),
             )
             .await?;
 
@@ -651,6 +655,7 @@ async fn a_target_staged_for_deletion_after_validation_fails_the_batch_as_intern
             let result = apply_plan(
                 internal.claim_shared().await,
                 internal.repository_context.clone(),
+                &CancellationCheck::current(),
                 planned,
             )
             .await;

@@ -26,6 +26,7 @@ use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreErrorDetail;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lore::execution_context;
+use lore_revision::stage::StageError;
 use lore_revision::state::StateError;
 
 use crate::call::setup_execution;
@@ -203,16 +204,72 @@ impl EntryFailure {
     }
 
     /// The error of a call whose entries failed, the strongest of their failures `self`, with
-    /// `context`: `SlowDown` where `self` is [`Self::SLOWED_DOWN`], which it is where every failure
-    /// other than a cancel slowed; `Internal` otherwise.
+    /// `context`: `Cancelled` where `self` is [`Self::CANCELLED`], which it is where no entry
+    /// failed other than by a cancel; `SlowDown` where `self` is [`Self::SLOWED_DOWN`], which it is
+    /// where every other failure slowed; `Internal` otherwise.
     #[lore_macro::test_pub]
     #[track_caller]
     pub(crate) fn call_error<E: ErrorSet + SupportsInternalError>(self, context: &str) -> E {
-        if self == Self::SLOWED_DOWN {
-            return state_failure(StateError::from(SlowDown), context);
+        match self {
+            Self::CANCELLED => {
+                let Err(error) =
+                    Err::<Infallible, _>(StateError::from(Cancelled)).forward_any(context);
+                error
+            }
+            Self::SLOWED_DOWN => state_failure(StateError::from(SlowDown), context),
+            _ => E::internal(context),
         }
-        E::internal(context)
     }
+
+    /// The outcome of a batch call of `total` entries, `applied` of which applied and the
+    /// strongest of whose failures is `self`, once its staging of the moves queued on its tree
+    /// answered `staged`: `staged` where every entry applied, the staging's error, as `Internal`,
+    /// where it failed and every failure was a cancel, and otherwise [`Self::call_error`] with the
+    /// count of `noun` that did not apply.
+    #[lore_macro::test_pub]
+    #[track_caller]
+    pub(crate) fn batch_outcome<E: ErrorSet + SupportsInternalError>(
+        self,
+        applied: usize,
+        total: usize,
+        staged: Result<(), StageError>,
+        noun: &str,
+    ) -> Result<(), E> {
+        let staged = match staged {
+            Ok(()) => Ok(()),
+            Err(error) => Err(E::internal_with_context(
+                error,
+                &format!("stage the moves of directories the {noun} were in"),
+            )),
+        };
+        if applied == total {
+            return staged;
+        }
+        let ended = if self == Self::CANCELLED {
+            staged?;
+            "stopped by a cancel"
+        } else {
+            "failed"
+        };
+        Err(self.call_error(&format!("{}/{total} {noun} {ended}", total - applied)))
+    }
+}
+
+/// Reports each of `entries` cancelled through `report`, for a cancel that came before any of them
+/// started, and returns the call's error, `Cancelled`, with the count of `noun` on its trace.
+#[track_caller]
+pub(crate) fn cancel_entries<Entry, E: ErrorSet + SupportsInternalError>(
+    entries: &[Entry],
+    report: impl Fn(&Entry, LoreErrorCode),
+    noun: &str,
+) -> E {
+    for entry in entries {
+        report(entry, EntryFailure::CANCELLED.code());
+    }
+    EntryFailure::CANCELLED.call_error(&format!(
+        "{} {noun} stopped by a cancel before any started",
+        entries.len()
+    ))
 }
 
 /// A verb's error for `error`, a State failure, with `context`: a `SlowDown` kept as one, for a

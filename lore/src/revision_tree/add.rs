@@ -51,6 +51,7 @@ use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::revision_tree::call::EntryFailure;
+use crate::revision_tree::call::cancel_entries;
 use crate::revision_tree::call::revision_tree_call;
 use crate::revision_tree::call::state_failure;
 use crate::revision_tree::handle::LoreRevisionTree;
@@ -149,16 +150,13 @@ fn emit_add_error(entry_id: u64, error_code: LoreErrorCode) {
 
 /// Report every entry of the batch cancelled, for a cancel that came before the checks ended, and
 /// fail the call with `Cancelled`, the count on its trace.
-fn cancel_entries(entries: &[LoreRevisionTreeAddEntry]) -> AddError {
-    for entry in entries {
-        emit_add_error(entry.entry_id, EntryFailure::CANCELLED.code());
-    }
-    AddError::from(Cancelled).forward_with(|| {
-        format!(
-            "{} node adds stopped by a cancel before any started",
-            entries.len()
-        )
-    })
+#[track_caller]
+fn cancel_adds(entries: &[LoreRevisionTreeAddEntry]) -> AddError {
+    cancel_entries(
+        entries,
+        |entry, code| emit_add_error(entry.entry_id, code),
+        "node adds",
+    )
 }
 
 /// Emit the terminal for the call as a whole, carrying its `batch_id`.
@@ -526,7 +524,7 @@ async fn plan_entries(
 
     for (index, entry) in entries.iter().enumerate() {
         if cancellation.check().is_err() {
-            return Err(cancel_entries(entries));
+            return Err(cancel_adds(entries));
         }
         let entry_id = entry.entry_id;
         if entry_id != 0 && !ids.insert(entry_id) {
@@ -579,7 +577,7 @@ async fn plan_entries(
                             existing.insert(parent_node_id, Some(names));
                         }
                         Err(error) if error.is_cancelled() => {
-                            return Err(cancel_entries(entries));
+                            return Err(cancel_adds(entries));
                         }
                         Err(error) => {
                             return Err(reject_internal(
@@ -625,7 +623,7 @@ async fn plan_entries(
                 {
                     Ok(held) => held,
                     Err(error) if error.is_cancelled() => {
-                        return Err(cancel_entries(entries));
+                        return Err(cancel_adds(entries));
                     }
                     Err(error) => {
                         return Err(reject_internal(
@@ -964,25 +962,13 @@ async fn apply_plan(
             .await;
         }
     }
-    let drained = {
+    let staged = {
         let _no_cancel = no_cancel();
         stage_queued_promoted_moves(&context, claim.state()).await
-    }
-    .map_err(|error| {
-        AddError::internal_with_context(error, "stage the moves of directories the adds were in")
-    });
-    if applied < total {
-        let failed = total - applied;
-        if failures.strongest == EntryFailure::CANCELLED {
-            drained?;
-            return Err(AddError::from(Cancelled))
-                .forward_with(|| format!("{failed}/{total} node adds stopped by a cancel"));
-        }
-        return Err(failures
-            .strongest
-            .call_error(&format!("{failed}/{total} node adds failed")));
-    }
-    drained
+    };
+    failures
+        .strongest
+        .batch_outcome(applied, total, staged, "node adds")
 }
 
 /// Add a batch of nodes to the tree.
@@ -1078,7 +1064,7 @@ async fn add_batch(
     }
     let context = internal.repository_context.clone();
     let Ok(claim) = unless_cancelled(internal.claim_shared()).await else {
-        return Err(cancel_entries(args.entries.as_slice()));
+        return Err(cancel_adds(args.entries.as_slice()));
     };
     let cancellation = CancellationCheck::current();
     let planned = plan_entries(

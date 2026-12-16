@@ -15968,9 +15968,27 @@ void lore_revision_tree_delete_async(const struct lore_global_args_t *globals,
 // and may leave part of the batch rewritten. An entry the tree gave up on under
 // load, a store asking it to slow down, reports `LORE_ERROR_CODE_SLOW_DOWN`
 // instead, which a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN`
-// where every failed entry did.
+// where every failed entry did, cancelled entries aside.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+// while it checks the entries, and before the next entry it would rewrite. The call then rewrites
+// no more entries, waits for the entries it started, which run to their end and report their own
+// results, and reports each entry it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_REVISION_TREE_MODIFY_COMPLETE`. The batch and the call report the code they report
+// for an entry that failed otherwise where one did, `LORE_ERROR_CODE_INTERNAL` where none did and
+// staging a moved directory fails, and `LORE_ERROR_CODE_CANCELLED` otherwise. A call stopped while
+// it waits for the commit or checks the entries leaves the tree untouched, and a call stopped
+// later, even before it rewrites an entry, stages the moves queued on the handle. A call that had
+// started every entry reports its own status. The entries in flight bound the time from the cancel
+// to `LORE_EVENT_COMPLETE`. So does staging the moves of directories moved on the handle that the
+// climbs of rewritten entries, of this call or another, queued, which runs to its end and first
+// waits for the handle's moves permit, which a `lore_revision_tree_delete` or
+// `lore_revision_tree_move` holds for its batch and an add or a modify holds while it restores a
+// node or stages such moves. Where no entry failed otherwise and the staging succeeded, the tree
+// then holds exactly the entries reported rewritten, as after the same call made with only those
+// entries. The handle stays usable. Apart from content its reads fetch from the remote into the
+// local store, the call changes nothing on disk. To finish the batch, a caller rewrites the
+// entries reported cancelled.
 //
 // Only a file is modifiable: a directory's size and address are derived at
 // commit and a link's address is its target. A zero `address.context` preserves
@@ -15998,7 +16016,25 @@ int32_t lore_revision_tree_modify(const struct lore_global_args_t *globals,
 
 // Rewrite a batch of file nodes in a loaded revision tree (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+// while it checks the entries, and before the next entry it would rewrite. The call then rewrites
+// no more entries, waits for the entries it started, which run to their end and report their own
+// results, and reports each entry it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_REVISION_TREE_MODIFY_COMPLETE`. The batch and the call report the code they report
+// for an entry that failed otherwise where one did, `LORE_ERROR_CODE_INTERNAL` where none did and
+// staging a moved directory fails, and `LORE_ERROR_CODE_CANCELLED` otherwise. A call stopped while
+// it waits for the commit or checks the entries leaves the tree untouched, and a call stopped
+// later, even before it rewrites an entry, stages the moves queued on the handle. A call that had
+// started every entry reports its own status. The entries in flight bound the time from the cancel
+// to `LORE_EVENT_COMPLETE`. So does staging the moves of directories moved on the handle that the
+// climbs of rewritten entries, of this call or another, queued, which runs to its end and first
+// waits for the handle's moves permit, which a `lore_revision_tree_delete` or
+// `lore_revision_tree_move` holds for its batch and an add or a modify holds while it restores a
+// node or stages such moves. Where no entry failed otherwise and the staging succeeded, the tree
+// then holds exactly the entries reported rewritten, as after the same call made with only those
+// entries. The handle stays usable. Apart from content its reads fetch from the remote into the
+// local store, the call changes nothing on disk. To finish the batch, a caller rewrites the
+// entries reported cancelled.
 void lore_revision_tree_modify_async(const struct lore_global_args_t *globals,
                                      const struct lore_revision_tree_modify_args_t *args,
                                      struct lore_event_callback_config_t callback);
@@ -16061,7 +16097,12 @@ void lore_revision_tree_move_async(const struct lore_global_args_t *globals,
 // Record a batch of `(key, value)` pairs on a loaded revision tree's in-progress
 // metadata.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call only while it waits for a `lore_revision_tree_commit` on the handle to
+// end. The call then records nothing, reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_REVISION_TREE_METADATA_SET_COMPLETE`, and reports `LORE_ERROR_CODE_CANCELLED` on
+// `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE` and `LORE_EVENT_COMPLETE`. Once it holds the handle,
+// the call records the whole batch, which a cancel does not stop, and reports its own status. The
+// handle stays usable, and the call changes nothing on disk.
 //
 // `value` is a `lore_metadata_t`, which carries its own kind — set the union's
 // `tag` and the matching member. There is no separate format field and nothing
@@ -16106,7 +16147,12 @@ int32_t lore_revision_tree_metadata_set(const struct lore_global_args_t *globals
 
 // Record a batch of metadata pairs on a loaded revision tree (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call only while it waits for a `lore_revision_tree_commit` on the handle to
+// end. The call then records nothing, reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_REVISION_TREE_METADATA_SET_COMPLETE`, and reports `LORE_ERROR_CODE_CANCELLED` on
+// `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE` and `LORE_EVENT_COMPLETE`. Once it holds the handle,
+// the call records the whole batch, which a cancel does not stop, and reports its own status. The
+// handle stays usable, and the call changes nothing on disk.
 void lore_revision_tree_metadata_set_async(const struct lore_global_args_t *globals,
                                            const struct lore_revision_tree_metadata_set_args_t *args,
                                            struct lore_event_callback_config_t callback);
@@ -16161,7 +16207,13 @@ void lore_revision_tree_metadata_get_async(const struct lore_global_args_t *glob
 // call and removes nothing; the reason names the offending entry's batch index,
 // which a caller leaving `entry_id` at zero has no other way to identify.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call only while it waits for a `lore_revision_tree_commit` on the handle to
+// end. The call then removes nothing, reports each entry with `LORE_ERROR_CODE_CANCELLED` and
+// `removed = 0` on its `LORE_EVENT_REVISION_TREE_METADATA_CLEAR_COMPLETE`, and reports
+// `LORE_ERROR_CODE_CANCELLED` on `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE` and
+// `LORE_EVENT_COMPLETE`. Once it holds the handle, the call removes the whole batch, which a
+// cancel does not stop, and reports its own status. The handle stays usable, and the call changes
+// nothing on disk.
 //
 // **Clearing a key that is not set is a no-op success**, not a failure. The
 // terminal's `removed` field says which happened: `1` when the key was there and
@@ -16184,7 +16236,13 @@ int32_t lore_revision_tree_metadata_clear(const struct lore_global_args_t *globa
 
 // Remove a batch of metadata keys from a loaded revision tree (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call only while it waits for a `lore_revision_tree_commit` on the handle to
+// end. The call then removes nothing, reports each entry with `LORE_ERROR_CODE_CANCELLED` and
+// `removed = 0` on its `LORE_EVENT_REVISION_TREE_METADATA_CLEAR_COMPLETE`, and reports
+// `LORE_ERROR_CODE_CANCELLED` on `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE` and
+// `LORE_EVENT_COMPLETE`. Once it holds the handle, the call removes the whole batch, which a
+// cancel does not stop, and reports its own status. The handle stays usable, and the call changes
+// nothing on disk.
 void lore_revision_tree_metadata_clear_async(const struct lore_global_args_t *globals,
                                              const struct lore_revision_tree_metadata_clear_args_t *args,
                                              struct lore_event_callback_config_t callback);

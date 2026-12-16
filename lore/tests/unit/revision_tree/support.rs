@@ -329,7 +329,7 @@ pub(crate) async fn fetch_node_info(
 /// in that order. `is_entry` picks the entries' terminal events.
 pub(crate) fn assert_entries_then_batch_then_complete(
     events: &Recorded,
-    is_entry: fn(&LoreEvent) -> bool,
+    is_entry: impl Fn(&LoreEvent) -> bool,
 ) {
     let batch_at = events
         .iter()

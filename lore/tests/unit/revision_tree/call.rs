@@ -18,6 +18,7 @@ use lore_base::error::SlowDown;
 use lore_error_set::prelude::*;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::stage::StageError;
 use lore_revision::state::StateError;
 
 use crate::call::test_support::completes;
@@ -288,4 +289,56 @@ fn a_batch_ends_slowed_down_only_where_every_failure_slowed_down() {
         assert!(failed.is_internal(), "{strongest:?}: {failed:?}");
         assert_eq!(failed.to_string(), "2/3 node modifies failed");
     }
+}
+
+/// A batch ends with its staging's result where every entry applied, with the staging's failure
+/// as `Internal` where it failed and every failure was a cancel, and otherwise with the call's
+/// error for its entries.
+#[test]
+fn a_batch_ends_with_its_staging_or_its_entries_failure() {
+    let failed_staging = || Err(StageError::internal("staging failed"));
+    let applied: Result<(), ModifyError> =
+        EntryFailure::NONE.batch_outcome(3, 3, Ok(()), "node modifies");
+    assert!(applied.is_ok(), "{applied:?}");
+    let Err(staging): Result<(), ModifyError> =
+        EntryFailure::NONE.batch_outcome(3, 3, failed_staging(), "node modifies")
+    else {
+        panic!("a failed staging fails the batch");
+    };
+    assert!(staging.is_internal(), "{staging:?}");
+    let Err(cancelled_staging): Result<(), ModifyError> =
+        EntryFailure::CANCELLED.batch_outcome(1, 3, failed_staging(), "node modifies")
+    else {
+        panic!("a failed staging fails the batch");
+    };
+    assert!(cancelled_staging.is_internal(), "{cancelled_staging:?}");
+    let Err(cancelled): Result<(), ModifyError> =
+        EntryFailure::CANCELLED.batch_outcome(1, 3, Ok(()), "node modifies")
+    else {
+        panic!("a cancelled batch fails");
+    };
+    assert!(cancelled.is_cancelled(), "{cancelled:?}");
+    let Err(slowed): Result<(), ModifyError> =
+        EntryFailure::SLOWED_DOWN.batch_outcome(1, 3, failed_staging(), "node modifies")
+    else {
+        panic!("a batch with a failed entry fails");
+    };
+    assert!(slowed.is_slow_down(), "{slowed:?}");
+}
+
+/// A call whose failed entries were all kept from starting by a cancel ends with `Cancelled`, the
+/// count on its trace.
+#[test]
+fn a_batch_whose_strongest_failure_is_a_cancel_ends_cancelled() {
+    let cancelled: ModifyError =
+        EntryFailure::CANCELLED.call_error("2/3 node modifies stopped by a cancel");
+    assert!(cancelled.is_cancelled(), "{cancelled:?}");
+    assert!(
+        cancelled
+            .trace()
+            .locations()
+            .iter()
+            .any(|location| location.context().is_some()),
+        "the count is on the trace: {cancelled:?}"
+    );
 }
