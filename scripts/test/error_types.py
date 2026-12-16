@@ -88,6 +88,9 @@ NO_REMOTE = 111
 #: The exit status of a command run with `--no-block` that found the instance in use.
 WOULD_BLOCK = 55
 
+#: The exit status of a command refused because a branch already exists.
+BRANCH_ALREADY_EXISTS = 57
+
 #: The exit status of a command refused because the target name or resource already exists.
 ALREADY_EXISTS = 59
 
@@ -307,7 +310,6 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
     ("Unable to delete a protected branch", DeleteProtectedError),
     ("Not authorized to access repository", ProtectedError),
     ("Branch has diverged", BranchDivergedError),
-    ("already exists, use switch instead", BranchAlreadyExistsError),
     ("Failed to find path between", BisectDivergentRevisions),
     ("No merge is in progress", NotInProgress),
     ("Failed to send command to Lore service because", ServiceCallError),
@@ -355,6 +357,8 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
 
 
 def get_error_type(e: CalledProcessError) -> type[LoreException]:
+    if e.returncode == BRANCH_ALREADY_EXISTS:
+        return BranchAlreadyExistsError
     output = (e.stdout or "") + (e.stderr or "")
     for pattern, error_class in ERROR_MAP:
         if isinstance(pattern, re.Pattern):

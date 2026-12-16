@@ -382,7 +382,7 @@ pub struct WouldBlock;
 pub struct AlreadyLinked;
 
 #[derive(Debug, Clone, Error, FfiError)]
-#[error("Branch {branch} already exists, use switch instead")]
+#[error("Branch {branch} already exists")]
 #[ffi_code(57)]
 pub struct BranchAlreadyExists {
     pub branch: String,
