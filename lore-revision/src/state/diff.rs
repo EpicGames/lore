@@ -2935,9 +2935,11 @@ impl Settling {
         Ok(!matches)
     }
 
-    /// The time recorded for `path` ([`InstanceOperationImpl::recorded_local_time`]), where
+    /// The time recorded for `path` ([`InstanceReadOperation::recorded_local_time`]), where
     /// `from_node` holds the content of the node the diff's current tree holds there, the node a
     /// recorded time speaks for, as the walk of an instance on disk asks.
+    ///
+    /// [`InstanceReadOperation::recorded_local_time`]: crate::fs::filesystem_provider::InstanceReadOperation::recorded_local_time
     async fn recorded_time(&self, path: &RelativePath, from_node: &Node) -> Option<u64> {
         let recorded = self
             .operation

@@ -11680,10 +11680,12 @@ pub enum NodeComparison {
 /// and this answers about any node. `file_mtime` is the modification time the caller read for the
 /// file, 0 where it read none, which a provider serving a matching file from the store records for
 /// it ([`InstanceOperation::file_holds_content`]). Reads the operation's clock floor
-/// ([`InstanceOperationImpl::clock_floor`]) before reading the file, so a time recorded from what
+/// ([`InstanceReadOperation::clock_floor`]) before reading the file, so a time recorded from what
 /// the read establishes is compared against a clock read before it.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+///
+/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
 #[allow(clippy::manual_async_fn)]
 pub fn file_matches_node<'a>(
     repository: Arc<RepositoryContext>,
@@ -11790,11 +11792,13 @@ impl FileModification {
 /// content answers the rest. A recorded time speaks for the node the current revision holds
 /// and no other, so a caller asking about a different node sets `force_check_hash`, or else
 /// knows that no time can have been recorded for the path. A provider that holds its state
-/// ([`InstanceOperationImpl::holds_state`]) is compared by content alone, which it answers from
+/// ([`InstanceReadOperation::holds_state`]) is compared by content alone, which it answers from
 /// addresses where it can: its recorded times are the times its mount reports.
 ///
 /// Records nothing. Whether an observed match is worth recording depends on which node was
 /// asked about, which only the caller knows.
+///
+/// [`InstanceReadOperation::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperation::holds_state
 #[allow(clippy::too_many_arguments)]
 pub async fn file_modification(
     repository: Arc<RepositoryContext>,
@@ -11861,10 +11865,12 @@ pub(crate) async fn recorded_time_matches(
 /// answer for any other node nor be written from a match against one. Recording here is what
 /// spares the next scan the hash check this one just paid for. A time not older than the
 /// filesystem clock the operation read before reading the file is not recorded: a write after
-/// the read may share it ([`InstanceOperationImpl::clock_floor`]). Nothing is recorded through a
+/// the read may share it ([`InstanceReadOperation::clock_floor`]). Nothing is recorded through a
 /// provider that holds its state, which keeps the times its own diffs compare by.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+///
+/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 pub fn file_modified_against_node<'a>(
     repository: Arc<RepositoryContext>,

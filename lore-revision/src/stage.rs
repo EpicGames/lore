@@ -4995,8 +4995,10 @@ fn log_case_variants_refused(names: &str) {
 
 /// Whether the merge of `from` into `to`, another spelling of its name, meets a file of other
 /// content, as the provider's check before a merge answers it
-/// ([`InstanceOperationImpl::check_respelling`]); `false` where the check fails or the provider
+/// ([`InstanceReadOperation::check_respelling`]); `false` where the check fails or the provider
 /// checks nothing. A cold path, taken only once a merge failed, boxed by its caller.
+///
+/// [`InstanceReadOperation::check_respelling`]: crate::fs::filesystem_provider::InstanceReadOperation::check_respelling
 async fn hold_other_content(
     operation: &InstanceOperationImpl,
     from: &RelativePath,

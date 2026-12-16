@@ -10,6 +10,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use lore_base::error::LocalModifications;
+use lore_base::error::WriteRequired;
+use lore_error_set::prelude::*;
 use lore_revision::fs::filesystem_provider::CaseLookup;
 use lore_revision::fs::filesystem_provider::DirectoryEntry;
 use lore_revision::fs::filesystem_provider::FileInfo;
@@ -20,6 +23,7 @@ use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::HoldOptions;
 use lore_revision::fs::filesystem_provider::InstanceOperation;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::filesystem_provider::create_empty_directory;
 use lore_revision::fs::filesystem_provider::test_util::CommittedCalls;
@@ -30,11 +34,14 @@ use lore_revision::fs::filesystem_provider::test_util::TestIdentity;
 use lore_revision::fs::filesystem_provider::test_util::TestOperation;
 use lore_revision::fs::filesystem_provider::with_operation;
 use lore_revision::fs::filesystem_provider::with_operation_if;
+use lore_revision::fs::filesystem_provider::with_read_operation;
+use lore_revision::fs::filesystem_provider::with_write_operation;
 use lore_revision::fs::os::OsFilesystem;
 use lore_revision::infer::ConflictMarkers;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::NodeID;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::RepositoryError;
 use lore_revision::state::State;
 use lore_revision::util::path::RelativePath;
 use parking_lot::Mutex;
@@ -49,6 +56,8 @@ pub struct TestFilesystemProvider {
     pub holds_name_count: Arc<AtomicUsize>,
     pub names_folding_count: Arc<AtomicUsize>,
     pub finalize_events: Arc<Mutex<Vec<bool>>>,
+    /// How many finalizes of its operations were told the work failed.
+    pub failed_finalizes: Arc<AtomicUsize>,
     pub hold_calls: HoldCalls,
     pub warm_count: Arc<AtomicUsize>,
     pub stored_calls: StoredCalls,
@@ -256,16 +265,29 @@ pub async fn test_repository(filesystem: Arc<TestFilesystemProvider>) -> Arc<Rep
 }
 
 /// A repository over `immutable_store` and `mutable_store` whose filesystem provider is
-/// `filesystem`.
+/// `filesystem`, holding a write token as the context of a write command does.
 pub fn test_repository_over(
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     filesystem: Arc<TestFilesystemProvider>,
 ) -> Arc<RepositoryContext> {
-    Arc::new(RepositoryContext::new(
+    Arc::new(
+        read_only_repository_over(immutable_store, mutable_store, filesystem)
+            .with_write_token(crate::helper::in_memory::token()),
+    )
+}
+
+/// A repository over `immutable_store` and `mutable_store` whose filesystem provider is
+/// `filesystem`, holding no write token, as the context of a command that only reads holds none.
+fn read_only_repository_over(
+    immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    filesystem: Arc<TestFilesystemProvider>,
+) -> RepositoryContext {
+    RepositoryContext::new(
         default_repository_creation_args(immutable_store, mutable_store)
             .with_filesystem_provider(filesystem),
-    ))
+    )
 }
 
 #[async_trait]
@@ -283,6 +305,7 @@ impl FilesystemProvider for TestFilesystemProvider {
                 holds_name_count: self.holds_name_count.clone(),
                 names_folding_count: self.names_folding_count.clone(),
                 finalize_events: self.finalize_events.clone(),
+                failed_finalizes: self.failed_finalizes.clone(),
                 finalize_fails: self.finalize_fails,
                 write_fails: self.write_fails,
                 file_info_fails: self.file_info_fails,
@@ -411,38 +434,27 @@ async fn a_failing_operation_is_still_finalized_where_one_was_needed() {
 }
 
 #[tokio::test]
-async fn a_failing_operation_is_still_finalized() {
+async fn a_failing_write_operation_is_still_finalized() {
     let filesystem = Arc::new(TestFilesystemProvider::new());
     let repository = test_repository(filesystem.clone()).await;
 
-    let result: Result<(), FsError> =
-        with_operation(repository.file_system(), async |_operation| {
-            Err(FsError::internal("Work failed"))
-        })
-        .await;
-
-    result.expect_err("The work's error should be reported");
-    assert_eq!(
-        vec![false],
-        *(filesystem.finalize_events.lock()),
-        "A failed operation was left unfinalized"
-    );
+    failing_work_is_finalized(
+        &filesystem,
+        with_write_operation(&repository, async |_operation| failing_work()),
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn a_successful_operation_reports_its_value() {
+async fn a_successful_write_operation_reports_its_value() {
     let filesystem = Arc::new(TestFilesystemProvider::new());
     let repository = test_repository(filesystem.clone()).await;
 
-    let value: u32 = with_operation(repository.file_system(), async |_operation| {
-        Ok::<_, FsError>(7)
-    })
-    .await
-    .expect("The work succeeded");
-
-    assert_eq!(7, value);
-    assert_eq!(1, filesystem.begins());
-    assert_eq!(vec![false], *(filesystem.finalize_events.lock()));
+    successful_work_reports_its_value(
+        &filesystem,
+        with_write_operation(&repository, async |_operation| successful_work()),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -450,7 +462,7 @@ async fn an_operation_that_wrote_finalizes_as_changed() {
     let filesystem = Arc::new(TestFilesystemProvider::new());
     let repository = test_repository(filesystem.clone()).await;
 
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(&repository, async |operation| {
         operation.create_dir_all(&relative("written")).await
     })
     .await
@@ -468,7 +480,7 @@ async fn an_operation_that_only_read_finalizes_as_unchanged() {
     let filesystem = Arc::new(TestFilesystemProvider::new());
     let repository = test_repository(filesystem.clone()).await;
 
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         operation.file_info(&relative("read")).await.map(|_| ())
     })
     .await
@@ -481,6 +493,113 @@ async fn an_operation_that_only_read_finalizes_as_unchanged() {
     );
 }
 
+/// A context that holds no write token is refused a write operation, on the test provider and on
+/// the OS provider. The test provider begins nothing.
+#[tokio::test]
+async fn a_write_operation_is_refused_without_the_write_token() {
+    let (immutable_store, mutable_store, _context) =
+        test_store_create().await.expect("Making test stores");
+    let filesystem = Arc::new(TestFilesystemProvider::new());
+    let repository = read_only_repository_over(immutable_store, mutable_store, filesystem.clone());
+
+    let refused: Result<(), RepositoryError> =
+        with_write_operation(&repository, async |_operation| Ok(())).await;
+
+    assert!(
+        matches!(refused, Err(RepositoryError::WriteRequired(_))),
+        "{refused:?}"
+    );
+    assert_eq!(0, filesystem.begins());
+
+    let dir = lore_base::test_util::TempDir::new("lore-fs-provider-write-token-");
+    let (immutable_store, mutable_store, _context) =
+        test_store_create().await.expect("Making test stores");
+    let on_disk = RepositoryContext::new(
+        default_repository_creation_args(immutable_store, mutable_store)
+            .with_filesystem_provider(Arc::new(OsFilesystem::new(dir.path()))),
+    );
+    let refused: Result<(), FsError> =
+        with_write_operation(&on_disk, async |_operation| Ok(())).await;
+    assert!(
+        matches!(refused, Err(FsError::WriteRequired(_))),
+        "{refused:?}"
+    );
+}
+
+/// A `WriteRequired` that another error set forwards into `FsError` keeps its kind. It does not
+/// become an internal error.
+#[test]
+fn a_write_required_forwarded_into_fs_error_keeps_its_kind() {
+    let refused: Result<(), RepositoryError> = Err(WriteRequired.into());
+
+    let forwarded = refused
+        .forward_any::<FsError>("Forwarding the refusal")
+        .expect_err("The refusal is an error");
+
+    assert!(
+        matches!(forwarded, FsError::WriteRequired(_)),
+        "{forwarded:?}"
+    );
+}
+
+/// A context that holds no write token is handed a read operation.
+#[tokio::test]
+async fn a_read_operation_needs_no_write_token() {
+    let (immutable_store, mutable_store, _context) =
+        test_store_create().await.expect("Making test stores");
+    let filesystem = Arc::new(TestFilesystemProvider::new());
+    let repository = read_only_repository_over(immutable_store, mutable_store, filesystem.clone());
+
+    with_read_operation(repository.file_system(), async |operation| {
+        operation.file_info(&relative("read")).await.map(|_| ())
+    })
+    .await
+    .expect("The read succeeded");
+
+    assert_eq!(1, filesystem.begins());
+    assert_eq!(vec![false], *(filesystem.finalize_events.lock()));
+    assert_eq!(0, filesystem.failed_finalizes.load(Ordering::Acquire));
+}
+
+/// A read operation whose work fails is still finalized.
+#[tokio::test]
+async fn a_failing_read_operation_is_still_finalized() {
+    let filesystem = Arc::new(TestFilesystemProvider::new());
+    let repository = test_repository(filesystem.clone()).await;
+
+    failing_work_is_finalized(
+        &filesystem,
+        with_read_operation(repository.file_system(), async |_operation| failing_work()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn with_operation_finalizes_a_failing_operation() {
+    let filesystem = Arc::new(TestFilesystemProvider::new());
+    let repository = test_repository(filesystem.clone()).await;
+
+    failing_work_is_finalized(
+        &filesystem,
+        with_operation(repository.file_system(), async |_operation| failing_work()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn with_operation_reports_the_value_of_successful_work() {
+    let filesystem = Arc::new(TestFilesystemProvider::new());
+    let repository = test_repository(filesystem.clone()).await;
+
+    successful_work_reports_its_value(
+        &filesystem,
+        with_operation(repository.file_system(), async |_operation| {
+            successful_work()
+        }),
+    )
+    .await;
+}
+
 /// A write that failed leaves the same stale cache behind as one that succeeded, so what
 /// the operation was asked for is what it reports.
 #[tokio::test]
@@ -488,7 +607,7 @@ async fn an_operation_whose_write_failed_finalizes_as_changed() {
     let filesystem = Arc::new(TestFilesystemProvider::failing_writes());
     let repository = test_repository(filesystem.clone()).await;
 
-    let result: Result<(), FsError> = with_operation(repository.file_system(), async |operation| {
+    let result: Result<(), FsError> = with_write_operation(&repository, async |operation| {
         operation.create_dir_all(&relative("written")).await
     })
     .await;
@@ -503,7 +622,7 @@ async fn an_operation_that_held_a_revision_finalizes_as_changed() {
     let filesystem = Arc::new(TestFilesystemProvider::holding_state());
     let repository = test_repository(filesystem.clone()).await;
 
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(&repository, async |operation| {
         operation
             .hold_state(repository.clone(), State::new(), HoldOptions::default())
             .await
@@ -520,7 +639,7 @@ async fn an_operation_that_held_a_revision_in_a_dry_run_finalizes_unchanged() {
     let filesystem = Arc::new(TestFilesystemProvider::holding_state());
     let repository = test_repository(filesystem.clone()).await;
 
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(&repository, async |operation| {
         operation
             .hold_state(
                 repository.clone(),
@@ -559,7 +678,7 @@ async fn a_refused_hold_finalizes_unchanged() {
     let filesystem = Arc::new(TestFilesystemProvider::new());
     let repository = test_repository(filesystem.clone()).await;
 
-    let refused = with_operation(repository.file_system(), async |operation| {
+    let refused = with_write_operation(&repository, async |operation| {
         operation
             .hold_state(repository.clone(), State::new(), HoldOptions::default())
             .await
@@ -604,7 +723,7 @@ async fn a_finalize_failure_is_reported_where_the_work_succeeded() {
     let repository = test_repository(filesystem.clone()).await;
 
     let result: Result<(), FsError> =
-        with_operation(repository.file_system(), async |_operation| Ok(())).await;
+        with_write_operation(&repository, async |_operation| Ok(())).await;
 
     result.expect_err("A finalize failure should be reported");
 }
@@ -614,17 +733,103 @@ async fn the_works_error_is_reported_ahead_of_a_finalize_failure() {
     let filesystem = Arc::new(TestFilesystemProvider::failing_finalize());
     let repository = test_repository(filesystem.clone()).await;
 
+    works_error_is_reported(with_write_operation(&repository, async |_operation| {
+        Err(LocalModifications.into())
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_operations_finalize_failure_is_reported_where_the_work_succeeded() {
+    let filesystem = Arc::new(TestFilesystemProvider::failing_finalize());
+    let repository = test_repository(filesystem.clone()).await;
+
     let result: Result<(), FsError> =
-        with_operation(repository.file_system(), async |_operation| {
-            Err(FsError::internal("Work failed"))
+        with_read_operation(repository.file_system(), async |_operation| Ok(())).await;
+
+    result.expect_err("A finalize failure should be reported");
+}
+
+#[tokio::test]
+async fn a_read_operations_work_error_is_reported_ahead_of_a_finalize_failure() {
+    let filesystem = Arc::new(TestFilesystemProvider::failing_finalize());
+    let repository = test_repository(filesystem.clone()).await;
+
+    works_error_is_reported(with_read_operation(
+        repository.file_system(),
+        async |_operation| Err(LocalModifications.into()),
+    ))
+    .await;
+}
+
+/// Work that fails.
+fn failing_work() -> Result<(), FsError> {
+    Err(FsError::internal("Work failed"))
+}
+
+/// Awaits `run`, the run of failing work on `filesystem`. The work's error is reported, and the
+/// operation is finalized once and told the work failed.
+async fn failing_work_is_finalized(
+    filesystem: &TestFilesystemProvider,
+    run: impl Future<Output = Result<(), FsError>>,
+) {
+    run.await.expect_err("The work's error should be reported");
+    assert_eq!(
+        vec![false],
+        *(filesystem.finalize_events.lock()),
+        "A failed operation was left unfinalized"
+    );
+    assert_eq!(1, filesystem.failed_finalizes.load(Ordering::Acquire));
+}
+
+/// The value [`successful_work`] returns.
+const SUCCESSFUL_WORKS_VALUE: u32 = 7;
+
+/// Work that succeeds.
+fn successful_work() -> Result<u32, FsError> {
+    Ok(SUCCESSFUL_WORKS_VALUE)
+}
+
+/// Awaits `run`, the run of [`successful_work`] on `filesystem`. The run reports the work's value,
+/// and the operation is begun once, finalized once as unchanged, and not told the work failed.
+async fn successful_work_reports_its_value(
+    filesystem: &TestFilesystemProvider,
+    run: impl Future<Output = Result<u32, FsError>>,
+) {
+    assert_eq!(
+        SUCCESSFUL_WORKS_VALUE,
+        run.await.expect("The work succeeded")
+    );
+    assert_eq!(1, filesystem.begins());
+    assert_eq!(vec![false], *(filesystem.finalize_events.lock()));
+    assert_eq!(0, filesystem.failed_finalizes.load(Ordering::Acquire));
+}
+
+/// Awaits `run`, the run of work that fails with `LocalModifications` on a provider whose
+/// finalize fails too. The work's error is the one reported.
+async fn works_error_is_reported(run: impl Future<Output = Result<(), FsError>>) {
+    let error = run.await.expect_err("The work failed");
+    assert!(
+        matches!(error, FsError::LocalModifications(_)),
+        "The finalize failure displaced the work's error: {error:?}"
+    );
+}
+
+/// Work that finalizes its operation itself leaves its run no finalize to make. The run reports
+/// an error, and the operation is finalized once.
+#[tokio::test]
+async fn a_run_reports_that_its_work_finalized_the_operation() {
+    let filesystem = Arc::new(TestFilesystemProvider::new());
+    let repository = test_repository(filesystem.clone()).await;
+
+    let result: Result<(), FsError> =
+        with_read_operation(repository.file_system(), async |operation| {
+            operation.finalize().await
         })
         .await;
 
-    let error = result.expect_err("The work failed");
-    assert!(
-        format!("{error}").contains("Work failed"),
-        "The finalize failure displaced the work's error: {error}"
-    );
+    result.expect_err("The run found its operation finalized");
+    assert_eq!(vec![false], *(filesystem.finalize_events.lock()));
 }
 
 /// `TestOperation` panics when the walk is reached, so the diff returning at all is

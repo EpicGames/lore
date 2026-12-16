@@ -1712,7 +1712,7 @@ fn clone_flush_result(
     }
 }
 
-/// Hands a provider that holds its state in a `State` ([`InstanceOperationImpl::holds_state`])
+/// Hands a provider that holds its state in a `State` ([`InstanceReadOperation::holds_state`])
 /// `ctx.state` to hold ([`InstanceOperationImpl::hold_state`]) instead of walking a tree that does
 /// not exist, then starts the background prefetch that `ctx.options` asks for and returns without
 /// waiting for it, answering whether it held. The provider loads whatever the prefetch has not
@@ -1720,6 +1720,8 @@ fn clone_flush_result(
 ///
 /// A bare clone, or one of an empty repository, hands it nothing, as either writes no tree, and
 /// so does a dry run.
+///
+/// [`InstanceReadOperation::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperation::holds_state
 #[lore_macro::test_pub]
 async fn clone_materialize_hold(ctx: &CloneContext) -> Result<bool, CloneError> {
     if ctx.options.bare || ctx.state.revision().is_zero() {
@@ -2354,7 +2356,7 @@ fn spans_fragments(node: &Node) -> bool {
 /// node, with what every write of the clone shares, `writes`.
 ///
 /// Returns the modified time entry of a file written, or retained with a time older than the
-/// operation's clock floor ([`InstanceOperationImpl::clock_floor`]), which a comparison reads before
+/// operation's clock floor ([`InstanceReadOperation::clock_floor`]), which a comparison reads before
 /// reading the file; `None`
 /// for any other retained file, one a dry run would write, or one `ignore_existing` leaves in
 /// place. Counts the file as in flight, and holds `permit`, until it is done. The write of a file
@@ -2364,6 +2366,8 @@ fn spans_fragments(node: &Node) -> bool {
 /// checks of the file already at the path, and [`ensure_directory`]'s creation of the directory it
 /// goes in, which other files share, keep the default priorities. Not an `async fn`, which would
 /// hold a second copy of its arguments.
+///
+/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
 #[allow(clippy::manual_async_fn)]
 fn clone_file(
     writes: Arc<FileWriteContext>,

@@ -96,7 +96,7 @@ use crate::util::path::sorted_holds_below;
 /// ([`InstanceOperationImpl::hold_state`]), then reads the held ignore file into the store
 /// (`InstanceOperationImpl::warm_held_ignore_file`). The revisions of a layer an SWFS mount
 /// serves from the layer's own repository are realized as on any other provider
-/// ([`InstanceOperationImpl::holds_revisions_of`]).
+/// ([`InstanceReadOperation::holds_revisions_of`]).
 ///
 /// Each context answers for the state beside it: one for a revision change, and two for a view
 /// change, where the tree holds what the current view materialized and is left holding what the
@@ -106,6 +106,8 @@ use crate::util::path::sorted_holds_below;
 /// A reset diffs the working tree against the target state instead. That walk asks the target
 /// context's view alone and reads the current state through the context beside it, so the pair
 /// carries one view however many are passed here.
+///
+/// [`InstanceReadOperation::holds_revisions_of`]: crate::fs::filesystem_provider::InstanceReadOperation::holds_revisions_of
 pub async fn realize_state(
     repository_current: Arc<RepositoryContext>,
     repository_target: Arc<RepositoryContext>,
@@ -2661,13 +2663,15 @@ pub enum Verdict {
 /// realize.
 ///
 /// A file found to hold the incoming content has its time recorded where it is older than the
-/// operation's clock floor ([`InstanceOperationImpl::clock_floor`]), which a comparison reads
+/// operation's clock floor ([`InstanceReadOperation::clock_floor`]), which a comparison reads
 /// before reading the file.
 ///
 /// `incoming` holds the change set the change belongs to, or at least its moves and link deletes:
 /// the moves answer for the target where a directory is deleted, and the link deletes for a file
 /// below the mount they remove. A change below such a mount that this drops names a file the
 /// mount's removal keeps ([`VerifiedChanges::kept`]).
+///
+/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_filesystem(
     change: &mut NodeChange,
@@ -4099,7 +4103,7 @@ pub(crate) enum EmptiedDirectories {
 /// One the disk doesn't hold keeps none above it. Under [`EmptiedDirectories::Excluded`] and
 /// [`EmptiedDirectories::Reset`] a directory the view keeps stays too, as it does on a provider
 /// that lists the revision's directories itself
-/// ([`InstanceOperationImpl::lists_revision_directories`]). Under
+/// ([`InstanceReadOperation::lists_revision_directories`]). Under
 /// [`EmptiedDirectories::Unplaced`] a directory above a delete in a linked tree stays, as the
 /// link's mount does. `floor` is the root, or the mount of a layer, which stands whatever the view
 /// and is realized under the layer's context, so the layer's sync removes the directories below it
@@ -4109,6 +4113,8 @@ pub(crate) enum EmptiedDirectories {
 /// excludes, no excluded directory is on disk to remove, and with no view every directory stays.
 /// Ancestors a change shares with the one before it are gathered once, which sorted changes make
 /// the most of.
+///
+/// [`InstanceReadOperation::lists_revision_directories`]: crate::fs::filesystem_provider::InstanceReadOperation::lists_revision_directories
 #[lore_macro::test_pub]
 pub(crate) async fn remove_emptied_directories(
     operation: &InstanceOperationImpl,
@@ -4833,10 +4839,12 @@ async fn realize_moved_mount(
 
 /// Whether the merge that `change`, a rename of a directory to another spelling of its name, makes
 /// where the working tree holds the two spellings apart would meet local work
-/// ([`InstanceOperationImpl::check_respelling`]): an entry of another kind, or a file holding
+/// ([`InstanceReadOperation::check_respelling`]): an entry of another kind, or a file holding
 /// neither the content of the file the merge moves onto it nor the content the revision puts
 /// there ([`holds_mapped_content`]). A cold path, boxed by its caller: only a directory renamed
 /// in case alone reaches it.
+///
+/// [`InstanceReadOperation::check_respelling`]: crate::fs::filesystem_provider::InstanceReadOperation::check_respelling
 async fn respelling_meets_local_work(
     operation: &InstanceOperationImpl,
     change: &NodeChange,
