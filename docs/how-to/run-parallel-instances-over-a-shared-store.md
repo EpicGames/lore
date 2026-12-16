@@ -172,7 +172,19 @@ Store at path: /home/you/.local/share/lore/shared_store/127.0.0.1_41337
 
 `--include-instances` takes a value, `true` or `false`.
 
-The listing waits 3 seconds in all for the stores other processes hold. A store another process still holds after that is listed without its instances, and a warning names it. Run the command again once that process is done.
+The line of a [virtual instance](../glossary.md#virtual-instance) shows its VFS and then its mount state after its path, as in `/home/you/my-project-b fuse (mounted)`. The VFS is `swfs` or `fuse`. The mount state is `(mounted)`, `(not mounted)` or `(mount unknown)`.
+
+Only the Lore service knows whether an instance is mounted. If a Lore service is already running, it runs the listing. So the listing shows `(mounted)` or `(not mounted)` only when the service runs the listing. The listing starts a service only in the cases where any other command would. The [`[service]` table](../reference/lore-cli-config.md#service-table) lists those cases. When no service runs the listing, a virtual instance shows `(mount unknown)`. A virtual instance also shows `(mount unknown)` when the service runs the listing but failed to set up its record of mounts when it started.
+
+If Lore can't read which VFS an instance uses, the listing still shows the instance. Its line has `(vfs unreadable)` after its path, and a warning gives the reason.
+
+With `--json`, each store also has `instanceVfsTypes` and `instanceMountStates`. Both hold one value for each instance, in the same order as `instanceIds` and `instancePaths`.
+
+If another process is using a store, the listing waits for it. It waits no more than 3 seconds for all such stores together. If another process is still using a store after that, the listing shows the store without its instances. A warning names the store. Run the command again once that process is done.
+
+The listing also checks the path of each [ordinary instance](../glossary.md#ordinary-instance), to see whether its directory is gone. The line of an ordinary instance shows nothing after its path, even when its directory is gone. With `--json`, an ordinary instance whose directory is gone has the value `unknown` in `instanceVfsTypes`.
+
+Nothing limits how long that check takes. If a path is on a file system that doesn't answer, such as a network mount whose server is down, the listing waits until the file system answers. When the Lore service runs the listing, each listing that waits this way takes up one of the service's file I/O threads until then.
 
 ## Remove an instance
 

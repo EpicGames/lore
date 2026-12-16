@@ -7728,6 +7728,24 @@ pub type LoreSharedStoreListArgs = crate::shared_store::LoreSharedStoreListArgs;
 ///
 /// This call does not take a cancel yet.
 ///
+/// With `include_instances` set, each store's `instance_vfs_types` lists the VFS serving each
+/// instance, and `instance_mount_states` lists its mount state. Both follow the order of
+/// `instance_ids`. Each takes the same set of values, with the same meanings, as the `vfs_type` and
+/// `mount_state` fields of a `LORE_EVENT_REPOSITORY_INSTANCE` event, respectively. The mount state
+/// comes from the records of the process that runs this call, which can differ from the process
+/// that runs `lore_repository_instance_list`.
+///
+/// For each instance whose VFS the call cannot read, a `LORE_EVENT_LOG` warning explains why.
+/// If a reason applies to the whole external root, one warning for that reason reports the
+/// number of affected instances instead. These warnings precede the `LORE_EVENT_SHARED_STORE_LIST`
+/// event. The call still sends the warnings if it fails after reading those instances. If the
+/// call runs in the caller's process, the callback receives these warnings only if that process
+/// has called `lore_log_configure`.
+///
+/// With `include_instances` set, the call also checks the path of each instance it reads as
+/// ordinary. This check has no time limit. The call cannot finish while any such path's file
+/// system does not respond.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7756,7 +7774,8 @@ pub extern "C" fn lore_shared_store_list(
     run_synchronously(globals, args, callback, run_command)
 }
 
-/// List every registered shared store (async).
+/// List every registered shared store (async). It reports the VFS and the mount state of each
+/// instance, sends the warnings and examines paths as `lore_shared_store_list` does.
 ///
 /// This call does not take a cancel yet.
 ///

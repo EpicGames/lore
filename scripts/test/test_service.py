@@ -44,6 +44,7 @@ from service_util import (
     LORE_EXTERNAL_ROOT_STATUS_LABELS,
 )
 from test_repository_info import get_instance_id
+from test_utils import register_a_file_as_a_shared_store
 
 logger = logging.getLogger(__name__)
 
@@ -417,16 +418,7 @@ def test_start_against_a_running_service_prints_what_it_buffered(
     at start that it can't open it. `service run` drains nothing, so the warning
     is still buffered when the start asks."""
     repo: Lore = new_lore_repo()
-    broken_store = Path(global_dir_name) / "a-file-in-place-of-a-shared-store"
-    broken_store.write_text("")
-    registry_path = Path(global_dir_name) / "data" / "stores" / "registry.toml"
-    registry_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(registry_path, "a") as registry_file:
-        registry_file.write(
-            '\n[[entries]]\n'
-            'remote_url = "lore://broken"\n'
-            f"path = '{broken_store}'\n"
-        )
+    broken_store = register_a_file_as_a_shared_store(global_dir_name)
     lore_service_runner.start()
 
     started = repo.run(["service", "start"])

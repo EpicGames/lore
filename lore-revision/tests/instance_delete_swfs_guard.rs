@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 //! `instance delete` must not act on the SWFS instance a checkout's `.lore/instance` file names
 //! unless the service holds that checkout's path as the instance's mount. In the service,
-//! `instance list` reports a virtual instance that has no mount as not mounted.
+//! `instance list` reports a virtual instance that has no mount as not mounted, and so does the
+//! report of a registration that nothing has classified.
 //!
 //! This file is its own test binary because it installs the process-global mount manager.
 #![allow(clippy::disallowed_methods)]
@@ -17,12 +18,18 @@ use lore_revision::event::LoreEvent;
 use lore_revision::fs::mount_manager_state::MountManagerState;
 use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::external_dir_for_instance;
+use lore_revision::global::external_dir::resolve::resolve;
 use lore_revision::instance::InstanceId;
+use lore_revision::instance::InstanceMetadata;
 use lore_revision::instance::LoreRepositoryInstanceMountState;
 use lore_revision::instance::LoreRepositoryInstanceVfs;
+use lore_revision::instance::UnreadableInRoot;
 use lore_revision::instance::instance_delete;
 use lore_revision::instance::instance_list;
+use lore_revision::instance::path_examined_report;
 use lore_revision::instance::register_instance;
+use lore_revision::instance::unclassified_vfs_report;
+use lore_revision::instance::vfs_sources;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreEventCallback;
 use lore_revision::lore::RepositoryId;
@@ -202,4 +209,63 @@ async fn listing_reports_a_virtual_instance_the_service_does_not_mount_as_not_mo
             LoreRepositoryInstanceMountState::NotMounted,
         )]
     );
+}
+
+/// In a service whose mount manager holds no mount, a registration that nothing has classified
+/// reports as not mounted: a virtual instance with the VFS its external config names, an ordinary
+/// instance with no VFS, and a registration with no external directory whose path is gone with an
+/// unknown VFS.
+#[tokio::test]
+async fn an_unclassified_registration_the_service_does_not_mount_reports_not_mounted() {
+    use LoreRepositoryInstanceMountState as Mount;
+    use LoreRepositoryInstanceVfs as Vfs;
+
+    let global = TempDir::new("lore-swfs-guard-report-global-");
+    let checkout = TempDir::new("lore-swfs-guard-report-checkout-");
+    LORE_CONTEXT
+        .scope(execution_in(global.path()), async {
+            let virtual_instance = InstanceId::generate();
+            std::fs::write(
+                make_external_dot_lore(virtual_instance).join(lore_revision::repository::CONFIG),
+                b"[vfs]\nvfs_type = \"Swfs\"\n",
+            )
+            .expect("write the virtual instance's config");
+            install_empty_mount_manager().await;
+
+            let state = resolve().expect("resolve the external root");
+            let sources = vfs_sources(&state);
+            let mut unreadable = UnreadableInRoot::default();
+            for (instance_id, path, expected) in [
+                (
+                    virtual_instance,
+                    checkout.path().join("mount"),
+                    (Vfs::Swfs, Mount::NotMounted),
+                ),
+                (
+                    InstanceId::generate(),
+                    checkout.path().to_path_buf(),
+                    (Vfs::None, Mount::NotMounted),
+                ),
+                (
+                    InstanceId::generate(),
+                    checkout.path().join("gone"),
+                    (Vfs::Unknown, Mount::NotMounted),
+                ),
+            ] {
+                let registration = InstanceMetadata {
+                    instance_id,
+                    path: path.display().to_string(),
+                    created: 0,
+                };
+                let report =
+                    unclassified_vfs_report(&sources, &mut unreadable, &registration).await;
+                assert_eq!(
+                    path_examined_report(&sources, &registration, report).await,
+                    expected,
+                    "{}",
+                    path.display()
+                );
+            }
+        })
+        .await;
 }

@@ -14,7 +14,7 @@ import time
 import pytest
 from lore import Lore
 from error_types import INVALID_ARGUMENTS, LoreException
-from lore_parsers import assert_instance_listed
+from lore_parsers import assert_instance_listed, listed_values_of
 from service_util import LORE_SERVICE_ENVIRONMENT
 
 NOT_SUPPORTED = 9
@@ -69,19 +69,13 @@ class TestInstanceList:
         """The line of an ordinary instance ends at its revision, and its JSON entry
         reads `none` and `notMounted`. Where `LORE_TEST_VFS` makes the repository
         virtual, the instance is listed with the run's VFS and as mounted, in text
-        and in JSON. For `default`, the VFS is FUSE on Linux and SWFS elsewhere."""
+        and in JSON. For `default`, the VFS is FUSE on Linux, SWFS on Windows, and
+        none elsewhere."""
         repo: Lore = new_lore_repo()
-        vfs = repo.vfs
 
         text = repo.repository_instance_list()
         listed = repo.repository_instance_list(json=True)
-        if vfs in (None, "none"):
-            assert_instance_listed(text, listed, repo.path, "none", "notMounted")
-        else:
-            served = "fuse" if sys.platform == "linux" else "swfs"
-            assert_instance_listed(
-                text, listed, repo.path, served if vfs == "default" else vfs, "mounted"
-            )
+        assert_instance_listed(text, listed, repo.path, *listed_values_of(repo.vfs))
 
     @pytest.mark.skipif(
         sys.platform != "win32", reason="swfs is only available on Windows"

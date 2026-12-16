@@ -12,6 +12,8 @@ use lore::interface::LoreSharedStoreSetUseAutomaticallyArgs;
 use lore::interface::LoreString;
 use lore::shared_store::LoreSharedStoreListArgs;
 
+use super::repository::instance_mount_suffix;
+use super::repository::instance_vfs_suffix;
 use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
@@ -71,8 +73,10 @@ pub struct SharedStoreInfoArgs {}
 
 #[derive(Args)]
 pub struct SharedStoreListArgs {
-    /// Look up the instances using each shared store. A store another process still holds after a
-    /// 3-second wait is listed without them, with a warning.
+    /// Look up the instances using each shared store. A virtual instance is listed with its VFS,
+    /// `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the
+    /// instance is mounted. A store another process still holds after a 3-second wait is listed
+    /// without its instances, with a warning.
     #[clap(long, default_missing_value = "true")]
     include_instances: Option<bool>,
 }
@@ -192,13 +196,19 @@ pub fn handle_list(globals: LoreGlobalArgs, args: &SharedStoreListArgs) -> u8 {
                     );
                     if include_instances {
                         println!("{}  Instances:{}", CommonStyles::HEADERS, anstyle::Reset);
-                        for (path, id) in store
+                        for (((path, id), vfs), mount_state) in store
                             .instance_paths
                             .as_slice()
                             .iter()
                             .zip(store.instance_ids.as_slice())
+                            .zip(store.instance_vfs_types.as_slice())
+                            .zip(store.instance_mount_states.as_slice())
                         {
-                            println!("    -{id}: {path}");
+                            println!(
+                                "    -{id}: {path}{}{}",
+                                instance_vfs_suffix(*vfs),
+                                instance_mount_suffix(*vfs, *mount_state)
+                            );
                         }
                     }
                 }

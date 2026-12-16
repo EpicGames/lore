@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,10 +10,20 @@ use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_revision::global::GlobalConfig;
 use lore_revision::global::external_dir::locks::Joining;
+use lore_revision::global::external_dir::locks::StoreLocks;
 use lore_revision::global::external_dir::locks::Taken;
 use lore_revision::global::external_dir::locks::try_lock_stores;
+use lore_revision::global::external_dir::resolve::resolve_in;
+use lore_revision::global::get_global_data_dir;
 use lore_revision::instance::InstanceId;
+use lore_revision::instance::InstanceMetadata;
+use lore_revision::instance::LoreRepositoryInstanceMountState;
+use lore_revision::instance::LoreRepositoryInstanceVfs;
+use lore_revision::instance::UnreadableInRoot;
 use lore_revision::instance::list_instances;
+use lore_revision::instance::path_examined_report;
+use lore_revision::instance::unclassified_vfs_report;
+use lore_revision::instance::vfs_sources;
 use lore_revision::repository::RepositoryError;
 use lore_revision::repository::StoreConfig;
 use lore_revision::shared_store::LoreSharedStoreInfoEventData;
@@ -224,7 +235,7 @@ pub struct LoreSharedStoreListArgs {
     pub include_instances: u8,
 }
 
-/// Returns information about all registered shared stores
+/// Returns information about all registered shared stores.
 ///
 /// # Events
 ///
@@ -242,7 +253,15 @@ pub struct LoreSharedStoreListArgs {
 ///
 /// | Event | Description |
 /// |-------|-------------|
-/// | [`LoreEvent::SharedStoreList`](crate::interface::LoreEvent::SharedStoreList) | Emitted on success with every registered shared store, and the instances using each when `include_instances` is set. A store another process still holds once the listing has waited 3 seconds in all is listed without its instances, and a warning names it. With `include_instances` set and a service running in another process, the listing runs in the service, so this includes a store the calling process holds |
+/// | [`LoreEvent::SharedStoreList`](crate::interface::LoreEvent::SharedStoreList) | Store list |
+///
+/// On success, the function emits this event with every registered shared store. If
+/// `include_instances` is set, it lists the instances using each store, with each instance's
+/// VFS and mount state as [`unclassified_vfs_report`] and [`path_examined_report`] read them.
+/// Once the listing has waited 3 seconds in total, it lists any store another process still
+/// holds without its instances. A warning names the store. If `include_instances` is set and a
+/// service runs in another process, the service runs the listing. A store the calling process
+/// holds then counts as held by another process.
 pub fn list(
     globals: LoreGlobalArgs,
     args: LoreSharedStoreListArgs,
@@ -256,10 +275,29 @@ pub fn list(
 #[lore_macro::test_pub]
 const HELD_STORE_WAIT: Duration = Duration::from_secs(3);
 
+/// Once armed, stops a listing before it takes a shared store's locks to read its instances.
+#[cfg(feature = "test-util")]
+pub static LOCKING: std::sync::LazyLock<lore_revision::test_util::ArmedPause> =
+    std::sync::LazyLock::new(lore_revision::test_util::ArmedPause::default);
+
+/// Once armed, stops a listing after it reads the VFS of each instance of a shared store but
+/// before it releases the store's locks.
+#[cfg(feature = "test-util")]
+pub static HELD: std::sync::LazyLock<lore_revision::test_util::ArmedPause> =
+    std::sync::LazyLock::new(lore_revision::test_util::ArmedPause::default);
+
+/// Once armed, stops a listing after it reads a shared store's instances and releases the
+/// store's locks, but before it examines any of those instances' paths.
+#[cfg(feature = "test-util")]
+pub static RELEASED: std::sync::LazyLock<lore_revision::test_util::ArmedPause> =
+    std::sync::LazyLock::new(lore_revision::test_util::ArmedPause::default);
+
 /// Lists the shared stores as [`list_local`] does, on the Lore service where `args` include
 /// instances and a service runs in another process: a service holds the stores of the virtual
 /// instances it serves for as long as it serves them. In the service, a store the calling process
-/// holds is one another process holds, which the listing lists without its instances.
+/// holds is one another process holds, which the listing lists without its instances. Only the
+/// service keeps a record of mounts, so only there does the listing know the mount state of a
+/// virtual instance.
 fn list_here_or_on_the_service(
     globals: LoreGlobalArgs,
     args: LoreSharedStoreListArgs,
@@ -274,61 +312,173 @@ fn list_here_or_on_the_service(
     }
 }
 
+/// Lists shared stores in this process and sends the `SharedStoreList` event. It sends the
+/// warnings counted by the listing's [`UnreadableInRoot`] before checking the result of
+/// [`listed_stores`], so it still sends them if the listing fails at a later store.
 async fn list_local(
     globals: LoreGlobalArgs,
     args: LoreSharedStoreListArgs,
     callback: LoreEventCallback,
 ) -> i32 {
     let command = async move |_args| -> Result<(), RepositoryError> {
-        let include_instances = args.include_instances != 0;
         let registry = SharedStoreRegistry::load()
             .await
             .forward::<RepositoryError>("Unable to load registry")?;
-
-        let mut wait = HELD_STORE_WAIT;
-        let mut stores = Vec::new();
-        for entry in registry.entries() {
-            let (ids, paths) = if include_instances {
-                instances_in(entry, &mut wait).await?
-            } else {
-                Default::default()
-            };
-            let per_store_data = LoreSharedStoreListItem {
-                remote_url: entry.remote_url().into(),
-                store_path: entry.path().into(),
-                instance_paths: LoreArray::from_vec(paths),
-                instance_ids: LoreArray::from_vec(ids),
-            };
-            stores.push(per_store_data);
-        }
+        let global = if args.include_instances != 0 {
+            Some(
+                get_global_data_dir()
+                    .forward::<RepositoryError>("finding the global data directory")?,
+            )
+        } else {
+            None
+        };
+        let mut unreadable = UnreadableInRoot::default();
+        let stores = listed_stores(&registry, global.as_deref(), &mut unreadable).await;
+        unreadable.warn();
         LoreEvent::SharedStoreList(LoreSharedStoreListEventData {
-            stores: LoreArray::from_vec(stores),
+            stores: LoreArray::from_vec(stores?),
         })
         .send();
-
         Ok(())
     };
     no_repository_call(globals, callback, args, list, command).await
 }
 
-/// The IDs and paths of the instances registered in the shared store of `entry`, read under the
-/// store's locks, or none where another process still holds the store after up to `wait` spent
-/// waiting for it, with a warning naming it. Takes the time spent waiting off `wait`.
+/// Returns an item for each shared store in `registry`, in registry order. With `global`, the
+/// global data directory, each item lists the store's instances as [`instances_in`] reads them.
+/// Without `global`, it lists none. Fails at the first store that fails. A VFS that can't be read
+/// goes to `unreadable`, which keeps the counts for its warnings whether or not this function
+/// fails.
+async fn listed_stores(
+    registry: &SharedStoreRegistry,
+    global: Option<&Path>,
+    unreadable: &mut UnreadableInRoot,
+) -> Result<Vec<LoreSharedStoreListItem>, RepositoryError> {
+    let mut wait = HELD_STORE_WAIT;
+    let mut stores = Vec::with_capacity(registry.entries().len());
+    for entry in registry.entries() {
+        let instances = match global {
+            Some(global) => instances_in(entry, &mut wait, global, unreadable).await?,
+            None => ListedInstances::default(),
+        };
+        stores.push(LoreSharedStoreListItem {
+            remote_url: entry.remote_url().into(),
+            store_path: entry.path().into(),
+            instance_paths: LoreArray::from_vec(instances.paths),
+            instance_ids: LoreArray::from_vec(instances.ids),
+            instance_vfs_types: LoreArray::from_vec(instances.vfs_types),
+            instance_mount_states: LoreArray::from_vec(instances.mount_states),
+        });
+    }
+    Ok(stores)
+}
+
+/// What a store's item lists of the instances registered in the store, in lists that correspond
+/// by position.
+#[derive(Default)]
+struct ListedInstances {
+    ids: Vec<InstanceId>,
+    paths: Vec<LoreString>,
+    vfs_types: Vec<LoreRepositoryInstanceVfs>,
+    mount_states: Vec<LoreRepositoryInstanceMountState>,
+}
+
+/// Lists the instances registered in the shared store of `entry`. For each, it includes the VFS and
+/// mount state that [`vfs_reports`] reads in the external root of the global data directory
+/// `global`. Waits up to `wait` for the store and subtracts the time spent waiting from `wait`. If
+/// another process still holds the store after that wait, it warns by name and returns no
+/// instances. It reads registrations under the store's locks. If the store registers any instances,
+/// it passes the locks to [`vfs_reports`], which releases them. A VFS that can't be read goes to
+/// `unreadable`, which sends the warning.
 async fn instances_in(
     entry: &SharedStoreRegistryEntry,
     wait: &mut Duration,
-) -> Result<(Vec<InstanceId>, Vec<LoreString>), RepositoryError> {
-    let Taken::Locked(_locks) = lock_shared_store(entry, wait).await? else {
+    global: &Path,
+    unreadable: &mut UnreadableInRoot,
+) -> Result<ListedInstances, RepositoryError> {
+    #[cfg(feature = "test-util")]
+    LOCKING.pass().await;
+    let Taken::Locked(locks) = lock_shared_store(entry, wait).await? else {
         warn_of_held_store(entry.path());
-        return Ok(Default::default());
+        return Ok(ListedInstances::default());
     };
-    let repository = entry.create_null_repository_context().await?;
-    Ok(list_instances(&repository)
-        .await
-        .forward::<RepositoryError>("Listing instances from repository")?
+    let registered = {
+        let repository = entry.create_null_repository_context().await?;
+        list_instances(&repository)
+            .await
+            .forward::<RepositoryError>("Listing instances from repository")?
+    };
+    if registered.is_empty() {
+        return Ok(ListedInstances::default());
+    }
+    let (vfs_types, mount_states) = vfs_reports(&registered, global, locks, unreadable).await;
+    let (ids, paths) = registered
         .into_iter()
         .map(|metadata| (metadata.instance_id, metadata.path.into()))
-        .unzip())
+        .unzip();
+    Ok(ListedInstances {
+        ids,
+        paths,
+        vfs_types,
+        mount_states,
+    })
+}
+
+/// Reports the VFS and mount state of each instance in `registered`, in order. `locks` belong to
+/// the shared store that registers the instances. While holding them, this function resolves the
+/// external root of the global data directory `global`, and [`unclassified_vfs_report`] reads
+/// each instance's VFS and mount state there. [`path_examined_report`] completes the reports.
+///
+/// Of the external root switches, only the final switch of a move by rename or by copy moves
+/// external directories. Before that switch, the move locks every shared store named in the
+/// config of a virtual instance in the root. If this store has a virtual instance in the root,
+/// the move takes this store's locks too. In that case, another process can't run the switch
+/// between root resolution and the last VFS read. A listing joins a hold on these locks in its
+/// own process, such as that of a move or of the Lore service's recovery of a move. In both
+/// cases, the move record is in place from before the move or recovery takes the locks until
+/// the switch finishes. Root resolution reads that record as an interrupted move.
+///
+/// This function releases the locks before examining any instance's path. The path can be on any
+/// file system, where a `stat` can take any length of time. A VFS that can't be read goes to
+/// `unreadable`, which sends the warning.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn vfs_reports<'a>(
+    registered: &'a [InstanceMetadata],
+    global: &'a Path,
+    locks: StoreLocks,
+    unreadable: &'a mut UnreadableInRoot,
+) -> impl Future<
+    Output = (
+        Vec<LoreRepositoryInstanceVfs>,
+        Vec<LoreRepositoryInstanceMountState>,
+    ),
+> + 'a {
+    async move {
+        let state = resolve_in(global.to_path_buf());
+        let sources = vfs_sources(&state);
+        let mut vfs_types = Vec::with_capacity(registered.len());
+        let mut mount_states = Vec::with_capacity(registered.len());
+        for instance in registered {
+            let (vfs_type, mount_state) =
+                unclassified_vfs_report(&sources, unreadable, instance).await;
+            vfs_types.push(vfs_type);
+            mount_states.push(mount_state);
+        }
+        #[cfg(feature = "test-util")]
+        HELD.pass().await;
+        drop(locks);
+        #[cfg(feature = "test-util")]
+        RELEASED.pass().await;
+        for ((instance, vfs_type), mount_state) in
+            registered.iter().zip(&mut vfs_types).zip(&mut mount_states)
+        {
+            (*vfs_type, *mount_state) =
+                path_examined_report(&sources, instance, (*vfs_type, *mount_state)).await;
+        }
+        (vfs_types, mount_states)
+    }
 }
 
 /// Locks the stores of the shared store of `entry`, for up to `wait` spent waiting while another

@@ -1539,20 +1539,14 @@ fn path_staleness<'a>(
     instance_id: InstanceId,
 ) -> impl Future<Output = InstanceStaleness> + 'a {
     async move {
-        if path.is_empty() {
-            return InstanceStaleness::Active;
-        }
-        let io = lore_io::IoDriver::global();
-        match io.stat(path).await {
-            Ok(_) => {}
-            Err(err) if is_absent(&err) => return InstanceStaleness::PathMissing,
-            Err(_) => return InstanceStaleness::Active,
+        if let Some(staleness) = staleness_by_path_alone(path).await {
+            return staleness;
         }
         let Ok(dot_path) = crate::repository::get_dot_lore_path_in(Path::new(path), state) else {
             return InstanceStaleness::Active;
         };
         let expected = instance_id.as_bytes();
-        match io
+        match lore_io::IoDriver::global()
             .read_file_bytes(dot_path.join(crate::repository::INSTANCE))
             .await
         {
@@ -1567,6 +1561,26 @@ fn path_staleness<'a>(
             Ok(_) => InstanceStaleness::CheckoutMissing,
             Err(err) if is_absent(&err) => InstanceStaleness::CheckoutMissing,
             Err(_) => InstanceStaleness::Active,
+        }
+    }
+}
+
+/// Classifies the registration at `path` from the path alone, without reading what the path
+/// holds. Answers [`InstanceStaleness::Active`] where the path is empty or can't be examined.
+/// Answers [`InstanceStaleness::PathMissing`] where nothing is at the path. Answers `None` where
+/// something is at the path: what the path holds then decides.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn staleness_by_path_alone(path: &str) -> impl Future<Output = Option<InstanceStaleness>> + '_ {
+    async move {
+        if path.is_empty() {
+            return Some(InstanceStaleness::Active);
+        }
+        match lore_io::IoDriver::global().stat(path).await {
+            Ok(_) => None,
+            Err(err) if is_absent(&err) => Some(InstanceStaleness::PathMissing),
+            Err(_) => Some(InstanceStaleness::Active),
         }
     }
 }
@@ -2046,7 +2060,7 @@ fn reported_vfs(
 }
 
 /// The sources that [`vfs_report`] reads the VFS and the mount state of a registration from.
-struct VfsSources<'a> {
+pub struct VfsSources<'a> {
     /// The external root, resolved once for every registration.
     state: &'a RootState,
     /// The mount manager of the process. `None` in a process with none: only the Lore service
@@ -2067,30 +2081,35 @@ impl VfsSources<'_> {
 }
 
 /// The sources for registrations judged in the external root `state`.
-fn vfs_sources(state: &RootState) -> VfsSources<'_> {
+pub fn vfs_sources(state: &RootState) -> VfsSources<'_> {
     VfsSources {
         state,
         manager: MountManagerState::mount_manager(),
     }
 }
 
-/// Counts the registrations whose VFS can't be read for a reason that applies to the whole
-/// external root. Holds that reason and the count, so that [`UnreadableInRoot::warn`] sends one
-/// warning for all of them.
+/// Counts registrations whose VFS is unreadable for a reason that applies to the whole external
+/// root. Stores each reason with its count so [`UnreadableInRoot::warn`] sends one warning per
+/// reason. A listing that resolves the root more than once can encounter more than one reason.
 #[derive(Default)]
-struct UnreadableInRoot(Option<(Unknown, usize)>);
+pub struct UnreadableInRoot(Vec<(Unknown, usize)>);
 
 impl UnreadableInRoot {
-    /// Warns that the VFS of the registration `instance` can't be read for `reason`. If the
-    /// reason applies to the whole external root, counts the registration for [`Self::warn`]
-    /// and sends no warning here. Two reasons do: the root is unavailable, or a move of it is
-    /// recorded.
+    /// Warns that the VFS of registration `instance` is unreadable for `reason`. Two kinds of
+    /// reason apply to the whole external root: an unavailable root or a recorded move of the root.
+    /// In either case, counts the registration for [`Self::warn`] and sends no warning here.
     fn note(&mut self, instance: &InstanceMetadata, reason: &UnreadableVfs) {
         if let UnreadableVfs::Lookup(unknown @ (Unknown::Interrupted | Unknown::Unavailable(_))) =
             reason
         {
-            let counted = self.0.map_or(0, |(_reason, count)| count);
-            self.0 = Some((*unknown, counted + 1));
+            match self
+                .0
+                .iter_mut()
+                .find(|(counted, _count)| counted == unknown)
+            {
+                Some((_reason, count)) => *count += 1,
+                None => self.0.push((*unknown, 1)),
+            }
             return;
         }
         lore_warn!(
@@ -2100,9 +2119,9 @@ impl UnreadableInRoot {
         );
     }
 
-    /// Warns once of the registrations counted, with their count and the reason.
-    fn warn(&self) {
-        if let Some((reason, count)) = self.0 {
+    /// Warns once per counted reason, giving the reason and its registration count.
+    pub fn warn(&self) {
+        for (reason, count) in &self.0 {
             lore_warn!("Unable to read the VFS of {count} instance(s): {reason}");
         }
     }
@@ -2139,6 +2158,51 @@ async fn vfs_report(
             .copied()
     };
     reported_vfs(instance.instance_id, staleness, mount, registered)
+}
+
+/// Uses `sources` to report the VFS and mount state of the unclassified registration `instance`
+/// as a `RepositoryInstance` event reports them ([`reported_vfs`]). It does not examine the
+/// path. The result matches [`vfs_report`] for a registration whose path is in place. It reads
+/// the VFS once. If it cannot read the VFS, it passes the reason to `unreadable`, which sends the
+/// warning. [`path_examined_report`] completes the report from the path.
+///
+/// An `async fn` would hold a second copy of its arguments, so this is not an `async fn`.
+pub fn unclassified_vfs_report<'a>(
+    sources: &'a VfsSources<'_>,
+    unreadable: &'a mut UnreadableInRoot,
+    instance: &'a InstanceMetadata,
+) -> impl Future<Output = (LoreRepositoryInstanceVfs, LoreRepositoryInstanceMountState)> + 'a {
+    vfs_report(
+        sources,
+        unreadable,
+        instance,
+        InstanceStaleness::Active,
+        &VfsRead::NotRead,
+    )
+}
+
+/// Uses the registration's path to complete `report`, which [`unclassified_vfs_report`]
+/// produced from `sources` for registration `instance`. It checks the path only if `report`
+/// indicates an ordinary instance, using the same first check as [`path_staleness`]. It leaves
+/// a virtual instance's path alone. If `report` indicates an ordinary instance and nothing is
+/// at its path, it returns what [`reported_vfs`] gives an ordinary instance with a missing
+/// path. It reads nothing in the external root.
+pub async fn path_examined_report(
+    sources: &VfsSources<'_>,
+    instance: &InstanceMetadata,
+    report: (LoreRepositoryInstanceVfs, LoreRepositoryInstanceMountState),
+) -> (LoreRepositoryInstanceVfs, LoreRepositoryInstanceMountState) {
+    if report.0 == LoreRepositoryInstanceVfs::None
+        && staleness_by_path_alone(&instance.path).await == Some(InstanceStaleness::PathMissing)
+    {
+        return reported_vfs(
+            instance.instance_id,
+            InstanceStaleness::PathMissing,
+            sources.recorded_mount(instance.instance_id),
+            Some(VfsType::None),
+        );
+    }
+    report
 }
 
 /// Emit a `RepositoryInstance` event describing one registration, with the VFS and the mount

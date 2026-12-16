@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sys
 import typing
 from dataclasses import dataclass, field, fields
 from dataclasses import field as dc_field
@@ -147,6 +148,10 @@ class SharedStoreInfo:
 
 @dataclass
 class SharedStoreListEntry:
+    """A store of `lore shared-store list`. `instances` holds the ID and the path
+    of each instance listed, without the words that follow the path of a virtual
+    instance."""
+
     path: str = ""
     remote_url: str = ""
     instances: typing.List[typing.Tuple[str, str]] | None = None
@@ -181,19 +186,49 @@ def parse_jsonl(output: str, tag_name: str) -> list[dict]:
 
     Returns a list of the 'data' dictionaries from matching events.
     """
-    entries = []
+    return [data for tag, data in parse_jsonl_events(output) if tag == tag_name]
+
+
+def parse_jsonl_events(output: str) -> list[tuple[str | None, dict]]:
+    """Every event of JSONL output that carries data, in the order the command
+    wrote them: the event's tag name and its 'data' dictionary. Lines that
+    aren't JSON are left out."""
+    events = []
     for line in output.strip().split("\n"):
         line = line.strip()
         if not line:
             continue
         try:
             parsed = json.loads(line)
-            if parsed.get("tagName") == tag_name and "data" in parsed:
-                entries.append(parsed["data"])
         except json.JSONDecodeError:
-            # Skip non-JSON lines (headers, etc.)
             continue
-    return entries
+        if isinstance(parsed, dict) and "data" in parsed:
+            events.append((parsed.get("tagName"), parsed["data"]))
+    return events
+
+
+def warning_messages(events: list[tuple[str | None, dict]]) -> list[str]:
+    """The message of each warn-level log event among `events`, in their order.
+    `parse_jsonl_events` gives the events."""
+    return [
+        data["message"]
+        for tag, data in events
+        if tag == "log" and data.get("level") == "warn"
+    ]
+
+
+def assert_warnings_precede_event(output: str, tag_name: str) -> list[str]:
+    """Check that JSONL output holds one event named `tag_name`, at least one
+    warn-level log event before it, and none after it. Returns the messages of
+    the warnings."""
+    events = parse_jsonl_events(output)
+    tags = [tag for tag, _ in events]
+    assert tags.count(tag_name) == 1, output
+    position = tags.index(tag_name)
+    warnings = warning_messages(events[:position])
+    assert warnings, output
+    assert not warning_messages(events[position:]), output
+    return warnings
 
 
 def to_posix(path: str | Path) -> str:
@@ -289,20 +324,106 @@ def assert_instance_listed(
     """Check the instance at `path` in both outputs of `lore repository instance
     list`, and return its JSON entry. The entry must read `vfs_type` and
     `mount_state`. The text line of a virtual instance must end with its VFS and
-    its mount state. Any other line must end at its revision."""
+    its mount state, and that of an instance whose VFS can't be read with its
+    mark. Any other line must end at its revision."""
     entry = listed_instance_entry(json_output, path)
     assert (entry["vfsType"], entry["mountState"]) == (vfs_type, mount_state), entry
-    if vfs_type in ("swfs", "fuse"):
-        mount = {
-            "mounted": "(mounted)",
-            "notMounted": "(not mounted)",
-            "unknown": "(mount unknown)",
-        }[mount_state]
-        ending = f" {vfs_type} {mount}"
-    else:
-        ending = f" {entry['revision']}"
+    ending = listed_instance_words(vfs_type, mount_state) or f" {entry['revision']}"
     assert listed_instance_line(text, path).endswith(ending), text
     return entry
+
+
+def listed_values_of(vfs: str | None) -> tuple[str, str]:
+    """The `vfs_type` and `mount_state` that a listing run by the service reports
+    for an instance made with the VFS `vfs`, as `Lore.vfs` records it. A virtual
+    instance reads its VFS and `mounted`. `default` names the VFS the platform
+    serves: FUSE on Linux, SWFS on Windows, and none elsewhere. An instance made
+    with no VFS is ordinary, and reads `none` and `notMounted`."""
+    if vfs == "default":
+        vfs = {"linux": "fuse", "win32": "swfs"}.get(sys.platform)
+    if vfs in (None, "none"):
+        return "none", "notMounted"
+    return vfs, "mounted"
+
+
+def listed_instance_words(vfs_type: str, mount_state: str) -> str:
+    """What a listing prints after an instance whose JSON values are `vfs_type`
+    and `mount_state`, with a leading space: the VFS and the mount state of a
+    virtual instance, the mark of an instance whose VFS can't be read, and
+    nothing for any other instance."""
+    if vfs_type == "unreadable":
+        return " (vfs unreadable)"
+    if vfs_type not in ("swfs", "fuse"):
+        return ""
+    mount = {
+        "mounted": "(mounted)",
+        "notMounted": "(not mounted)",
+        "unknown": "(mount unknown)",
+    }[mount_state]
+    return f" {vfs_type} {mount}"
+
+
+STORE_INSTANCE_LINE = re.compile(
+    r"\s*-(?P<id>[0-9a-f]+): (?P<path>.*?)"
+    r"(?: (?:swfs|fuse) \((?:mounted|not mounted|mount unknown)\)| \(vfs unreadable\))?"
+    r"\s*"
+)
+
+
+# The keys of the per-instance lists of a store in `lore shared-store list --json`
+# output, which correspond by position.
+STORE_INSTANCE_LISTS = (
+    "instanceIds",
+    "instancePaths",
+    "instanceVfsTypes",
+    "instanceMountStates",
+)
+
+
+def store_instance_line(line: str) -> re.Match[str] | None:
+    """The ID and the path of an instance line of `lore shared-store list`, or
+    `None` for any other line. The path is without the words that
+    `listed_instance_words` gives the instance."""
+    return STORE_INSTANCE_LINE.fullmatch(line)
+
+
+def assert_store_lists_instance(
+    text: str, json_output: str, path: str | Path, vfs_type: str, mount_state: str
+) -> str:
+    """Check the instance at `path` in both outputs of `lore shared-store list
+    --include-instances true`, and return its ID as the listing prints it. The
+    four per-instance lists of its store must have one length, and read
+    `vfs_type` and `mount_state` at the instance's position. The text line of
+    the instance, found by the ID at that position, must read its path and then
+    what `listed_instance_words` gives the two values."""
+    wanted = to_posix(path)
+    stores = [
+        store
+        for event in parse_jsonl(json_output, "sharedStoreList")
+        for store in event["stores"]
+    ]
+    for store in stores:
+        lengths = {len(store[key]) for key in STORE_INSTANCE_LISTS}
+        assert len(lengths) == 1, store
+    listed = [
+        (bytes(instance_id["data"]).hex(), listed_path, vfs, mount)
+        for store in stores
+        for instance_id, listed_path, vfs, mount in zip(
+            *(store[key] for key in STORE_INSTANCE_LISTS)
+        )
+        if to_posix(listed_path) == wanted
+    ]
+    assert len(listed) == 1, json_output
+    [(instance_id, listed_path, *listed_values)] = listed
+    assert listed_values == [vfs_type, mount_state], json_output
+    lines = [
+        line.strip().removeprefix(f"-{instance_id}: ")
+        for line in text.splitlines()
+        if line.strip().startswith(f"-{instance_id}: ")
+    ]
+    expected = listed_path + listed_instance_words(vfs_type, mount_state)
+    assert [to_posix(line) for line in lines] == [to_posix(expected)], text
+    return instance_id
 
 
 def parse_layer_list_json(output: str) -> list[dict]:
@@ -632,7 +753,9 @@ def parse_shared_store_list(output: str) -> SharedStoreList:
         elif prefix == "Instances":
             latest_entry.instances = []
         elif prefix.startswith("-"):
-            latest_entry.instances.append((prefix.removeprefix("-"), value))
+            instance = store_instance_line(line)
+            assert instance is not None, f"not an instance line: {line!r}"
+            latest_entry.instances.append((instance["id"], instance["path"]))
     if latest_entry is not None:
         store_list.entries[latest_entry.path] = latest_entry
     return store_list

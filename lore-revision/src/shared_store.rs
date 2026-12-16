@@ -15,6 +15,8 @@ use crate::global::GlobalConfig;
 use crate::global::GlobalConfigError;
 use crate::global::get_global_data_dir;
 use crate::instance::InstanceId;
+use crate::instance::LoreRepositoryInstanceMountState;
+use crate::instance::LoreRepositoryInstanceVfs;
 use crate::interface::LoreArray;
 use crate::interface::LoreString;
 use crate::lore::RepositoryId;
@@ -618,4 +620,20 @@ pub struct LoreSharedStoreListItem {
     pub instance_paths: LoreArray<LoreString>,
     /// Ids of instances using the shared store, empty for a store listed without its instances.
     pub instance_ids: LoreArray<InstanceId>,
+    /// The VFS that serves the working tree of each instance using the shared store, in the order
+    /// of `instance_ids`, empty for a store listed without its instances.
+    pub instance_vfs_types: LoreArray<LoreRepositoryInstanceVfs>,
+    /// Whether each instance using the shared store is mounted, in the order of `instance_ids`,
+    /// empty for a store listed without its instances.
+    pub instance_mount_states: LoreArray<LoreRepositoryInstanceMountState>,
 }
+
+// Lock the C ABI layout of `LoreSharedStoreListItem` on a target with 64-bit pointers. The items
+// of a `stores` array lie one item's size apart, so a change of the size breaks a program built
+// against an earlier `lore.h`.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<LoreSharedStoreListItem>() == 96);
+    assert!(std::mem::offset_of!(LoreSharedStoreListItem, instance_vfs_types) == 64);
+    assert!(std::mem::offset_of!(LoreSharedStoreListItem, instance_mount_states) == 80);
+};

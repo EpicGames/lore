@@ -21,6 +21,7 @@ from service_util import LORE_SERVICE_ENVIRONMENT, stop_lore_service
 from test_create_offline import UNREACHABLE_REMOTE_URL
 from test_repository_info import get_instance_id
 from test_utils import (
+    assert_shared_store_list_reports_a_mounted_instance,
     shared_stores_listed_outside_the_service,
     store_listing,
     unstaged_entries,
@@ -793,6 +794,24 @@ def test_shared_store_list_outside_the_service_lists_a_mounted_clone(
     stores, output = shared_stores_listed_outside_the_service(repo)
 
     assert store_listing(stores, swfs_repo) is not None, output
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_shared_store_list_reports_an_swfs_instance_beside_an_ordinary_one(
+    new_lore_repo, background_lore_service
+):
+    """A listing of the shared stores with their instances lists an SWFS instance
+    as mounted while a service runs, and the line of an ordinary instance over the
+    same store ends at its path. Once the service has stopped, the listing still
+    lists the SWFS instance with its VFS, and with an unknown mount state: only a
+    service holds the mounts."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    repo.write_commit_push("initial", {"readme.txt": b"hello\n"})
+    swfs_repo = _swfs_clone(repo)
+
+    assert_shared_store_list_reports_a_mounted_instance(repo, swfs_repo, "swfs")
 
 
 def _swfs_create(new_lore_repo) -> Lore:

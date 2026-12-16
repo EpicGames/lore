@@ -2919,6 +2919,24 @@ typedef struct lore_shared_store_info_event_data_t {
   struct lore_uint8_array_t exists;
 } lore_shared_store_info_event_data_t;
 
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_repository_instance_vfs_array_t {
+  // Pointer to the first element.
+  const enum lore_repository_instance_vfs_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_repository_instance_vfs_array_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_repository_instance_mount_state_array_t {
+  // Pointer to the first element.
+  const enum lore_repository_instance_mount_state_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_repository_instance_mount_state_array_t;
+
 // Shared store array list item.
 typedef struct lore_shared_store_list_item_t {
   // Remote URL the shared store is for.
@@ -2929,6 +2947,12 @@ typedef struct lore_shared_store_list_item_t {
   struct lore_string_array_t instance_paths;
   // Ids of instances using the shared store, empty for a store listed without its instances.
   struct lore_instance_id_array_t instance_ids;
+  // The VFS that serves the working tree of each instance using the shared store, in the order
+  // of `instance_ids`, empty for a store listed without its instances.
+  struct lore_repository_instance_vfs_array_t instance_vfs_types;
+  // Whether each instance using the shared store is mounted, in the order of `instance_ids`,
+  // empty for a store listed without its instances.
+  struct lore_repository_instance_mount_state_array_t instance_mount_states;
 } lore_shared_store_list_item_t;
 
 // A contiguous array of elements described by a pointer and a count.
@@ -13902,6 +13926,24 @@ void lore_shared_store_info_async(const struct lore_global_args_t *globals,
 //
 // This call does not take a cancel yet.
 //
+// With `include_instances` set, each store's `instance_vfs_types` lists the VFS serving each
+// instance, and `instance_mount_states` lists its mount state. Both follow the order of
+// `instance_ids`. Each takes the same set of values, with the same meanings, as the `vfs_type` and
+// `mount_state` fields of a `LORE_EVENT_REPOSITORY_INSTANCE` event, respectively. The mount state
+// comes from the records of the process that runs this call, which can differ from the process
+// that runs `lore_repository_instance_list`.
+//
+// For each instance whose VFS the call cannot read, a `LORE_EVENT_LOG` warning explains why.
+// If a reason applies to the whole external root, one warning for that reason reports the
+// number of affected instances instead. These warnings precede the `LORE_EVENT_SHARED_STORE_LIST`
+// event. The call still sends the warnings if it fails after reading those instances. If the
+// call runs in the caller's process, the callback receives these warnings only if that process
+// has called `lore_log_configure`.
+//
+// With `include_instances` set, the call also checks the path of each instance it reads as
+// ordinary. This check has no time limit. The call cannot finish while any such path's file
+// system does not respond.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13925,7 +13967,8 @@ int32_t lore_shared_store_list(const struct lore_global_args_t *globals,
                                const struct lore_shared_store_list_args_t *args,
                                struct lore_event_callback_config_t callback);
 
-// List every registered shared store (async).
+// List every registered shared store (async). It reports the VFS and the mount state of each
+// instance, sends the warnings and examines paths as `lore_shared_store_list` does.
 //
 // This call does not take a cancel yet.
 //

@@ -3103,8 +3103,10 @@ Show information about the registry of shared stores
 
 ###### **Options:**
 
-* `--include-instances <INCLUDE_INSTANCES>` — Look up the instances using each shared store. A store another process
-  still holds after a 3-second wait is listed without them, with a warning
+* `--include-instances <INCLUDE_INSTANCES>` — Look up the instances using each shared store. A virtual instance is
+  listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the
+  instance is mounted. A store another process still holds after a 3-second wait is listed without its instances, with a
+  warning
 
   Possible values: `true`, `false`
 

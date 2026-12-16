@@ -21,7 +21,10 @@ from time import monotonic, sleep
 
 import pytest
 from error_types import MountsBusyError, RepositoryAlreadyExistsError, RevisionNotFound
-from lore_parsers import assert_instance_listed, parse_status_json
+from lore_parsers import (
+    assert_instance_listed,
+    parse_status_json,
+)
 from service_util import (
     LORE_NO_SERVICE_MESSAGE,
     LORE_SERVICE_CLAIM_REFUSED_MESSAGE,
@@ -30,6 +33,7 @@ from service_util import (
     SERVICE_UNAVAILABLE,
 )
 from test_utils import (
+    assert_shared_store_list_reports_a_mounted_instance,
     commit_and_push_files,
     shared_stores_listed_outside_the_service,
     store_listing,
@@ -259,6 +263,23 @@ def test_shared_store_list_outside_the_service_lists_a_mounted_clone(
     stores, output = shared_stores_listed_outside_the_service(repo)
 
     assert store_listing(stores, fuse) is not None, output
+
+
+@pytest.mark.smoke
+def test_shared_store_list_reports_a_fuse_instance_beside_an_ordinary_one(
+    new_lore_repo, fuse_mounts
+):
+    """A listing of the shared stores with their instances lists a FUSE instance
+    as mounted while a service runs, and the line of an ordinary instance over the
+    same store ends at its path. Once the service has stopped, the listing still
+    lists the FUSE instance with its VFS, and with an unknown mount state: only a
+    service holds the mounts. The stopped service has detached the mount."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    repo.write_commit_push("initial", {"readme.txt": b"hello\n"})
+    fuse = fuse_clone(repo, fuse_mounts)
+
+    assert_shared_store_list_reports_a_mounted_instance(repo, fuse, "fuse")
+    assert not is_mounted(fuse.path), "the stopped service detaches the mount"
 
 
 @pytest.mark.smoke

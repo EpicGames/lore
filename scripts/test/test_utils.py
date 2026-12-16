@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from lore_parsers import (
     SharedStoreList,
+    assert_store_lists_instance,
     parse_jsonl,
     parse_shared_store_list,
     parse_status_json,
@@ -266,6 +267,63 @@ def store_listing(stores: SharedStoreList, instance: "Lore") -> str | None:
         if any(os.path.realpath(path) == wanted for _, path in entry.instances or []):
             return store
     return None
+
+
+def register_a_file_as_a_shared_store(global_dir_name: str) -> Path:
+    """Adds an entry to the shared store registry of `global_dir_name`, after
+    the entries already there, whose path is an empty file, and returns that
+    path. No store can be opened at a file. The file lies in the global
+    directory, which the harness removes when the test ends."""
+    broken_store = Path(global_dir_name) / "a-file-in-place-of-a-shared-store"
+    broken_store.write_text("")
+    registry_path = Path(global_dir_name) / "data" / "stores" / "registry.toml"
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(registry_path, "a") as registry_file:
+        registry_file.write(
+            f"\n[[entries]]\nremote_url = \"lore://broken\"\npath = '{broken_store}'\n"
+        )
+    return broken_store
+
+
+def shared_stores_listed_in_text_and_json(repo: "Lore") -> tuple[str, str]:
+    """The output of `lore shared-store list --include-instances true` run in
+    `repo`, as text and with `--json`."""
+    command = ["shared-store", "list", "--include-instances", "true"]
+    return repo.run(command), repo.run(command, json=True)
+
+
+def assert_shared_store_list_reports_a_mounted_instance(
+    repo: "Lore", mounted: "Lore", vfs: str
+):
+    """Check how `lore shared-store list --include-instances true` lists
+    `mounted`, an instance cloned from `repo` over a shared store. The running
+    service has mounted it with `vfs`, which is `swfs` or `fuse`. While the
+    service runs, the listing gives the instance's VFS and lists it as mounted.
+    Once the service has stopped, the listing still gives the VFS, with an
+    unknown mount state: only a service holds the mounts. An ordinary instance
+    over the same store lists as not mounted both times, and its line ends at
+    its path.
+
+    Clones an ordinary instance from `repo` over the shared store, and stops
+    the service of `repo`. Both listings run from the ordinary instance with
+    relaying off. A running service still runs the first, as the listing goes
+    to a service that is already running. An instance that `Lore.clone` returns
+    shares its origin's environment, so the ordinary instance gets an
+    environment of its own."""
+    ordinary = repo.clone(use_shared_store=True)
+    ordinary.environment_vars = {
+        **ordinary.environment_vars,
+        "LORE_USE_SERVICE": "0",
+    }
+
+    text, in_service = shared_stores_listed_in_text_and_json(ordinary)
+    assert_store_lists_instance(text, in_service, mounted.path, vfs, "mounted")
+    assert_store_lists_instance(text, in_service, ordinary.path, "none", "notMounted")
+
+    repo.service_stop()
+    text, in_process = shared_stores_listed_in_text_and_json(ordinary)
+    assert_store_lists_instance(text, in_process, mounted.path, vfs, "unknown")
+    assert_store_lists_instance(text, in_process, ordinary.path, "none", "notMounted")
 
 
 def shared_stores_listed_outside_the_service(

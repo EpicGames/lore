@@ -22,18 +22,32 @@ from lore_parsers import (
     SharedStoreList,
     SharedStoreListEntry,
     SpecificSharedStoreInfo,
+    assert_store_lists_instance,
+    assert_warnings_precede_event,
     listed_instance_entry,
     listed_instance_line,
+    listed_values_of,
+    parse_complete_json,
     parse_jsonl,
+    parse_jsonl_events,
+    warning_messages,
 )
 from test_repository_info import get_instance_id
-from test_utils import to_posix
+from test_utils import (
+    register_a_file_as_a_shared_store,
+    shared_stores_listed_in_text_and_json,
+    to_posix,
+)
 
 from lore import Lore, external_root, per_url_store_path, strip_protocol
 
 logger = logging.getLogger(__name__)
 
 CONFIG_TOML = "shared_store.toml"
+
+#: The `status` and `errorCode` a complete event carries for `Internal`,
+#: `LORE_ERROR_CODE_INTERNAL` in `lore-capi/lore.h`.
+INTERNAL_ERROR_CODE = -1
 
 
 class CreationType(enum.Enum):
@@ -519,6 +533,20 @@ def test_registry(new_lore_repo, scratch_dir):
     ]
     expected_list.entries[additional_shared_store_path].instances = []
     assert expected_list == repo.shared_store_list(include_instances=True)
+
+
+@pytest.mark.smoke
+def test_shared_store_list_reports_the_vfs_of_an_instance(new_lore_repo):
+    """The line of an ordinary instance over a shared store ends at its path, and
+    its store's lists read `none` and `notMounted` for it. Where `LORE_TEST_VFS`
+    makes the repository virtual, it lists with the run's VFS, mounted, in text
+    and in JSON. `default` names the VFS the platform serves, which is none
+    where it serves none."""
+    repo: Lore = new_lore_repo(create_repo=False)
+    repo.repository_create(use_shared_store=True)
+
+    text, listed = shared_stores_listed_in_text_and_json(repo)
+    assert_store_lists_instance(text, listed, repo.path, *listed_values_of(repo.vfs))
 
 
 @pytest.mark.smoke
@@ -1271,18 +1299,21 @@ def test_instance_prune_nothing_to_prune(new_lore_repo):
 
 
 SWFS_CONFIG = '[vfs]\nvfs_type = "Swfs"\n'
+FUSE_CONFIG = '[vfs]\nvfs_type = "Fuse"\n'
 NON_SWFS_CONFIG = '[vfs]\nvfs_type = "None"\n'
 
 
 def plant_external_instance(
     global_dir_name: str, repo: Lore, config: str, missing_root: str | None = None
 ):
-    """Write the external `.lore` directory the Lore service keeps for an SWFS
-    instance, so `repo` stands in for an SWFS instance that isn't mounted. SWFS
-    is not available to smoke tests, so they cannot create a real one. With
-    `missing_root`, `external-root` then names that missing directory, so the
-    instance's external directory reads as unknown, as while a root's volume
-    isn't mounted."""
+    """Write an external `.lore` directory for the instance of `repo`, with
+    `config` as its config, where the Lore service keeps the one of a virtual
+    instance. With a config that names a VFS, `repo` stands in for a virtual
+    instance that no service has mounted. A planted instance needs no VFS, so
+    the test also runs on a platform without that VFS. With `missing_root`,
+    `external-root` then names that missing directory, so the instance's
+    external directory reads as unknown, as while a root's volume isn't
+    mounted."""
     instance_id = get_instance_id(repo.repository_info())
     assert instance_id is not None
     external_dot_lore = os.path.join(
@@ -1407,6 +1438,154 @@ def test_instance_list_marks_an_instance_whose_vfs_cannot_be_read(
     instance_id = line.split()[0]
     logged = [event["message"] for event in parse_jsonl(listed, "log")]
     assert [message for message in logged if instance_id in message], logged
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "vfs, config", [("swfs", SWFS_CONFIG), ("fuse", FUSE_CONFIG)], ids=["swfs", "fuse"]
+)
+def test_shared_store_list_reports_a_virtual_instance_no_service_has_mounted(
+    new_lore_repo, global_dir_name, background_lore_service, vfs, config
+):
+    """A listing of the shared stores with their instances lists a virtual
+    instance that no service has mounted with the VFS its external directory
+    names, SWFS or FUSE. A running service that did not mount it lists it as not
+    mounted. Once the service has stopped, the listing runs in its own process,
+    which lists it with an unknown mount state. An ordinary instance over the
+    same store lists as not mounted both times.
+
+    The external directory is planted once the service runs, so the service
+    never mounts the instance. Both listings run with relaying off: the listing
+    goes to a service that is already running."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(global_dir_name, repo_b, config)
+
+    text, in_service = shared_stores_listed_in_text_and_json(repo_a)
+    assert_store_lists_instance(text, in_service, repo_b.path, vfs, "notMounted")
+    assert_store_lists_instance(text, in_service, repo_a.path, "none", "notMounted")
+
+    repo_a.service_stop()
+    text, in_process = shared_stores_listed_in_text_and_json(repo_a)
+    assert_store_lists_instance(text, in_process, repo_b.path, vfs, "unknown")
+    assert_store_lists_instance(text, in_process, repo_a.path, "none", "notMounted")
+
+
+@pytest.mark.smoke
+def test_shared_store_list_run_by_a_service_marks_an_instance_whose_vfs_cannot_be_read(
+    new_lore_repo, global_dir_name, background_lore_service
+):
+    """A running service lists an instance whose external config can't be parsed
+    as `unreadable` and not mounted. The caller receives the service's warning
+    that names the instance. The warning comes before the `sharedStoreList`
+    event."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(global_dir_name, repo_b, "this is not toml = = =")
+
+    text, listed = shared_stores_listed_in_text_and_json(repo_a)
+    instance_id = assert_store_lists_instance(
+        text, listed, repo_b.path, "unreadable", "notMounted"
+    )
+    warnings = assert_warnings_precede_event(listed, "sharedStoreList")
+    assert [message for message in warnings if instance_id in message], warnings
+
+
+@pytest.mark.runs_in_process("asserts the mount state a listing outside a service reports")
+@pytest.mark.smoke
+def test_shared_store_list_reports_an_unknown_vfs_for_an_instance_whose_path_is_gone(
+    new_lore_repo,
+):
+    """A listing outside a service still lists an ordinary instance whose
+    directory is gone, with an unknown VFS and an unknown mount state. Nothing
+    names a VFS for it and nothing is at its path, so it may have been a virtual
+    instance. Its line carries no words after the path."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    shutil.rmtree(repo_b.path)
+
+    text, listed = shared_stores_listed_in_text_and_json(repo_a)
+    assert_store_lists_instance(text, listed, repo_b.path, "unknown", "unknown")
+    assert_store_lists_instance(text, listed, repo_a.path, "none", "notMounted")
+
+
+@pytest.mark.runs_in_process("asserts the mount state a listing outside a service reports")
+@pytest.mark.smoke
+def test_shared_store_list_marks_an_instance_whose_vfs_cannot_be_read(
+    new_lore_repo, global_dir_name
+):
+    """An instance whose external config can't be parsed is still listed with its
+    store: its line ends with `(vfs unreadable)`, and its store's lists read
+    `unreadable` for it. A warning names the instance. The warning comes before
+    the `sharedStoreList` event."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(global_dir_name, repo_b, "this is not toml = = =")
+
+    text, listed = shared_stores_listed_in_text_and_json(repo_a)
+    instance_id = assert_store_lists_instance(
+        text, listed, repo_b.path, "unreadable", "unknown"
+    )
+    assert_store_lists_instance(text, listed, repo_a.path, "none", "notMounted")
+    warnings = assert_warnings_precede_event(listed, "sharedStoreList")
+    assert [message for message in warnings if instance_id in message], warnings
+
+
+@pytest.mark.runs_in_process("asserts the mount state a listing outside a service reports")
+@pytest.mark.smoke
+def test_shared_store_list_warns_once_while_the_external_root_is_missing(
+    new_lore_repo, global_dir_name, scratch_dir
+):
+    """While `external-root` names a missing directory, Lore can't read the VFS of
+    any instance. The listing lists each instance as `unreadable`, and sends one
+    warning for them all, not one for each. The warning counts the two
+    instances. It comes before the `sharedStoreList` event."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(
+        global_dir_name,
+        repo_b,
+        SWFS_CONFIG,
+        missing_root=str(scratch_dir("missing-root")),
+    )
+
+    text, listed = shared_stores_listed_in_text_and_json(repo_a)
+    for repo in (repo_a, repo_b):
+        assert_store_lists_instance(text, listed, repo.path, "unreadable", "unknown")
+    warnings = assert_warnings_precede_event(listed, "sharedStoreList")
+    assert len(warnings) == 1, warnings
+    assert " 2 instance(s)" in warnings[0], warnings
+
+
+@pytest.mark.own_vfs("plants an instance's external directory, which a virtual instance's own external directory holds")
+@pytest.mark.smoke
+def test_shared_store_list_that_fails_still_sends_its_counted_warning(
+    new_lore_repo, global_dir_name, scratch_dir
+):
+    """A listing that fails at a later store still sends the one warning that
+    counts the instances whose VFS it couldn't read in the stores before it:
+    two here.
+
+    `external-root` names a missing directory, so the listing counts both
+    instances of the first store. The second entry of the registry names a file
+    where a store would be, so the listing fails there."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(
+        global_dir_name,
+        repo_b,
+        SWFS_CONFIG,
+        missing_root=str(scratch_dir("missing-root")),
+    )
+    register_a_file_as_a_shared_store(global_dir_name)
+
+    output = repo_a.run(
+        ["shared-store", "list", "--include-instances", "true"],
+        json=True,
+        check=False,
+    )
+    complete = parse_complete_json(output)
+    assert complete is not None, output
+    assert complete["status"] == INTERNAL_ERROR_CODE, output
+    assert complete["error"]["errorCode"] == INTERNAL_ERROR_CODE, output
+    assert parse_jsonl(output, "sharedStoreList") == [], output
+    warnings = warning_messages(parse_jsonl_events(output))
+    assert len(warnings) == 1, output
+    assert " 2 instance(s)" in warnings[0], output
 
 
 @pytest.mark.smoke

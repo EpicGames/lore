@@ -1918,10 +1918,10 @@ fn instance_stale_suffix(stale: u8) -> &'static str {
     }
 }
 
-/// Suffix for the `vfs_type` value of a `RepositoryInstance` event: the VFS of a virtual
-/// instance, and a mark on an instance whose VFS can't be read. An ordinary instance gets none,
-/// and neither does an instance whose VFS is unknown.
-fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
+/// Suffix for the VFS `vfs` of a listed instance: the VFS of a virtual instance, and a mark on
+/// an instance whose VFS can't be read. An ordinary instance gets none, and neither does an
+/// instance whose VFS is unknown.
+pub(super) fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
     match vfs {
         LoreRepositoryInstanceVfs::Unknown | LoreRepositoryInstanceVfs::None => "",
         LoreRepositoryInstanceVfs::Swfs => " swfs",
@@ -1930,10 +1930,10 @@ fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
     }
 }
 
-/// Suffix for the `mount_state` value of a `RepositoryInstance` event whose `vfs_type` is `vfs`.
-/// Only a virtual instance gets one: an ordinary instance has no mount, and an instance whose
-/// VFS is unknown or can't be read may be ordinary.
-fn instance_mount_suffix(
+/// Suffix for the mount state `mount_state` of a listed instance whose VFS is `vfs`. Only a
+/// virtual instance gets one: an ordinary instance has no mount, and an instance whose VFS is
+/// unknown or can't be read may be ordinary.
+pub(super) fn instance_mount_suffix(
     vfs: LoreRepositoryInstanceVfs,
     mount_state: LoreRepositoryInstanceMountState,
 ) -> &'static str {
