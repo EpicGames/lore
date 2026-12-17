@@ -553,6 +553,11 @@ where
     walk_below(state, repository, root, node.child(), handler).await
 }
 
+/// Walks the nodes below `directory`, its chain starting at `first`, with a task per directory
+/// child. Every walk it spawns is joined before it returns, whatever fails, and the first error is
+/// answered: its own, then its children's in the order they end. Its own error is boxed after the
+/// failed step's locals end, as it is rare and lives across the drain. Boxed inside the step, it
+/// would be reserved across the block load.
 fn walk_below<F>(
     state: Arc<State>,
     repository: Arc<RepositoryContext>,
@@ -570,43 +575,59 @@ where
         let mut cycle = SiblingCycleGuard::new(directory);
         // The block of the last child read, as siblings mostly share one.
         let mut held: Option<(usize, Arc<NodeBlock>)> = None;
-        while let Some(child_id) = next {
-            let block_index = NodeBlock::index(child_id);
-            let block = match &held {
-                Some((index, block)) if *index == block_index => block,
-                _ => {
-                    // Not through `known_block`, whose own future would sit in this boxed one.
-                    let block = match state.resident_block(block_index) {
-                        Some(block) => block,
-                        None => state.block(repository.clone(), block_index).await?,
-                    };
-                    &held.insert((block_index, block)).1
+        let broken = 'chain: loop {
+            let failed = 'child: {
+                let Some(child_id) = next else {
+                    break 'chain None;
+                };
+                let block_index = NodeBlock::index(child_id);
+                let block = match &held {
+                    Some((index, block)) if *index == block_index => block,
+                    _ => {
+                        // Not through `known_block`, whose own future would sit in this boxed one.
+                        let block = match state.resident_block(block_index) {
+                            Some(block) => block,
+                            None => match state.block(repository.clone(), block_index).await {
+                                Ok(block) => block,
+                                Err(error) => break 'child error,
+                            },
+                        };
+                        &held.insert((block_index, block)).1
+                    }
+                };
+                let child = block.node(Node::index(child_id));
+                if let Err(error) = child.walk_step(child_id, directory, &mut cycle) {
+                    break 'child error;
                 }
+                next = child.sibling();
+                handler(child_id, child.flags);
+                if child.is_directory() {
+                    let set = tasks.get_or_insert_with(JoinSet::new);
+                    lore_spawn!(
+                        set,
+                        subtask!(walk_below(
+                            state.clone(),
+                            repository.clone(),
+                            child_id,
+                            child.child(),
+                            handler.clone(),
+                        ))
+                    );
+                }
+                continue 'chain;
             };
-            let child = block.node(Node::index(child_id));
-            child.walk_step(child_id, directory, &mut cycle)?;
-            next = child.sibling();
-            handler(child_id, child.flags);
-            if child.is_directory() {
-                let set = tasks.get_or_insert_with(JoinSet::new);
-                lore_spawn!(
-                    set,
-                    subtask!(walk_below(
-                        state.clone(),
-                        repository.clone(),
-                        child_id,
-                        child.child(),
-                        handler.clone(),
-                    ))
-                );
+            break Some(Box::new(failed));
+        };
+        let joined = match tasks {
+            Some(mut tasks) => {
+                lore_base::lore_drain_tasks!(tasks, StateError::internal("Discard walk task"))
             }
+            None => Ok(()),
+        };
+        match broken {
+            Some(error) => Err(*error),
+            None => joined,
         }
-        if let Some(mut tasks) = tasks {
-            while let Some(joined) = tasks.join_next().await {
-                joined.internal("Discard walk task")??;
-            }
-        }
-        Ok(())
     })
 }
 

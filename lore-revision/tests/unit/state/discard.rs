@@ -6,16 +6,23 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use lore_base::types::Hash;
+use lore_base::types::TypedBytes;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::state::Detach;
 use lore_revision::state::State;
+use lore_revision::state::StateError;
 use lore_storage::hash::hash_string;
 
+use super::HoldingStore;
+use super::InMemoryMarker;
 use super::add;
 use super::directory;
 use super::file;
 use super::fill;
+use super::holding_repository;
 use super::reload;
 use super::with_state;
 
@@ -207,6 +214,206 @@ async fn a_walk_reports_each_node_below_its_root_once() {
         assert!(
             free_list(&state, &repository).await.is_empty(),
             "a walk frees nothing"
+        );
+    })
+    .await;
+}
+
+/// The nodes `root`'s walk reports, the walk's answer beside them.
+async fn walked_below(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    root: NodeID,
+) -> (Result<(), StateError>, Vec<NodeID>) {
+    let walked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = walked.clone();
+    let answer = lore_revision::state::node_discard_walk(
+        state.clone(),
+        repository.clone(),
+        root,
+        move |id, _| {
+            sink.lock().expect("the walked nodes").push(id);
+        },
+    )
+    .await;
+    let walked = std::mem::take(&mut *walked.lock().expect("the walked nodes"));
+    (answer, walked)
+}
+
+/// A walk whose chain breaks part way, at a file whose parent link names another directory,
+/// answers the broken chain once the walk of the directory it met before the break has ended:
+/// that directory's file is reported.
+#[tokio::test]
+async fn a_walk_whose_chain_breaks_joins_its_directory_walks_and_fails() {
+    with_state(|repository, state| async move {
+        let d = add(&state, &repository, ROOT_NODE, directory("d"), "d").await;
+        let f = add(&state, &repository, d, file("f"), "f").await;
+        let sub = add(&state, &repository, d, directory("sub"), "sub").await;
+        let g = add(&state, &repository, sub, file("g"), "g").await;
+        let block = state.block(repository.clone(), 0).await.expect("block 0");
+        state.node_edit_for_tests(&block, f, |node| node.parent = ROOT_NODE);
+
+        let (answer, walked) = walked_below(&state, &repository, d).await;
+
+        assert!(
+            answer.is_err_and(|error| error.is_invalid_node_hierarchy()),
+            "the misparented file breaks the chain"
+        );
+        assert!(walked.contains(&sub), "the directory before the break");
+        assert!(walked.contains(&g), "the joined walk of `sub` reports `g`");
+        assert!(!walked.contains(&f), "the misparented file is not reported");
+    })
+    .await;
+}
+
+/// A directory `m` whose chain runs the directory `a`, holding the file `x`, then a node `b`.
+struct OverTwoBlocks {
+    m: NodeID,
+    a: NodeID,
+    x: NodeID,
+}
+
+/// Builds [`OverTwoBlocks`]. `make_b(m)` adds `b` below `m` and answers `b` and a node it added
+/// in block 1.
+async fn over_two_blocks<F, Fut>(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    make_b: F,
+) -> (OverTwoBlocks, NodeID)
+where
+    F: FnOnce(NodeID) -> Fut,
+    Fut: std::future::Future<Output = (NodeID, NodeID)>,
+{
+    let m = add(state, repository, ROOT_NODE, directory("m"), "m").await;
+    let a = add(state, repository, m, directory("a"), "a").await;
+    let x = add(state, repository, a, file("x"), "x").await;
+    let (b, in_block_1) = make_b(m).await;
+    assert_eq!(NodeBlock::index(in_block_1), 1, "the node lies in block 1");
+    let block = state.block(repository.clone(), 0).await.expect("block 0");
+    state.node_edit_for_tests(&block, m, |node| node.child = a);
+    state.node_edit_for_tests(&block, a, |node| node.sibling = b);
+    let block = state
+        .block(repository.clone(), NodeBlock::index(b))
+        .await
+        .expect("`b`'s block");
+    state.node_edit_for_tests(&block, b, |node| node.sibling = INVALID_NODE);
+    (OverTwoBlocks { m, a, x }, in_block_1)
+}
+
+/// `written` saved, then read back through a [`HoldingStore`] with block 0 in memory: the store,
+/// the repository reading through it, the State, block 0, and the stored hash of block 1.
+async fn read_back_holding(
+    written: &Arc<State>,
+    backing: &Arc<RepositoryContext>,
+) -> (
+    Arc<HoldingStore>,
+    Arc<RepositoryContext>,
+    Arc<State>,
+    Arc<NodeBlock>,
+    Hash,
+) {
+    let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
+    let stored = written
+        .serialize(backing.clone(), &token)
+        .await
+        .expect("the State serializes");
+    let (store, repository) = holding_repository(backing).await;
+    let state = State::deserialize(repository.clone(), stored)
+        .await
+        .expect("the State loads");
+    let addresses = state
+        .node_block_address_list(repository.clone())
+        .await
+        .expect("the address list");
+    let block_0 = state.block(repository.clone(), 0).await.expect("block 0");
+    let block_1 = addresses.as_type_slice::<Hash>()[1];
+    (store, repository, state, block_0, block_1)
+}
+
+/// A walk one of whose directory walks fails joins the others before it answers: below `m`, the
+/// walk of `a`, whose file names another parent, fails, and the walk of `b` loads block 1, which
+/// holds `b`'s file and is held until `b`'s walk asks for it. `b`'s file is still reported.
+#[tokio::test]
+async fn a_walk_whose_directory_walk_fails_joins_the_others() {
+    with_state(|backing, written| async move {
+        let (state_ref, repository_ref) = (&written, &backing);
+        let (tree, y) = over_two_blocks(&written, &backing, |m| async move {
+            let b = add(state_ref, repository_ref, m, directory("b"), "b").await;
+            let filler = add(
+                state_ref,
+                repository_ref,
+                ROOT_NODE,
+                directory("fill"),
+                "fill",
+            )
+            .await;
+            fill(state_ref, repository_ref, filler, 0).await;
+            (b, add(state_ref, repository_ref, b, file("y"), "y").await)
+        })
+        .await;
+        let block = written.block(backing.clone(), 0).await.expect("block 0");
+        written.node_edit_for_tests(&block, tree.x, |node| node.parent = ROOT_NODE);
+        let (store, repository, state, _block_0, block_1) =
+            read_back_holding(&written, &backing).await;
+        store.hold(block_1);
+        let gets = store.gets();
+
+        let ((answer, walked), ()) =
+            tokio::join!(walked_below(&state, &repository, tree.m), async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while store.gets() == gets {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the walk of `b` loads block 1");
+                store.release();
+            });
+
+        assert!(
+            answer.is_err_and(|error| error.is_invalid_node_hierarchy()),
+            "the misparented file fails its directory's walk"
+        );
+        assert!(walked.contains(&y), "`b`'s joined walk reports its file");
+    })
+    .await;
+}
+
+/// A walk whose load of a block in its own chain fails answers that failure once the walk of the
+/// directory it met before has ended: below `m`, `a`'s walk is spawned, then the load of block 1,
+/// which holds `b`, fails. `a`'s file is reported.
+#[tokio::test]
+async fn a_walk_whose_block_load_fails_joins_its_directory_walks() {
+    with_state(|backing, written| async move {
+        let (state_ref, repository_ref) = (&written, &backing);
+        let (tree, _) = over_two_blocks(&written, &backing, |m| async move {
+            let filler = add(
+                state_ref,
+                repository_ref,
+                ROOT_NODE,
+                directory("fill"),
+                "fill",
+            )
+            .await;
+            fill(state_ref, repository_ref, filler, 0).await;
+            let b = add(state_ref, repository_ref, m, file("b"), "b").await;
+            (b, b)
+        })
+        .await;
+        let (store, repository, state, _block_0, block_1) =
+            read_back_holding(&written, &backing).await;
+        store.refuse(block_1);
+
+        let (answer, walked) = walked_below(&state, &repository, tree.m).await;
+
+        assert!(
+            answer.is_err_and(|error| error.is_address_not_found()),
+            "the load of block 1 fails"
+        );
+        assert!(walked.contains(&tree.a), "the directory before the failure");
+        assert!(
+            walked.contains(&tree.x),
+            "the joined walk of `a` reports `x`"
         );
     })
     .await;

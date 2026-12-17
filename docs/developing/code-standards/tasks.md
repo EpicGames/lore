@@ -17,6 +17,7 @@ described below) to ensure `LORE_CONTEXT` propagation.
 | `lore_spawn_guarded!(task)` | Spawn task that must complete before runtime shutdown |
 | `lore_spawn_nocontext!(task)`, `lore_spawn_core_nocontext!(task)`, `lore_spawn_net_nocontext!(task)` | Spawn a task that reads no context and belongs to no call, on the current, core or net runtime |
 | `lore_drain_tasks!(tasks, err)` | Drain JoinSet, propagate first error |
+| `lore_drain_tasks!(tasks, err, on_value)` | Drain JoinSet, hand each task's value to `on_value`, propagate first error |
 | `lore_limit_drain_tasks!(tasks, max, err)` | Non-blocking drain with bounded concurrency |
 
 All `lore_spawn!` variants automatically propagate `LORE_CONTEXT` if one is set in the calling task. If no context is
@@ -77,9 +78,9 @@ Join every task a function spawns before the function returns, on every return p
 for through a counter or a notification instead, is a defect. Only a task spawned to keep running in the background
 outlives the function that spawned it, and that is rare.
 
-Prefer `JoinSet` over storing individual `JoinHandle`s for multi-task coordination. Use `lore_drain_tasks!` for simple
-parallel operations with first-error semantics. When you need to process individual results, drain the JoinSet manually
-with `join_next().await`.
+Prefer `JoinSet` over storing individual `JoinHandle`s for multi-task coordination. Use `lore_drain_tasks!` for parallel
+operations with first-error semantics, with an `on_value` closure when you need each task's value. Drain the JoinSet
+manually with `join_next().await` where a result needs more than a closure.
 
 ## Task cancellation
 

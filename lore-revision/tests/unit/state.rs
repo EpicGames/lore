@@ -766,6 +766,51 @@ async fn loading_a_node_block_leaves_no_task_holding_the_repository() {
     );
 }
 
+/// A save whose read of the node block address list fails answers that failure once the block
+/// write it started has run: the write reads the block's name table, which a block loaded alone
+/// lacks.
+#[tokio::test]
+async fn a_save_whose_address_list_read_fails_joins_its_block_writes() {
+    let backing = null_repository().await;
+    let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
+    let first = State::new();
+    add_dirty_node(&first, backing.clone(), ROOT_NODE, "a.txt", NodeFlags::File).await;
+    let stored = first
+        .serialize(backing.clone(), &token)
+        .await
+        .expect("the State serializes");
+
+    let (store, repository) = holding_repository(&backing).await;
+    let loader = State::deserialize(repository.clone(), stored)
+        .await
+        .expect("the State loads");
+    let block = loader.block(repository.clone(), 0).await.expect("block 0");
+    assert!(
+        !block.is_nametable_deserialized(),
+        "a block loaded alone lacks its name table"
+    );
+    let state = State::deserialize(repository.clone(), stored)
+        .await
+        .expect("the State loads");
+    let tree = state.tree(repository.clone()).await.expect("the tree");
+    store.refuse(tree.hash_node);
+    state.block_modified_for_tests(block.clone(), 0);
+
+    let failed = state
+        .serialize(repository.clone(), &token)
+        .await
+        .expect_err("the address list read fails");
+
+    assert!(
+        failed.is_address_not_found(),
+        "the address list read's answer: {failed}"
+    );
+    assert!(
+        block.is_nametable_deserialized(),
+        "the block write ran before the save answered"
+    );
+}
+
 /// A node block read the store fails, though it answers the reads after, fails with the store's
 /// answer: the block is in the current format, so no older format's read answers in its place.
 #[tokio::test]

@@ -2825,7 +2825,10 @@ impl State {
     }
 
     /// Writes the dirty node blocks and the list of their addresses, and points the tree at the
-    /// list.
+    /// list. Every block write runs to its end before it returns, and the first error is
+    /// answered: the address list's read, then the writes' in the order they end. The read's
+    /// result is split into the list and its error before the drain, so the list's write does not
+    /// hold the error. After a failed read the list is empty, and the drain records no address.
     ///
     /// Its own future, as are the other phases of [`Self::serialize`]: inline, what each phase
     /// holds across its awaits would be reserved in every state of it.
@@ -2890,33 +2893,34 @@ impl State {
             );
         }
 
-        let hash_node = self.tree_readonly()?.hash_node;
-        let mut block_hash_bytes = self
-            .node_block_addresses(repository, hash_node, block_count)
-            .await?
-            .clone_and_resize_zeroed::<Hash>(block_count);
-        {
-            let block_hash = block_hash_bytes.as_type_slice_mut();
-
-            let mut final_error = Ok(());
-            let mut task_error = Ok(());
-            while let Some(task) = tasks.join_next().await {
-                if let Ok(result) = task {
-                    if let Ok((address, block_index)) = result {
-                        block_hash[block_index] = address.hash;
-                    } else {
-                        final_error = Err(result.unwrap_err());
-                    }
-                } else {
-                    task_error = Err(StateError::internal_with_context(
-                        task.unwrap_err(),
-                        "Failed to serialize node block task",
-                    ));
-                }
-            }
-            final_error?;
-            task_error?;
+        let (mut block_hash_bytes, listed) = match async move {
+            let hash_node = self.tree_readonly()?.hash_node;
+            Ok::<_, StateError>(
+                self.node_block_addresses(repository, hash_node, block_count)
+                    .await?
+                    .clone_and_resize_zeroed::<Hash>(block_count),
+            )
         }
+        .await
+        {
+            Ok(bytes) => (bytes, Ok(())),
+            Err(error) => (bytes::BytesMut::new(), Err(error)),
+        };
+        let joined = {
+            let block_hash = block_hash_bytes.as_type_slice_mut::<Hash>();
+            lore_base::lore_drain_tasks!(
+                tasks,
+                StateError::internal("Failed to serialize node block task"),
+                |(address, block_index): (Address, usize)| {
+                    debug_assert!(listed.is_err() || block_index < block_hash.len());
+                    if let Some(hash) = block_hash.get_mut(block_index) {
+                        *hash = address.hash;
+                    }
+                }
+            )
+        };
+        listed?;
+        joined?;
 
         // Write out the block address list
         let block_hash_bytes = block_hash_bytes.freeze();
@@ -3086,7 +3090,8 @@ impl State {
     }
 
     /// Writes the dirty file metadata blocks and the list of their addresses, and points the tree
-    /// at the list.
+    /// at the list. Every block write runs to its end before it returns, and the first error to
+    /// end is answered.
     async fn serialize_file_metadata_blocks(
         &self,
         repository: &Arc<RepositoryContext>,
@@ -3139,26 +3144,12 @@ impl State {
                 .clone_and_resize_zeroed::<Hash>(block_count)
         };
         {
-            let block_hash = block_hash_bytes.as_type_slice_mut();
-
-            let mut final_error = Ok(());
-            let mut task_error = Ok(());
-            while let Some(task) = tasks.join_next().await {
-                if let Ok(result) = task {
-                    if let Ok((address, block_index)) = result {
-                        block_hash[block_index] = address.hash;
-                    } else {
-                        final_error = Err(result.unwrap_err());
-                    }
-                } else {
-                    task_error = Err(StateError::internal_with_context(
-                        task.unwrap_err(),
-                        "Failed to serialize file metadata block task",
-                    ));
-                }
-            }
-            final_error?;
-            task_error?;
+            let block_hash = block_hash_bytes.as_type_slice_mut::<Hash>();
+            lore_base::lore_drain_tasks!(
+                tasks,
+                StateError::internal("Failed to serialize file metadata block task"),
+                |(address, block_index): (Address, usize)| block_hash[block_index] = address.hash
+            )?;
         }
 
         // Write out the block address list
