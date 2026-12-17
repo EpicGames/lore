@@ -40,7 +40,7 @@ use crate::fs::filesystem_provider::DirectoryEntry;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::StageIntent;
 use crate::fs::os::FileListItem;
 use crate::lore::*;
@@ -324,7 +324,7 @@ async fn list_walk_path(
 /// [`crate::fs::os::list_path`] gives for the file system: a directory with its entries, a file
 /// described by its own name, or nothing.
 async fn list_through_operation(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     path: &RelativePath,
 ) -> Result<crate::fs::os::PathListingResult, StateError> {
     use crate::fs::os::EntryListing;
@@ -378,7 +378,7 @@ async fn list_through_operation(
 /// than the file system, as one outside the tree it tracks, which is what a nested repository's
 /// directory is.
 async fn nested_repository_root(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     parent: &RelativePath,
     probe: &mut std::path::PathBuf,
     name: &str,
@@ -545,7 +545,7 @@ async fn diff_filesystem_subtree_impl(
 /// alone is neither reported nor marked dirty. A scan of the parent, or `lore stage --scan` of the
 /// path, settles it.
 pub(crate) async fn named_beside_tree(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     state: &Arc<State>,
     repository: &Arc<RepositoryContext>,
     mut node: NodeID,
@@ -577,7 +577,7 @@ pub(crate) async fn named_beside_tree(
 ///
 /// A cold path, boxed by its caller: only a named path spelled other than the tree reaches it.
 pub(crate) async fn holds_tree_spelling(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     state: &Arc<State>,
     repository: &Arc<RepositoryContext>,
     node: NodeID,
@@ -699,7 +699,7 @@ async fn diff_named_beside(
 /// `current_node` is what the working copy last held, which is what says whether a recorded
 /// modification time can answer for `from_node`.
 async fn compare_single_file_against_state(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: Arc<RepositoryContext>,
     from_node: Option<&Node>,
     current_node: Option<&Node>,
@@ -3197,7 +3197,7 @@ async fn diff_named_type_change(
 async fn descends_into_replacement(
     replacement: NodeID,
     intent: FilesystemDiffIntent,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     parent: &RelativePath,
     probe: &mut std::path::PathBuf,
     name: &str,
@@ -4020,7 +4020,7 @@ pub(crate) struct ListedSpellings {
 impl ListedSpellings {
     /// Lists `directory`, holding nothing where it cannot be listed and skipping an entry that
     /// cannot be read, which leaves the listing short.
-    pub(crate) async fn read(operation: &InstanceOperationImpl, directory: &RelativePath) -> Self {
+    pub(crate) async fn read(operation: &InstanceReadOperation, directory: &RelativePath) -> Self {
         let mut listed = Self::default();
         if let Ok(mut listing) = operation.read_directory(directory).await {
             listed.complete = true;

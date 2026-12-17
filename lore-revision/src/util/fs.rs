@@ -18,7 +18,7 @@ use super::path::path_depth;
 use crate::MAX_CONCURRENT_TREE_TASKS;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::lore_debug;
 use crate::lore_trace;
 use crate::lore_warn;
@@ -383,7 +383,7 @@ impl ResolvedPrefixes {
 /// the syscall pool per path.
 #[lore_macro::test_pub]
 pub(crate) async fn resolve_prefixes(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     base_path: impl AsRef<Path>,
     paths: &[DepthPath],
 ) -> ResolvedPrefixes {
@@ -559,7 +559,7 @@ fn ambiguous_spelling(find_path: &RelativePath) -> tokio::io::Error {
 ///
 /// A path the file system does not hold is an error rather than a case.
 pub async fn filesystem_path(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     base: &str,
     find_path: &RelativePath,
     prefixes: Option<&ResolvedPrefixes>,
@@ -579,7 +579,7 @@ pub async fn filesystem_path(
 /// `base` and the base is taken off the answer at the end -- a view moving rather than a path
 /// being built.
 pub async fn filesystem_path_and_info(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     base: &str,
     find_path: &RelativePath,
     prefixes: Option<&ResolvedPrefixes>,
@@ -704,7 +704,7 @@ fn log_resolved_case(found: &str, requested: &str, base: &str) {
 }
 
 pub fn filesystem_path_fork<'a>(
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceReadOperation,
     base: &str,
     find_path: &RelativePath,
 ) -> Pin<Box<dyn Future<Output = tokio::io::Result<RelativePath>> + Send + 'a>> {

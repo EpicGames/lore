@@ -142,7 +142,7 @@ use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::realize::stage_destination_ancestors;
 use crate::fs::realize::stage_realized_change;
@@ -7498,7 +7498,7 @@ impl State {
 /// Wraps [`rebase_staged_state_in`] with the instance anchor I/O.
 pub async fn rebase_staged_anchor(
     repository: Arc<RepositoryContext>,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     new_current_signature: Hash,
     force: bool,
     realized: bool,
@@ -7565,18 +7565,21 @@ pub async fn rebase_staged_state(
     new_current_signature: Hash,
     force: bool,
 ) -> Result<Option<Hash>, StateError> {
-    crate::fs::filesystem_provider::with_operation(repository.file_system(), async |operation| {
-        rebase_staged_state_in(
-            &operation,
-            repository.clone(),
-            old_staged_signature,
-            new_current_signature,
-            force,
-            true,
-            None,
-        )
-        .await
-    })
+    crate::fs::filesystem_provider::with_read_operation(
+        repository.file_system(),
+        async |operation| {
+            rebase_staged_state_in(
+                &operation,
+                repository.clone(),
+                old_staged_signature,
+                new_current_signature,
+                force,
+                true,
+                None,
+            )
+            .await
+        },
+    )
     .await
 }
 
@@ -7587,7 +7590,7 @@ pub async fn rebase_staged_state(
 /// recorded on the way are stored. A dirty path the working tree then agrees with is dropped:
 /// its marker was left by a change the sync or switch overwrote.
 pub(crate) async fn rebase_staged_state_in(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     old_staged_signature: Hash,
     new_current_signature: Hash,
@@ -10488,7 +10491,7 @@ fn walk_filter_mode(filter_mode: FilterMode, intent: FilesystemDiffIntent) -> Fi
 /// walks over one tree uses `diff_filesystem_queuing` instead.
 #[allow(clippy::too_many_arguments)]
 pub fn diff_filesystem<'a>(
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceReadOperation>,
     from: FilesystemDiffTree,
     current: FilesystemDiffTree,
     path: Option<RelativePath>,
@@ -10514,7 +10517,7 @@ pub fn diff_filesystem<'a>(
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn diff_filesystem_queuing(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     from: FilesystemDiffTree,
     current: FilesystemDiffTree,
     path: Option<RelativePath>,
@@ -10824,7 +10827,7 @@ pub(crate) async fn clear_propagation(
 /// [`diff_filesystem`] is the entry for a caller holding a path rather than roots.
 #[allow(clippy::too_many_arguments)]
 pub async fn diff_filesystem_subtree(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     from: NodeMapping,
     current: NodeMapping,
     filesystem_path: RelativePath,
@@ -10854,7 +10857,7 @@ pub async fn diff_filesystem_subtree(
 
 #[allow(clippy::too_many_arguments)]
 fn diff_filesystem_with_mounts(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     from: NodeMapping,
     current: NodeMapping,
     filesystem_path: RelativePath,
@@ -10929,7 +10932,7 @@ impl LinkMountWork {
 /// than following it out of the tree.
 #[lore_macro::test_pub]
 pub(crate) async fn link_mount_work(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     linked: Option<(NodeID, crate::link::LinkedState)>,
     mount: &RelativePath,
     names_all: bool,
@@ -10997,7 +11000,7 @@ pub(crate) async fn link_mount_work(
 
 /// Whether the working tree holds anything at `path` but an empty directory: an incoming
 /// revision writing there could overwrite it.
-pub(crate) async fn holds_anything(operation: &InstanceOperationImpl, path: &RelativePath) -> bool {
+pub(crate) async fn holds_anything(operation: &InstanceReadOperation, path: &RelativePath) -> bool {
     match operation.read_directory(path).await {
         Ok(mut listing) => listing.next_with_untracked().await.is_some(),
         Err(_) => !matches!(operation.file_info(path).await, Ok(info) if !info.exists()),
@@ -11008,7 +11011,7 @@ pub(crate) async fn holds_anything(operation: &InstanceOperationImpl, path: &Rel
 /// removing what `path` holds would follow out of the tree. Read from the listing of the parent,
 /// which names a link as what it is.
 pub(crate) async fn holds_untracked_kind(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     path: &RelativePath,
 ) -> bool {
     let Ok(mut listing) = operation.read_directory(&path.parent_path()).await else {
@@ -11035,7 +11038,7 @@ pub(crate) async fn holds_untracked_kind(
 /// than changed but must not name less.
 #[allow(clippy::too_many_arguments)]
 pub async fn diff_filesystem_listed(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     from: FilesystemDiffTree,
     current: FilesystemDiffTree,
     paths: Vec<RelativePath>,
@@ -11257,7 +11260,7 @@ pub(crate) async fn both_hold_directory(
 
 /// Hands one diff to `operation`, which answers with the walk behind a stream.
 fn diff_with(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     context: FilesystemDiffContext,
 ) -> ChangeStream<FilesystemDiffStats> {
     operation.changes_from_filesystem_to_state(context)
@@ -11693,7 +11696,7 @@ pub fn file_matches_node<'a>(
     file_size: u64,
     file_mtime: u64,
     file_path: &'a impl WalkPath,
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceReadOperation,
     established: &'a lore_storage::ContentHashes,
 ) -> impl Future<Output = Result<NodeComparison, StateError>> + 'a {
     async move {
@@ -11807,7 +11810,7 @@ pub async fn file_modification(
     file_size: u64,
     file_path: &impl WalkPath,
     force_check_hash: bool,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     established: &lore_storage::ContentHashes,
 ) -> Result<FileModification, StateError> {
     // Assume files are identical if size and timestamp match
@@ -11879,7 +11882,7 @@ pub fn file_modified_against_node<'a>(
     file_size: u64,
     file_path: &'a impl WalkPath,
     node_is_current: bool,
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceReadOperation,
     established: &'a lore_storage::ContentHashes,
 ) -> impl Future<Output = Result<FileModification, StateError>> + 'a {
     async move {

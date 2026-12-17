@@ -119,7 +119,7 @@ async fn read_changes_via(
     };
     let mut stream = match paths {
         Some(paths) => lore_revision::state::diff_filesystem_listed(
-            &operation,
+            operation.read_operation(),
             from,
             current,
             paths,
@@ -130,7 +130,7 @@ async fn read_changes_via(
         .await
         .expect("Failed to diff the listed paths"),
         None => lore_revision::state::diff_filesystem(
-            &operation,
+            operation.read_operation(),
             from,
             current,
             None,
@@ -401,7 +401,7 @@ fn whole_tree_context(
     current: Arc<State>,
 ) -> FilesystemDiffContext {
     FilesystemDiffContext {
-        operation: operation.clone(),
+        operation: operation.read_operation().clone(),
         from: NodeMapping::root(repository.clone(), staged),
         current: NodeMapping::root(repository.clone(), current),
         filesystem_path: RelativePath::new(),

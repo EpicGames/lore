@@ -1421,7 +1421,7 @@ impl Working {
         intent: FilesystemDiffIntent,
     ) -> (Vec<NodeChange>, FilesystemDiffStats) {
         let diff = FilesystemDiffContext {
-            operation: operation.clone(),
+            operation: operation.read_operation().clone(),
             from,
             current: self.mapping(&self.current, at).await,
             filesystem_path: path(at),

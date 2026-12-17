@@ -22,8 +22,8 @@ use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::DirectoryEntry;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::interface::LoreArray;
 use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
@@ -175,7 +175,7 @@ pub async fn check_dirty(
     paths: LoreArray<LoreString>,
 ) -> Result<Hash, DirtyError> {
     let relative_paths = relative_user_paths(&repository, &paths).await?;
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         let marked = mark_paths_in_operation::<RecordCheck>(
             &operation,
             repository.clone(),
@@ -232,7 +232,7 @@ pub(crate) async fn dirty_relative_paths(
     repository: Arc<RepositoryContext>,
     paths: Vec<RelativePath>,
 ) -> Result<Hash, DirtyError> {
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         dirty_relative_paths_in_operation(&operation, repository, paths, None).await
     })
     .await
@@ -300,7 +300,7 @@ pub(crate) struct MovedNode {
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 pub(crate) fn dirty_relative_paths_in_operation<'a>(
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     paths: Vec<RelativePath>,
     carried: Option<&'a CarriedMarks>,
@@ -335,7 +335,7 @@ impl Marked {
 /// [`dirty_relative_paths_in_operation`] settling each file both the working tree and the current
 /// revision hold by `C`, leaving the staged anchor to the caller.
 async fn mark_paths_in_operation<C: FileCheck>(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     mut paths: Vec<RelativePath>,
     carried: Option<&CarriedMarks>,
@@ -609,7 +609,7 @@ async fn staged_apart(
 /// A staged tree left holding nothing, as a cleared mark or a discarded add can leave it, is stored
 /// as no staged revision ([`layer::store_staged_or_clear`]). A dry run stores nothing.
 async fn dirty_into_layer<C: FileCheck>(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     layer: &layer::Layer,
     remains: &[RelativePath],
@@ -712,7 +712,7 @@ pub(crate) async fn dirty_relative_paths_in(
     state_staged: Arc<State>,
     paths: Vec<RelativePath>,
 ) -> Result<Hash, DirtyError> {
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         dirty_relative_paths_in_masked::<MarkEvery>(
             &operation,
             repository,
@@ -731,7 +731,7 @@ pub(crate) async fn dirty_relative_paths_in(
 /// call reads the working tree through, settling each file both the working tree and the current
 /// revision hold by `C`.
 async fn dirty_relative_paths_in_masked<C: FileCheck>(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -760,7 +760,7 @@ async fn dirty_relative_paths_in_masked<C: FileCheck>(
 /// running through a node that is no directory is left unmarked, with one warning
 /// ([`warn_through_no_directory`]).
 pub(crate) async fn dirty_drawn_paths_in<C: FileCheck>(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -841,7 +841,7 @@ pub(crate) struct DirtyWalk {
     /// marks its own trees while its paths and its filesystem are the parent's, so this is the
     /// parent's operation whatever `repository` names. `None` for a walk that marks deletions
     /// alone, which reads nothing of the working tree ([`Self::marking_deletions`]).
-    operation: Option<Arc<InstanceOperationImpl>>,
+    operation: Option<Arc<InstanceReadOperation>>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -932,7 +932,7 @@ impl DirtyWalk {
     /// base ([`State::hold_base`]), so a node's return to its committed place reads it once.
     #[lore_macro::test_pub]
     async fn new(
-        operation: Arc<InstanceOperationImpl>,
+        operation: Arc<InstanceReadOperation>,
         repository: Arc<RepositoryContext>,
         state_current: Arc<State>,
         state_staged: Arc<State>,
@@ -983,7 +983,7 @@ impl DirtyWalk {
 
     /// The operation the walk reads the working tree through, which a walk marking deletions alone
     /// lacks.
-    fn operation(&self) -> Result<&Arc<InstanceOperationImpl>, DirtyError> {
+    fn operation(&self) -> Result<&Arc<InstanceReadOperation>, DirtyError> {
         self.operation
             .as_ref()
             .ok_or_else(|| DirtyError::internal("A walk marking deletions read the working tree"))

@@ -182,7 +182,9 @@ async fn a_tracked_layer_path_the_ignore_file_names_is_looked_up_below_the_sourc
                     .file_system()
                     .begin_operation()
                     .await
-                    .expect("beginning an operation"),
+                    .expect("beginning an operation")
+                    .read_operation()
+                    .clone(),
                 repository.clone(),
                 state.clone(),
                 state,
@@ -613,7 +615,9 @@ async fn walk_root(repository: &Arc<RepositoryContext>, state: &Arc<State>) -> A
             .file_system()
             .begin_operation()
             .await
-            .expect("beginning an operation"),
+            .expect("beginning an operation")
+            .read_operation()
+            .clone(),
         repository.clone(),
         state.clone(),
         state.clone(),
@@ -1038,7 +1042,9 @@ async fn a_directory_held_as_a_link_is_walked(count: usize) {
                 .file_system()
                 .begin_operation()
                 .await
-                .expect("beginning an operation"),
+                .expect("beginning an operation")
+                .read_operation()
+                .clone(),
             repository.clone(),
             current,
             staged.clone(),
@@ -1091,7 +1097,9 @@ async fn a_walk_holds_its_current_state_as_the_base_of_its_staged_tree() {
                 .file_system()
                 .begin_operation()
                 .await
-                .expect("beginning an operation"),
+                .expect("beginning an operation")
+                .read_operation()
+                .clone(),
             instance.repository.clone(),
             current.clone(),
             staged.clone(),

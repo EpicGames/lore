@@ -394,7 +394,7 @@ impl ChainRoot {
 pub struct FilesystemDiffContext {
     /// The operation the walk reads the working tree through, carried here because the walk
     /// spawns tasks and so needs one it can own rather than borrow.
-    pub operation: Arc<InstanceOperationImpl>,
+    pub operation: Arc<InstanceReadOperation>,
     pub from: NodeMapping,
     pub current: NodeMapping,
     /// The path as the file system spells it, which parts from the mappings' own spelling only

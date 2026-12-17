@@ -5066,7 +5066,7 @@ async fn a_mount_whose_linked_revision_cannot_be_opened_holds_unknown_work() {
         LORE_CONTEXT
             .scope(
                 setup_test_execution(),
-                link_mount_work(&operation, None, &mount, false, |_| false),
+                link_mount_work(operation.read_operation(), None, &mount, false, |_| false),
             )
             .await
             .expect("an unopened link still answers for its mount")
@@ -5147,7 +5147,7 @@ async fn a_mount_names_its_modified_files_in_path_order() {
             .scope(
                 setup_test_execution(),
                 link_mount_work(
-                    &operation,
+                    operation.read_operation(),
                     Some((vendor, (repository.clone(), linked.clone()))),
                     &mount,
                     names_all,

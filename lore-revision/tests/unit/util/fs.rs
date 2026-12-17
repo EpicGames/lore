@@ -351,7 +351,7 @@ async fn resolved_prefixes_answer_for_the_paths_under_them() {
 
     // Shallowest first, as the caller has them.
     let shared = depth_paths(&["assets", "assets/meshes"]);
-    let prefixes = resolve_prefixes(&operation, dir.path(), &shared).await;
+    let prefixes = resolve_prefixes(operation.read_operation(), dir.path(), &shared).await;
 
     assert_eq!(prefixes.len(), 2);
     assert_eq!(prefixes.longest_prefix_of("assets"), Some((1, "Assets")));
@@ -393,7 +393,7 @@ async fn resolved_prefixes_leave_out_what_they_cannot_settle() {
     std::fs::create_dir(dir.path().join("Assets")).expect("create dir");
 
     let shared = depth_paths(&["absent", "absent/deeper"]);
-    let prefixes = resolve_prefixes(&operation, dir.path(), &shared).await;
+    let prefixes = resolve_prefixes(operation.read_operation(), dir.path(), &shared).await;
     assert!(prefixes.is_empty(), "nothing there resolves");
 
     // The path still resolves through the walk, which reports it as missing
@@ -411,7 +411,7 @@ async fn resolved_prefixes_leave_out_what_they_cannot_settle() {
     std::fs::create_dir(dir.path().join("assets")).expect("create second variation");
     let shared = depth_paths(&["ASSETS"]);
     assert!(
-        resolve_prefixes(&operation, dir.path(), &shared)
+        resolve_prefixes(operation.read_operation(), dir.path(), &shared)
             .await
             .is_empty(),
         "two case variations answer for it, so the caller has to fork and decide"
@@ -430,7 +430,12 @@ async fn a_resolved_prefix_does_not_survive_the_directory_being_renamed() {
     std::fs::create_dir(dir.path().join("Assets")).expect("create dir");
     std::fs::write(dir.path().join("Assets").join("rock.mesh"), b"").expect("write file");
 
-    let prefixes = resolve_prefixes(&operation, dir.path(), &depth_paths(&["Assets"])).await;
+    let prefixes = resolve_prefixes(
+        operation.read_operation(),
+        dir.path(),
+        &depth_paths(&["Assets"]),
+    )
+    .await;
     assert_eq!(prefixes.longest_prefix_of("Assets"), Some((1, "Assets")));
 
     std::fs::rename(dir.path().join("Assets"), dir.path().join("ASSETS")).expect("rename");
@@ -474,7 +479,7 @@ async fn a_resolved_prefix_answers_exactly_as_the_walk_would() {
         "assets/meshes",
         "absent",
     ]);
-    let prefixes = resolve_prefixes(&operation, dir.path(), &shared).await;
+    let prefixes = resolve_prefixes(operation.read_operation(), dir.path(), &shared).await;
 
     for asked in [
         // Given exactly as the filesystem holds it.
