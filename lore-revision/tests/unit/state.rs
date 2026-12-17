@@ -5088,7 +5088,11 @@ async fn a_remote_list_check_writes_the_fragment_as_an_entry_without_its_payload
         .await
         .expect("the local metadata");
 
-    assert!(lists, "the remote lists the address");
+    assert_eq!(
+        lists.expect("the remote answers"),
+        Some(true),
+        "the remote lists the address"
+    );
     assert_eq!(
         (
             held.match_made,
@@ -5099,6 +5103,41 @@ async fn a_remote_list_check_writes_the_fragment_as_an_entry_without_its_payload
             FragmentFlags::PayloadStoredDurable.bits()
         )
     );
+}
+
+/// A cancelled call asks the remote nothing, and answers that it cannot tell whether the remote
+/// holds an address as a list, rather than that the remote does not.
+#[tokio::test]
+async fn a_cancelled_remote_list_check_answers_nothing() {
+    use lore_base::error::Disconnected;
+    use lore_revision::repository::RemoteState;
+    use lore_revision::runtime::Cancellation;
+    use lore_revision::test_util::context_with_state;
+    use lore_revision::util::request_tracker::StoreRequestTracker;
+    use lore_transport::ProtocolError;
+
+    let repository =
+        context_with_state(RemoteState::Failed(ProtocolError::from(Disconnected))).await;
+    let address = Address::zero_context_hash(hash::hash_slice(b"a list the remote holds"));
+    let cancellation = Cancellation::new();
+    cancellation.cancel();
+    let cancelled = Arc::new(
+        lore_revision::interface::ExecutionContext::new_client(
+            lore_revision::interface::LoreGlobalArgs::default(),
+            lore_revision::relay::EventDispatcher::no_dispatch(),
+        )
+        .with_cancellation(cancellation),
+    );
+    let tracker = StoreRequestTracker::default();
+    let lists = LORE_CONTEXT
+        .scope(
+            cancelled,
+            lore_revision::state::remote_lists_fragments(&repository, address, &tracker),
+        )
+        .await;
+
+    assert_eq!(lists.expect("a cancelled check fails nothing"), None);
+    assert_eq!(tracker.lookups(), 0);
 }
 
 /// A link whose revision cannot be opened answers for nothing in its mount, so a mount holding a

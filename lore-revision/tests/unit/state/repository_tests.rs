@@ -4302,3 +4302,2816 @@ mod block_single_flight {
             .expect("Test task failed");
     }
 }
+
+mod new_file_stream {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Poll;
+
+    use futures::StreamExt;
+    use futures::task::ArcWake;
+    use lore_revision::state::new_file_contents;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+
+    /// Records whether the waker of a poll was woken.
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl ArcWake for Woken {
+        fn wake_by_ref(woken: &Arc<Self>) {
+            woken.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Woken {
+        fn take(&self) -> bool {
+            self.0.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    type Item = Option<Result<Address, StateError>>;
+
+    /// Polls `stream` once with a waker that sets `woken`.
+    fn poll_next(
+        stream: &mut (impl futures::Stream<Item = Result<Address, StateError>> + Unpin),
+        woken: &Arc<Woken>,
+    ) -> Poll<Item> {
+        let waker = futures::task::waker(woken.clone());
+        stream.poll_next_unpin(&mut std::task::Context::from_waker(&waker))
+    }
+
+    fn address(index: u64) -> Address {
+        Address::zero_context_hash(Hash::hash_buffer(&index.to_le_bytes()))
+    }
+
+    fn failure() -> StateError {
+        StateError::internal("a directory failed")
+    }
+
+    /// Polls `stream` until it ends, checking that it yields only addresses and is never pending.
+    fn drain(
+        stream: &mut (impl futures::Stream<Item = Result<Address, StateError>> + Unpin),
+        woken: &Arc<Woken>,
+    ) -> Vec<Address> {
+        let mut yielded = Vec::new();
+        loop {
+            match poll_next(stream, woken) {
+                Poll::Ready(Some(Ok(address))) => yielded.push(address),
+                Poll::Ready(None) => return yielded,
+                polled => panic!("the stream yields every address and ends: {polled:?}"),
+            }
+        }
+    }
+
+    /// Polls `stream` until it is pending, checking that it yields only addresses until then.
+    fn take_until_pending(
+        stream: &mut (impl futures::Stream<Item = Result<Address, StateError>> + Unpin),
+        woken: &Arc<Woken>,
+    ) -> Vec<Address> {
+        let mut yielded = Vec::new();
+        loop {
+            match poll_next(stream, woken) {
+                Poll::Ready(Some(Ok(address))) => yielded.push(address),
+                Poll::Pending => return yielded,
+                polled @ Poll::Ready(_) => {
+                    panic!("the stream yields every address and is pending: {polled:?}")
+                }
+            }
+        }
+    }
+
+    /// Sends three lists of addresses on `addresses`, and returns the addresses in the order sent.
+    fn send_lists(addresses: &tokio::sync::mpsc::UnboundedSender<Vec<Address>>) -> Vec<Address> {
+        let lists = [
+            vec![address(0), address(1)],
+            vec![address(2)],
+            vec![address(3), address(4)],
+        ];
+        for list in &lists {
+            addresses.send(list.clone()).expect("the stream receives");
+        }
+        lists.concat()
+    }
+
+    /// Every address list sent before the failures sender drops is yielded, in order, whether or
+    /// not the stream was polled pending before the lists were sent. The stream is then pending
+    /// while the addresses sender lives, yields the lists sent after, and ends once it drops.
+    #[test]
+    fn every_list_sent_is_yielded_when_the_failures_sender_drops_first() {
+        for polled_first in [false, true] {
+            let (addresses, sent) = unbounded_channel();
+            let (failures, failed) = unbounded_channel::<StateError>();
+            let mut stream = new_file_contents(sent, failed);
+            let woken = Arc::new(Woken::default());
+            if polled_first {
+                assert!(poll_next(&mut stream, &woken).is_pending());
+            }
+            let expected = send_lists(&addresses);
+            assert_eq!(
+                woken.take(),
+                polled_first,
+                "the lists wake a pending stream"
+            );
+            drop(failures);
+            assert_eq!(
+                take_until_pending(&mut stream, &woken),
+                expected,
+                "polled first: {polled_first}"
+            );
+            woken.take();
+            let expected = send_lists(&addresses);
+            assert!(woken.take(), "the lists wake the stream");
+            drop(addresses);
+            assert_eq!(
+                drain(&mut stream, &woken),
+                expected,
+                "polled first: {polled_first}"
+            );
+        }
+    }
+
+    /// A failure is yielded ahead of the addresses sent before it that the stream has not yielded,
+    /// whether the stream has yielded none of them or the first of a list.
+    #[test]
+    fn a_failure_is_yielded_ahead_of_the_lists_sent_before_it() {
+        for taken in [0, 1] {
+            let (addresses, sent) = unbounded_channel();
+            let (failures, failed) = unbounded_channel();
+            let mut stream = new_file_contents(sent, failed);
+            let woken = Arc::new(Woken::default());
+            let expected = send_lists(&addresses);
+            for address in &expected[..taken] {
+                assert!(
+                    matches!(poll_next(&mut stream, &woken), Poll::Ready(Some(Ok(yielded))) if yielded == *address)
+                );
+            }
+            failures.send(failure()).expect("the stream receives");
+            match poll_next(&mut stream, &woken) {
+                Poll::Ready(Some(Err(err))) => assert!(err.is_internal(), "{err:?}"),
+                polled => panic!("the failure is yielded first, {taken} taken: {polled:?}"),
+            }
+        }
+    }
+
+    /// Every address list sent before the addresses sender drops is yielded, in order, whether or
+    /// not the stream was polled pending before the lists were sent. The stream is then pending
+    /// while the failures sender lives, is woken by the failure sent next, which it yields, and
+    /// ends once the failures sender drops.
+    #[test]
+    fn the_stream_ends_only_once_both_senders_are_dropped() {
+        for polled_first in [false, true] {
+            let (addresses, sent) = unbounded_channel();
+            let (failures, failed) = unbounded_channel();
+            let mut stream = new_file_contents(sent, failed);
+            let woken = Arc::new(Woken::default());
+            if polled_first {
+                assert!(poll_next(&mut stream, &woken).is_pending());
+            }
+            let expected = send_lists(&addresses);
+            assert_eq!(
+                woken.take(),
+                polled_first,
+                "the lists wake a pending stream"
+            );
+            drop(addresses);
+            assert_eq!(
+                take_until_pending(&mut stream, &woken),
+                expected,
+                "polled first: {polled_first}"
+            );
+            failures.send(failure()).expect("the stream receives");
+            assert!(woken.take(), "the failure wakes the stream");
+            match poll_next(&mut stream, &woken) {
+                Poll::Ready(Some(Err(err))) => assert!(err.is_internal(), "{err:?}"),
+                polled => panic!("the failure is yielded: {polled:?}"),
+            }
+            assert!(poll_next(&mut stream, &woken).is_pending());
+            drop(failures);
+            assert!(woken.take(), "the closing wakes the stream");
+            assert!(matches!(poll_next(&mut stream, &woken), Poll::Ready(None)));
+        }
+    }
+}
+
+mod collect_fragment_lists {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    use lore_base::types::Fragment;
+    use lore_base::types::TypedBytes;
+    use lore_revision::runtime::Cancellation;
+    use lore_revision::state::COLLECT_LISTS;
+    use lore_revision::state::COLLECT_LOOKUPS;
+    use lore_revision::state::COLLECT_QUERIES;
+    use lore_revision::state::CollectEntry;
+    use lore_revision::state::CollectFrame;
+    use lore_revision::state::DESCRIBE_BATCH;
+    use lore_revision::state::ListsSeen;
+    use lore_revision::state::NamedBy;
+    use lore_revision::state::collect_new_content_fragments;
+    use lore_revision::state::collect_streamed_addresses;
+    use lore_revision::state::next_list_entry;
+    use lore_revision::store::composite::CompositeStoreBuilder;
+    use lore_storage::FragmentReference;
+    use lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH;
+    use lore_storage::errors::Disconnected;
+    use lore_storage::fragment_flags::FragmentFlags;
+    use lore_storage::test_util::CallGate;
+    use lore_storage::test_util::HookedImmutableStore;
+    use lore_storage::test_util::ImmutableCall;
+
+    use super::*;
+
+    const LEAF_SIZE: u64 = 100;
+
+    /// A repository whose store keeps each payload read, description and query of an address,
+    /// refuses a query of more than `max_query_batch` addresses, fails the call `refused` holds on
+    /// its address, and cancels the cancellation `cancelling` holds at the call it names.
+    struct Fixture {
+        repository: Arc<RepositoryContext>,
+        /// The repository the collections read through: `repository`, unless the test reads
+        /// through another store.
+        collecting: Arc<RepositoryContext>,
+        calls: Arc<Mutex<Vec<(ImmutableCall, Address)>>>,
+        refused: Arc<Mutex<Option<(ImmutableCall, Address)>>>,
+        /// How many calls the store has failed as `refused` holds.
+        refusals: Arc<std::sync::atomic::AtomicUsize>,
+        cancelling: Arc<Mutex<Option<(ImmutableCall, Address, Cancellation)>>>,
+        /// The address the store describes as a fragment list, whatever it holds there.
+        listed: Arc<Mutex<Option<Address>>>,
+        test_repository: crate::helper::TestRepository,
+    }
+
+    impl Fixture {
+        async fn new(
+            immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+            mutable_store: Arc<dyn lore_storage::MutableStore>,
+            max_query_batch: Option<usize>,
+            gate: Option<Arc<CallGate>>,
+        ) -> Self {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let refused: Arc<Mutex<Option<(ImmutableCall, Address)>>> = Arc::default();
+            let cancelling: Arc<Mutex<Option<(ImmutableCall, Address, Cancellation)>>> =
+                Arc::default();
+            let listed: Arc<Mutex<Option<Address>>> = Arc::default();
+            let (kept, refusing, cancel) = (calls.clone(), refused.clone(), cancelling.clone());
+            let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let refusing_count = refusals.clone();
+            let listing = listed.clone();
+            let store = HookedImmutableStore::wrap_describing(
+                immutable_store,
+                max_query_batch,
+                gate,
+                move |call, _, address| {
+                    if *refusing.lock().unwrap() == Some((call, address)) {
+                        refusing_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return Err(lore_storage::StoreError::from(Disconnected));
+                    }
+                    if let Some((at, on, cancellation)) = &*cancel.lock().unwrap()
+                        && (*at, *on) == (call, address)
+                    {
+                        cancellation.cancel();
+                    }
+                    if matches!(
+                        call,
+                        ImmutableCall::Get | ImmutableCall::GetMetadata | ImmutableCall::Query
+                    ) {
+                        kept.lock().unwrap().push((call, address));
+                    }
+                    Ok(())
+                },
+                move |address, described| {
+                    if *listing.lock().unwrap() == Some(address) {
+                        described.fragment.flags |= FragmentFlags::PayloadFragmented.bits();
+                    }
+                },
+            );
+            let fixture = test_repository_create(
+                store,
+                mutable_store,
+                RepositoryId::from(uuid::Uuid::now_v7()),
+            )
+            .await;
+            Self {
+                repository: fixture.repository.clone(),
+                collecting: fixture.repository.clone(),
+                calls,
+                refused,
+                refusals,
+                cancelling,
+                listed,
+                test_repository: fixture,
+            }
+        }
+
+        async fn put(&self, address: Address, fragment: Fragment, payload: Vec<u8>) {
+            self.repository
+                .immutable_store()
+                .put(
+                    self.repository.id,
+                    address,
+                    fragment,
+                    Some(Bytes::from(payload)),
+                    false,
+                )
+                .await
+                .expect("Failed to store a fragment");
+        }
+
+        /// Stores the fragment at `address` through `collecting`, as a write the durable store of
+        /// a composite takes, so that the store the collections read answers it as durable.
+        async fn put_durably(&self, address: Address, fragment: Fragment, payload: Vec<u8>) {
+            self.collecting
+                .immutable_store()
+                .put(
+                    self.collecting.id,
+                    address,
+                    fragment,
+                    Some(Bytes::from(payload)),
+                    false,
+                )
+                .await
+                .expect("Failed to store a fragment durably");
+        }
+
+        /// A stored leaf of [`LEAF_SIZE`] bytes that `seed` makes distinct.
+        async fn leaf(&self, seed: u64) -> Hash {
+            let (address, fragment, payload) = leaf_fragment(seed);
+            self.put(address, fragment, payload).await;
+            address.hash
+        }
+
+        /// [`Self::leaf`], stored durably ([`Self::put_durably`]).
+        async fn durable_leaf(&self, seed: u64) -> Hash {
+            let (address, fragment, payload) = leaf_fragment(seed);
+            self.put_durably(address, fragment, payload).await;
+            address.hash
+        }
+
+        /// Durable leaves ([`Self::durable_leaf`]) of the seeds from `first`, `count` of them.
+        async fn durable_leaves(&self, first: u64, count: usize) -> Vec<Hash> {
+            let mut leaves = Vec::with_capacity(count);
+            for seed in first..first + count as u64 {
+                leaves.push(self.durable_leaf(seed).await);
+            }
+            leaves
+        }
+
+        /// A stored fragment list of `entries`, each a hash and its offset, declaring
+        /// `size_content` bytes.
+        async fn list(&self, entries: &[(Hash, u64)], size_content: u64) -> Address {
+            let (address, fragment, payload) = list_fragment(entries, size_content);
+            self.put(address, fragment, payload).await;
+            address
+        }
+
+        /// [`Self::list`], stored durably ([`Self::put_durably`]).
+        async fn durable_list(&self, entries: &[(Hash, u64)], size_content: u64) -> Address {
+            let (address, fragment, payload) = list_fragment(entries, size_content);
+            self.put_durably(address, fragment, payload).await;
+            address
+        }
+
+        /// A durable list ([`Self::durable_list`]) of `leaves`, each [`LEAF_SIZE`] bytes from
+        /// `offset`.
+        async fn durable_list_of(&self, leaves: &[Hash], offset: u64) -> Address {
+            let (entries, size_content) = leaf_entries(leaves, offset);
+            self.durable_list(&entries, size_content).await
+        }
+
+        /// A list ([`Self::list`]) of `leaves`, each [`LEAF_SIZE`] bytes from the start, stored
+        /// but not durably.
+        async fn list_of(&self, leaves: &[Hash]) -> Address {
+            let (entries, size_content) = leaf_entries(leaves, 0);
+            self.list(&entries, size_content).await
+        }
+
+        /// A list of two stored leaves from `offset`, which `seed` makes distinct.
+        async fn leaf_list(&self, seed: u64, offset: u64) -> Address {
+            let first = self.leaf(seed).await;
+            let second = self.leaf(seed + 1).await;
+            self.list(
+                &[(first, offset), (second, offset + LEAF_SIZE)],
+                2 * LEAF_SIZE,
+            )
+            .await
+        }
+
+        /// The fragments a push of a revision holding a file of each of `contents` collects
+        /// against an empty revision.
+        async fn collect(&self, contents: &[Address]) -> Result<Vec<Address>, StateError> {
+            self.collect_as(contents, Collection::New).await
+        }
+
+        /// The fragments `collection` keeps of a revision holding a file of each of `contents`,
+        /// against an empty revision.
+        async fn collect_as(
+            &self,
+            contents: &[Address],
+            collection: Collection,
+        ) -> Result<Vec<Address>, StateError> {
+            self.collect_with_metadata(contents, None, collection).await
+        }
+
+        /// [`Self::collect_as`], the first file given the file metadata blob `metadata`, where set.
+        async fn collect_with_metadata(
+            &self,
+            contents: &[Address],
+            metadata: Option<Hash>,
+            collection: Collection,
+        ) -> Result<Vec<Address>, StateError> {
+            let state_to = self
+                .revision_holding(&self.repository, contents, metadata)
+                .await;
+            self.collect_revision(state_to, collection).await
+        }
+
+        /// [`Self::collect_with_metadata`] of a revision stored durably through `collecting`,
+        /// so that the collection keeps none of the fragments of its tree.
+        async fn collect_durable_revision(
+            &self,
+            contents: &[Address],
+            metadata: Option<Hash>,
+            collection: Collection,
+        ) -> Result<Vec<Address>, StateError> {
+            let state_to = self
+                .revision_holding(&self.collecting, contents, metadata)
+                .await;
+            self.collect_revision(state_to, collection).await
+        }
+
+        /// A revision stored in `repository` holding a file of each of `contents`, the first file
+        /// given the file metadata blob `metadata`, where set.
+        async fn revision_holding(
+            &self,
+            repository: &Arc<RepositoryContext>,
+            contents: &[Address],
+            metadata: Option<Hash>,
+        ) -> Arc<State> {
+            let state_to = State::new();
+            for (index, content) in contents.iter().enumerate() {
+                let name = format!("file-{index}");
+                let node = state_to
+                    .node_add(
+                        repository.clone(),
+                        ROOT_NODE,
+                        file_node(&name, *content),
+                        &name,
+                    )
+                    .await
+                    .expect("Failed to add a file");
+                if index == 0
+                    && let Some(metadata) = metadata
+                {
+                    set_file_metadata(&state_to, repository, node, metadata).await;
+                }
+            }
+            let signature = state_to
+                .serialize(repository.clone(), &self.test_repository.write_token)
+                .await
+                .expect("Failed to serialize the state");
+            State::deserialize(repository.clone(), signature)
+                .await
+                .expect("Failed to deserialize the state")
+        }
+
+        /// The fragments `collection` keeps of `state_to` against an empty revision.
+        async fn collect_revision(
+            &self,
+            state_to: Arc<State>,
+            collection: Collection,
+        ) -> Result<Vec<Address>, StateError> {
+            self.calls.lock().unwrap().clear();
+            collect_fragments(
+                self.collecting.clone(),
+                State::new(),
+                state_to,
+                collection,
+                Arc::new(StoreRequestTracker::default()),
+            )
+            .await
+        }
+
+        /// The addresses one walk of `contents` alone keeps for `collection`, through
+        /// `collecting`, sorted: an address once for each reference the walk follows to it.
+        async fn walk(&self, contents: &[Address], collection: Collection) -> Vec<Address> {
+            let walked = collect_streamed_addresses(
+                self.collecting.clone(),
+                futures::stream::iter(contents.iter().copied().map(Ok)),
+                collection,
+                Arc::new(StoreRequestTracker::default()),
+                &ListsSeen::default(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{collection:?} walks the contents: {err:?}"));
+            sorted(walked)
+        }
+
+        /// How many times the store was asked `call` of `address` since the last collection
+        /// started.
+        fn calls_of(&self, call: ImmutableCall, address: Address) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|made| **made == (call, address))
+                .count()
+        }
+
+        fn loads_of(&self, address: Address) -> usize {
+            self.calls_of(ImmutableCall::Get, address)
+        }
+    }
+
+    /// A leaf of [`LEAF_SIZE`] bytes that `seed` makes distinct: its address, its fragment and its
+    /// payload.
+    fn leaf_fragment(seed: u64) -> (Address, Fragment, Vec<u8>) {
+        let mut payload = vec![0u8; LEAF_SIZE as usize];
+        payload[..8].copy_from_slice(&seed.to_le_bytes());
+        let address = Address::zero_context_hash(lore_storage::hash_slice(&payload));
+        let fragment = Fragment {
+            flags: 0,
+            size_payload: LEAF_SIZE as u32,
+            size_content: LEAF_SIZE,
+        };
+        (address, fragment, payload)
+    }
+
+    /// A fragment list of `entries`, each a hash and its offset, declaring `size_content` bytes:
+    /// its address, its fragment and its payload.
+    fn list_fragment(entries: &[(Hash, u64)], size_content: u64) -> (Address, Fragment, Vec<u8>) {
+        let references: Vec<FragmentReference> = entries
+            .iter()
+            .map(|&(hash, offset_content)| FragmentReference {
+                hash,
+                offset_content,
+            })
+            .collect();
+        let payload = references.as_bytes().to_vec();
+        let address = Address::zero_context_hash(lore_storage::hash_slice(&payload));
+        let fragment = Fragment {
+            flags: FragmentFlags::PayloadFragmented.bits(),
+            size_payload: payload.len() as u32,
+            size_content,
+        };
+        (address, fragment, payload)
+    }
+
+    /// The entries of a list of `leaves`, each [`LEAF_SIZE`] bytes from `offset`, and the bytes
+    /// they cover.
+    fn leaf_entries(leaves: &[Hash], offset: u64) -> (Vec<(Hash, u64)>, u64) {
+        let entries = leaves
+            .iter()
+            .zip((offset..).step_by(LEAF_SIZE as usize))
+            .map(|(&hash, offset)| (hash, offset))
+            .collect();
+        (entries, leaves.len() as u64 * LEAF_SIZE)
+    }
+
+    /// The hash of a leaf no store holds, which `seed` makes distinct.
+    fn absent_leaf(seed: u64) -> Hash {
+        lore_storage::hash_slice(format!("absent leaf {seed}").as_bytes())
+    }
+
+    /// `addresses` sorted, as a walk's result is compared.
+    fn sorted(mut addresses: Vec<Address>) -> Vec<Address> {
+        addresses.sort_unstable();
+        addresses
+    }
+
+    /// The addresses of `hashes`, under the zero context.
+    fn addresses_of(hashes: &[Hash]) -> Vec<Address> {
+        hashes
+            .iter()
+            .map(|&hash| Address::zero_context_hash(hash))
+            .collect()
+    }
+
+    /// Runs `test` on a new [`Fixture`] under an execution context, its store answering queries
+    /// of at most `max_query_batch` addresses.
+    async fn with_fixture<F, Fut>(max_query_batch: Option<usize>, test: F)
+    where
+        F: FnOnce(Fixture) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        with_gated_fixture(max_query_batch, None, test).await;
+    }
+
+    /// Sets the file metadata blob of `node` in `state` to `metadata`, as a metadata set does.
+    async fn set_file_metadata(
+        state: &State,
+        repository: &Arc<RepositoryContext>,
+        node: NodeID,
+        metadata: Hash,
+    ) {
+        let (index, slot) = (
+            node as usize / BLOCK_NODE_COUNT,
+            node as usize % BLOCK_NODE_COUNT,
+        );
+        let block = state
+            .block_file_metadata(repository.clone(), index)
+            .await
+            .expect("Failed to load a file metadata block");
+        let dirtied = {
+            let mut writer = block.write();
+            writer.node(slot).metadata = metadata;
+            writer.mark_dirty()
+        };
+        if dirtied {
+            state.block_file_metadata_modified(block, index);
+        }
+        state.mark_dirty();
+    }
+
+    /// The address of a stored file metadata blob whose one value is the address `value`.
+    async fn metadata_naming(repository: &Arc<RepositoryContext>, value: Address) -> Hash {
+        let mut metadata = Metadata::new();
+        metadata
+            .set_address("value", value)
+            .expect("Failed to set a metadata value");
+        metadata
+            .serialize(repository.clone())
+            .await
+            .expect("Failed to store the metadata")
+    }
+
+    /// Runs `collect` while `gate` holds its calls, and checks that the gate holds `limit` calls
+    /// and no more before it opens.
+    async fn collect_gated<T>(
+        gate: &CallGate,
+        limit: usize,
+        collect: impl Future<Output = T>,
+    ) -> T {
+        let (collected, ()) = tokio::join!(collect, async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while gate.held() < limit {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the gate holds as many calls as the limit");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            assert_eq!(gate.held(), limit);
+            gate.open();
+        });
+        collected
+    }
+
+    /// [`with_fixture`], its store holding the calls `gate`, where set, takes until it opens.
+    async fn with_gated_fixture<F, Fut>(
+        max_query_batch: Option<usize>,
+        gate: Option<Arc<CallGate>>,
+        test: F,
+    ) where
+        F: FnOnce(Fixture) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution, async move {
+                test(Fixture::new(immutable_store, mutable_store, max_query_batch, gate).await)
+                    .await;
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
+    /// A walk of more contents than it describes at once holds [`COLLECT_LOOKUPS`] descriptions
+    /// in flight, and collects each content.
+    #[tokio::test]
+    async fn a_walk_holds_its_limit_of_descriptions_in_flight() {
+        let leaves: Arc<Mutex<HashSet<Hash>>> = Arc::default();
+        let held = leaves.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::GetMetadata && held.lock().unwrap().contains(&address.hash)
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let mut contents = Vec::new();
+            for seed in 0..(COLLECT_LOOKUPS as u64 + 100) {
+                contents.push(Address::zero_context_hash(fixture.leaf(seed).await));
+            }
+            leaves
+                .lock()
+                .unwrap()
+                .extend(contents.iter().map(|address| address.hash));
+            let collected = collect_gated(&gate, COLLECT_LOOKUPS, fixture.collect(&contents))
+                .await
+                .expect("every content is collected");
+            for content in &contents {
+                assert!(collected.contains(content));
+            }
+        })
+        .await;
+    }
+
+    /// A walk of more fragment lists than it holds loads [`COLLECT_LISTS`] at once, and collects
+    /// the leaves of each.
+    #[tokio::test]
+    async fn a_walk_holds_its_limit_of_lists() {
+        let lists: Arc<Mutex<HashSet<Hash>>> = Arc::default();
+        let held = lists.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::Get && held.lock().unwrap().contains(&address.hash)
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let mut contents = Vec::new();
+            for seed in 0..(4 * COLLECT_LISTS as u64) {
+                contents.push(fixture.leaf_list(2 * seed, 0).await);
+            }
+            lists
+                .lock()
+                .unwrap()
+                .extend(contents.iter().map(|address| address.hash));
+            let collected = collect_gated(&gate, COLLECT_LISTS, fixture.collect(&contents))
+                .await
+                .expect("every list is collected");
+            for seed in 0..(8 * COLLECT_LISTS as u64) {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+            }
+        })
+        .await;
+    }
+
+    /// A list of more leaves than the queries a walk keeps in flight ask for holds
+    /// [`COLLECT_QUERIES`] queries in flight, and collects each leaf.
+    #[tokio::test]
+    async fn a_walk_holds_its_limit_of_queries_in_flight() {
+        const LIMIT: usize = 4;
+        let leaves: Arc<Mutex<HashSet<Hash>>> = Arc::default();
+        let held = leaves.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::Query && held.lock().unwrap().contains(&address.hash)
+        });
+        with_gated_fixture(Some(LIMIT), Some(gate.clone()), |fixture| async move {
+            let mut entries = Vec::new();
+            for seed in 0..((COLLECT_QUERIES + 10) * LIMIT) as u64 {
+                entries.push((fixture.leaf(seed).await, seed * LEAF_SIZE));
+            }
+            let list = fixture
+                .list(&entries, entries.len() as u64 * LEAF_SIZE)
+                .await;
+            leaves
+                .lock()
+                .unwrap()
+                .extend(entries.iter().map(|&(hash, _)| hash));
+            let collected = collect_gated(&gate, COLLECT_QUERIES, fixture.collect(&[list]))
+                .await
+                .expect("every leaf is collected");
+            for &(hash, _) in &entries {
+                assert!(collected.contains(&Address::zero_context_hash(hash)));
+            }
+        })
+        .await;
+    }
+
+    /// A stored list of `sublists` lists of two lists of two leaves, each list distinct, with the
+    /// lists it names and the lists they name. Where `holes`, the second list of each holds only a
+    /// hole.
+    async fn wide_list_of_lists(
+        fixture: &Fixture,
+        sublists: u64,
+        holes: bool,
+    ) -> (Address, Vec<Address>, Vec<Address>) {
+        let (first, second) = (fixture.leaf(1).await, fixture.leaf(2).await);
+        let (mut named, mut below) = (Vec::new(), Vec::new());
+        for index in 0..sublists {
+            let offset = index * 4 * LEAF_SIZE;
+            let mut halves = Vec::new();
+            for half in [0, 2 * LEAF_SIZE] {
+                let at = offset + half;
+                let entries = if holes && half != 0 {
+                    vec![(Hash::default(), at)]
+                } else {
+                    vec![(first, at), (second, at + LEAF_SIZE)]
+                };
+                let list = fixture.list(&entries, 2 * LEAF_SIZE).await;
+                halves.push((list.hash, at));
+                below.push(list);
+            }
+            named.push(fixture.list(&halves, 4 * LEAF_SIZE).await);
+        }
+        let entries: Vec<(Hash, u64)> = named
+            .iter()
+            .enumerate()
+            .map(|(index, list)| (list.hash, index as u64 * 4 * LEAF_SIZE))
+            .collect();
+        let top = fixture.list(&entries, sublists * 4 * LEAF_SIZE).await;
+        (top, named, below)
+    }
+
+    /// A list naming more lists than a walk holds waiting describes no more of its entries while
+    /// [`COLLECT_LOOKUPS`] lists wait, however many it names: with the loads of the lists it names
+    /// held, fewer than twice [`COLLECT_LOOKUPS`] of them, beside those loading, are described.
+    /// Each list it names, of a list of leaves and a list holding only a hole, is walked: a list
+    /// of leaves that leaves the walk with no leaf to ask for frees its place for the lists waiting.
+    /// The watcher pauses 10 ms once the loads are held and the lists wait, before it counts the
+    /// lists described, so that a walk that describes past its bound has time to show it.
+    #[tokio::test]
+    async fn a_list_of_more_lists_than_a_walk_holds_waiting_is_described_as_they_load() {
+        let lists: Arc<Mutex<HashSet<Hash>>> = Arc::default();
+        let held = lists.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::Get && held.lock().unwrap().contains(&address.hash)
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let (top, named, below) =
+                wide_list_of_lists(&fixture, 3 * COLLECT_LOOKUPS as u64, true).await;
+            lists
+                .lock()
+                .unwrap()
+                .extend(named.iter().map(|address| address.hash));
+            let described = || {
+                named
+                    .iter()
+                    .map(|&list| fixture.calls_of(ImmutableCall::GetMetadata, list))
+                    .sum::<usize>()
+            };
+            let watched = async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while gate.held() < COLLECT_LISTS - 1 || described() < COLLECT_LOOKUPS {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the gate holds the loads of the lists named, with lists waiting");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                let described = described();
+                gate.open();
+                described
+            };
+            let contents = [top];
+            let (collected, described) = tokio::join!(fixture.collect(&contents), watched);
+            let collected = collected.expect("the list is collected");
+            assert!(
+                described < 2 * COLLECT_LOOKUPS + COLLECT_LISTS,
+                "{described} lists described"
+            );
+            for list in below {
+                assert!(collected.contains(&list), "every list named is walked");
+            }
+        })
+        .await;
+    }
+
+    /// A walk whose every place holds a list of fragment lists with entries left, while
+    /// [`COLLECT_LOOKUPS`] lists wait, goes on past its bounds and collects every list, for each
+    /// collection, whether the lists below hold leaves or only a hole.
+    #[tokio::test]
+    async fn a_walk_whose_places_all_hold_lists_of_lists_collects_every_list() {
+        with_fixture(None, |fixture| async move {
+            for holes in [false, true] {
+                let (top, named, below) =
+                    wide_list_of_lists(&fixture, 3 * COLLECT_LOOKUPS as u64, holes).await;
+                for collection in [Collection::New, Collection::All] {
+                    let collected = tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        fixture.collect_as(&[top], collection),
+                    )
+                    .await
+                    .expect("the walk ends")
+                    .expect("the list is collected");
+                    for list in named.iter().chain(&below) {
+                        assert!(collected.contains(list), "{collection:?}, holes {holes}");
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Lists of one entry the store lacks, more than a walk holds waiting, are each collected with
+    /// their entry: a list whose one entry the walk takes as it loads the list holds no place among
+    /// the lists the walk holds, so the walk does not end with lists left to load.
+    #[tokio::test]
+    async fn lists_of_one_absent_entry_past_the_walk_bounds_are_each_collected() {
+        with_fixture(None, |fixture| async move {
+            let (mut contents, mut absent) = (Vec::new(), Vec::new());
+            for seed in 0..3 * COLLECT_LOOKUPS as u64 {
+                let entry = lore_storage::hash_slice(&seed.to_le_bytes());
+                absent.push(Address::zero_context_hash(entry));
+                contents.push(fixture.list(&[(entry, 0)], LEAF_SIZE).await);
+            }
+            let collected = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                fixture.collect(&contents),
+            )
+            .await
+            .expect("the walk ends")
+            .expect("the lists are collected");
+            for entry in absent {
+                assert!(collected.contains(&entry), "the absent entry is collected");
+            }
+        })
+        .await;
+    }
+
+    /// A list of fragment lists leaves the walk's frames as its last entry is taken, so that a
+    /// list whose entries are all taken holds no place among the lists the walk holds.
+    #[test]
+    fn a_list_leaves_the_walk_as_its_last_entry_is_taken() {
+        let references = [0u8, 1].map(|seed| FragmentReference {
+            hash: Hash::from([seed; 32]),
+            offset_content: u64::from(seed) * LEAF_SIZE,
+        });
+        let mut frames = vec![CollectFrame {
+            list: Bytes::from(references.as_bytes().to_vec()).to_aligned::<FragmentReference>(),
+            context: Context::default(),
+            depth: 1,
+            next: 0,
+            level_end: 2 * LEAF_SIZE,
+            among_lists: true,
+        }];
+        for reference in &references {
+            let start = reference.offset_content;
+            let entry = next_list_entry(&mut frames).expect("the list is checked");
+            assert_eq!(
+                entry,
+                Some(CollectEntry {
+                    address: Address::zero_context_hash(reference.hash),
+                    depth: 1,
+                    named_by: NamedBy::ListOfLists(start..start + LEAF_SIZE),
+                })
+            );
+        }
+        assert!(frames.is_empty());
+        assert_eq!(next_list_entry(&mut frames).expect("no list is held"), None);
+    }
+
+    /// A description the store fails leaves the descriptions of its batch to finish before the
+    /// collection fails with it, rather than dropping them part way.
+    #[tokio::test]
+    async fn a_failed_description_awaits_the_others_of_its_batch() {
+        let held: Arc<Mutex<Option<Hash>>> = Arc::default();
+        let holding = held.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::GetMetadata && *holding.lock().unwrap() == Some(address.hash)
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let mut contents = [
+                Address::zero_context_hash(fixture.leaf(1).await),
+                Address::zero_context_hash(fixture.leaf(2).await),
+            ];
+            contents.sort_unstable();
+            *held.lock().unwrap() = Some(contents[0].hash);
+            *fixture.refused.lock().unwrap() = Some((ImmutableCall::GetMetadata, contents[1]));
+            let opened = std::sync::atomic::AtomicBool::new(false);
+            let (collected, ()) = tokio::join!(
+                async {
+                    let collected = fixture.collect(&contents).await;
+                    assert!(
+                        opened.load(std::sync::atomic::Ordering::SeqCst),
+                        "the collection ends before the held description"
+                    );
+                    collected
+                },
+                async {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        while gate.held() == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("the gate holds the other description of the batch");
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    opened.store(true, std::sync::atomic::Ordering::SeqCst);
+                    gate.open();
+                }
+            );
+            let err = collected.expect_err("the store fails a description");
+            assert!(err.is_disconnected(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A fragment list a file's metadata names is walked, and its leaves collected.
+    #[tokio::test]
+    async fn the_leaves_of_a_list_file_metadata_names_are_collected() {
+        with_fixture(None, |fixture| async move {
+            let content = Address::zero_context_hash(fixture.leaf(0).await);
+            let list = fixture.leaf_list(1, 0).await;
+            let metadata = metadata_naming(&fixture.repository, list).await;
+            let collected = fixture
+                .collect_with_metadata(&[content], Some(metadata), Collection::New)
+                .await
+                .expect("the file and its metadata are collected");
+            for seed in [1, 2] {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+            }
+        })
+        .await;
+    }
+
+    /// A fragment list both a file's content and its metadata name is loaded once across the two
+    /// walks of the collection, and its leaves collected.
+    #[tokio::test]
+    async fn a_list_two_walks_reach_is_loaded_once() {
+        with_fixture(None, |fixture| async move {
+            let list = fixture.leaf_list(1, 0).await;
+            let metadata = metadata_naming(&fixture.repository, list).await;
+            let collected = fixture
+                .collect_with_metadata(&[list], Some(metadata), Collection::New)
+                .await
+                .expect("the file and its metadata are collected");
+            assert_eq!(fixture.loads_of(list), 1);
+            for seed in [1, 2] {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+            }
+        })
+        .await;
+    }
+
+    /// Runs `test` on a new [`Fixture`] under an execution context, whose collections read through
+    /// a composite of its store and a durable remote whose every read fails, as a store without a
+    /// reachable remote fails it.
+    async fn with_unreachable_remote_fixture<F, Fut>(test: F)
+    where
+        F: FnOnce(Fixture) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let (remote, _, _) = test_store_create().await.expect("Failed to create stores");
+        let remote = HookedImmutableStore::wrap(remote, |call, _, _| match call {
+            ImmutableCall::Get | ImmutableCall::GetMetadata | ImmutableCall::Query => {
+                Err(lore_storage::StoreError::from(Disconnected))
+            }
+            _ => Ok(()),
+        });
+        with_remote_fixture(None, remote, test).await;
+    }
+
+    /// Runs `test` on a new [`Fixture`] under an execution context, whose collections read through
+    /// a composite of its store, answering queries of at most `max_query_batch` addresses, and a
+    /// durable store. A fragment stored through the composite ([`Fixture::put_durably`]) is
+    /// answered as durable, one stored in the fixture's store alone ([`Fixture::put`]) as held but
+    /// not durable, and one stored in neither as absent.
+    async fn with_durable_remote_fixture<F, Fut>(max_query_batch: Option<usize>, test: F)
+    where
+        F: FnOnce(Fixture) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let (remote, _, _) = test_store_create().await.expect("Failed to create stores");
+        with_remote_fixture(max_query_batch, remote, test).await;
+    }
+
+    /// Runs `test` on a new [`Fixture`] under an execution context, its store answering queries
+    /// of at most `max_query_batch` addresses, whose collections read through a composite of its
+    /// store and `remote` as the durable store.
+    async fn with_remote_fixture<F, Fut>(
+        max_query_batch: Option<usize>,
+        remote: Arc<dyn lore_storage::ImmutableStore>,
+        test: F,
+    ) where
+        F: FnOnce(Fixture) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution, async move {
+                let mut fixture =
+                    Fixture::new(immutable_store, mutable_store, max_query_batch, None).await;
+                let store = CompositeStoreBuilder::default()
+                    .with_local("local".to_string(), fixture.repository.immutable_store())
+                    .expect("Failed to add the local store")
+                    .with_durable("remote".to_string(), remote)
+                    .expect("Failed to add the durable store")
+                    .build()
+                    .expect("Failed to build the composite store");
+                fixture.collecting = Arc::new(RepositoryContext::new(
+                    default_repository_creation_args(
+                        Arc::new(store),
+                        fixture.repository.mutable_store.clone(),
+                    )
+                    .with_path(&fixture.test_repository.path)
+                    .with_id(fixture.repository.id)
+                    .with_instance_id(fixture.repository.instance_id),
+                ));
+                test(fixture).await;
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
+    /// A list the local store holds, a leaf of which it lacks, fails the collection with the
+    /// remote's failure to answer the query of that leaf, for each collection that asks for leaves.
+    #[tokio::test]
+    async fn a_leaf_query_the_remote_cannot_answer_fails_the_collection() {
+        with_unreachable_remote_fixture(|fixture| async move {
+            let held = fixture.leaf(1).await;
+            let lacked = Address::zero_context_hash(lore_storage::hash_slice(b"never stored"));
+            let list = fixture
+                .list(&[(held, 0), (lacked.hash, LEAF_SIZE)], 2 * LEAF_SIZE)
+                .await;
+            for collection in [Collection::New, Collection::Recovery] {
+                let err = fixture
+                    .collect_as(&[list], collection)
+                    .await
+                    .expect_err("the remote fails the query of the lacked leaf");
+                assert!(err.is_disconnected(), "{collection:?}: {err:?}");
+            }
+        })
+        .await;
+    }
+
+    /// A fragment list a read refuses, its offsets out of order, fails the collection rather than
+    /// having its entries collected.
+    #[tokio::test]
+    async fn a_list_a_read_refuses_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let first = fixture.leaf(1).await;
+            let second = fixture.leaf(2).await;
+            let list = fixture
+                .list(&[(first, LEAF_SIZE), (second, 0)], 2 * LEAF_SIZE)
+                .await;
+            let err = fixture
+                .collect(&[list])
+                .await
+                .expect_err("a list a read refuses");
+            assert!(err.is_internal(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A tree as deep as a read walks is collected whole, and one a level deeper fails the
+    /// collection.
+    #[tokio::test]
+    async fn a_tree_deeper_than_a_read_walks_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let mut top = fixture.leaf_list(0, 0).await;
+            let mut size = 2 * LEAF_SIZE;
+            for level in 1..=MAX_FRAGMENT_TREE_DEPTH as u64 {
+                let beside = fixture.leaf_list(level * 10, size).await;
+                top = fixture
+                    .list(&[(top.hash, 0), (beside.hash, size)], size + 2 * LEAF_SIZE)
+                    .await;
+                size += 2 * LEAF_SIZE;
+            }
+            let collected = fixture
+                .collect(&[top])
+                .await
+                .expect("a tree a read walks is collected");
+            for seed in [0, 1, 80, 81] {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+            }
+
+            let beside = fixture.leaf_list(1000, size).await;
+            let deeper = fixture
+                .list(&[(top.hash, 0), (beside.hash, size)], size + 2 * LEAF_SIZE)
+                .await;
+            let err = fixture
+                .collect(&[deeper])
+                .await
+                .expect_err("one level deeper than a read walks");
+            assert!(err.is_internal(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// The list a chain of `wraps` lists of one entry names, each above the last, the first above
+    /// `below`: `below` lies `wraps` levels below the list returned.
+    async fn wrapped(fixture: &Fixture, below: Address, wraps: usize) -> Address {
+        let mut top = below;
+        for _ in 0..wraps {
+            top = fixture.list(&[(top.hash, 0)], 2 * LEAF_SIZE).await;
+        }
+        top
+    }
+
+    /// A list of fragment lists one file names, and another names through lists above it, is
+    /// expanded again where the deeper reference reaches it, so the list of leaves below it, within
+    /// the depth a read walks from the first file, fails the collection from the second.
+    #[tokio::test]
+    async fn a_list_reached_deeper_than_it_was_expanded_is_checked_at_that_depth() {
+        with_fixture(None, |fixture| async move {
+            let shared = wrapped(&fixture, fixture.leaf_list(0, 0).await, 4).await;
+            let within = wrapped(&fixture, shared, MAX_FRAGMENT_TREE_DEPTH - 4).await;
+            let collected = fixture
+                .collect(&[shared, within])
+                .await
+                .expect("a tree a read walks is collected");
+            assert!(collected.contains(&Address::zero_context_hash(fixture.leaf(0).await)));
+
+            let deeper = wrapped(&fixture, within, 1).await;
+            let err = fixture
+                .collect(&[shared, deeper])
+                .await
+                .expect_err("one level deeper than a read walks");
+            assert!(err.is_internal(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A list of leaves one walk expanded, which a later walk sharing its lists reaches deeper, is
+    /// loaded once: no list lies below it to check against the deeper reference.
+    #[tokio::test]
+    async fn a_list_of_leaves_reached_deeper_is_loaded_once() {
+        with_fixture(None, |fixture| async move {
+            let leaves = fixture.leaf_list(0, 0).await;
+            let above = wrapped(&fixture, leaves, 3).await;
+            let lists = ListsSeen::default();
+            for content in [leaves, above] {
+                collect_streamed_addresses(
+                    fixture.collecting.clone(),
+                    futures::stream::iter([Ok(content)]),
+                    Collection::New,
+                    Arc::new(StoreRequestTracker::default()),
+                    &lists,
+                )
+                .await
+                .expect("the content is collected");
+            }
+            assert_eq!(fixture.loads_of(leaves), 1);
+        })
+        .await;
+    }
+
+    /// Runs a walk of `first` and, once `gate` holds its load of `held`, a walk of `second` sharing
+    /// its lists, opening `gate` once that walk has reached `held` deeper, and gives the results of
+    /// the walk of `first` and of `second`.
+    async fn collect_while_loading(
+        fixture: &Fixture,
+        gate: &CallGate,
+        held: Address,
+        first: Address,
+        second: Address,
+    ) -> (
+        Result<Vec<Address>, StateError>,
+        Result<Vec<Address>, StateError>,
+    ) {
+        let lists = ListsSeen::default();
+        let walk = |content| {
+            collect_streamed_addresses(
+                fixture.collecting.clone(),
+                futures::stream::iter([Ok(content)]),
+                Collection::New,
+                Arc::new(StoreRequestTracker::default()),
+                &lists,
+            )
+        };
+        let opened = async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while gate.held() < 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the gate holds the first load");
+            let (second, ()) = tokio::join!(walk(second), async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while lists.depth_of(held) == Some(0) {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the second walk reaches the list");
+                gate.open();
+            });
+            second
+        };
+        tokio::join!(walk(first), opened)
+    }
+
+    /// A list of leaves that a walk reaches deeper while another walk sharing its lists loads it
+    /// is loaded once, and each of its leaves described or asked for once.
+    #[tokio::test]
+    async fn a_list_of_leaves_reached_deeper_while_it_loads_is_loaded_once() {
+        let listed: Arc<Mutex<Option<Hash>>> = Arc::default();
+        let held = listed.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::Get && *held.lock().unwrap() == Some(address.hash)
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let leaves = fixture.leaf_list(0, 0).await;
+            let above = wrapped(&fixture, leaves, 3).await;
+            *listed.lock().unwrap() = Some(leaves.hash);
+            let (first, second) =
+                collect_while_loading(&fixture, &gate, leaves, leaves, above).await;
+            first.expect("the list is collected");
+            second.expect("the list above it is collected");
+            assert_eq!(fixture.loads_of(leaves), 1);
+            for seed in [0, 1] {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                let asked = fixture.calls_of(ImmutableCall::GetMetadata, leaf)
+                    + fixture.calls_of(ImmutableCall::Query, leaf);
+                assert_eq!(asked, 1, "leaf {seed}");
+            }
+        })
+        .await;
+    }
+
+    /// A list that a walk reaches through an entry giving it another window than it covers, while
+    /// another walk sharing its lists loads it, fails the collection once the load ends.
+    #[tokio::test]
+    async fn a_list_named_with_another_window_while_it_loads_fails_the_collection() {
+        let listed: Arc<Mutex<Option<Hash>>> = Arc::default();
+        let held = listed.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::Get && *held.lock().unwrap() == Some(address.hash)
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let leaves = fixture.leaf_list(0, 0).await;
+            let above = fixture.list(&[(leaves.hash, 0)], 3 * LEAF_SIZE).await;
+            *listed.lock().unwrap() = Some(leaves.hash);
+            let (first, second) =
+                collect_while_loading(&fixture, &gate, leaves, leaves, above).await;
+            second.expect("the second walk leaves the list to the load in flight");
+            let err = first.expect_err("the list covers another window");
+            assert!(err.is_internal(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A list of fragment lists that a walk reaches deeper while another walk sharing its lists
+    /// loads it is expanded again at that depth once the load ends, so the list of leaves below
+    /// it, within the depth a read walks from the first walk's input and beyond it from the
+    /// second's, fails the first walk, which walks it at that depth.
+    #[tokio::test]
+    async fn a_list_of_lists_reached_deeper_while_it_loads_is_checked_at_that_depth() {
+        let listed: Arc<Mutex<Option<Hash>>> = Arc::default();
+        let held = listed.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::Get && *held.lock().unwrap() == Some(address.hash)
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let shared = wrapped(&fixture, fixture.leaf_list(0, 0).await, 4).await;
+            let deeper = wrapped(&fixture, shared, MAX_FRAGMENT_TREE_DEPTH - 3).await;
+            *listed.lock().unwrap() = Some(shared.hash);
+            let (first, second) =
+                collect_while_loading(&fixture, &gate, shared, shared, deeper).await;
+            second.expect("the second walk leaves the list to the load in flight");
+            let err = first.expect_err("one level deeper than a read walks");
+            assert!(err.is_internal(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A tree diff that fails fails the collection with its failure: a node block of the earlier
+    /// revision that the store fails to read fails the diff alone.
+    #[tokio::test]
+    async fn a_tree_diff_that_fails_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let repository = fixture.repository.clone();
+            let token = &fixture.test_repository.write_token;
+            let from = State::new();
+            let content = fixture.leaf_list(1, 0).await;
+            from.node_add(
+                repository.clone(),
+                ROOT_NODE,
+                file_node("first", content),
+                "first",
+            )
+            .await
+            .expect("Failed to add a file");
+            let earlier = from
+                .serialize(repository.clone(), token)
+                .await
+                .expect("Failed to serialize the state");
+            let to = State::deserialize(repository.clone(), earlier)
+                .await
+                .expect("Failed to deserialize the state");
+            let content = fixture.leaf_list(3, 0).await;
+            to.node_add(
+                repository.clone(),
+                ROOT_NODE,
+                file_node("second", content),
+                "second",
+            )
+            .await
+            .expect("Failed to add a file");
+            let later = to
+                .serialize(repository.clone(), token)
+                .await
+                .expect("Failed to serialize the state");
+            let from = State::deserialize(repository.clone(), earlier)
+                .await
+                .expect("Failed to deserialize the state");
+            let to = State::deserialize(repository.clone(), later)
+                .await
+                .expect("Failed to deserialize the state");
+            let blocks = from
+                .node_block_address_list(repository.clone())
+                .await
+                .expect("Failed to read the node block list");
+            let block = Address::zero_context_hash(blocks.as_type_slice::<Hash>()[0]);
+            *fixture.refused.lock().unwrap() = Some((ImmutableCall::Get, block));
+            let err = collect_fragments(
+                fixture.collecting.clone(),
+                from,
+                to,
+                Collection::New,
+                Arc::new(StoreRequestTracker::default()),
+            )
+            .await
+            .expect_err("the tree diff fails");
+            assert!(err.is_address_not_found(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A directory whose read fails fails the collection only once the walk of its sibling
+    /// directory has ended: of two revisions of one tree whose directories differ, with the read
+    /// of a node block of the earlier revision that only the sibling's walk makes held, the
+    /// collection does not end, and it ends with the failed directory's failure only once every
+    /// read held has passed. Once the read is held and the failing read refused, the test pauses
+    /// 10 ms before it opens the gate, so that a collection that ends before its siblings are
+    /// walked has time to show it.
+    #[tokio::test]
+    async fn a_directory_that_fails_fails_the_collection_once_its_siblings_are_walked() {
+        let held: Arc<Mutex<Option<Hash>>> = Arc::default();
+        let holds = held.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::Get && *holds.lock().unwrap() == Some(address.hash)
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let repository = fixture.repository.clone();
+            let block = |node: NodeID| node as usize / BLOCK_NODE_COUNT;
+            let revision = |seed: &'static str| {
+                let repository = repository.clone();
+                let token = &fixture.test_repository.write_token;
+                async move {
+                    let state = State::new();
+                    let add = |parent: NodeID, (node, name): (Node, String)| {
+                        let (state, repository) = (state.clone(), repository.clone());
+                        async move {
+                            state
+                                .node_add(repository, parent, node, &name)
+                                .await
+                                .expect("Failed to add a node")
+                        }
+                    };
+                    let directory = |name: &str| Node {
+                        address: Address::zero_context_hash(Hash::hash_buffer(
+                            format!("{seed} {name}").as_bytes(),
+                        )),
+                        ..super::super::directory(name)
+                    };
+                    let file = |name: String, seed: u64| {
+                        let node = file_node(&name, Address::zero_context_hash(absent_leaf(seed)));
+                        (node, name)
+                    };
+                    let failing = add(ROOT_NODE, (directory("failing"), "failing".into())).await;
+                    let sibling = add(ROOT_NODE, (directory("sibling"), "sibling".into())).await;
+                    let mut last = sibling;
+                    while block(last + 1) == block(sibling) {
+                        last = add(ROOT_NODE, file(format!("root-{last}"), u64::from(last))).await;
+                    }
+                    let below_failing = add(failing, file("file".into(), 0)).await;
+                    last = below_failing;
+                    while block(last + 1) == block(below_failing) {
+                        last = add(failing, file(format!("failing-{last}"), u64::from(last))).await;
+                    }
+                    let below_sibling = add(sibling, file("file".into(), 1)).await;
+                    assert_eq!(block(below_failing), block(sibling) + 1);
+                    assert_eq!(block(below_sibling), block(below_failing) + 1);
+                    let signature = state
+                        .serialize(repository.clone(), token)
+                        .await
+                        .expect("Failed to serialize the state");
+                    (signature, below_failing, below_sibling)
+                }
+            };
+            let (earlier, below_failing, below_sibling) = revision("earlier").await;
+            let (later, ..) = revision("later").await;
+            let from = State::deserialize(repository.clone(), earlier)
+                .await
+                .expect("Failed to deserialize the state");
+            let to = State::deserialize(repository.clone(), later)
+                .await
+                .expect("Failed to deserialize the state");
+            let blocks = from
+                .node_block_address_list(repository.clone())
+                .await
+                .expect("Failed to read the node block list");
+            let blocks = blocks.as_type_slice::<Hash>();
+            let refused = Address::zero_context_hash(blocks[block(below_failing)]);
+            *held.lock().unwrap() = Some(blocks[block(below_sibling)]);
+            *fixture.refused.lock().unwrap() = Some((ImmutableCall::Get, refused));
+            let refusals = || fixture.refusals.load(std::sync::atomic::Ordering::SeqCst);
+            let opened = std::sync::atomic::AtomicBool::new(false);
+            let collected = async {
+                let collected = collect_fragments(
+                    fixture.collecting.clone(),
+                    from,
+                    to,
+                    Collection::New,
+                    Arc::new(StoreRequestTracker::default()),
+                )
+                .await;
+                assert!(
+                    opened.load(std::sync::atomic::Ordering::SeqCst),
+                    "the collection ends with the gate closed, holding {} calls, {} refusals, {:?}",
+                    gate.held(),
+                    refusals(),
+                    collected
+                );
+                assert_eq!(
+                    gate.held(),
+                    0,
+                    "the collection ends before the sibling's read"
+                );
+                collected
+            };
+            let (collected, ()) = tokio::join!(collected, async {
+                let waited = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while gate.held() == 0 || refusals() == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await;
+                assert!(
+                    waited.is_ok(),
+                    "gate holds {} calls, refused read made {} times",
+                    gate.held(),
+                    refusals()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                opened.store(true, std::sync::atomic::Ordering::SeqCst);
+                gate.open();
+            });
+            let err = collected.expect_err("the directory's read fails");
+            assert!(err.is_address_not_found(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A tree diff that fails below a directory whose addresses it has sent fails the collection
+    /// ahead of the addresses the walk has not taken: with the walk's descriptions held, one at a
+    /// time, while the diff sends more addresses than the walk holds in flight and then fails, the
+    /// walk describes fewer than it was sent.
+    #[tokio::test]
+    async fn a_tree_diff_that_fails_stops_the_walk_ahead_of_the_addresses_sent() {
+        let held: Arc<Mutex<(HashSet<Hash>, Option<Hash>)>> = Arc::default();
+        let holds = held.clone();
+        let gate = CallGate::new(move |call, address| {
+            let holds = holds.lock().unwrap();
+            match call {
+                ImmutableCall::GetMetadata => holds.0.contains(&address.hash),
+                ImmutableCall::Get => holds.1 == Some(address.hash),
+                _ => false,
+            }
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let repository = fixture.repository.clone();
+            let state = State::new();
+            let add = |parent: NodeID, node: Node, name: String| {
+                let (state, repository) = (state.clone(), repository.clone());
+                async move {
+                    state
+                        .node_add(repository, parent, node, &name)
+                        .await
+                        .expect("Failed to add a node")
+                }
+            };
+            let block = |node: NodeID| node as usize / BLOCK_NODE_COUNT;
+            let sub = add(ROOT_NODE, super::super::directory("sub"), "sub".into()).await;
+            let mut contents = Vec::new();
+            let mut last = sub;
+            while contents.len() < 2 * COLLECT_LOOKUPS || block(last + 1) == block(last) {
+                let content = Address::zero_context_hash(fixture.leaf(contents.len() as u64).await);
+                let name = format!("file-{}", contents.len());
+                last = add(ROOT_NODE, file_node(&name, content), name).await;
+                contents.push(content);
+            }
+            let deeper = add(sub, super::super::directory("deeper"), "deeper".into()).await;
+            let mut beside = deeper;
+            while block(beside + 1) == block(deeper) {
+                let name = format!("beside-{beside}");
+                let content = Address::zero_context_hash(fixture.leaf(u64::from(beside)).await);
+                beside = add(sub, file_node(&name, content), name).await;
+            }
+            let below = add(
+                deeper,
+                file_node("below", Address::zero_context_hash(fixture.leaf(0).await)),
+                "below".into(),
+            )
+            .await;
+            assert_eq!(block(deeper), block(last) + 1);
+            assert_eq!(block(below), block(deeper) + 1);
+            let signature = state
+                .serialize(repository.clone(), &fixture.test_repository.write_token)
+                .await
+                .expect("Failed to serialize the state");
+            let to = State::deserialize(repository.clone(), signature)
+                .await
+                .expect("Failed to deserialize the state");
+            let blocks = to
+                .node_block_address_list(repository.clone())
+                .await
+                .expect("Failed to read the node block list");
+            let blocks = blocks.as_type_slice::<Hash>();
+            *held.lock().unwrap() = (
+                contents.iter().map(|content| content.hash).collect(),
+                Some(blocks[block(deeper)]),
+            );
+            *fixture.refused.lock().unwrap() = Some((
+                ImmutableCall::Get,
+                Address::zero_context_hash(blocks[block(below)]),
+            ));
+            let collected = collect_fragments(
+                fixture.collecting.clone(),
+                State::new(),
+                to,
+                Collection::New,
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::MIN,
+                )),
+            );
+            let (collected, ()) = tokio::join!(collected, async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while gate.held() < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the gate holds a description and the read of the directory");
+                gate.open();
+            });
+            let err = collected.expect_err("the tree diff fails");
+            assert!(err.is_address_not_found(), "{err:?}");
+            let described = contents
+                .iter()
+                .filter(|&&content| fixture.calls_of(ImmutableCall::GetMetadata, content) > 0)
+                .count();
+            assert!(described < contents.len(), "{described} contents described");
+        })
+        .await;
+    }
+
+    /// An error the walk's input yields fails the walk with that error once the description in
+    /// flight ends, and the list that description finds is not loaded.
+    #[tokio::test]
+    async fn a_walk_whose_input_fails_stops_at_once() {
+        let gate = CallGate::new(|call, _| call == ImmutableCall::GetMetadata);
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let list = fixture.leaf_list(1, 0).await;
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            let lists = ListsSeen::default();
+            let walk = collect_streamed_addresses(
+                fixture.collecting.clone(),
+                futures::stream::poll_fn(move |context| receiver.poll_recv(context)),
+                Collection::New,
+                Arc::new(StoreRequestTracker::default()),
+                &lists,
+            );
+            let held = gate.clone();
+            let (collected, ()) = tokio::join!(walk, async move {
+                let gate = held;
+                sender
+                    .send(Ok(list))
+                    .await
+                    .expect("the walk takes its input");
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while gate.held() < 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    sender
+                        .send(Err(StateError::from(Disconnected)))
+                        .await
+                        .expect("the walk takes its input");
+                    while sender.capacity() < sender.max_capacity() {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the walk takes the description and the failure");
+                gate.open();
+            });
+            let err = collected.expect_err("the input fails");
+            assert!(err.is_disconnected(), "{err:?}");
+            assert_eq!(fixture.loads_of(list), 0);
+        })
+        .await;
+    }
+
+    /// A fragment the store describes as a fragment list that loads as a leaf fails the
+    /// collection, rather than having its payload taken for a list's entries, though the payload
+    /// reads as a list a read accepts.
+    #[tokio::test]
+    async fn a_fragment_described_as_a_list_that_loads_as_a_leaf_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let references = [
+                FragmentReference {
+                    hash: fixture.leaf(1).await,
+                    offset_content: 0,
+                },
+                FragmentReference {
+                    hash: fixture.leaf(2).await,
+                    offset_content: size_of::<FragmentReference>() as u64,
+                },
+            ];
+            let payload = references.as_bytes().to_vec();
+            let leaf = Address::zero_context_hash(lore_storage::hash_slice(&payload));
+            let fragment = Fragment {
+                flags: 0,
+                size_payload: payload.len() as u32,
+                size_content: payload.len() as u64,
+            };
+            fixture.put(leaf, fragment, payload).await;
+            *fixture.listed.lock().unwrap() = Some(leaf);
+            let err = fixture
+                .collect(&[leaf])
+                .await
+                .expect_err("a leaf described as a list");
+            assert!(err.is_internal(), "{err:?}");
+            assert_eq!(fixture.loads_of(leaf), 1);
+        })
+        .await;
+    }
+
+    /// An entry the store describes as a leaf, in a list whose first entry is a fragment list, fails
+    /// the collection, as a read refuses a list naming fragments of two tiers.
+    #[tokio::test]
+    async fn a_leaf_among_fragment_lists_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let sublist = fixture.leaf_list(1, 0).await;
+            let leaf = fixture.leaf(3).await;
+            let top = fixture
+                .list(&[(sublist.hash, 0), (leaf, 2 * LEAF_SIZE)], 3 * LEAF_SIZE)
+                .await;
+            let err = fixture
+                .collect(&[top])
+                .await
+                .expect_err("a leaf among fragment lists");
+            assert!(err.is_internal(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A sublist that does not cover the content window of the entry naming it, starting elsewhere
+    /// or expanding to another size, fails the collection.
+    #[tokio::test]
+    async fn a_sublist_that_does_not_cover_its_entry_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let first = fixture.leaf_list(1, 0).await;
+            for (offset, size) in [
+                (3 * LEAF_SIZE, 2 * LEAF_SIZE),
+                (2 * LEAF_SIZE, 3 * LEAF_SIZE),
+            ] {
+                let second = fixture.leaf_list(10 + offset + size, offset).await;
+                let top = fixture
+                    .list(
+                        &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                        2 * LEAF_SIZE + size,
+                    )
+                    .await;
+                let err = fixture
+                    .collect(&[top])
+                    .await
+                    .expect_err("a sublist that does not cover its entry");
+                assert!(err.is_internal(), "{offset}, {size}: {err:?}");
+            }
+        })
+        .await;
+    }
+
+    /// A list one entry names where it covers its window, and another entry names with another
+    /// window, fails the collection whether the list was first reached through either entry or
+    /// given alone.
+    #[tokio::test]
+    async fn a_list_named_with_another_window_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let shared = fixture.leaf_list(1, 0).await;
+            let beside = fixture.leaf_list(3, 2 * LEAF_SIZE).await;
+            let covered = fixture
+                .list(
+                    &[(shared.hash, 0), (beside.hash, 2 * LEAF_SIZE)],
+                    4 * LEAF_SIZE,
+                )
+                .await;
+            let before = fixture.leaf_list(5, 0).await;
+            let elsewhere = fixture
+                .list(
+                    &[(before.hash, 0), (shared.hash, 2 * LEAF_SIZE)],
+                    4 * LEAF_SIZE,
+                )
+                .await;
+            for contents in [
+                [covered, elsewhere],
+                [elsewhere, covered],
+                [shared, elsewhere],
+            ] {
+                let err = fixture
+                    .collect(&contents)
+                    .await
+                    .expect_err("a list named with another window");
+                assert!(err.is_internal(), "{err:?}");
+            }
+        })
+        .await;
+    }
+
+    /// A fragment the store fails to describe fails the collection, rather than being taken for a
+    /// leaf whose list entries are never collected.
+    #[tokio::test]
+    async fn a_fragment_the_store_fails_to_describe_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let list = fixture.leaf_list(1, 0).await;
+            *fixture.refused.lock().unwrap() = Some((ImmutableCall::GetMetadata, list));
+            let err = fixture
+                .collect(&[list])
+                .await
+                .expect_err("the store fails to describe the list");
+            assert!(err.is_disconnected(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// The addresses a [`Collection::Recovery`] walk of `contents` alone keeps through
+    /// `repository`, sorted, run under an execution context.
+    async fn recovery_walk_with_remote(
+        repository: &Arc<RepositoryContext>,
+        contents: &[Address],
+    ) -> Result<Vec<Address>, StateError> {
+        let lists = ListsSeen::default();
+        crate::immutable::session_tests::under_execution_context(|| {
+            collect_streamed_addresses(
+                repository.clone(),
+                futures::stream::iter(contents.iter().copied().map(Ok)),
+                Collection::Recovery,
+                Arc::new(StoreRequestTracker::default()),
+                &lists,
+            )
+        })
+        .await
+        .map(sorted)
+    }
+
+    /// A fragment the local store lacks, whose description the remote cannot give, its connection
+    /// failed as `Disconnected`, fails a recovery walk with that failure, rather than being taken
+    /// for a leaf whose list entries are never collected.
+    #[tokio::test]
+    async fn a_fragment_the_remote_cannot_describe_fails_a_recovery_walk() {
+        let repository = lore_revision::test_util::context_with_state(
+            lore_revision::repository::RemoteState::Failed(lore_transport::ProtocolError::from(
+                Disconnected,
+            )),
+        )
+        .await;
+        let lacked = Address::zero_context_hash(absent_leaf(1));
+
+        let err = recovery_walk_with_remote(&repository, &[lacked])
+            .await
+            .expect_err("the remote cannot describe the lacked fragment");
+
+        assert!(err.is_disconnected(), "{err:?}");
+    }
+
+    /// A fragment that neither the local store nor the remote holds is collected alone by a
+    /// recovery walk.
+    #[tokio::test]
+    async fn a_fragment_the_remote_lacks_is_collected_by_a_recovery_walk() {
+        let peer = lore_transport::test_util::MemoryPeer::new();
+        let repository = lore_revision::test_util::context_with_state(
+            lore_revision::repository::RemoteState::Connected(
+                lore_transport::Connection::detached(vec![peer]),
+            ),
+        )
+        .await;
+        let lacked = Address::zero_context_hash(absent_leaf(1));
+
+        let walked = recovery_walk_with_remote(&repository, &[lacked]).await;
+
+        assert_eq!(walked.expect("the remote answers"), vec![lacked]);
+    }
+
+    /// A fragment the local store lacks is collected alone by a recovery walk without a remote.
+    #[tokio::test]
+    async fn a_fragment_without_a_remote_is_collected_by_a_recovery_walk() {
+        let repository = lore_revision::test_util::context_with_state(
+            lore_revision::repository::RemoteState::Offline,
+        )
+        .await;
+        let lacked = Address::zero_context_hash(absent_leaf(1));
+
+        let walked = recovery_walk_with_remote(&repository, &[lacked]).await;
+
+        assert_eq!(walked.expect("no remote to ask"), vec![lacked]);
+    }
+
+    /// A fragment list the local store lacks and the remote holds has its entries collected by a
+    /// recovery walk, beside the list.
+    #[tokio::test]
+    async fn a_list_the_remote_holds_has_its_entries_collected_by_a_recovery_walk() {
+        let peer = lore_transport::test_util::MemoryPeer::new();
+        let repository = lore_revision::test_util::context_with_state(
+            lore_revision::repository::RemoteState::Connected(
+                lore_transport::Connection::detached(vec![peer.clone()]),
+            ),
+        )
+        .await;
+        let leaves = [absent_leaf(1), absent_leaf(2)];
+        let (entries, size_content) = leaf_entries(&leaves, 0);
+        let (list, fragment, payload) = list_fragment(&entries, size_content);
+        peer.session(repository.id)
+            .put(list, fragment, Some(Bytes::from(payload)))
+            .await
+            .expect("the peer takes the list");
+
+        let walked = recovery_walk_with_remote(&repository, &[list]).await;
+
+        let mut expected = addresses_of(&leaves);
+        expected.push(list);
+        assert_eq!(walked.expect("the remote answers"), sorted(expected));
+    }
+
+    /// A query of the leaves of a list that the store fails fails the collection, rather than
+    /// leaving those leaves uncollected.
+    #[tokio::test]
+    async fn a_leaf_query_the_store_fails_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let list = fixture.leaf_list(1, 0).await;
+            let second = Address::zero_context_hash(fixture.leaf(2).await);
+            *fixture.refused.lock().unwrap() = Some((ImmutableCall::Query, second));
+            let err = fixture
+                .collect(&[list])
+                .await
+                .expect_err("the store fails the query of a leaf");
+            assert!(err.is_disconnected(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A fragment list many files name is loaded once, and its leaves are collected.
+    #[tokio::test]
+    async fn a_list_many_files_name_is_loaded_once() {
+        with_fixture(None, |fixture| async move {
+            let shared = fixture.leaf_list(1, 0).await;
+            let collected = fixture
+                .collect(&[shared; 32])
+                .await
+                .expect("the files are collected");
+            assert_eq!(fixture.loads_of(shared), 1);
+            for seed in [1, 2] {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+            }
+        })
+        .await;
+    }
+
+    /// The leaves of a list longer than the store's largest query are asked for in queries the
+    /// store takes, once each: the first is described to take the tier of the list's entries, and
+    /// each other is asked for.
+    #[tokio::test]
+    async fn the_leaves_of_a_list_are_asked_for_within_the_store_query_limit() {
+        const LIMIT: usize = 4;
+        with_fixture(Some(LIMIT), |fixture| async move {
+            let mut entries = Vec::new();
+            for seed in 0..(3 * LIMIT as u64 + 1) {
+                entries.push((fixture.leaf(seed).await, seed * LEAF_SIZE));
+            }
+            let list = fixture
+                .list(&entries, entries.len() as u64 * LEAF_SIZE)
+                .await;
+            let collected = fixture
+                .collect(&[list])
+                .await
+                .expect("a list longer than a query is collected");
+            for (index, &(hash, _)) in entries.iter().enumerate() {
+                let leaf = Address::zero_context_hash(hash);
+                assert!(collected.contains(&leaf));
+                assert_eq!(
+                    fixture.calls_of(ImmutableCall::Query, leaf),
+                    usize::from(index > 0)
+                );
+                assert_eq!(
+                    fixture.calls_of(ImmutableCall::GetMetadata, leaf),
+                    usize::from(index == 0)
+                );
+            }
+        })
+        .await;
+    }
+
+    /// The first entry of a list of fragment lists, described to take the tier of the list's
+    /// entries, is described once, and its leaves collected.
+    #[tokio::test]
+    async fn the_first_sublist_of_a_list_is_described_once() {
+        with_fixture(None, |fixture| async move {
+            let first = fixture.leaf_list(1, 0).await;
+            let second = fixture.leaf_list(3, 2 * LEAF_SIZE).await;
+            let top = fixture
+                .list(
+                    &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                    4 * LEAF_SIZE,
+                )
+                .await;
+            let collected = fixture
+                .collect(&[top])
+                .await
+                .expect("the list is collected");
+            assert_eq!(fixture.calls_of(ImmutableCall::GetMetadata, first), 1);
+            assert_eq!(fixture.calls_of(ImmutableCall::GetMetadata, second), 1);
+            for seed in [1, 2, 3, 4] {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+            }
+        })
+        .await;
+    }
+
+    /// The leaves of a list holding holes are each asked for once, in queries the store takes, and
+    /// none is described: the holes make the list a list of leaves.
+    #[tokio::test]
+    async fn the_leaves_beside_holes_are_each_asked_for_once() {
+        const LIMIT: usize = 4;
+        with_fixture(Some(LIMIT), |fixture| async move {
+            let mut entries = Vec::new();
+            let mut leaves = Vec::new();
+            for index in 0..(4 * LIMIT as u64 + 1) {
+                let hash = if index % 2 == 0 {
+                    let hash = fixture.leaf(index).await;
+                    leaves.push(Address::zero_context_hash(hash));
+                    hash
+                } else {
+                    Hash::default()
+                };
+                entries.push((hash, index * LEAF_SIZE));
+            }
+            let list = fixture
+                .list(&entries, entries.len() as u64 * LEAF_SIZE)
+                .await;
+            let collected = fixture
+                .collect(&[list])
+                .await
+                .expect("a list holding holes is collected");
+            for leaf in leaves {
+                assert!(collected.contains(&leaf));
+                assert_eq!(fixture.calls_of(ImmutableCall::Query, leaf), 1);
+                assert_eq!(fixture.calls_of(ImmutableCall::GetMetadata, leaf), 0);
+            }
+        })
+        .await;
+    }
+
+    /// A leaf a list names in every entry is collected, described once for the first entry, asked
+    /// for once for each other entry, and never read.
+    #[tokio::test]
+    async fn a_leaf_a_list_repeats_is_asked_for_once_for_each_entry() {
+        const ENTRIES: u64 = 2000;
+        with_fixture(None, |fixture| async move {
+            let leaf = fixture.leaf(1).await;
+            let entries: Vec<(Hash, u64)> = (0..ENTRIES)
+                .map(|index| (leaf, index * LEAF_SIZE))
+                .collect();
+            let list = fixture.list(&entries, ENTRIES * LEAF_SIZE).await;
+            let collected = fixture
+                .collect(&[list])
+                .await
+                .expect("a repeated leaf is collected");
+            let leaf = Address::zero_context_hash(leaf);
+            assert!(collected.contains(&leaf));
+            assert_eq!(
+                fixture.calls_of(ImmutableCall::Query, leaf),
+                ENTRIES as usize - 1
+            );
+            assert_eq!(fixture.calls_of(ImmutableCall::GetMetadata, leaf), 1);
+            assert_eq!(fixture.loads_of(leaf), 0);
+        })
+        .await;
+    }
+
+    /// A collection that keeps every address collects the leaves of a list without asking for
+    /// them, describing only the first.
+    #[tokio::test]
+    async fn a_collection_of_every_address_asks_for_no_leaf() {
+        with_fixture(None, |fixture| async move {
+            let list = fixture.leaf_list(1, 0).await;
+            let collected = fixture
+                .collect_as(&[list], Collection::All)
+                .await
+                .expect("the list is collected");
+            let mut described = 0;
+            for seed in [1, 2] {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+                described += fixture.calls_of(ImmutableCall::GetMetadata, leaf);
+            }
+            assert_eq!(described, 1);
+            assert!(
+                !fixture
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(call, _)| *call == ImmutableCall::Query)
+            );
+        })
+        .await;
+    }
+
+    /// A list of leaves holding no hole, an entry of which spans more than a fragment, fails the
+    /// collection as a read of it fails.
+    #[tokio::test]
+    async fn a_list_of_leaves_with_an_entry_wider_than_a_fragment_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let wide = lore_storage::FRAGMENT_SIZE_THRESHOLD as u64 + 1;
+            let first = fixture.leaf(1).await;
+            let second = fixture.leaf(2).await;
+            let list = fixture
+                .list(&[(first, 0), (second, wide)], wide + LEAF_SIZE)
+                .await;
+            let err = fixture
+                .collect(&[list])
+                .await
+                .expect_err("an entry wider than a fragment");
+            assert!(err.is_internal(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A list the store describes and fails to load fails the collection, rather than being
+    /// collected without its entries.
+    #[tokio::test]
+    async fn a_list_that_does_not_load_fails_the_collection() {
+        with_fixture(None, |fixture| async move {
+            let list = fixture.leaf_list(1, 0).await;
+            *fixture.refused.lock().unwrap() = Some((ImmutableCall::Get, list));
+            let err = fixture
+                .collect(&[list])
+                .await
+                .expect_err("the list does not load");
+            assert!(err.is_address_not_found(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A sublist many lists name is loaded once, and the leaves of every list are collected.
+    #[tokio::test]
+    async fn a_sublist_many_lists_name_is_loaded_once() {
+        const LISTS: u64 = 32;
+        with_fixture(None, |fixture| async move {
+            let shared = fixture.leaf_list(1, 0).await;
+            let mut tops = Vec::new();
+            for index in 0..LISTS {
+                let own = fixture.leaf_list(100 + 2 * index, 2 * LEAF_SIZE).await;
+                tops.push(
+                    fixture
+                        .list(
+                            &[(shared.hash, 0), (own.hash, 2 * LEAF_SIZE)],
+                            4 * LEAF_SIZE,
+                        )
+                        .await,
+                );
+            }
+            let collected = fixture
+                .collect(&tops)
+                .await
+                .expect("the lists are collected");
+            assert_eq!(fixture.loads_of(shared), 1);
+            for seed in [1, 2, 100, 101, 100 + 2 * (LISTS - 1), 101 + 2 * (LISTS - 1)] {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+            }
+        })
+        .await;
+    }
+
+    /// A walk given more contents than it looks up at once, naming more lists than it holds and
+    /// more leaves than it asks for at once, collects every leaf, each asked for once.
+    #[tokio::test]
+    async fn a_walk_past_its_in_flight_limits_collects_every_leaf() {
+        const FILES: u64 = 1100;
+        const WIDE: u64 = 300;
+        with_fixture(Some(4), |fixture| async move {
+            let mut contents = Vec::new();
+            for index in 0..FILES {
+                contents.push(fixture.leaf_list(2 * index, 0).await);
+            }
+            let mut entries = Vec::new();
+            for index in 0..WIDE {
+                entries.push((fixture.leaf(10_000 + index).await, index * LEAF_SIZE));
+            }
+            contents.push(fixture.list(&entries, WIDE * LEAF_SIZE).await);
+            let collected = fixture
+                .collect(&contents)
+                .await
+                .expect("the contents are collected");
+            let leaves = (0..2 * FILES).chain(10_000..10_000 + WIDE);
+            for seed in leaves {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+                assert_eq!(
+                    fixture.calls_of(ImmutableCall::Query, leaf)
+                        + fixture.calls_of(ImmutableCall::GetMetadata, leaf),
+                    1,
+                    "leaf {seed}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A collection cancelled while it loads one of more lists than it holds at once stops
+    /// spawning, drains its tasks and returns `Cancelled` rather than a short list.
+    #[tokio::test]
+    async fn a_collection_cancelled_part_way_returns_no_list() {
+        with_fixture(None, |fixture| async move {
+            let mut contents = Vec::new();
+            for index in 0..64 {
+                contents.push(fixture.leaf_list(2 * index, 0).await);
+            }
+            let cancellation = Cancellation::new();
+            *fixture.cancelling.lock().unwrap() =
+                Some((ImmutableCall::Get, contents[0], cancellation.clone()));
+            let cancelled = Arc::new(
+                lore_revision::interface::ExecutionContext::new_client(
+                    lore_revision::interface::LoreGlobalArgs::default(),
+                    lore_revision::relay::EventDispatcher::no_dispatch(),
+                )
+                .with_cancellation(cancellation),
+            );
+            let err = LORE_CONTEXT
+                .scope(cancelled, fixture.collect(&contents))
+                .await
+                .expect_err("a cancelled collection returns no list");
+            assert!(err.is_cancelled(), "{err:?}");
+            assert_eq!(fixture.loads_of(contents[0]), 1);
+        })
+        .await;
+    }
+
+    /// A walk whose description is cancelled before its lookup fails as cancelled, though a
+    /// [`no_cancel`](lore_revision::runtime::no_cancel) guard the call takes before the walk ends
+    /// makes the walk's last checks pass, rather than returning without that description.
+    #[tokio::test]
+    async fn a_description_cancelled_before_its_lookup_fails_the_walk() {
+        let gated: Arc<Mutex<Option<Hash>>> = Arc::default();
+        let holding = gated.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::GetMetadata && *holding.lock().unwrap() == Some(address.hash)
+        });
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let mut contents = Vec::new();
+            for seed in 0..(DESCRIBE_BATCH as u64 + 2) {
+                contents.push(Address::zero_context_hash(fixture.leaf(seed).await));
+            }
+            contents.sort_unstable();
+            *gated.lock().unwrap() = Some(contents[0].hash);
+            let cancellation = Cancellation::new();
+            *fixture.cancelling.lock().unwrap() = Some((
+                ImmutableCall::GetMetadata,
+                contents[DESCRIBE_BATCH],
+                cancellation.clone(),
+            ));
+            let cancelled = Arc::new(
+                lore_revision::interface::ExecutionContext::new_client(
+                    lore_revision::interface::LoreGlobalArgs::default(),
+                    lore_revision::relay::EventDispatcher::no_dispatch(),
+                )
+                .with_cancellation(cancellation.clone()),
+            );
+            let collect: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> =
+                Box::pin(LORE_CONTEXT.scope(
+                    cancelled.clone(),
+                    collect_new_content_fragments(fixture.collecting.clone(), &contents),
+                ));
+            let (collected, _guard) = tokio::join!(collect, async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    while gate.held() == 0 || !cancellation.is_cancelled() {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the gate holds a description and the call is cancelled");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                let guard =
+                    LORE_CONTEXT.scope(cancelled, async { lore_revision::runtime::no_cancel() });
+                let guard = guard.await;
+                gate.open();
+                guard
+            });
+            let err = collected.expect_err("a walk missing a description fails");
+            assert!(err.is_cancelled(), "{err:?}");
+        })
+        .await;
+    }
+
+    /// A list of fragment lists whose first sublist the store lacks, as a push stopped part way
+    /// leaves it, is collected with that sublist and with the leaves of the sublists it holds.
+    #[tokio::test]
+    async fn a_list_of_lists_missing_its_first_sublist_is_collected() {
+        with_fixture(None, |fixture| async move {
+            let absent = Address::zero_context_hash(lore_storage::hash_slice(b"absent sublist"));
+            let held = fixture.leaf_list(3, 2 * LEAF_SIZE).await;
+            let top = fixture
+                .list(
+                    &[(absent.hash, 0), (held.hash, 2 * LEAF_SIZE)],
+                    4 * LEAF_SIZE,
+                )
+                .await;
+            let collected = fixture
+                .collect(&[top])
+                .await
+                .expect("a list of lists missing a sublist");
+            assert!(
+                collected.contains(&absent),
+                "the absent sublist is collected"
+            );
+            for seed in [3, 4] {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                assert!(collected.contains(&leaf), "leaf {seed} is collected");
+            }
+        })
+        .await;
+    }
+
+    /// A list of one entry, which a read accepts and an older writer stored, is collected with its
+    /// leaf.
+    #[tokio::test]
+    async fn a_list_of_one_entry_is_collected() {
+        with_fixture(None, |fixture| async move {
+            let leaf = fixture.leaf(1).await;
+            let list = fixture.list(&[(leaf, 0)], LEAF_SIZE).await;
+            let collected = fixture
+                .collect(&[list])
+                .await
+                .expect("a list a read accepts");
+            assert!(collected.contains(&Address::zero_context_hash(leaf)));
+            assert!(collected.contains(&list));
+        })
+        .await;
+    }
+
+    /// The collections that ask the store for leaves, each keeping exactly what the store holds
+    /// no durable full match for.
+    const ASKING: [Collection; 2] = [Collection::New, Collection::Recovery];
+
+    /// How many leaves one query of [`with_durable_remote_fixture`] names in the tests of a list
+    /// longer than a query.
+    const QUERY_LIMIT: usize = 4;
+
+    /// The places of a list of `3 * QUERY_LIMIT + 2` leaves to leave without a durable leaf: the
+    /// first entry, which the walk takes the tier of the list from, a middle entry, the last, the
+    /// last of one query and the first of the next (the first entry is described, so the queries
+    /// start at the second), and all of them at once.
+    fn places_beside_durable_leaves() -> [Vec<usize>; 5] {
+        [
+            vec![0],
+            vec![7],
+            vec![3 * QUERY_LIMIT + 1],
+            vec![QUERY_LIMIT, QUERY_LIMIT + 1],
+            vec![0, QUERY_LIMIT, QUERY_LIMIT + 1, 7, 3 * QUERY_LIMIT + 1],
+        ]
+    }
+
+    /// The durable leaves of a list of `3 * QUERY_LIMIT + 2` entries from the seed `first`.
+    async fn leaves_longer_than_a_query(fixture: &Fixture, first: u64) -> Vec<Hash> {
+        fixture.durable_leaves(first, 3 * QUERY_LIMIT + 2).await
+    }
+
+    /// A durable list longer than a query, every leaf durable except the absent leaves at each
+    /// set of places: the walks asking for leaves keep exactly the absent leaves, and a walk of
+    /// every address keeps the list and every leaf.
+    #[tokio::test]
+    async fn a_list_longer_than_a_query_keeps_exactly_its_absent_leaves() {
+        with_durable_remote_fixture(Some(QUERY_LIMIT), |fixture| async move {
+            for (case, places) in places_beside_durable_leaves().into_iter().enumerate() {
+                let seed = case as u64 * 100;
+                let mut leaves = leaves_longer_than_a_query(&fixture, seed).await;
+                for &place in &places {
+                    leaves[place] = absent_leaf(seed + place as u64);
+                }
+                let list = fixture.durable_list_of(&leaves, 0).await;
+                let absent = sorted(
+                    places
+                        .iter()
+                        .map(|&place| leaves[place])
+                        .map(Address::zero_context_hash)
+                        .collect(),
+                );
+                for collection in ASKING {
+                    assert_eq!(
+                        fixture.walk(&[list], collection).await,
+                        absent,
+                        "{collection:?}, absent at {places:?}"
+                    );
+                }
+                let mut every = addresses_of(&leaves);
+                every.push(list);
+                assert_eq!(
+                    fixture.walk(&[list], Collection::All).await,
+                    sorted(every),
+                    "absent at {places:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A durable list longer than a query, every leaf durable except leaves held but not durably
+    /// at each set of places: the walks asking for leaves keep exactly those leaves.
+    #[tokio::test]
+    async fn a_list_longer_than_a_query_keeps_exactly_its_leaves_held_not_durably() {
+        with_durable_remote_fixture(Some(QUERY_LIMIT), |fixture| async move {
+            for (case, places) in places_beside_durable_leaves().into_iter().enumerate() {
+                let seed = case as u64 * 100;
+                let mut leaves = leaves_longer_than_a_query(&fixture, seed).await;
+                for &place in &places {
+                    leaves[place] = fixture.leaf(seed + 50 + place as u64).await;
+                }
+                let list = fixture.durable_list_of(&leaves, 0).await;
+                let held = sorted(
+                    places
+                        .iter()
+                        .map(|&place| leaves[place])
+                        .map(Address::zero_context_hash)
+                        .collect(),
+                );
+                for collection in ASKING {
+                    assert_eq!(
+                        fixture.walk(&[list], collection).await,
+                        held,
+                        "{collection:?}, held not durably at {places:?}"
+                    );
+                }
+                let mut every = addresses_of(&leaves);
+                every.push(list);
+                assert_eq!(
+                    fixture.walk(&[list], Collection::All).await,
+                    sorted(every),
+                    "held not durably at {places:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// The leaves of three durable sublists of three leaves from the seed `first`, each sublist
+    /// covering its own part of the content.
+    async fn three_sublists_of_leaves(fixture: &Fixture, first: u64) -> [Vec<Hash>; 3] {
+        [
+            fixture.durable_leaves(first, 3).await,
+            fixture.durable_leaves(first + 3, 3).await,
+            fixture.durable_leaves(first + 6, 3).await,
+        ]
+    }
+
+    /// The durable list of `sublists`, each covering three leaves after the last.
+    async fn durable_list_of_sublists(fixture: &Fixture, sublists: &[Hash; 3]) -> Address {
+        let width = 3 * LEAF_SIZE;
+        fixture
+            .durable_list(
+                &[
+                    (sublists[0], 0),
+                    (sublists[1], width),
+                    (sublists[2], 2 * width),
+                ],
+                3 * width,
+            )
+            .await
+    }
+
+    /// A durable list of durable lists whose second sublist names one absent leaf: the walks
+    /// asking for leaves keep exactly that leaf, and a walk of every address keeps every list and
+    /// leaf.
+    #[tokio::test]
+    async fn an_absent_leaf_under_a_later_sublist_is_kept_alone() {
+        with_durable_remote_fixture(None, |fixture| async move {
+            let mut leaves = three_sublists_of_leaves(&fixture, 0).await;
+            leaves[1][1] = absent_leaf(1);
+            let mut sublists = [Hash::default(); 3];
+            for (index, leaves) in leaves.iter().enumerate() {
+                sublists[index] = fixture
+                    .durable_list_of(leaves, index as u64 * 3 * LEAF_SIZE)
+                    .await
+                    .hash;
+            }
+            let top = durable_list_of_sublists(&fixture, &sublists).await;
+            for collection in ASKING {
+                assert_eq!(
+                    fixture.walk(&[top], collection).await,
+                    vec![Address::zero_context_hash(leaves[1][1])],
+                    "{collection:?}"
+                );
+            }
+            let mut every = addresses_of(&leaves.concat());
+            every.extend(addresses_of(&sublists));
+            every.push(top);
+            assert_eq!(fixture.walk(&[top], Collection::All).await, sorted(every));
+        })
+        .await;
+    }
+
+    /// A durable list of lists whose second sublist is absent, the others durable with durable
+    /// leaves: the walks asking for leaves keep exactly that sublist.
+    #[tokio::test]
+    async fn an_absent_later_sublist_is_kept_alone() {
+        with_durable_remote_fixture(None, |fixture| async move {
+            let leaves = three_sublists_of_leaves(&fixture, 0).await;
+            let mut sublists = [Hash::default(); 3];
+            for index in [0, 2] {
+                sublists[index] = fixture
+                    .durable_list_of(&leaves[index], index as u64 * 3 * LEAF_SIZE)
+                    .await
+                    .hash;
+            }
+            sublists[1] = absent_leaf(1);
+            let top = durable_list_of_sublists(&fixture, &sublists).await;
+            for collection in ASKING {
+                assert_eq!(
+                    fixture.walk(&[top], collection).await,
+                    vec![Address::zero_context_hash(sublists[1])],
+                    "{collection:?}"
+                );
+            }
+            let mut every = addresses_of(&[leaves[0].as_slice(), &leaves[2]].concat());
+            every.extend(addresses_of(&sublists));
+            every.push(top);
+            assert_eq!(fixture.walk(&[top], Collection::All).await, sorted(every));
+        })
+        .await;
+    }
+
+    /// A durable list holding holes, with one absent leaf beside them and the other leaves
+    /// durable, the absent leaf first or among the others: the walks asking for leaves keep
+    /// exactly the absent leaf, and a walk of every address the list and each leaf.
+    #[tokio::test]
+    async fn an_absent_leaf_beside_holes_is_kept_alone() {
+        with_durable_remote_fixture(None, |fixture| async move {
+            let hole = Hash::default();
+            for absent_at in [0, 2] {
+                let seed = absent_at as u64 * 10;
+                let durable = fixture.durable_leaves(seed, 3).await;
+                let absent = absent_leaf(seed);
+                let mut leaves = vec![durable[0], hole, durable[1], hole, durable[2]];
+                leaves[absent_at] = absent;
+                let list = fixture.durable_list_of(&leaves, 0).await;
+                for collection in ASKING {
+                    assert_eq!(
+                        fixture.walk(&[list], collection).await,
+                        vec![Address::zero_context_hash(absent)],
+                        "{collection:?}, absent at {absent_at}"
+                    );
+                }
+                let mut every: Vec<Address> = addresses_of(&leaves)
+                    .into_iter()
+                    .filter(|address| !address.hash.is_zero())
+                    .collect();
+                every.push(list);
+                assert_eq!(
+                    fixture.walk(&[list], Collection::All).await,
+                    sorted(every),
+                    "absent at {absent_at}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A durable list of durable leaves and one absent leaf, which two inputs of one walk name:
+    /// the list is followed into once, so the walks asking for leaves keep the absent leaf once,
+    /// and a walk of every address keeps the list once for each input and each leaf once.
+    #[tokio::test]
+    async fn a_list_two_inputs_name_keeps_its_absent_leaf_once() {
+        with_durable_remote_fixture(None, |fixture| async move {
+            let mut leaves = fixture.durable_leaves(0, 3).await;
+            leaves[1] = absent_leaf(1);
+            let list = fixture.durable_list_of(&leaves, 0).await;
+            for collection in ASKING {
+                assert_eq!(
+                    fixture.walk(&[list, list], collection).await,
+                    vec![Address::zero_context_hash(leaves[1])],
+                    "{collection:?}"
+                );
+            }
+            let mut every = addresses_of(&leaves);
+            every.extend([list, list]);
+            assert_eq!(
+                fixture.walk(&[list, list], Collection::All).await,
+                sorted(every)
+            );
+        })
+        .await;
+    }
+
+    /// A revision stored durably whose two files name one durable list with one absent leaf, or
+    /// whose file's content and file metadata both name it: a push collects exactly the absent
+    /// leaf, and none of the durable fragments of the revision or its content, but for the file
+    /// metadata block, which a collection keeps wherever it differs from the block it is compared
+    /// with, whatever the store holds.
+    #[tokio::test]
+    async fn a_list_two_files_or_a_file_and_its_metadata_name_keeps_only_its_absent_leaf() {
+        with_durable_remote_fixture(None, |fixture| async move {
+            let mut leaves = fixture.durable_leaves(0, 3).await;
+            leaves[2] = absent_leaf(2);
+            let list = fixture.durable_list_of(&leaves, 0).await;
+            let absent = vec![Address::zero_context_hash(leaves[2])];
+            let metadata = metadata_naming(&fixture.collecting, list).await;
+            for collection in ASKING {
+                let collected = fixture
+                    .collect_durable_revision(&[list, list], None, collection)
+                    .await
+                    .expect("two files naming the list are collected");
+                assert_eq!(collected, absent, "{collection:?}, two files");
+                let described = fixture
+                    .revision_holding(&fixture.collecting, &[list], Some(metadata))
+                    .await;
+                let (_, metadata_blocks) = described
+                    .block_address_lists(fixture.collecting.clone())
+                    .await
+                    .expect("the block lists");
+                let mut kept = absent.clone();
+                kept.extend(addresses_of(metadata_blocks.as_type_slice::<Hash>()));
+                let collected = fixture
+                    .collect_revision(described, collection)
+                    .await
+                    .expect("a file and its metadata naming the list are collected");
+                assert_eq!(
+                    collected,
+                    sorted(kept),
+                    "{collection:?}, a file and its metadata"
+                );
+            }
+            let collected = fixture
+                .collect_durable_revision(&[list], Some(metadata), Collection::All)
+                .await
+                .expect("a file and its metadata naming the list are collected");
+            for address in addresses_of(&leaves).into_iter().chain([list]) {
+                assert!(collected.contains(&address), "{address} is collected");
+            }
+        })
+        .await;
+    }
+
+    /// A push of a wide and deep tree, every fragment of it durable but the content of each of
+    /// its files, absent, collects every new file of the tree, each of 50 collections on a
+    /// multi-thread runtime compared with the exact set: the collection waits for the walk of
+    /// every directory before it ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wide_and_deep_tree_of_absent_files_collects_exactly_their_content() {
+        const TOP: usize = 20;
+        const BELOW: usize = 10;
+        const FILES: usize = 3;
+        with_durable_remote_fixture(None, |fixture| async move {
+            let repository = fixture.collecting.clone();
+            let state = State::new();
+            let mut expected = Vec::new();
+            for top in 0..TOP {
+                let name = format!("top-{top}");
+                let top_node = state
+                    .node_add(
+                        repository.clone(),
+                        ROOT_NODE,
+                        super::super::directory(&name),
+                        &name,
+                    )
+                    .await
+                    .expect("Failed to add a directory");
+                for below in 0..BELOW {
+                    let name = format!("below-{below}");
+                    let below_node = state
+                        .node_add(
+                            repository.clone(),
+                            top_node,
+                            super::super::directory(&name),
+                            &name,
+                        )
+                        .await
+                        .expect("Failed to add a directory");
+                    for file in 0..FILES {
+                        let content = Address::zero_context_hash(absent_leaf(
+                            ((top * BELOW + below) * FILES + file) as u64,
+                        ));
+                        let name = format!("file-{file}");
+                        state
+                            .node_add(
+                                repository.clone(),
+                                below_node,
+                                file_node(&name, content),
+                                &name,
+                            )
+                            .await
+                            .expect("Failed to add a file");
+                        expected.push(content);
+                    }
+                }
+            }
+            let signature = state
+                .serialize(repository.clone(), &fixture.test_repository.write_token)
+                .await
+                .expect("Failed to serialize the state");
+            let expected = sorted(expected);
+            for run in 0..50 {
+                let to = State::deserialize(repository.clone(), signature)
+                    .await
+                    .expect("Failed to deserialize the state");
+                let collected = fixture
+                    .collect_revision(to, Collection::New)
+                    .await
+                    .expect("the tree is collected");
+                assert_eq!(sorted(collected), expected, "run {run}");
+            }
+        })
+        .await;
+    }
+
+    /// Content held durably throughout, a list of lists and its leaves: the walks asking for
+    /// leaves keep nothing, and a push of a revision stored durably naming it collects nothing.
+    #[tokio::test]
+    async fn content_held_durably_throughout_keeps_nothing() {
+        with_durable_remote_fixture(Some(QUERY_LIMIT), |fixture| async move {
+            let leaves = three_sublists_of_leaves(&fixture, 0).await;
+            let mut sublists = [Hash::default(); 3];
+            for (index, leaves) in leaves.iter().enumerate() {
+                sublists[index] = fixture
+                    .durable_list_of(leaves, index as u64 * 3 * LEAF_SIZE)
+                    .await
+                    .hash;
+            }
+            let top = durable_list_of_sublists(&fixture, &sublists).await;
+            let long = leaves_longer_than_a_query(&fixture, 100).await;
+            let long = fixture.durable_list_of(&long, 0).await;
+            for collection in ASKING {
+                assert_eq!(
+                    fixture.walk(&[top, long], collection).await,
+                    Vec::new(),
+                    "{collection:?}"
+                );
+                let collected = fixture
+                    .collect_durable_revision(&[top, long], None, collection)
+                    .await
+                    .expect("a durable revision is collected");
+                assert_eq!(collected, Vec::new(), "{collection:?}");
+            }
+        })
+        .await;
+    }
+
+    /// The content of a file of one fragment, absent, held durably, or held but not durably: the
+    /// walks asking for leaves keep it unless it is held durably, and a walk of every address
+    /// keeps it.
+    #[tokio::test]
+    async fn a_content_of_one_fragment_is_kept_unless_held_durably() {
+        with_durable_remote_fixture(None, |fixture| async move {
+            let absent = Address::zero_context_hash(absent_leaf(0));
+            let durable = Address::zero_context_hash(fixture.durable_leaf(1).await);
+            let held = Address::zero_context_hash(fixture.leaf(2).await);
+            for (content, kept) in [(absent, true), (durable, false), (held, true)] {
+                for collection in ASKING {
+                    let expected = if kept { vec![content] } else { Vec::new() };
+                    assert_eq!(
+                        fixture.walk(&[content], collection).await,
+                        expected,
+                        "{collection:?}, {content}"
+                    );
+                }
+                assert_eq!(
+                    fixture.walk(&[content], Collection::All).await,
+                    vec![content]
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A durable list all of whose leaves are absent has each entry described, as its first entry
+    /// tells no tier: the walks asking for leaves keep exactly the leaves, and not the list.
+    #[tokio::test]
+    async fn a_durable_list_of_absent_leaves_keeps_exactly_its_leaves() {
+        with_durable_remote_fixture(Some(QUERY_LIMIT), |fixture| async move {
+            let leaves: Vec<Hash> = (0..2 * QUERY_LIMIT as u64).map(absent_leaf).collect();
+            let list = fixture.durable_list_of(&leaves, 0).await;
+            for collection in ASKING {
+                assert_eq!(
+                    fixture.walk(&[list], collection).await,
+                    sorted(addresses_of(&leaves)),
+                    "{collection:?}"
+                );
+            }
+            let mut every = addresses_of(&leaves);
+            every.push(list);
+            assert_eq!(fixture.walk(&[list], Collection::All).await, sorted(every));
+        })
+        .await;
+    }
+
+    /// A list held but not durably, all of whose leaves are durable: the walks asking for leaves
+    /// keep exactly the list, and none of its leaves.
+    #[tokio::test]
+    async fn a_list_held_not_durably_of_durable_leaves_keeps_exactly_the_list() {
+        with_durable_remote_fixture(Some(QUERY_LIMIT), |fixture| async move {
+            let leaves = fixture.durable_leaves(0, 2 * QUERY_LIMIT).await;
+            let list = fixture.list_of(&leaves).await;
+            for collection in ASKING {
+                assert_eq!(
+                    fixture.walk(&[list], collection).await,
+                    vec![list],
+                    "{collection:?}"
+                );
+            }
+            let mut every = addresses_of(&leaves);
+            every.push(list);
+            assert_eq!(fixture.walk(&[list], Collection::All).await, sorted(every));
+        })
+        .await;
+    }
+}

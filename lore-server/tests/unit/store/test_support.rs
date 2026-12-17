@@ -897,6 +897,40 @@ pub async fn test_store_create() -> Result<
     ),
     StoreError,
 > {
+    stores_create(lore_storage::local::immutable_store::ImmutableStoreSettings::default()).await
+}
+
+/// [`test_store_create`], its immutable store answering every fragment it holds as durably
+/// stored, as a server's store does.
+pub async fn durable_test_store_create() -> Result<
+    (
+        Arc<dyn ImmutableStore>,
+        Arc<dyn lore_storage::MutableStore>,
+        Arc<lore_revision::interface::ExecutionContext>,
+    ),
+    StoreError,
+> {
+    stores_create(
+        lore_storage::local::immutable_store::ImmutableStoreSettings {
+            implicit_durable_stored: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// An in-memory immutable store with `settings` and a mutable store over it, and an execution
+/// context.
+async fn stores_create(
+    settings: lore_storage::local::immutable_store::ImmutableStoreSettings,
+) -> Result<
+    (
+        Arc<dyn ImmutableStore>,
+        Arc<dyn lore_storage::MutableStore>,
+        Arc<lore_revision::interface::ExecutionContext>,
+    ),
+    StoreError,
+> {
     let execution =
         lore_server::util::setup_execution("test", String::default(), String::default());
 
@@ -907,7 +941,7 @@ pub async fn test_store_create() -> Result<
                 /* No max capacity, eviction, max size, or compaction */
                 ImmutableStoreCreateOptions::none(),
                 false, /* Do not deserialize buckets */
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+                settings,
             )
             .await?;
             let mutable: Arc<dyn lore_storage::MutableStore> =

@@ -3655,6 +3655,35 @@ mod check_held {
         assert!(err.is_invalid_arguments(), "{err:?}");
     }
 
+    /// A list verified for one content is checked by its height where another content names it
+    /// deeper: within the depth a read walks it is held without being read again, and a level
+    /// deeper it is refused.
+    #[tokio::test]
+    async fn a_verified_list_named_deeper_is_checked_by_its_height() {
+        let fixture = Fixture::new(None).await;
+        let mut shared = fixture.leaf_list(0, 0).await;
+        for _ in 1..5 {
+            shared = fixture.list(&[(shared.hash, 0)], 2 * LEAF_SIZE).await;
+        }
+        let mut within = shared;
+        for _ in 0..MAX_FRAGMENT_TREE_DEPTH - 4 {
+            within = fixture.list(&[(within.hash, 0)], 2 * LEAF_SIZE).await;
+        }
+        let deeper = fixture.list(&[(within.hash, 0)], 2 * LEAF_SIZE).await;
+        let mut check = HeldCheck::default();
+        fixture.check(shared, &mut check).await.expect("held");
+        fixture
+            .check(within, &mut check)
+            .await
+            .expect("a tree a read walks is held");
+        assert_eq!(fixture.seen(ImmutableCall::Get, shared.hash), 0);
+        let err = fixture
+            .check(deeper, &mut check)
+            .await
+            .expect_err("one level deeper than a read walks");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+    }
+
     /// A leaf among the fragment lists of a list is refused without being read.
     #[tokio::test]
     async fn a_leaf_among_lists_is_refused_unread() {

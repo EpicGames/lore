@@ -30,6 +30,7 @@ use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::io::Write;
 use std::mem::size_of;
+use std::ops::Range;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -54,6 +55,7 @@ pub(crate) use diff::diff_subtree_flagged;
 pub use found::FoundNode;
 pub use found::HeldNode;
 use futures::future::Either;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidPath;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
@@ -215,6 +217,7 @@ use crate::runtime::check_cancelled;
 use crate::stage::stage_delete;
 use crate::store::KeyType;
 use crate::store::StoreMatch;
+use crate::store::StoreMatchResult;
 use crate::util::path::RelativePath;
 use crate::util::path::RelativePathBuf;
 use crate::util::request_tracker::CollectStep;
@@ -13086,9 +13089,8 @@ pub fn collect_new_fragments(
 /// The addresses of the fragments `state_to` holds that `state_from` does not, that
 /// `collection` keeps, sorted and deduplicated.
 ///
-/// `tracker` counts store reads made by the per-address tasks that the collection spawns to look up
-/// each candidate fragment. It also counts reads of metadata blobs named by changed file metadata
-/// blocks.
+/// `tracker` counts the store lookups of the collection's walks, and the reads of metadata blobs
+/// named by changed file metadata blocks.
 ///
 /// Fails as [`InvalidArguments`] where a directory `state_to` adds or changes against
 /// `state_from`, or the root, holds two children of one name hash ([`folded_pair`]).
@@ -13100,6 +13102,7 @@ pub async fn collect_fragments(
     tracker: Arc<StoreRequestTracker>,
 ) -> Result<Vec<Address>, StateError> {
     tracker.start_collection();
+    let lists = Arc::new(ListsSeen::default());
     let from_state_address = lore_spawn!({
         let repository = repository.clone();
         let state = state_from.clone();
@@ -13110,9 +13113,14 @@ pub async fn collect_fragments(
                 .time_step(CollectStep::FromState, async move {
                     let addresses = collect_state_fragments(repository.clone(), state).await?;
                     // Collect all from block addresses, even uploaded, as we want to diff against these
-                    let mut addresses =
-                        collect_new_addresses(repository, &addresses, Collection::All, tracker)
-                            .await?;
+                    let mut addresses = collect_new_addresses(
+                        repository,
+                        &addresses,
+                        Collection::All,
+                        tracker,
+                        &ListsSeen::default(),
+                    )
+                    .await?;
                     addresses.sort_unstable();
                     Ok(addresses)
                 })
@@ -13129,8 +13137,14 @@ pub async fn collect_fragments(
                 .clone()
                 .time_step(CollectStep::ToState, async move {
                     let addresses = collect_state_fragments(repository.clone(), state).await?;
-                    let mut addresses =
-                        collect_new_addresses(repository, &addresses, collection, tracker).await?;
+                    let mut addresses = collect_new_addresses(
+                        repository,
+                        &addresses,
+                        collection,
+                        tracker,
+                        &ListsSeen::default(),
+                    )
+                    .await?;
                     addresses.sort_unstable();
                     Ok(addresses)
                 })
@@ -13205,6 +13219,7 @@ pub async fn collect_fragments(
         let state_from = state_from.clone();
         let state_to = state_to.clone();
         let tracker = tracker.clone();
+        let lists = lists.clone();
         async move {
             // Safe to filter these directly to only contain not uploaded fragments, we don't
             // use it as input to any other collection
@@ -13212,8 +13227,8 @@ pub async fn collect_fragments(
                 .clone()
                 .time_step(
                     CollectStep::NewFiles,
-                    collect_new_file_fragments(
-                        repository, state_from, state_to, ROOT_NODE, ROOT_NODE, collection, tracker,
+                    collect_new_file_addresses(
+                        repository, state_from, state_to, collection, tracker, &lists,
                     ),
                 )
                 .await
@@ -13224,6 +13239,7 @@ pub async fn collect_fragments(
         let repository = repository.clone();
         let metadata_hash = state_to.metadata_hash();
         let tracker = tracker.clone();
+        let lists = lists.clone();
         async move {
             tracker
                 .clone()
@@ -13234,6 +13250,7 @@ pub async fn collect_fragments(
                         metadata_hash,
                         collection,
                         tracker,
+                        lists,
                     ),
                 )
                 .await
@@ -13287,6 +13304,7 @@ pub async fn collect_fragments(
         let repository = repository.clone();
         let blocks = diff_block_address.clone();
         let tracker = tracker.clone();
+        let lists = lists.clone();
         async move {
             if !diff_reached {
                 return Ok(vec![]);
@@ -13296,7 +13314,8 @@ pub async fn collect_fragments(
                 .time_step(CollectStep::NewNames, async move {
                     let addresses = collect_name_fragments(repository.clone(), blocks).await?;
                     let mut addresses =
-                        collect_new_addresses(repository, &addresses, collection, tracker).await?;
+                        collect_new_addresses(repository, &addresses, collection, tracker, &lists)
+                            .await?;
                     addresses.sort_unstable();
                     Ok(addresses)
                 })
@@ -13309,6 +13328,7 @@ pub async fn collect_fragments(
     let new_block_address = lore_spawn!({
         let repository = repository.clone();
         let tracker = tracker.clone();
+        let lists = lists.clone();
         async move {
             if !diff_reached {
                 return Ok(vec![]);
@@ -13316,9 +13336,14 @@ pub async fn collect_fragments(
             tracker
                 .clone()
                 .time_step(CollectStep::NewNodeBlocks, async move {
-                    let mut addresses =
-                        collect_new_addresses(repository, &diff_block_address, collection, tracker)
-                            .await?;
+                    let mut addresses = collect_new_addresses(
+                        repository,
+                        &diff_block_address,
+                        collection,
+                        tracker,
+                        &lists,
+                    )
+                    .await?;
                     addresses.sort_unstable();
                     Ok(addresses)
                 })
@@ -13419,7 +13444,6 @@ pub async fn collect_fragments(
                             from_block_address,
                             to_block_address,
                             block_index,
-                            collection,
                             tracker,
                         )
                         .await;
@@ -13432,14 +13456,41 @@ pub async fn collect_fragments(
         } else {
             (vec![], JoinSet::new(), None)
         };
-    if let Some(blob_tasks) = &blob_tasks {
-        blob_tasks.done();
-    }
     lore_debug!(
         "Collecting fragments, from file metadata {from_file_metadata_block_len} blocks, to file metadata new {to_file_metadata_block_len} blocks -> {} new blocks",
         new_file_metadata_block_address.len()
     );
 
+    let mut new_file_metadata_blob_address = vec![];
+    while let Some(result) = new_file_metadata_blob_address_tasks.join_next().await {
+        match result
+            .internal("Task failure")
+            .map_err(StateError::from)
+            .flatten()
+        {
+            Ok(mut address) => new_file_metadata_blob_address.append(&mut address),
+            Err(err) => failure = failure.or(Some(err)),
+        }
+    }
+    if failure.is_none() {
+        new_file_metadata_blob_address.sort_unstable();
+        new_file_metadata_blob_address.dedup();
+        match collect_new_addresses(
+            repository.clone(),
+            &new_file_metadata_blob_address,
+            collection,
+            tracker.clone(),
+            &lists,
+        )
+        .await
+        {
+            Ok(addresses) => new_file_metadata_blob_address = addresses,
+            Err(err) => failure = Some(err),
+        }
+    }
+    if let Some(blob_tasks) = &blob_tasks {
+        blob_tasks.done();
+    }
     let new_block_address = new_block_address.await;
     let new_name_address = new_name_address.await;
 
@@ -13476,17 +13527,6 @@ pub async fn collect_fragments(
         new_name_address.len(),
     );
 
-    let mut new_file_metadata_blob_address = vec![];
-    while let Some(result) = new_file_metadata_blob_address_tasks.join_next().await {
-        match result
-            .internal("Task failure")
-            .map_err(StateError::from)
-            .flatten()
-        {
-            Ok(mut address) => new_file_metadata_blob_address.append(&mut address),
-            Err(err) => failure = failure.or(Some(err)),
-        }
-    }
     lore_debug!(
         "Collected file metadata blobs from {} blocks -> {} new",
         to_file_metadata_block_len,
@@ -13525,6 +13565,7 @@ pub async fn collect_fragments(
                     &[Address::zero_context_hash(metadata_hash)],
                     collection,
                     tracker.clone(),
+                    &lists,
                 )
                 .await,
             )
@@ -13596,23 +13637,147 @@ pub async fn collect_fragments(
     Ok(fragments)
 }
 
-/// The file content under `node_to` in `state_to` that `node_from` in `state_from` does not hold at
-/// the same path.
+/// The addresses `collection` keeps of the file content `state_to` holds and `state_from` does not
+/// hold at the same path, and of the fragments their lists name, the walk
+/// ([`collect_streamed_addresses`]) taking each directory's addresses as the tree diff sends them
+/// ([`collect_new_file_fragments`]), and a failure of the diff ahead of the addresses sent before
+/// it.
 ///
-/// Both child lists are sorted by name hash, so each child of `node_to` is paired with the child of
-/// `node_from` carrying its name in one pass over the two, the pairing [`diff()`] makes.
+/// Not an `async fn`, which would hold a second copy of its arguments and of the walks it joins.
+fn collect_new_file_addresses(
+    repository: Arc<RepositoryContext>,
+    state_from: Arc<State>,
+    state_to: Arc<State>,
+    collection: Collection,
+    tracker: Arc<StoreRequestTracker>,
+    lists: &ListsSeen,
+) -> impl Future<Output = Result<Vec<Address>, StateError>> {
+    let (addresses, sent) = tokio::sync::mpsc::unbounded_channel();
+    let (failures, failed) = tokio::sync::mpsc::unbounded_channel();
+    let traversed = collect_new_file_fragments(
+        repository.clone(),
+        state_from,
+        state_to,
+        ROOT_NODE,
+        ROOT_NODE,
+        NewFileContents {
+            addresses,
+            failures,
+        },
+    );
+    let collected = collect_streamed_addresses(
+        repository,
+        new_file_contents(sent, failed),
+        collection,
+        tracker,
+        lists,
+    );
+    futures::FutureExt::map(
+        futures::future::join(traversed, collected),
+        |((), collected)| collected,
+    )
+}
+
+/// Where the walk of the new files of a tree diff ([`collect_new_file_fragments`]) sends what it
+/// finds: the addresses of each directory's new file content, and each failure, on a channel of
+/// its own so that the collection takes it ahead of the addresses sent before it
+/// ([`new_file_contents`]).
+#[derive(Clone)]
+struct NewFileContents {
+    addresses: tokio::sync::mpsc::UnboundedSender<Vec<Address>>,
+    failures: tokio::sync::mpsc::UnboundedSender<StateError>,
+}
+
+/// The addresses `addresses` receives, one at a time, and each failure `failures` receives, ahead
+/// of the addresses not yet yielded, for the collection of the walk of the new files of a tree diff
+/// ([`NewFileContents`]). Ends once both channels are closed.
+#[lore_macro::test_pub]
+fn new_file_contents(
+    mut addresses: tokio::sync::mpsc::UnboundedReceiver<Vec<Address>>,
+    mut failures: tokio::sync::mpsc::UnboundedReceiver<StateError>,
+) -> impl futures::Stream<Item = Result<Address, StateError>> + Unpin {
+    let mut directory = Vec::new().into_iter();
+    futures::stream::poll_fn(move |context| {
+        if let Ok(err) = failures.try_recv() {
+            return std::task::Poll::Ready(Some(Err(err)));
+        }
+        loop {
+            if let Some(address) = directory.next() {
+                return std::task::Poll::Ready(Some(Ok(address)));
+            }
+            match addresses.poll_recv(context) {
+                std::task::Poll::Ready(Some(sent)) => directory = sent.into_iter(),
+                std::task::Poll::Ready(None) => {
+                    return failures.poll_recv(context).map(|failed| failed.map(Err));
+                }
+                std::task::Poll::Pending => {
+                    return match failures.poll_recv(context) {
+                        std::task::Poll::Ready(Some(err)) => std::task::Poll::Ready(Some(Err(err))),
+                        _ => std::task::Poll::Pending,
+                    };
+                }
+            }
+        }
+    })
+}
+
+/// Sends to `contents` the addresses of the file content under `node_to` in `state_to` that
+/// `node_from` in `state_from` does not hold at the same path, unwalked, those of each directory
+/// in one message, sorted and deduplicated, as the directory is read, and each failure as a
+/// directory records it ([`new_file_level`]). Stops once `contents` is closed.
 ///
-/// Fails as [`InvalidArguments`] where a directory it visits in `state_to` holds two children of
-/// one name hash ([`folded_pair`]).
-async fn collect_new_file_fragments(
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn collect_new_file_fragments(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
     state_to: Arc<State>,
     node_from: NodeID,
     node_to: NodeID,
-    collection: Collection,
-    tracker: Arc<StoreRequestTracker>,
-) -> Result<Vec<Address>, StateError> {
+    contents: NewFileContents,
+) -> impl Future<Output = ()> + Send {
+    async move {
+        let mut tasks = JoinSet::new();
+        if let Err(err) = new_file_level(
+            &repository,
+            &state_from,
+            &state_to,
+            node_from,
+            node_to,
+            &contents,
+            &mut tasks,
+        )
+        .await
+        {
+            let _ = contents.failures.send(err);
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if let Err(err) = joined.internal("Task failure") {
+                let _ = contents.failures.send(StateError::from(err));
+            }
+        }
+    }
+}
+
+/// Sends to `contents` the addresses of the new file content of the directory `node_to` of
+/// `state_to`, against `node_from` of `state_from`, once it is read, and walks each of its new or
+/// changed directories in a task of its own ([`collect_new_file_fragments`]) spawned into `tasks`,
+/// which the caller drains. A failure of this directory stops it spawning.
+///
+/// Both child lists are sorted by name hash, so each child of `node_to` is paired with the child of
+/// `node_from` carrying its name in one pass over the two, the pairing [`diff()`] makes.
+///
+/// Fails as [`InvalidArguments`] where `node_to` holds two children of one name hash
+/// ([`folded_pair`]).
+async fn new_file_level(
+    repository: &Arc<RepositoryContext>,
+    state_from: &Arc<State>,
+    state_to: &Arc<State>,
+    node_from: NodeID,
+    node_to: NodeID,
+    contents: &NewFileContents,
+    tasks: &mut JoinSet<()>,
+) -> Result<(), StateError> {
     let (from, to) = join!(
         state_from.collect_children_unsorted(
             repository.clone(),
@@ -13635,20 +13800,16 @@ async fn collect_new_file_fragments(
         return Err(Box::pin(folded_pair_refused(&to.repository, &to.state, node_to)).await);
     }
 
-    let mut tasks = JoinSet::new();
-    let mut failure = None;
     let mut from_index = 0;
+    let mut new_addresses = vec![];
     let cancellation = CancellationCheck::current();
     for to_named_node in to.children {
-        if cancellation.check().is_err() {
-            break;
+        cancellation.check()?;
+        if contents.addresses.is_closed() {
+            return Ok(());
         }
         let to_node_id = to_named_node.node;
-        let to_node = to.state.node(to.repository.clone(), to_node_id).await;
-        let Ok(to_node) = to_node else {
-            failure = failure.or(to_node.err());
-            break;
-        };
+        let to_node = to.state.node(to.repository.clone(), to_node_id).await?;
 
         while from_index < from.children.len()
             && from.children[from_index].name < to_named_node.name
@@ -13672,55 +13833,28 @@ async fn collect_new_file_fragments(
 
         if !from_node_id.is_valid_node_id() || modified {
             if to_node.is_file() {
-                let repository = to.repository.clone();
-                let address = [to_node.address];
-                let tracker = tracker.clone();
-                lore_spawn!(tasks, async move {
-                    collect_new_addresses(repository, &address, collection, tracker).await
-                });
+                new_addresses.push(to_node.address);
             } else {
-                let repository = to.repository.clone();
-                let state_from = from.state.clone();
-                let state_to = to.state.clone();
-                let tracker = tracker.clone();
-                lore_spawn!(tasks, async move {
+                lore_spawn!(
+                    tasks,
                     collect_new_file_fragments_recurse(
-                        repository,
-                        state_from,
-                        state_to,
+                        to.repository.clone(),
+                        from.state.clone(),
+                        to.state.clone(),
                         from_node_id,
                         to_node_id,
-                        collection,
-                        tracker,
+                        contents.clone(),
                     )
-                    .await
-                });
+                );
             }
         }
     }
-
-    let mut new_addresses = vec![];
-    while let Some(result) = tasks.join_next().await {
-        match result
-            .internal("Task failure")
-            .map_err(StateError::from)
-            .flatten()
-        {
-            Ok(mut address) => {
-                new_addresses.append(&mut address);
-            }
-            Err(err) => {
-                failure = failure.or(Some(err));
-            }
-        }
+    if !new_addresses.is_empty() {
+        new_addresses.sort_unstable();
+        new_addresses.dedup();
+        let _ = contents.addresses.send(new_addresses);
     }
-
-    if let Some(err) = failure {
-        return Err(err);
-    }
-    check_cancelled()?;
-
-    Ok(new_addresses)
+    Ok(())
 }
 
 /// Whether `children`, sorted by name hash ([`named_node_sort`]), hold two nodes of one name
@@ -13757,11 +13891,10 @@ fn collect_new_file_fragments_recurse(
     state_to: Arc<State>,
     node_from: NodeID,
     node_to: NodeID,
-    collection: Collection,
-    tracker: Arc<StoreRequestTracker>,
-) -> Pin<Box<dyn Future<Output = Result<Vec<Address>, StateError>> + Send + 'static>> {
+    contents: NewFileContents,
+) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
     Box::pin(collect_new_file_fragments(
-        repository, state_from, state_to, node_from, node_to, collection, tracker,
+        repository, state_from, state_to, node_from, node_to, contents,
     ))
 }
 
@@ -13797,13 +13930,15 @@ fn collect_metadata_address_refs(
     Ok(())
 }
 
+/// The addresses of the file metadata the block at `block_address_to` changes against the block at
+/// `block_address_from`, for the nodes `state_to` uses, and of the binary values that metadata
+/// holds, unwalked.
 async fn collect_new_node_metadata_fragments(
     repository: Arc<RepositoryContext>,
     state_to: Arc<State>,
     block_address_from: Option<Address>,
     block_address_to: Address,
     block_index: usize,
-    collection: Collection,
     tracker: Arc<StoreRequestTracker>,
 ) -> Result<Vec<Address>, StateError> {
     let metadata_block_from = if let Some(address) = block_address_from {
@@ -13854,21 +13989,8 @@ async fn collect_new_node_metadata_fragments(
         collect_metadata_address_refs(&metadata, &mut metadata_refs)?;
     }
 
-    let mut addresses = collect_new_addresses(
-        repository.clone(),
-        &metadata_blobs,
-        collection,
-        tracker.clone(),
-    )
-    .await?;
-    let mut more_addresses =
-        collect_new_addresses(repository, &metadata_refs, collection, tracker).await?;
-    addresses.append(&mut more_addresses);
-
-    addresses.sort_unstable();
-    addresses.dedup();
-
-    Ok(addresses)
+    metadata_blobs.append(&mut metadata_refs);
+    Ok(metadata_blobs)
 }
 
 /// The fragments a revision's own metadata names.
@@ -13882,6 +14004,7 @@ async fn collect_new_revision_metadata_fragments(
     metadata_hash: Hash,
     collection: Collection,
     tracker: Arc<StoreRequestTracker>,
+    lists: Arc<ListsSeen>,
 ) -> Result<Vec<Address>, StateError> {
     if metadata_hash.is_zero() {
         return Ok(vec![]);
@@ -13898,7 +14021,7 @@ async fn collect_new_revision_metadata_fragments(
     collect_metadata_address_refs(&metadata, &mut metadata_refs)?;
 
     let mut addresses =
-        collect_new_addresses(repository, &metadata_refs, collection, tracker).await?;
+        collect_new_addresses(repository, &metadata_refs, collection, tracker, &lists).await?;
 
     addresses.sort_unstable();
     addresses.dedup();
@@ -13908,140 +14031,1043 @@ async fn collect_new_revision_metadata_fragments(
 
 /// The addresses of every fragment of the content `addresses` name, the fragments their lists name
 /// included, that the local store holds no durable full match for ([`Collection::New`]).
-///
-/// Not an `async fn`, which would hold the collection's future in a state of its own.
-pub(crate) fn collect_new_content_fragments(
+#[lore_macro::test_pub]
+pub(crate) async fn collect_new_content_fragments(
     repository: Arc<RepositoryContext>,
     addresses: &[Address],
-) -> impl Future<Output = Result<Vec<Address>, StateError>> + '_ {
+) -> Result<Vec<Address>, StateError> {
     collect_new_addresses(
         repository,
         addresses,
         Collection::New,
         Arc::new(StoreRequestTracker::default()),
+        &ListsSeen::default(),
     )
+    .await
+}
+
+/// The fragment lists the walks of one collection have expanded, so that a list several of them
+/// reach is loaded once at each depth deeper than the last, a list of leaves once, and its lists
+/// are checked against [`MAX_FRAGMENT_TREE_DEPTH`] at the deepest depth a reference reaches it
+/// ([`SeenList`]).
+///
+/// [`MAX_FRAGMENT_TREE_DEPTH`]: lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH
+#[lore_macro::test_pub]
+#[derive(Default)]
+struct ListsSeen(parking_lot::Mutex<std::collections::BTreeMap<Address, SeenList>>);
+
+/// A fragment list [`ListsSeen`] holds: the deepest depth a reference reached it at, or
+/// [`ListsSeen::LEAVES`] for a list of leaves, whether a load of it is in flight, and the content
+/// window it covers, empty where not yet known, which each entry naming it is checked against.
+struct SeenList {
+    depth: u8,
+    loading: bool,
+    covers: Range<u64>,
+}
+
+impl ListsSeen {
+    /// The depth recorded for a list of leaves, which no reference expands again.
+    const LEAVES: u8 = u8::MAX;
+
+    /// Whether a walk is to load the list at `address`, reached at `depth`, through an entry
+    /// giving it `window` where one names it: no walk sharing this has reached it, or one has
+    /// expanded it shallower, it is not a list of leaves, and no load of it is in flight. A
+    /// reference deeper than a load in flight leaves its depth to the walk that ends the load
+    /// ([`Self::loaded`]). Records `depth` where it is deeper, and `window` where no window is
+    /// known. A list covers one window, so an entry giving it another fails
+    /// ([`window_coverage`](lore_storage::defragment::window_coverage)).
+    fn expands_at(
+        &self,
+        address: Address,
+        depth: usize,
+        window: Option<&Range<u64>>,
+    ) -> Result<bool, lore_storage::StorageError> {
+        let depth = u8::try_from(depth).unwrap_or(Self::LEAVES - 1);
+        let mut expanded = self.0.lock();
+        match expanded.entry(address) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(SeenList {
+                    depth,
+                    loading: true,
+                    covers: window.cloned().unwrap_or_default(),
+                });
+                Ok(true)
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let seen = entry.get_mut();
+                if let Some(window) = window {
+                    if seen.covers.is_empty() {
+                        seen.covers = window.clone();
+                    } else {
+                        lore_storage::defragment::window_coverage(
+                            seen.covers.start,
+                            seen.covers.end - seen.covers.start,
+                            window,
+                        )?;
+                    }
+                }
+                if seen.depth >= depth {
+                    return Ok(false);
+                }
+                seen.depth = depth;
+                let loads = !seen.loading;
+                seen.loading = true;
+                Ok(loads)
+            }
+        }
+    }
+
+    /// Records that the list at `address`, loaded at `depth`, covers `covers`, and where it names
+    /// `leaves`, that no deeper reference expands it again. The depth to load it again at, where a
+    /// deeper reference reached a list of fragment lists while it loaded. A window an entry gave
+    /// the list while it loaded that `covers` does not fill fails
+    /// ([`window_coverage`](lore_storage::defragment::window_coverage)).
+    fn loaded(
+        &self,
+        address: Address,
+        depth: usize,
+        covers: Range<u64>,
+        leaves: bool,
+    ) -> Result<Option<usize>, lore_storage::StorageError> {
+        let mut expanded = self.0.lock();
+        let Some(seen) = expanded.get_mut(&address) else {
+            return Ok(None);
+        };
+        if seen.covers.is_empty() {
+            seen.covers = covers;
+        } else {
+            lore_storage::defragment::window_coverage(
+                covers.start,
+                covers.end - covers.start,
+                &seen.covers,
+            )?;
+        }
+        if leaves {
+            seen.depth = Self::LEAVES;
+        }
+        seen.loading = usize::from(seen.depth) > depth && !leaves;
+        Ok(seen.loading.then_some(usize::from(seen.depth)))
+    }
+
+    /// The deepest depth a reference reached the list at `address` at, where one has.
+    #[lore_macro::test_pub]
+    fn depth_of(&self, address: Address) -> Option<u8> {
+        self.0.lock().get(&address).map(|seen| seen.depth)
+    }
+}
+
+/// How many descriptions a [`collect_new_addresses`] walk keeps in flight, and how many fragment
+/// lists it holds described and not loaded before it describes more of the addresses it was given
+/// or of the entries of the lists it holds, so that it holds fewer than twice as many lists
+/// waiting, beside two for each list loading, however many entries its lists hold.
+#[lore_macro::test_pub]
+const COLLECT_LOOKUPS: usize = 1000;
+
+/// How many fragments one task of a [`collect_new_addresses`] walk describes, the descriptions of
+/// one task in flight together.
+#[lore_macro::test_pub]
+const DESCRIBE_BATCH: usize = 16;
+
+/// How many fragment lists a [`collect_new_addresses`] walk holds, loaded or loading, each at most
+/// [`lore_storage::FRAGMENT_SIZE_THRESHOLD`] bytes, beside those it loads past its bounds
+/// ([`CollectWalk::beyond_bounds`]), at most one for each level of a tree a read walks.
+#[lore_macro::test_pub]
+const COLLECT_LISTS: usize = 16;
+
+/// How many queries of the leaves of fragment lists a [`collect_new_addresses`] walk keeps in
+/// flight, each of at most [`lore_storage::defragment::query_batch`] addresses.
+#[lore_macro::test_pub]
+const COLLECT_QUERIES: usize = 64;
+
+/// A fragment list a [`collect_new_addresses`] walk has loaded: its entries, the context they are
+/// stored under, their depth below the addresses the walk was given, the next to use, where the
+/// content it stands for ends, and whether its first entry is a fragment list the store describes.
+#[lore_macro::test_pub]
+struct CollectFrame {
+    list: Bytes,
+    context: Context,
+    depth: usize,
+    next: usize,
+    level_end: u64,
+    among_lists: bool,
+}
+
+impl CollectFrame {
+    /// The entry at `index`, named by this list.
+    fn entry(&self, index: usize) -> Result<CollectEntry, StateError> {
+        let references = self.list.as_type_slice::<FragmentReference>();
+        let window = lore_storage::defragment::entry_window(references, index, self.level_end)
+            .forward_any::<StateError>("checking a fragment list to collect")?;
+        Ok(CollectEntry {
+            address: Address {
+                context: self.context,
+                hash: references[index].hash,
+            },
+            depth: self.depth,
+            named_by: if self.among_lists {
+                NamedBy::ListOfLists(window)
+            } else {
+                NamedBy::UntieredList(window)
+            },
+        })
+    }
+}
+
+/// A fragment a [`collect_new_addresses`] walk reached: its address, its depth below the addresses
+/// the walk was given, and what named it.
+#[lore_macro::test_pub]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CollectEntry {
+    address: Address,
+    depth: usize,
+    named_by: NamedBy,
+}
+
+/// What named a fragment a [`collect_new_addresses`] walk reached.
+#[lore_macro::test_pub]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NamedBy {
+    /// The walk's input.
+    Input,
+    /// An entry of a list of fragment lists, with the content window the list gives it.
+    ListOfLists(Range<u64>),
+    /// An entry of a list whose first entry the store lacks, which tells no tier, with the content
+    /// window the list gives it.
+    UntieredList(Range<u64>),
+}
+
+impl NamedBy {
+    /// The content window the list naming the fragment gives it.
+    fn window(&self) -> Option<&Range<u64>> {
+        match self {
+            Self::Input => None,
+            Self::ListOfLists(window) | Self::UntieredList(window) => Some(window),
+        }
+    }
+}
+
+/// What one task of a [`collect_new_addresses`] walk found, by the kind of task, so that the walk
+/// releases the task's place in flight whatever it found. Each result is `None` where a
+/// cancellation stopped its lookup.
+enum Collected {
+    /// The fragments of one description task, each with its depth below the addresses the walk
+    /// was given, and how the collection takes each.
+    Described(
+        Vec<CollectEntry>,
+        Vec<Result<Option<CollectedDescription>, StateError>>,
+    ),
+    /// One fragment list, loaded and checked.
+    Loaded(Result<Option<CollectedList>, StateError>),
+    /// The buffers of one query, its addresses kept to the leaves the collection keeps.
+    Queried(Result<Option<LeafQuery>, StateError>),
+}
+
+/// A fragment list a [`collect_new_addresses`] walk has loaded and checked: the list at `address`
+/// and `depth`, whose entries are fragment lists stored under the context of `address`, or with
+/// `leaves`, leaves, the description of its first entry where the walk described it to take the
+/// tier, and the content window the list covers.
+struct CollectedList {
+    address: Address,
+    list: Bytes,
+    depth: usize,
+    leaves: bool,
+    first: Option<CollectedDescription>,
+    covers: Range<u64>,
 }
 
 /// The addresses among `addresses`, and among the fragments the lists of them name, that
 /// `collection` keeps. An address the local store holds no entry for is collected alone, unless
-/// [`Collection::Recovery`] finds the remote holds it as a list.
-async fn collect_new_addresses(
+/// [`Collection::Recovery`] finds the remote holds it as a list. The result holds an address once
+/// for each reference the walk follows to it, and a list `lists` holds as expanded is followed into
+/// again only where a reference reaches it deeper than it was expanded.
+///
+/// One walk, without recursion. Each address the walk was given and each entry of a list of
+/// fragment lists is described with one lookup ([`describe_collected`]), [`DESCRIBE_BATCH`] to a
+/// task. The entries of a list are of one tier, as a read takes them: a list holding a hole names
+/// leaves, and otherwise its first entry, described, says which, that description taken for the
+/// entry, which is not described or asked for again. A list whose first entry the store
+/// lacks has each entry described alone, so the entry is collected and the lists beside it are
+/// walked. The leaves of a list are asked for in queries of at most
+/// [`lore_storage::defragment::query_batch`] addresses
+/// ([`ImmutableStore::query`](lore_storage::ImmutableStore::query)), and not at all for
+/// [`Collection::All`], which keeps each of them.
+///
+/// Bounds, however deep, wide or repetitive the lists are: at most [`COLLECT_LOOKUPS`]
+/// descriptions, beside one for each list loading, and [`COLLECT_QUERIES`] queries in flight; at
+/// most [`COLLECT_LISTS`] lists held, beside one for each level that the walk loads past its bounds
+/// ([`CollectWalk::beyond_bounds`]); the lists described and not yet loaded, fewer than twice
+/// [`COLLECT_LOOKUPS`] beside two for each list loading; and one address, depth, content window and
+/// whether a load of it is in flight for each list `lists` holds as expanded. A list is checked as
+/// a read checks it ([`lore_storage::defragment::checked_list`], and
+/// [`CheckedList::check_leaves`](lore_storage::defragment::CheckedList::check_leaves) for a list of
+/// leaves) before its entries are used, and against the content window of each entry naming it
+/// ([`lore_storage::defragment::sublist_coverage`]); an entry of a list of fragment lists the store
+/// describes as a leaf fails the walk ([`lore_storage::defragment::leaf_among_lists`]). A list
+/// described deeper than a read walks ([`MAX_FRAGMENT_TREE_DEPTH`]) is refused, wherever a
+/// reference reaches it: a list of fragment lists `lists` holds as expanded is expanded again where
+/// a reference reaches it deeper than it was expanded ([`ListsSeen::expands_at`]). A store failure,
+/// other than the store answering it holds no such fragment, fails the walk, as does a list that
+/// does not load. The walk stops at a cancellation and drains the lookups in flight.
+///
+/// The walk ends only once nothing is left to walk ([`CollectWalk::holds_work`]), or with a
+/// failure: each task's result releases its place in flight, and a lookup a cancellation stopped
+/// fails the walk as cancelled, whether or not the walk's own check of the cancellation later
+/// passes under a [`no_cancel`](crate::runtime::no_cancel) guard. A walk whose tasks have all ended
+/// with work left schedules again, and fails as an internal error where that starts nothing.
+///
+/// Kept apart from [`lore_storage::defragment::check_held`], which shares its checks: that walk
+/// takes one list at a time and fails at the first fragment missing, and this one keeps the lookups
+/// of many lists in flight and collects what is missing. One walk for both would slow a push.
+///
+/// [`MAX_FRAGMENT_TREE_DEPTH`]: lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH
+fn collect_new_addresses<'a>(
     repository: Arc<RepositoryContext>,
-    addresses: &[Address],
+    addresses: &'a [Address],
     collection: Collection,
     tracker: Arc<StoreRequestTracker>,
-) -> Result<Vec<Address>, StateError> {
-    let mut new_addresses = Vec::with_capacity(addresses.len());
-
-    const MAX_TASKS: usize = 1000;
-    let mut task = JoinSet::new();
-    let cancellation = CancellationCheck::current();
-    for address in addresses {
-        if cancellation.check().is_err() {
-            break;
-        }
-        if address.hash.is_zero() {
-            continue;
-        }
-
-        let address = *address;
-        let repository = repository.clone();
-        let tracker = tracker.clone();
-        lore_spawn!(task, {
-            async move {
-                let query = {
-                    // A cancelled call returns no list, so its lookups have nothing to answer.
-                    let Ok(_request) = tracker.track_lookup().await else {
-                        return None;
-                    };
-                    repository
-                        .immutable_store()
-                        .get_metadata(repository.id, address)
-                        .await
-                };
-                let query = query
-                    .ok()
-                    .filter(|query| query.match_made != StoreMatch::MatchNone);
-                let (fragmented, new) = match &query {
-                    Some(query) => (
-                        query.fragment.flags & FragmentFlags::PayloadFragmented != 0,
-                        collection == Collection::All
-                            || query.match_made != StoreMatch::MatchFull
-                            || (query.fragment.flags & FragmentFlags::PayloadStoredDurable) == 0,
-                    ),
-                    None => (
-                        collection == Collection::Recovery
-                            && remote_lists_fragments(&repository, address, &tracker).await,
-                        true,
-                    ),
-                };
-                let mut addresses = vec![];
-                if fragmented
-                    && let Ok((_fragment, buffer)) = {
-                        // A cancelled call returns no list, so its lookups have nothing to answer.
-                        let Ok(_request) = tracker.track_lookup().await else {
-                            return None;
-                        };
-                        immutable::load_raw(
-                            repository.clone(),
-                            address,
-                            immutable::read_options_from_repository(&repository),
-                        )
-                        .await
-                    }
-                {
-                    let buffer = buffer.to_aligned::<FragmentReference>();
-                    let mut subaddress = Vec::with_capacity(buffer.count::<FragmentReference>());
-                    for reference in buffer.as_type_slice::<FragmentReference>().iter() {
-                        subaddress.push(Address {
-                            context: address.context,
-                            hash: reference.hash,
-                        });
-                    }
-                    if let Ok(mut subaddress) = collect_new_addresses_recurse(
-                        repository.clone(),
-                        subaddress.as_slice(),
-                        collection,
-                        tracker.clone(),
-                    )
-                    .await
-                    {
-                        addresses.append(&mut subaddress);
-                    }
-                }
-                if new {
-                    addresses.push(address);
-                }
-                (!addresses.is_empty()).then_some(addresses)
-            }
-        });
-
-        while task.len() > MAX_TASKS {
-            if let Some(result) = task.join_next().await
-                && let Some(mut address) = result.internal("Task failure")?
-            {
-                new_addresses.append(&mut address);
-            }
-        }
-    }
-
-    while let Some(result) = task.join_next().await {
-        if let Some(mut address) = result.internal("Task failure")? {
-            new_addresses.append(&mut address);
-        }
-    }
-    // A cancelled call returns no list at all: the recursion swallows its errors, so a list
-    // gathered while cancelled could be missing addresses its caller would then never check.
-    check_cancelled()?;
-
-    Ok(new_addresses)
+    lists: &'a ListsSeen,
+) -> impl Future<Output = Result<Vec<Address>, StateError>> + 'a {
+    collect_streamed_addresses(
+        repository,
+        futures::stream::iter(addresses.iter().copied().map(Ok)),
+        collection,
+        tracker,
+        lists,
+    )
 }
 
-/// Whether the remote holds `address` as a list of fragments. `false` without a remote, when the
-/// remote cannot answer, or when the call is cancelled. A remote that holds it has it recorded in
-/// the local store as the metadata read records it ([`lore_storage::read::fetch_metadata`]). The
-/// remote read counts as a fragment lookup of `tracker`, and waits for its turn under the
-/// tracker's lookup limit.
+/// [`collect_new_addresses`] of the addresses `inputs` yields, each taken as the walk has room
+/// for its description, so that the walk runs while `inputs` is produced. An error `inputs` yields
+/// fails the walk as its own failures do: the walk starts no further lookup, and returns the error
+/// once the lookups in flight have ended.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
+#[allow(clippy::manual_async_fn)]
+fn collect_streamed_addresses(
+    repository: Arc<RepositoryContext>,
+    inputs: impl futures::Stream<Item = Result<Address, StateError>> + Unpin,
+    collection: Collection,
+    tracker: Arc<StoreRequestTracker>,
+    lists: &ListsSeen,
+) -> impl Future<Output = Result<Vec<Address>, StateError>> {
+    use futures::StreamExt as _;
+    let mut new_addresses = Vec::with_capacity(inputs.size_hint().0);
+    let mut inputs = inputs.filter(|input| {
+        std::future::ready(
+            input
+                .as_ref()
+                .map_or(true, |address| !address.hash.is_zero()),
+        )
+    });
+    async move {
+        let mut walk = CollectWalk {
+            frames: Vec::new(),
+            leaf_frames: Vec::new(),
+            to_load: Vec::new(),
+            queries: Vec::new(),
+            described: Vec::new(),
+            waiting: None,
+            inputs_open: true,
+            looking: 0,
+            loading: 0,
+            querying: 0,
+            batch: lore_storage::defragment::query_batch(repository.immutable_store_ref()),
+        };
+        let mut failure = None;
+        let mut rescheduled = false;
+        let mut tasks = JoinSet::new();
+        let cancellation = CancellationCheck::current();
+        loop {
+            if failure.is_none()
+                && let Err(cancelled) = cancellation.check()
+            {
+                failure = Some(StateError::from(cancelled));
+            }
+            if failure.is_none() {
+                walk.spawn_lookups(
+                    &mut tasks,
+                    &mut inputs,
+                    &repository,
+                    collection,
+                    &tracker,
+                    &mut failure,
+                );
+            }
+            let joined = if failure.is_none()
+                && walk.inputs_open
+                && walk.looking < COLLECT_LOOKUPS
+                && walk.to_load.len() < COLLECT_LOOKUPS
+            {
+                tokio::select! {
+                    joined = tasks.join_next(), if !tasks.is_empty() => joined,
+                    input = inputs.next() => {
+                        match input {
+                            Some(Ok(address)) => walk.waiting = Some(address),
+                            Some(Err(err)) => failure = Some(err),
+                            None => walk.inputs_open = false,
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                tasks.join_next().await
+            };
+            let Some(joined) = joined else {
+                if failure.is_some() || !walk.holds_work() {
+                    break;
+                }
+                if rescheduled {
+                    failure = Some(StateError::internal(
+                        "the fragment list walk holds work it cannot start",
+                    ));
+                }
+                rescheduled = true;
+                continue;
+            };
+            rescheduled = false;
+            match joined.internal("Task failure").map_err(StateError::from) {
+                Ok(Collected::Described(mut entries, descriptions)) => {
+                    walk.looking -= entries.len();
+                    for (entry, description) in entries.iter().zip(descriptions) {
+                        if let Some(description) = collected_or_failed(description, &mut failure) {
+                            take_described(
+                                entry,
+                                &description,
+                                lists,
+                                &mut new_addresses,
+                                &mut walk.to_load,
+                                &mut failure,
+                            );
+                        }
+                    }
+                    entries.clear();
+                    walk.described.push(entries);
+                }
+                Ok(Collected::Loaded(loaded)) => {
+                    walk.loading -= 1;
+                    if let Some(loaded) = collected_or_failed(loaded, &mut failure) {
+                        walk.hold_list(loaded, collection, lists, &mut new_addresses, &mut failure);
+                    }
+                }
+                Ok(Collected::Queried(queried)) => {
+                    walk.querying -= 1;
+                    if let Some(mut query) = collected_or_failed(queried, &mut failure) {
+                        new_addresses.append(&mut query.0);
+                        walk.queries.push(query);
+                    }
+                }
+                Err(err) => failure = failure.or(Some(err)),
+            }
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(new_addresses),
+        }
+    }
+}
+
+/// What a [`collect_new_addresses`] walk holds between the results of its tasks.
+struct CollectWalk {
+    /// The lists of fragment lists with entries left, last loaded last. A list with none holds no
+    /// place among [`COLLECT_LISTS`].
+    frames: Vec<CollectFrame>,
+    /// The lists of leaves with entries left, last loaded last.
+    leaf_frames: Vec<CollectFrame>,
+    /// The lists described and not yet loaded, last found last.
+    to_load: Vec<CollectEntry>,
+    /// The buffers of the leaf queries that have ended, for the next.
+    queries: Vec<LeafQuery>,
+    /// The entry buffers of the description tasks that have ended, for the next.
+    described: Vec<Vec<CollectEntry>>,
+    /// An address taken from the walk's input and not yet described.
+    waiting: Option<Address>,
+    /// Whether the walk's input is open.
+    inputs_open: bool,
+    /// How many descriptions are in flight.
+    looking: usize,
+    /// How many list loads are in flight.
+    loading: usize,
+    /// How many leaf queries are in flight.
+    querying: usize,
+    /// How many leaves one query names at most.
+    batch: usize,
+}
+
+impl CollectWalk {
+    /// Spawns into `tasks` the work the walk has room for, in this order: the queries of the leaves
+    /// of the lists of leaves it holds, while fewer than [`COLLECT_QUERIES`] are in flight, so that
+    /// a list left with no leaf to ask for holds no place; the loads of the lists waiting, last
+    /// found first, while it holds fewer than [`COLLECT_LISTS`] lists; and the descriptions, [`DESCRIBE_BATCH`] to a task, of the entries of the list of
+    /// fragment lists last loaded, then of the addresses `inputs` has ready, while fewer than
+    /// [`COLLECT_LOOKUPS`] are in flight and fewer than [`COLLECT_LOOKUPS`] lists wait. Where it has
+    /// room for none of them, it takes the step past its bounds [`Self::beyond_bounds`] names. An
+    /// error `inputs` yields is kept in `failure`, where no earlier one is, and no entry is taken
+    /// for description after it.
+    fn spawn_lookups(
+        &mut self,
+        tasks: &mut JoinSet<Collected>,
+        inputs: &mut (impl futures::Stream<Item = Result<Address, StateError>> + Unpin),
+        repository: &Arc<RepositoryContext>,
+        collection: Collection,
+        tracker: &Arc<StoreRequestTracker>,
+        failure: &mut Option<StateError>,
+    ) {
+        use futures::FutureExt as _;
+        while self.querying < COLLECT_QUERIES
+            && let Some(query) =
+                next_leaf_batch(&mut self.leaf_frames, self.batch, &mut self.queries)
+        {
+            self.querying += 1;
+            lore_spawn!(
+                tasks,
+                query_collected_leaves(repository.clone(), query, tracker.clone())
+                    .map(Collected::Queried)
+            );
+        }
+        let beyond = self.beyond_bounds();
+        while (self.frames.len() + self.leaf_frames.len() + self.loading < COLLECT_LISTS
+            || (beyond == Some(Beyond::Load) && self.loading == 0))
+            && let Some(entry) = self.to_load.pop()
+        {
+            self.loading += 1;
+            lore_spawn!(
+                tasks,
+                load_collected_list(repository.clone(), entry, collection, tracker.clone())
+                    .map(Collected::Loaded)
+            );
+        }
+        let (waiting_bound, lookups) = match beyond {
+            Some(Beyond::Describe) => (usize::MAX, 1),
+            _ => (COLLECT_LOOKUPS, COLLECT_LOOKUPS),
+        };
+        let mut looking = self.looking;
+        while looking < lookups
+            && let Some(first) = self.next_entry(inputs, waiting_bound, failure)
+        {
+            let room = DESCRIBE_BATCH.min(lookups - looking);
+            let mut entries = self
+                .described
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(DESCRIBE_BATCH));
+            entries.push(first);
+            while entries.len() < room
+                && let Some(entry) = self.next_entry(inputs, waiting_bound, failure)
+            {
+                entries.push(entry);
+            }
+            looking += entries.len();
+            lore_spawn!(
+                tasks,
+                describe_collected_batch(repository.clone(), entries, collection, tracker.clone())
+            );
+        }
+        self.looking = looking;
+    }
+
+    /// The next entry the walk describes, while fewer than `waiting_bound` lists wait and no failure
+    /// is kept in `failure`: the next entry of the list of fragment lists last loaded, or else the
+    /// address taken from `inputs` or the next it has ready ([`Self::next_input`]).
+    fn next_entry(
+        &mut self,
+        inputs: &mut (impl futures::Stream<Item = Result<Address, StateError>> + Unpin),
+        waiting_bound: usize,
+        failure: &mut Option<StateError>,
+    ) -> Option<CollectEntry> {
+        if failure.is_some() || self.to_load.len() >= waiting_bound {
+            return None;
+        }
+        match next_list_entry(&mut self.frames) {
+            Ok(Some(entry)) => return Some(entry),
+            Ok(None) => {}
+            Err(err) => {
+                failure.get_or_insert(err);
+                return None;
+            }
+        }
+        let address = match self.waiting.take() {
+            Some(address) => address,
+            None => self.next_input(inputs, failure)?,
+        };
+        Some(CollectEntry {
+            address,
+            depth: 0,
+            named_by: NamedBy::Input,
+        })
+    }
+
+    /// The next address `inputs` has ready while it is open. An error it yields is kept in
+    /// `failure`, where no earlier one is, and its end closes the walk's input.
+    fn next_input(
+        &mut self,
+        inputs: &mut (impl futures::Stream<Item = Result<Address, StateError>> + Unpin),
+        failure: &mut Option<StateError>,
+    ) -> Option<Address> {
+        use futures::FutureExt as _;
+        use futures::StreamExt as _;
+        if !self.inputs_open {
+            return None;
+        }
+        match inputs.next().now_or_never()? {
+            Some(Ok(address)) => Some(address),
+            Some(Err(err)) => {
+                failure.get_or_insert(err);
+                None
+            }
+            None => {
+                self.inputs_open = false;
+                None
+            }
+        }
+    }
+
+    /// Takes `loaded`, a list the walk loaded: records it in `lists`, takes the description of its
+    /// first entry where the load described it ([`take_described`]), and holds its entries left,
+    /// a list of fragment lists for their descriptions and a list of leaves for their queries, or
+    /// keeps its leaves in `new_addresses` for [`Collection::All`]. A list `lists` names for a
+    /// deeper load waits again at that depth ([`ListsSeen::loaded`]). A failure is kept in
+    /// `failure`, where no earlier one is.
+    fn hold_list(
+        &mut self,
+        loaded: CollectedList,
+        collection: Collection,
+        lists: &ListsSeen,
+        new_addresses: &mut Vec<Address>,
+        failure: &mut Option<StateError>,
+    ) {
+        let CollectedList {
+            address,
+            list,
+            depth,
+            leaves,
+            first,
+            covers,
+        } = loaded;
+        let frame = CollectFrame {
+            list,
+            context: address.context,
+            depth: depth + 1,
+            next: usize::from(first.is_some()),
+            level_end: covers.end,
+            among_lists: first.as_ref().is_some_and(|first| first.held && first.list),
+        };
+        match lists
+            .loaded(address, depth, covers.clone(), leaves)
+            .forward_any::<StateError>("checking a fragment list to collect")
+        {
+            Ok(Some(deeper)) => self.to_load.push(CollectEntry {
+                address,
+                depth: deeper,
+                named_by: NamedBy::ListOfLists(covers),
+            }),
+            Ok(None) => {}
+            Err(err) => {
+                failure.get_or_insert(err);
+            }
+        }
+        if let Some(first) = first {
+            match frame.entry(0) {
+                Ok(entry) => take_described(
+                    &entry,
+                    &first,
+                    lists,
+                    new_addresses,
+                    &mut self.to_load,
+                    failure,
+                ),
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        let entries = frame.list.as_type_slice::<FragmentReference>().len();
+        match (leaves, collection) {
+            _ if frame.next == entries => {}
+            (false, _) => self.frames.push(frame),
+            (true, Collection::All) => {
+                new_addresses.extend(lore_storage::defragment::fragment_addresses(
+                    &frame.list.as_type_slice::<FragmentReference>()[frame.next..],
+                    frame.context,
+                ));
+            }
+            (true, _) => self.leaf_frames.push(frame),
+        }
+    }
+
+    /// Whether the walk holds anything left to walk: a list waiting or held, or an input open or
+    /// taken and not described.
+    fn holds_work(&self) -> bool {
+        !self.to_load.is_empty()
+            || !self.frames.is_empty()
+            || !self.leaf_frames.is_empty()
+            || self.waiting.is_some()
+            || self.inputs_open
+    }
+
+    /// The step the walk takes past its bounds, where it can take no other: no lookup or load in
+    /// flight, no list of leaves held, every place held by a list of fragment lists with entries
+    /// left, and [`COLLECT_LOOKUPS`] lists waiting or more, so that no entry is described and no
+    /// list loaded. The last list waiting is loaded where it lies as deep as the entries of the
+    /// last list loaded, and otherwise that list's next entry is described, its list then waiting
+    /// last. Each list loaded so lies deeper than the last list loaded, so the lists held beyond
+    /// [`COLLECT_LISTS`] are at most one for each level of a tree a read walks.
+    fn beyond_bounds(&self) -> Option<Beyond> {
+        if self.looking > 0
+            || self.loading > 0
+            || !self.leaf_frames.is_empty()
+            || self.frames.len() < COLLECT_LISTS
+            || self.to_load.len() < COLLECT_LOOKUPS
+        {
+            return None;
+        }
+        let (waiting, top) = self.to_load.last().zip(self.frames.last())?;
+        Some(if waiting.depth >= top.depth {
+            Beyond::Load
+        } else {
+            Beyond::Describe
+        })
+    }
+}
+
+/// Takes `description`, the description of the fragment `entry` that a [`collect_new_addresses`]
+/// walk reached: kept in `new_addresses` where the collection keeps it, and left in `to_load` where
+/// it is a fragment list `lists` takes to expand. Refused into `failure`, where no earlier failure
+/// is: a leaf the store describes among fragment lists, a list deeper than
+/// [`MAX_FRAGMENT_TREE_DEPTH`](lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH), and a list
+/// another entry has named with another content window ([`ListsSeen::expands_at`]).
+fn take_described(
+    entry: &CollectEntry,
+    description: &CollectedDescription,
+    lists: &ListsSeen,
+    new_addresses: &mut Vec<Address>,
+    to_load: &mut Vec<CollectEntry>,
+    failure: &mut Option<StateError>,
+) {
+    if description.new {
+        new_addresses.push(entry.address);
+    }
+    let expands = match &entry.named_by {
+        NamedBy::ListOfLists(window) if description.held && !description.list => {
+            Err(lore_storage::defragment::leaf_among_lists(window.start))
+                .forward_any::<StateError>("checking a fragment list to collect")
+        }
+        _ if !description.list => Ok(false),
+        _ if entry.depth > lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH => {
+            Err(StateError::internal(format!(
+                "fragment list {} is deeper than {} levels",
+                entry.address,
+                lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH
+            )))
+        }
+        named_by => lists
+            .expands_at(entry.address, entry.depth, named_by.window())
+            .forward_any::<StateError>("checking a fragment list to collect"),
+    };
+    match expands {
+        Ok(true) => to_load.push(entry.clone()),
+        Ok(false) => {}
+        Err(err) => {
+            failure.get_or_insert(err);
+        }
+    }
+}
+
+/// A step a [`collect_new_addresses`] walk takes past its bounds ([`CollectWalk::beyond_bounds`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beyond {
+    /// Load the last list waiting, beyond [`COLLECT_LISTS`].
+    Load,
+    /// Describe the next entry of the last list loaded, beyond the bound of the lists waiting.
+    Describe,
+}
+
+/// What one lookup of a [`collect_new_addresses`] walk found, or `None` with its failure kept in
+/// `failure` where no earlier one is: a lookup a cancellation stopped fails the walk as
+/// cancelled, since the walk would end without what it found.
+fn collected_or_failed<T>(
+    result: Result<Option<T>, StateError>,
+    failure: &mut Option<StateError>,
+) -> Option<T> {
+    match result {
+        Ok(Some(found)) => Some(found),
+        Ok(None) => {
+            failure.get_or_insert(StateError::from(Cancelled));
+            None
+        }
+        Err(err) => {
+            failure.get_or_insert(err);
+            None
+        }
+    }
+}
+
+/// The next entry of the list of fragment lists last loaded that a [`collect_new_addresses`] walk
+/// looks up, a list dropped from `frames` as its last entry is taken.
+#[lore_macro::test_pub]
+fn next_list_entry(frames: &mut Vec<CollectFrame>) -> Result<Option<CollectEntry>, StateError> {
+    while let Some(frame) = frames.last_mut() {
+        let entries = frame.list.as_type_slice::<FragmentReference>().len();
+        if frame.next >= entries {
+            frames.pop();
+            continue;
+        }
+        let entry = frame.entry(frame.next)?;
+        frame.next += 1;
+        if frame.next == entries {
+            frames.pop();
+        }
+        return Ok(Some(entry));
+    }
+    Ok(None)
+}
+
+/// The buffers of one query of the leaves of a [`collect_new_addresses`] walk: the addresses it
+/// names, and the answers to them. A walk reuses them from one query to the next.
+type LeafQuery = (Vec<Address>, Vec<StoreMatchResult>);
+
+/// The next leaves, at most `batch`, of the list of leaves last loaded that a
+/// [`collect_new_addresses`] walk asks for, held in buffers taken from `buffers`, the lists with
+/// no leaf left dropped from `frames`.
+fn next_leaf_batch(
+    frames: &mut Vec<CollectFrame>,
+    batch: usize,
+    buffers: &mut Vec<LeafQuery>,
+) -> Option<LeafQuery> {
+    let mut query = buffers.pop().unwrap_or_default();
+    while let Some(frame) = frames.last_mut() {
+        let references = frame.list.as_type_slice::<FragmentReference>();
+        let entries = references.len();
+        let end = entries.min(frame.next + batch);
+        query.0.clear();
+        query.0.reserve(end - frame.next);
+        query.0.extend(lore_storage::defragment::fragment_addresses(
+            &references[frame.next..end],
+            frame.context,
+        ));
+        frame.next = end;
+        if end == entries {
+            frames.pop();
+        }
+        if !query.0.is_empty() {
+            return Some(query);
+        }
+    }
+    buffers.push(query);
+    None
+}
+
+/// A fragment as a [`collect_new_addresses`] walk describes it ([`describe_collected`]).
+struct CollectedDescription {
+    /// Whether the collection keeps the fragment.
+    new: bool,
+    /// Whether the fragment is a fragment list.
+    list: bool,
+    /// Whether the store describes the fragment.
+    held: bool,
+}
+
+/// How `collection` takes the fragment at `address`, or `None` where a cancellation stopped a
+/// lookup. A failure of the local store, or of the remote that [`Collection::Recovery`] asks
+/// ([`remote_lists_fragments`]), other than absence fails, since a list taken for a leaf would
+/// leave its entries unwalked.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn describe_collected<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    address: Address,
+    collection: Collection,
+    tracker: &'a StoreRequestTracker,
+) -> impl Future<Output = Result<Option<CollectedDescription>, StateError>> + 'a {
+    async move {
+        let described = {
+            let Ok(_request) = tracker.track_lookup().await else {
+                return Ok(None);
+            };
+            repository
+                .immutable_store()
+                .get_metadata(repository.id, address)
+                .await
+        };
+        let described = match described {
+            Ok(described) => Some(described).filter(|d| d.match_made != StoreMatch::MatchNone),
+            Err(err) if err.is_absent() => None,
+            Err(err) => return Err(err).forward_any("describing a fragment to collect"),
+        };
+        if let Some(described) = described {
+            return Ok(Some(CollectedDescription {
+                new: collection == Collection::All
+                    || described.match_made != StoreMatch::MatchFull
+                    || (described.fragment.flags & FragmentFlags::PayloadStoredDurable) == 0,
+                list: described.fragment.flags & FragmentFlags::PayloadFragmented != 0,
+                held: true,
+            }));
+        }
+        let remote_lists = if collection == Collection::Recovery {
+            remote_lists_fragments(repository, address, tracker)
+                .await
+                .forward::<StateError>(
+                    "asking the remote whether a fragment to collect is a list",
+                )?
+        } else {
+            Some(false)
+        };
+        let Some(list) = remote_lists else {
+            return Ok(None);
+        };
+        Ok(Some(CollectedDescription {
+            new: true,
+            list,
+            held: false,
+        }))
+    }
+}
+
+/// The descriptions of the fragments of `entries` for a
+/// [`collect_new_addresses`] walk ([`describe_collected`]), all in flight together and each
+/// awaited, whichever fails.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn describe_collected_batch(
+    repository: Arc<RepositoryContext>,
+    entries: Vec<CollectEntry>,
+    collection: Collection,
+    tracker: Arc<StoreRequestTracker>,
+) -> impl Future<Output = Collected> {
+    async move {
+        let descriptions = futures::future::join_all(
+            entries
+                .iter()
+                .map(|entry| describe_collected(&repository, entry.address, collection, &tracker)),
+        )
+        .await;
+        Collected::Described(entries, descriptions)
+    }
+}
+
+/// Loads the fragment list `entry` names for a [`collect_new_addresses`] walk, checks it as a read
+/// checks it ([`lore_storage::defragment::checked_list`], and
+/// [`lore_storage::defragment::sublist_coverage`] against the window of the entry naming it), and
+/// tells whether its entries are
+/// leaves, as a read takes them, with the description of its first entry that tells it, which the
+/// walk takes for that entry. A list whose first entry the store lacks, as a push stopped part way
+/// leaves it, is taken for a list of fragment lists, each entry then described alone.
+/// `None` where a cancellation stopped a lookup.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn load_collected_list(
+    repository: Arc<RepositoryContext>,
+    entry: CollectEntry,
+    collection: Collection,
+    tracker: Arc<StoreRequestTracker>,
+) -> impl Future<Output = Result<Option<CollectedList>, StateError>> {
+    let CollectEntry {
+        address,
+        depth,
+        named_by,
+    } = entry;
+    async move {
+        let (fragment, payload) = {
+            let Ok(_request) = tracker.track_lookup().await else {
+                return Ok(None);
+            };
+            immutable::load_raw(
+                repository.clone(),
+                address,
+                immutable::read_options_from_repository(&repository),
+            )
+            .await
+            .forward_any::<StateError>("loading a fragment list to collect")?
+        };
+        let checked = lore_storage::defragment::checked_list(&fragment, payload)
+            .forward_any_with::<StateError, _>(|| {
+                format!("checking the fragment list {address} to collect")
+            })?;
+        if let Some(window) = named_by.window() {
+            lore_storage::defragment::sublist_coverage(
+                &FragmentReference {
+                    hash: address.hash,
+                    offset_content: window.start,
+                },
+                checked.list.as_type_slice::<FragmentReference>(),
+                fragment.size_content as usize,
+                window,
+            )
+            .forward_any_with::<StateError, _>(|| {
+                format!("checking the fragment list {address} to collect")
+            })?;
+        }
+        let first = if checked.holes {
+            None
+        } else {
+            let first = Address {
+                context: address.context,
+                hash: checked.first.hash,
+            };
+            match describe_collected(&repository, first, collection, &tracker).await? {
+                None => return Ok(None),
+                first => first,
+            }
+        };
+        let leaves = first.as_ref().is_none_or(|first| first.held && !first.list);
+        if leaves && !checked.holes {
+            checked
+                .check_leaves()
+                .forward_any::<StateError>("checking a fragment list to collect")?;
+        }
+        Ok(Some(CollectedList {
+            address,
+            covers: checked.first.offset_content..checked.level_end,
+            list: checked.list,
+            depth,
+            leaves,
+            first,
+        }))
+    }
+}
+
+/// The buffers of one query of a [`collect_new_addresses`] walk, its addresses kept to the leaves
+/// the store holds no durable full match for, asked for with
+/// [`ImmutableStore::query`](lore_storage::ImmutableStore::query), or `None` where the call was
+/// cancelled before the query.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn query_collected_leaves(
+    repository: Arc<RepositoryContext>,
+    (mut leaves, mut answers): LeafQuery,
+    tracker: Arc<StoreRequestTracker>,
+) -> impl Future<Output = Result<Option<LeafQuery>, StateError>> {
+    async move {
+        let Ok(_request) = tracker.track_lookup().await else {
+            return Ok(None);
+        };
+        answers.clear();
+        answers.resize(leaves.len(), StoreMatchResult::default());
+        repository
+            .immutable_store_ref()
+            .clone()
+            .query(repository.id, &leaves, &mut answers)
+            .await
+            .forward_any::<StateError>("asking for the leaves of a fragment list to collect")?;
+        let mut answered = answers.iter();
+        leaves.retain(|_| {
+            answered.next().is_some_and(|answer| {
+                answer.match_made != StoreMatch::MatchFull || !answer.stored_durable
+            })
+        });
+        Ok(Some((leaves, answers)))
+    }
+}
+
+/// Whether the remote holds `address` as a list of fragments: `false` without a remote or where
+/// the remote answers that it lacks `address`, and `None` where the call is cancelled. Any other
+/// failure of the remote, one that cannot be reached or refuses the read among them, is returned.
+/// A remote that holds it has it recorded in the local store as the metadata read records it
+/// ([`lore_storage::read::fetch_metadata`]). The remote read counts as a fragment lookup of
+/// `tracker`, and waits for its turn under the tracker's lookup limit.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[lore_macro::test_pub]
@@ -14050,16 +15076,15 @@ fn remote_lists_fragments<'a>(
     repository: &'a Arc<RepositoryContext>,
     address: Address,
     tracker: &'a StoreRequestTracker,
-) -> impl Future<Output = bool> + 'a {
+) -> impl Future<Output = Result<Option<bool>, lore_storage::StorageError>> + 'a {
     async move {
         let Some(session) = immutable::resolve_session(repository) else {
-            return false;
+            return Ok(Some(false));
         };
-        // A cancelled call's answer is never used, so it reads nothing from the remote.
         let Ok(_request) = tracker.track_lookup().await else {
-            return false;
+            return Ok(None);
         };
-        lore_storage::read::fetch_metadata(
+        match lore_storage::read::fetch_metadata(
             repository.immutable_store_ref(),
             &repository.id,
             &address,
@@ -14067,19 +15092,13 @@ fn remote_lists_fragments<'a>(
             &session,
         )
         .await
-        .is_ok_and(|fragment| fragment.flags & FragmentFlags::PayloadFragmented != 0)
+        {
+            Ok(fragment) => Ok(Some(fragment.flags & FragmentFlags::PayloadFragmented != 0)),
+            Err(err) if err.is_cancelled() => Ok(None),
+            Err(err) if err.is_address_not_found() => Ok(Some(false)),
+            Err(err) => Err(err),
+        }
     }
-}
-
-fn collect_new_addresses_recurse(
-    repository: Arc<RepositoryContext>,
-    addresses: &[Address],
-    collection: Collection,
-    tracker: Arc<StoreRequestTracker>,
-) -> Pin<Box<dyn Future<Output = Result<Vec<Address>, StateError>> + Send + '_>> {
-    Box::pin(collect_new_addresses(
-        repository, addresses, collection, tracker,
-    ))
 }
 
 /// Applies the changes of a 3-way diff to `target_state`, the tree of the revision they merge onto,

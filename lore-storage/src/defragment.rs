@@ -226,7 +226,7 @@ fn walk_fragment_tree(
 /// Derived from the list alone rather than from the fragment the entry names, which is what
 /// lets a ranged walk decide an entry is not wanted before paying to load it. An entry with the
 /// zero hash is a hole, which names no fragment and spans its window as any entry does.
-fn entry_window(
+pub fn entry_window(
     fragment_list: &[FragmentReference],
     index: usize,
     level_end: u64,
@@ -531,21 +531,28 @@ pub fn sublist_coverage(
             window.start
         )));
     }
-    if sub_list[0].offset_content != parent.offset_content {
+    window_coverage(sub_list[0].offset_content, sub_content_size as u64, window)
+}
+
+/// Checks that a fragment list whose content starts at `start` and expands to `content_size` bytes
+/// covers exactly `window`, the window an entry naming it gives it.
+pub fn window_coverage(
+    start: u64,
+    content_size: u64,
+    window: &Range<u64>,
+) -> Result<(), StorageError> {
+    if start != window.start {
         return Err(StorageError::internal(format!(
-            "fragment sublist starts at {} but its parent entry places it at {}",
-            sub_list[0].offset_content, parent.offset_content
+            "fragment sublist starts at {start} but its parent entry places it at {}",
+            window.start
         )));
     }
-    let end = parent
-        .offset_content
-        .checked_add(sub_content_size as u64)
-        .ok_or_else(|| {
-            StorageError::internal("fragment sublist offset + content size overflows u64")
-        })?;
+    let end = start.checked_add(content_size).ok_or_else(|| {
+        StorageError::internal("fragment sublist offset + content size overflows u64")
+    })?;
     if end != window.end {
         return Err(StorageError::internal(format!(
-            "fragment sublist at content offset {} expands to {sub_content_size} bytes but its \
+            "fragment sublist at content offset {} expands to {content_size} bytes but its \
              parent's list gives it {}",
             window.start,
             window.end - window.start
@@ -561,7 +568,7 @@ pub struct CheckedList {
     /// The first entry.
     pub first: FragmentReference,
     /// Where the content the list stands for ends, counted as its entries' offsets are.
-    level_end: u64,
+    pub level_end: u64,
     /// Whether an entry is a hole, which makes the list a list of leaves.
     pub holes: bool,
 }
@@ -647,12 +654,18 @@ pub fn retain_queried<'a>(
 }
 
 /// Checks `payload`, the payload of the fragment list `fragment` describes, as a read checks a
-/// list before it trusts its entries: the size of the payload ([`validate_fragment_size`]), at
+/// list before it trusts its entries: a fragment list
+/// ([`FragmentFlags::PayloadFragmented`]), the size of the payload ([`validate_fragment_size`]), at
 /// least one entry, offsets strictly increasing inside the content window ([`scan_entries`]), and
 /// in a list holding a hole, no other entry wider than a fragment. A list a read accepts passes,
 /// so content stored before ingest checked lists
 /// ([`validate_fragment_list`](crate::immutable_store::validate_fragment_list)) is not refused.
 pub fn checked_list(fragment: &Fragment, payload: Bytes) -> Result<CheckedList, StorageError> {
+    if fragment.flags & FragmentFlags::PayloadFragmented.bits() == 0 {
+        return Err(StorageError::internal(
+            "a fragment described as a fragment list loads as a leaf",
+        ));
+    }
     validate_fragment_size(fragment).forward::<StorageError>("checking a fragment list")?;
     let list = payload.to_aligned::<FragmentReference>();
     let references = list.as_type_slice::<FragmentReference>();
@@ -679,11 +692,14 @@ pub fn checked_list(fragment: &Fragment, payload: Bytes) -> Result<CheckedList, 
 }
 
 /// A fragment list [`check_held`] has verified: its first entry and the content size it declares,
-/// which [`sublist_coverage`] checks each entry naming it against.
+/// which [`sublist_coverage`] checks each entry naming it against, and its height, the levels of
+/// fragment lists it and the lists below it make, which the depth of each entry naming it is
+/// checked against.
 #[derive(Clone, Copy)]
 struct VerifiedList {
     first: FragmentReference,
     size_content: u64,
+    height: u8,
 }
 
 /// What [`check_held`] keeps across the contents one caller checks: the fragment lists it has
@@ -698,13 +714,15 @@ pub struct HeldCheck {
 
 /// A fragment list a [`check_held`] walk is in: the list checked, whether its entries name fragment
 /// lists, whether its first entry is a leaf the store holds at [`StoreMatch::MatchFull`] with its
-/// payload, and the next entry to check.
+/// payload, the greatest height of the lists its entries checked so far name, and the next entry
+/// to check.
 struct HeldLevel {
     address: Address,
     checked: CheckedList,
     verified: VerifiedList,
     names_lists: bool,
     first_held: bool,
+    below: u8,
     next: usize,
 }
 
@@ -734,7 +752,8 @@ struct Described {
 /// described as held left out.
 ///
 /// The walk keeps one list per level and the addresses of one list's leaves. A list `check` has
-/// verified is not walked again, so contents sharing lists cost the lists they hold between them.
+/// verified is not walked again, so contents sharing lists cost the lists they hold between them,
+/// and is checked against [`MAX_FRAGMENT_TREE_DEPTH`] by its height where an entry names it.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -762,6 +781,7 @@ pub fn check_held<'a>(
         levels.push(held_level(store, partition, address, options).await?);
         loop {
             cancellation.check()?;
+            let depth = levels.len();
             let Some(level) = levels.last_mut() else {
                 return Ok(());
             };
@@ -769,8 +789,15 @@ pub fn check_held<'a>(
                 if !level.names_lists {
                     require_leaves_held(store, partition, level, check).await?;
                 }
-                check.verified.insert(level.address, level.verified);
+                let verified = VerifiedList {
+                    height: level.below + 1,
+                    ..level.verified
+                };
+                check.verified.insert(level.address, verified);
                 levels.pop();
+                if let Some(parent) = levels.last_mut() {
+                    parent.below = parent.below.max(verified.height);
+                }
                 continue;
             };
             let child = Address {
@@ -778,7 +805,8 @@ pub fn check_held<'a>(
                 hash: entry.hash,
             };
             let first = entry.hash == level.checked.first.hash;
-            if let Some(verified) = check.verified.get(&child) {
+            let verified = check.verified.get(&child).copied();
+            if let Some(verified) = verified {
                 sublist_coverage(
                     &entry,
                     std::slice::from_ref(&verified.first),
@@ -786,22 +814,22 @@ pub fn check_held<'a>(
                     &window,
                 )
                 .map_err(refused)?;
-                continue;
             }
-            if levels.len() > MAX_FRAGMENT_TREE_DEPTH {
+            if depth + usize::from(verified.map_or(1, |verified| verified.height))
+                > MAX_FRAGMENT_TREE_DEPTH + 1
+            {
                 return Err(StorageError::from(InvalidArguments {
                     reason: format!(
                         "fragment tree recursion depth exceeded {MAX_FRAGMENT_TREE_DEPTH}"
                     ),
                 }));
             }
+            if let Some(verified) = verified {
+                level.below = level.below.max(verified.height);
+                continue;
+            }
             if !first && !describe(store, partition, child).await?.list {
-                return Err(StorageError::from(InvalidArguments {
-                    reason: format!(
-                        "fragment list entry at content offset {} names a leaf among fragment lists",
-                        entry.offset_content
-                    ),
-                }));
+                return Err(refused(leaf_among_lists(entry.offset_content)));
             }
             let sublevel = held_level(store, partition, child, options).await?;
             sublist_coverage(
@@ -829,6 +857,14 @@ fn next_list_entry(
     level.next += 1;
     let window = entry_window(references, index, level.checked.level_end)?;
     Ok(Some((references[index], window, level.address.context)))
+}
+
+/// The refusal of the entry at `offset_content` of a list of fragment lists that names a leaf,
+/// which a read refuses as the entries of a list are of one tier.
+pub fn leaf_among_lists(offset_content: u64) -> StorageError {
+    StorageError::internal(format!(
+        "fragment list entry at content offset {offset_content} names a leaf among fragment lists"
+    ))
 }
 
 /// `err`, a check refusing a fragment list, as `InvalidArguments`, which no store answers.
@@ -873,12 +909,9 @@ async fn held_level(
 ) -> Result<HeldLevel, StorageError> {
     let (fragment, payload) =
         load_fragment(store.clone(), partition, address, options, None).await?;
-    if fragment.flags & FragmentFlags::PayloadFragmented.bits() == 0 {
-        return Err(StorageError::from(InvalidArguments {
-            reason: format!("{address} is described as a fragment list and loads as a leaf"),
-        }));
-    }
-    let checked = checked_list(&fragment, payload).map_err(refused)?;
+    let checked = checked_list(&fragment, payload)
+        .forward_with::<StorageError, _>(|| format!("checking the fragment list {address}"))
+        .map_err(refused)?;
     let first = checked.first;
     let (names_lists, first_held) = if checked.holes {
         (false, false)
@@ -903,9 +936,11 @@ async fn held_level(
         verified: VerifiedList {
             first,
             size_content: fragment.size_content,
+            height: 1,
         },
         names_lists,
         first_held,
+        below: 0,
         next: 0,
     })
 }

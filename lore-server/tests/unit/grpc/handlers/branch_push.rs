@@ -43,6 +43,12 @@ use crate::store::test_support::test_store_create;
 
 async fn create_test_branch(repository: &Arc<RepositoryContext>) -> BranchId {
     let branch_id = BranchId::from(uuid::Uuid::now_v7());
+    create_branch(repository, branch_id).await;
+    branch_id
+}
+
+/// Creates the branch `branch_id` in `repository`.
+async fn create_branch(repository: &Arc<RepositoryContext>, branch_id: BranchId) {
     let write_token = get_write_token();
     branch::create(
         repository.clone(),
@@ -58,7 +64,6 @@ async fn create_test_branch(repository: &Arc<RepositoryContext>) -> BranchId {
     )
     .await
     .expect("create branch");
-    branch_id
 }
 
 async fn serialize_revision(
@@ -245,6 +250,10 @@ enum Change {
     Delete(&'static str),
     /// Moves the file at the first path to the second, in a directory that exists.
     Move(&'static str, &'static str),
+    /// Adds a file at the path, with its directories, whose content is the address, of the size.
+    AddNaming(&'static str, Address, u64),
+    /// Replaces the content of the file at the path with the address, of the size.
+    Write(&'static str, Address, u64),
 }
 
 /// The node at `path` of `state`, which exists.
@@ -258,21 +267,6 @@ async fn node_at(repository: &Arc<RepositoryContext>, state: &State, path: &str)
 
 /// Adds the file at `path` to `state`, as [`Change::Add`] describes.
 async fn add_file(repository: &Arc<RepositoryContext>, state: &State, path: &str) {
-    let mut parent = ROOT_NODE;
-    let mut name = path;
-    if let Some((directory, file)) = path.split_once('/') {
-        name = file;
-        parent = match state.find_node_link(repository.clone(), directory).await {
-            Ok(link) if link.is_valid() => link.node,
-            _ => {
-                let node = Node {
-                    name_hash: lore_storage::hash::hash_string(directory),
-                    ..Default::default()
-                };
-                add_staged(repository, state, ROOT_NODE, node, directory).await
-            }
-        };
-    }
     let file = Context::from(uuid::Uuid::from_u64_pair(
         lore_storage::hash::hash_string(path),
         0,
@@ -285,10 +279,44 @@ async fn add_file(repository: &Arc<RepositoryContext>, state: &State, path: &str
     )
     .await
     .expect("write the file content");
+    add_file_naming(repository, state, path, address, path.len() as u64).await;
+}
+
+/// Adds the file at `path` to `state` whose content is `address`, of `size` bytes, with each of
+/// its directories `state` lacks, which take mode 0, the mode staging gives a directory.
+async fn add_file_naming(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    path: &str,
+    address: Address,
+    size: u64,
+) {
+    let mut parent = ROOT_NODE;
+    let (directories, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut at = String::new();
+    for directory in directories
+        .split('/')
+        .filter(|directory| !directory.is_empty())
+    {
+        if !at.is_empty() {
+            at.push('/');
+        }
+        at.push_str(directory);
+        parent = match state.find_node_link(repository.clone(), &at).await {
+            Ok(link) if link.is_valid() => link.node,
+            _ => {
+                let node = Node {
+                    name_hash: lore_storage::hash::hash_string(directory),
+                    ..Default::default()
+                };
+                add_staged(repository, state, parent, node, directory).await
+            }
+        };
+    }
     let node = Node {
         flags: NodeFlags::File.bits(),
         mode: 0o644,
-        size: path.len() as u64,
+        size,
         address,
         name_hash: lore_storage::hash::hash_string(name),
         ..Default::default()
@@ -302,6 +330,17 @@ async fn commit_files(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
     parent: Hash,
+    changes: &[Change],
+) -> Hash {
+    commit_merge(repository, branch, parent, Hash::default(), changes).await
+}
+
+/// [`commit_files`], the revision naming `parent_other` as its second parent where it is not zero.
+async fn commit_merge(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    parent: Hash,
+    parent_other: Hash,
     changes: &[Change],
 ) -> Hash {
     let state = if parent.is_zero() {
@@ -342,6 +381,21 @@ async fn commit_files(
                     .await
                     .expect("move the file");
             }
+            Change::AddNaming(path, address, size) => {
+                add_file_naming(repository, &state, path, address, size).await;
+            }
+            Change::Write(path, address, size) => {
+                let node = node_at(repository, &state, path).await;
+                let content = lore_revision::state::Content {
+                    mode: 0o644,
+                    size,
+                    address,
+                };
+                state
+                    .node_modify_staged(repository, node, &content)
+                    .await
+                    .expect("write the file");
+            }
         }
     }
     let mut metadata = lore_revision::metadata::Metadata::new();
@@ -352,7 +406,7 @@ async fn commit_files(
         state,
         metadata,
         parent,
-        Hash::default(),
+        parent_other,
         branch,
     )
     .await
@@ -432,7 +486,16 @@ async fn hand_over_fragment(
     repository: RepositoryId,
     hash: Hash,
 ) {
-    let address = Address::zero_context_hash(hash);
+    hand_over_address(source, target, repository, Address::zero_context_hash(hash)).await;
+}
+
+/// Copy the fragment at `address` alone, leaving everything it references absent in `target`.
+async fn hand_over_address(
+    source: &Arc<dyn lore_storage::ImmutableStore>,
+    target: &Arc<dyn lore_storage::ImmutableStore>,
+    repository: RepositoryId,
+    address: Address,
+) {
     let data = source
         .clone()
         .get(repository, address)
@@ -2275,6 +2338,673 @@ mod push {
             let summary = report.summary();
             assert_eq!(summary.merge_prefetch.runs, 1, "{}", summary.merge_prefetch);
         }))
+        .await;
+    }
+}
+
+mod missing_content {
+    use std::collections::BTreeSet;
+
+    use lore_base::error::AddressNotFound;
+    use lore_storage::FragmentReference;
+    use lore_storage::ImmutableStore;
+    use lore_storage::test_util::HookedImmutableStore;
+    use lore_storage::test_util::ImmutableCall;
+    use lore_storage::test_util::LEAF_SIZE;
+    use lore_storage::test_util::put_leaf;
+    use lore_storage::test_util::put_list;
+    use lore_transport::ProtocolError;
+
+    use super::*;
+    use crate::store::test_support::durable_test_store_create;
+
+    /// A client's repository, whose store records each address stored in it, and a server's
+    /// repository of the same id, with one branch in both.
+    struct Peers {
+        client: Arc<RepositoryContext>,
+        client_store: Arc<dyn ImmutableStore>,
+        stored: Arc<std::sync::Mutex<BTreeSet<Address>>>,
+        server: Arc<RepositoryContext>,
+        server_store: Arc<dyn ImmutableStore>,
+        branch: BranchId,
+        /// Which store the server reads, for the messages of failed assertions.
+        server_kind: &'static str,
+    }
+
+    impl Peers {
+        /// The peers over a new client store and the server store `server_stores` creates.
+        async fn new(
+            server_stores: (Arc<dyn ImmutableStore>, Arc<dyn lore_storage::MutableStore>),
+            server_kind: &'static str,
+        ) -> Self {
+            let (client_store, client_mutable, _) =
+                test_store_create().await.expect("Failed to create stores");
+            let stored: Arc<std::sync::Mutex<BTreeSet<Address>>> = Arc::default();
+            let recording = stored.clone();
+            let hooked =
+                HookedImmutableStore::wrap(client_store.clone(), move |call, _, address| {
+                    if call == ImmutableCall::Put {
+                        recording.lock().unwrap().insert(address);
+                    }
+                    Ok(())
+                });
+            let id = random::<RepositoryId>();
+            let client = Arc::new(RepositoryContext::new_server_context(
+                hooked,
+                client_mutable,
+                id,
+                allow_all_repositories(),
+            ));
+            let (server_store, server_mutable) = server_stores;
+            let server = Arc::new(RepositoryContext::new_server_context(
+                server_store.clone(),
+                server_mutable,
+                id,
+                allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&server).await;
+            create_branch(&client, branch).await;
+            Self {
+                client,
+                client_store,
+                stored,
+                server,
+                server_store,
+                branch,
+                server_kind,
+            }
+        }
+
+        /// Hands the server every fragment stored in the client's store but those of `missing`.
+        async fn hand_over_all_but(&self, missing: &[Address]) {
+            let stored = self.stored.lock().unwrap().clone();
+            for address in stored
+                .into_iter()
+                .filter(|address| !missing.contains(address))
+            {
+                self.hand_over(address).await;
+            }
+        }
+
+        /// Hands the server the fragment at `address` the client's store holds.
+        async fn hand_over(&self, address: Address) {
+            hand_over_address(
+                &self.client_store,
+                &self.server_store,
+                self.server.id,
+                address,
+            )
+            .await;
+        }
+
+        /// Pushes `revision` to the branch of the server, as a client pushes it.
+        async fn push(&self, revision: Hash) -> Result<PushResult, tonic::Status> {
+            push(
+                self.server.clone(),
+                None,
+                self.branch,
+                revision,
+                crate::util::test_support::PUSH_ANY,
+                false,
+                false,
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+                &mut PushReport::new(
+                    PushHandler::Legacy,
+                    Default::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                ),
+            )
+            .await
+        }
+
+        /// The latest revision of the branch on the server.
+        async fn latest(&self) -> Hash {
+            branch::load_latest(self.server.clone(), self.branch)
+                .await
+                .expect("load the latest revision")
+        }
+
+        /// Hands the server every fragment of `revision` and pushes it.
+        async fn push_whole(&self, revision: Hash) {
+            self.hand_over_all_but(&[]).await;
+            self.assert_pushes(revision).await;
+        }
+
+        /// Pushes `revision`, which the server holds whole: the push stores it as the latest.
+        async fn assert_pushes(&self, revision: Hash) {
+            let pushed = self.push(revision).await.unwrap_or_else(|status| {
+                panic!("{}: the push stores: {status:?}", self.server_kind)
+            });
+            assert_eq!(pushed.revision, revision, "{}", self.server_kind);
+            assert_eq!(self.latest().await, revision, "{}", self.server_kind);
+        }
+
+        /// Hands the server every fragment of `revision` but `missing`, and checks that the push
+        /// is refused as `FAILED_PRECONDITION` naming `missing`, the latest left where it was; then
+        /// hands it `missing` and checks that the same push stores it.
+        async fn assert_decided_by(&self, revision: Hash, missing: Address) {
+            assert!(
+                self.stored.lock().unwrap().contains(&missing),
+                "the client holds the fragment the push lacks"
+            );
+            self.hand_over_all_but(&[missing]).await;
+            let latest = self.latest().await;
+            let status = self.push(revision).await.err().unwrap_or_else(|| {
+                panic!("{}: a push lacking {missing} is refused", self.server_kind)
+            });
+            assert_eq!(
+                status.code(),
+                Code::FailedPrecondition,
+                "{}: {status:?}",
+                self.server_kind
+            );
+            match ProtocolError::from(status) {
+                ProtocolError::AddressNotFound(named) => assert_eq!(
+                    named.address,
+                    AddressNotFound::from(missing).address,
+                    "{}: the refusal names {missing}",
+                    self.server_kind
+                ),
+                error => panic!(
+                    "{}: a missing fragment is refused as one: {error:?}",
+                    self.server_kind
+                ),
+            }
+            assert_eq!(self.latest().await, latest, "{}", self.server_kind);
+            self.hand_over(missing).await;
+            self.assert_pushes(revision).await;
+        }
+
+        /// A fragment of `payload`, with `flags`, declaring `size_content` bytes, stored in the
+        /// client's store under `context`.
+        async fn put_in(
+            &self,
+            context: Context,
+            payload: Vec<u8>,
+            flags: u32,
+            size_content: u64,
+        ) -> Address {
+            let address = Address {
+                context,
+                hash: lore_storage::hash::hash_slice(&payload),
+            };
+            self.client
+                .immutable_store()
+                .put(
+                    self.client.id,
+                    address,
+                    lore_storage::Fragment {
+                        flags,
+                        size_payload: payload.len() as u32,
+                        size_content,
+                    },
+                    Some(bytes::Bytes::from(payload)),
+                    false,
+                )
+                .await
+                .expect("store a fragment");
+            address
+        }
+
+        /// A list of leaves of [`LEAF_SIZE`] bytes from the seed `first`, `count` of them, stored
+        /// in the client's store under `context`, and its leaves.
+        async fn list_in(
+            &self,
+            context: Context,
+            first: u64,
+            count: u64,
+        ) -> (Address, Vec<Address>) {
+            let mut leaves = Vec::new();
+            let mut entries = Vec::new();
+            for (index, seed) in (first..first + count).enumerate() {
+                let mut payload = vec![0u8; LEAF_SIZE as usize];
+                payload[..8].copy_from_slice(&seed.to_le_bytes());
+                let leaf = self.put_in(context, payload, 0, LEAF_SIZE).await;
+                entries.push(FragmentReference {
+                    hash: leaf.hash,
+                    offset_content: index as u64 * LEAF_SIZE,
+                });
+                leaves.push(leaf);
+            }
+            let list = self
+                .put_in(
+                    context,
+                    zerocopy::IntoBytes::as_bytes(entries.as_slice()).to_vec(),
+                    lore_storage::FragmentFlags::PayloadFragmented.bits(),
+                    count * LEAF_SIZE,
+                )
+                .await;
+            (list, leaves)
+        }
+
+        /// A stored leaf of [`LEAF_SIZE`] bytes in the client's store that `seed` makes distinct.
+        async fn leaf(&self, seed: u64) -> Hash {
+            put_leaf(&self.client.immutable_store(), self.client.id, seed, true).await
+        }
+
+        /// Stored leaves in the client's store of the seeds from `first`, `count` of them.
+        async fn leaves(&self, first: u64, count: usize) -> Vec<Hash> {
+            let mut leaves = Vec::with_capacity(count);
+            for seed in first..first + count as u64 {
+                leaves.push(self.leaf(seed).await);
+            }
+            leaves
+        }
+
+        /// A list stored in the client's store of `leaves`, each [`LEAF_SIZE`] bytes from
+        /// `offset`.
+        async fn list_of(&self, leaves: &[Hash], offset: u64) -> Address {
+            let entries: Vec<(Hash, u64)> = leaves
+                .iter()
+                .zip((offset..).step_by(LEAF_SIZE as usize))
+                .map(|(&hash, offset)| (hash, offset))
+                .collect();
+            put_list(
+                &self.client.immutable_store(),
+                self.client.id,
+                &entries,
+                leaves.len() as u64 * LEAF_SIZE,
+            )
+            .await
+        }
+    }
+
+    /// Runs `test` on peers whose server reads a store that answers durable only a fragment
+    /// stored with that flag, then on peers whose server reads a store that answers every
+    /// fragment it holds as durable, as a server's store does.
+    async fn with_peers<F, Fut>(test: F)
+    where
+        F: Fn(Peers) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (plain, plain_mutable, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let (durable, durable_mutable, _) = durable_test_store_create()
+            .await
+            .expect("Failed to create stores");
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            test(Peers::new((plain, plain_mutable), "a store durable by flag").await).await;
+            test(Peers::new((durable, durable_mutable), "a store durable throughout").await).await;
+        }))
+        .await;
+    }
+
+    /// The addresses of the entries of the fragment list at `list`, which the client holds,
+    /// under the context of `list`.
+    async fn entries_of(peers: &Peers, list: Address) -> Vec<Address> {
+        let data = peers
+            .client_store
+            .clone()
+            .get(peers.client.id, list)
+            .await
+            .expect("read the list");
+        let payload = data.payload.expect("the list's payload");
+        payload
+            .as_type_slice::<FragmentReference>()
+            .iter()
+            .map(|entry| Address {
+                context: list.context,
+                hash: entry.hash,
+            })
+            .collect()
+    }
+
+    /// The width of a sublist of three leaves.
+    const SUBLIST: u64 = 3 * LEAF_SIZE;
+
+    /// A list of three lists of three leaves each, stored in the client's store from the seed
+    /// `first`, the sublists, and the leaves of the second.
+    async fn list_of_lists(peers: &Peers, first: u64) -> (Address, Vec<Address>, Vec<Address>) {
+        let mut sublists = Vec::new();
+        let mut second = Vec::new();
+        for index in 0..3u64 {
+            let leaves = peers.leaves(first + 3 * index, 3).await;
+            if index == 1 {
+                second = leaves
+                    .iter()
+                    .map(|&hash| Address::zero_context_hash(hash))
+                    .collect();
+            }
+            sublists.push(peers.list_of(&leaves, index * SUBLIST).await);
+        }
+        let entries: Vec<(Hash, u64)> = sublists
+            .iter()
+            .zip((0..).step_by(SUBLIST as usize))
+            .map(|(list, offset)| (list.hash, offset))
+            .collect();
+        let top = put_list(
+            &peers.client.immutable_store(),
+            peers.client.id,
+            &entries,
+            3 * SUBLIST,
+        )
+        .await;
+        (top, sublists, second)
+    }
+
+    /// A push of a file whose content is one fragment the server lacks is refused naming it.
+    #[tokio::test]
+    async fn a_push_lacking_the_one_fragment_of_a_file_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let content = Address::zero_context_hash(peers.leaf(1).await);
+            let revision = commit_files(
+                &peers.client,
+                peers.branch,
+                Hash::default(),
+                &[Change::AddNaming("file.bin", content, LEAF_SIZE)],
+            )
+            .await;
+            peers.assert_decided_by(revision, content).await;
+        })
+        .await;
+    }
+
+    /// A push of a file written large enough for a fragment list, lacking a leaf of the list
+    /// after the first, is refused naming that leaf.
+    #[tokio::test]
+    async fn a_push_lacking_a_later_leaf_of_a_written_file_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let size = 8 * lore_storage::FRAGMENT_SIZE_THRESHOLD;
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let bytes: Vec<u8> = (0..size)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect();
+            let file = Context::from(uuid::Uuid::from_u64_pair(7, 0));
+            let content = lore_revision::immutable::write(
+                peers.client.clone(),
+                file,
+                bytes::Bytes::from(bytes),
+                lore_storage::WriteOptions::default(),
+            )
+            .await
+            .expect("write the file content");
+            let leaves = entries_of(&peers, content).await;
+            assert!(leaves.len() > 2, "the content is a list of leaves");
+            let revision = commit_files(
+                &peers.client,
+                peers.branch,
+                Hash::default(),
+                &[Change::AddNaming("large.bin", content, size as u64)],
+            )
+            .await;
+            peers.assert_decided_by(revision, leaves[1]).await;
+        })
+        .await;
+    }
+
+    /// A push of a file whose content is a list of lists, built as a write stores one, lacking
+    /// the second sublist is refused naming that sublist.
+    #[tokio::test]
+    async fn a_push_lacking_a_later_sublist_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let (top, sublists, _) = list_of_lists(&peers, 0).await;
+            let revision = commit_files(
+                &peers.client,
+                peers.branch,
+                Hash::default(),
+                &[Change::AddNaming("lists.bin", top, 3 * SUBLIST)],
+            )
+            .await;
+            peers.assert_decided_by(revision, sublists[1]).await;
+        })
+        .await;
+    }
+
+    /// A push of a file whose content is a list of lists lacking a leaf of the second sublist is
+    /// refused naming that leaf.
+    #[tokio::test]
+    async fn a_push_lacking_a_leaf_under_a_later_sublist_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let (top, _, second) = list_of_lists(&peers, 0).await;
+            let revision = commit_files(
+                &peers.client,
+                peers.branch,
+                Hash::default(),
+                &[Change::AddNaming("lists.bin", top, 3 * SUBLIST)],
+            )
+            .await;
+            peers.assert_decided_by(revision, second[1]).await;
+        })
+        .await;
+    }
+
+    /// A push of an edit of a file whose content the server holds but for one new leaf, the new
+    /// list held too, is refused naming that leaf: the content the server holds is answered
+    /// durable by a store durable throughout, and the leaf it lacks is still asked for.
+    #[tokio::test]
+    async fn a_push_lacking_one_new_leaf_of_content_the_server_holds_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let leaves = peers.leaves(0, 12).await;
+            let before = peers.list_of(&leaves, 0).await;
+            let parent = commit_files(
+                &peers.client,
+                peers.branch,
+                Hash::default(),
+                &[Change::AddNaming("edited.bin", before, 12 * LEAF_SIZE)],
+            )
+            .await;
+            peers.push_whole(parent).await;
+            let mut edited = leaves.clone();
+            edited[7] = peers.leaf(100).await;
+            let after = peers.list_of(&edited, 0).await;
+            let revision = commit_files(
+                &peers.client,
+                peers.branch,
+                parent,
+                &[Change::Write("edited.bin", after, 12 * LEAF_SIZE)],
+            )
+            .await;
+            peers
+                .assert_decided_by(revision, Address::zero_context_hash(edited[7]))
+                .await;
+        })
+        .await;
+    }
+
+    /// A push adding a file two directories deep, lacking a leaf of its content, is refused
+    /// naming that leaf.
+    #[tokio::test]
+    async fn a_push_lacking_a_leaf_of_a_file_in_new_nested_directories_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let leaves = peers.leaves(0, 3).await;
+            let content = peers.list_of(&leaves, 0).await;
+            let revision = commit_files(
+                &peers.client,
+                peers.branch,
+                Hash::default(),
+                &[Change::AddNaming(
+                    "outer/inner/file.bin",
+                    content,
+                    3 * LEAF_SIZE,
+                )],
+            )
+            .await;
+            peers
+                .assert_decided_by(revision, Address::zero_context_hash(leaves[2]))
+                .await;
+        })
+        .await;
+    }
+
+    /// A push moving a file to another directory and changing its content, stored under the
+    /// file's context as a write stores it, lacking a leaf of the new content, is refused naming
+    /// that leaf.
+    #[tokio::test]
+    async fn a_push_moving_and_changing_a_file_lacking_a_new_leaf_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let parent = commit_files(
+                &peers.client,
+                peers.branch,
+                Hash::default(),
+                &[Change::Add("from/file.txt"), Change::Add("to/kept.txt")],
+            )
+            .await;
+            peers.push_whole(parent).await;
+            let file = Context::from(uuid::Uuid::from_u64_pair(
+                lore_storage::hash::hash_string("from/file.txt"),
+                0,
+            ));
+            let (content, leaves) = peers.list_in(file, 0, 3).await;
+            let revision = commit_files(
+                &peers.client,
+                peers.branch,
+                parent,
+                &[
+                    Change::Move("from/file.txt", "to/file.txt"),
+                    Change::Write("to/file.txt", content, 3 * LEAF_SIZE),
+                ],
+            )
+            .await;
+            peers.assert_decided_by(revision, leaves[1]).await;
+        })
+        .await;
+    }
+
+    /// A push of a merge whose second parent's line adds a file lacking a leaf of its content is
+    /// refused naming that leaf.
+    #[tokio::test]
+    async fn a_push_of_a_merge_bringing_a_file_lacking_a_leaf_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let parent = commit_files(
+                &peers.client,
+                peers.branch,
+                Hash::default(),
+                &[Change::Add("ours.txt")],
+            )
+            .await;
+            peers.push_whole(parent).await;
+            let leaves = peers.leaves(0, 3).await;
+            let content = peers.list_of(&leaves, 0).await;
+            let theirs = Change::AddNaming("theirs.bin", content, 3 * LEAF_SIZE);
+            let other = commit_unpushed(&peers.client, peers.branch, parent, &[theirs]).await;
+            let merge = commit_merge(&peers.client, peers.branch, parent, other, &[theirs]).await;
+            peers
+                .assert_decided_by(merge, Address::zero_context_hash(leaves[1]))
+                .await;
+        })
+        .await;
+    }
+
+    /// A first revision holding one file whose file metadata blob is `metadata`.
+    async fn serialize_revision_with_file_metadata(
+        repository: &Arc<RepositoryContext>,
+        branch: BranchId,
+        metadata: Hash,
+    ) -> Arc<State> {
+        let state = new_revision(repository, branch, Hash::default(), Hash::default(), 1).await;
+        let node = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                Node {
+                    flags: NodeFlags::File.bits(),
+                    name_hash: lore_storage::hash::hash_string("described.txt"),
+                    ..Default::default()
+                },
+                "described.txt",
+            )
+            .await
+            .expect("node_add");
+        let metadata_node = lore_revision::node::node_to_file_metadata(node);
+        let block_index = lore_revision::node::NodeFileMetadataBlock::index(metadata_node);
+        let block = state
+            .block_file_metadata(repository.clone(), block_index)
+            .await
+            .expect("Failed to read the file metadata block");
+        block
+            .write()
+            .node(lore_revision::node::NodeFileMetadata::index(metadata_node))
+            .metadata = metadata;
+        block.write().mark_dirty();
+        state.block_file_metadata_modified(block, block_index);
+        state.mark_dirty();
+        state
+            .serialize(repository.clone(), &get_write_token())
+            .await
+            .expect("serialize state");
+        state
+    }
+
+    /// A file metadata blob stored in `repository` whose one value is `value`.
+    async fn file_metadata_naming(repository: &Arc<RepositoryContext>, value: Address) -> Hash {
+        let mut metadata = lore_revision::metadata::Metadata::new();
+        metadata
+            .set_address("value", value)
+            .expect("set the metadata value");
+        metadata
+            .serialize(repository.clone())
+            .await
+            .expect("serialize the metadata")
+    }
+
+    /// A push of a file whose file metadata blob the server lacks is refused naming the blob.
+    #[tokio::test]
+    async fn a_push_lacking_a_file_metadata_blob_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let value = Address::zero_context_hash(peers.leaf(1).await);
+            let metadata = file_metadata_naming(&peers.client, value).await;
+            let state =
+                serialize_revision_with_file_metadata(&peers.client, peers.branch, metadata).await;
+            peers
+                .assert_decided_by(state.revision(), Address::zero_context_hash(metadata))
+                .await;
+        })
+        .await;
+    }
+
+    /// A push of a file whose file metadata blob names a payload the server lacks is refused
+    /// naming the payload.
+    #[tokio::test]
+    async fn a_push_lacking_a_payload_file_metadata_names_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let value = Address::zero_context_hash(peers.leaf(1).await);
+            let metadata = file_metadata_naming(&peers.client, value).await;
+            let state =
+                serialize_revision_with_file_metadata(&peers.client, peers.branch, metadata).await;
+            peers.assert_decided_by(state.revision(), value).await;
+        })
+        .await;
+    }
+
+    /// A push of a revision whose node block the server lacks, though it holds the list of the
+    /// blocks, is refused naming the block.
+    #[tokio::test]
+    async fn a_push_lacking_a_node_block_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let state = serialize_revision_with_a_file(&peers.client, peers.branch).await;
+            let (blocks, _) = state
+                .block_address_lists(peers.client.clone())
+                .await
+                .expect("the block lists");
+            let block = blocks.as_type_slice::<Hash>()[0];
+            peers
+                .assert_decided_by(state.revision(), Address::zero_context_hash(block))
+                .await;
+        })
+        .await;
+    }
+
+    /// A push of a revision whose name table the server lacks, though it holds the block naming
+    /// it, is refused naming the name table.
+    #[tokio::test]
+    async fn a_push_lacking_a_name_table_is_refused_naming_it() {
+        with_peers(|peers| async move {
+            let state = serialize_revision_with_a_file(&peers.client, peers.branch).await;
+            let names = state
+                .block(peers.client.clone(), 0)
+                .await
+                .expect("the node block")
+                .name_table_hash();
+            peers
+                .assert_decided_by(state.revision(), Address::zero_context_hash(names))
+                .await;
+        })
         .await;
     }
 }

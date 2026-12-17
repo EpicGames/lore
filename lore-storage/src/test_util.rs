@@ -1203,12 +1203,64 @@ pub enum ImmutableCall {
 type ImmutableHook =
     Box<dyn Fn(ImmutableCall, Partition, Address) -> Result<(), StoreError> + Send + Sync>;
 
+/// Changes the description a [`HookedImmutableStore`] answers for an address, after its inner store
+/// answers it.
+type DescribeHook = Box<dyn Fn(Address, &mut StoreGetData) + Send + Sync>;
+
+/// Which content calls a [`CallGate`] holds: a call and an address it names.
+type GatePredicate = Box<dyn Fn(ImmutableCall, Address) -> bool + Send + Sync>;
+
+/// Holds each read, description or query a [`HookedImmutableStore`] forwards that its predicate
+/// takes, until [`CallGate::open`], and counts the calls it holds.
+pub struct CallGate {
+    holds: GatePredicate,
+    held: std::sync::atomic::AtomicUsize,
+    opened: tokio::sync::watch::Sender<bool>,
+}
+
+impl CallGate {
+    /// A gate holding each call whose kind and one of whose addresses `holds` takes.
+    pub fn new(
+        holds: impl Fn(ImmutableCall, Address) -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            holds: Box::new(holds),
+            held: std::sync::atomic::AtomicUsize::new(0),
+            opened: tokio::sync::watch::Sender::new(false),
+        })
+    }
+
+    /// How many calls the gate holds.
+    pub fn held(&self) -> usize {
+        self.held.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Lets each call held, and each later call, through.
+    pub fn open(&self) {
+        self.opened.send_replace(true);
+    }
+
+    /// Waits until the gate opens where it holds `call` of one of `addresses`.
+    async fn pass(&self, call: ImmutableCall, addresses: &[Address]) {
+        let mut opened = self.opened.subscribe();
+        if *opened.borrow() || !addresses.iter().any(|address| (self.holds)(call, *address)) {
+            return;
+        }
+        self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = opened.wait_for(|opened| *opened).await;
+        self.held.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// An immutable store that forwards every call to `inner`, after its hook sees each content call
-/// ([`ImmutableCall`]).
+/// ([`ImmutableCall`]) and its gate, if any, lets it through, and answers each description as its
+/// description hook, if any, changes it.
 pub struct HookedImmutableStore {
     inner: Arc<dyn ImmutableStore>,
     hook: ImmutableHook,
     max_query_batch: Option<usize>,
+    gate: Option<Arc<CallGate>>,
+    describe: Option<DescribeHook>,
 }
 
 impl HookedImmutableStore {
@@ -1233,11 +1285,55 @@ impl HookedImmutableStore {
         + Sync
         + 'static,
     ) -> Arc<Self> {
+        Self::wrap_gated(inner, max_query_batch, None, hook)
+    }
+
+    /// [`Self::wrap_with_query_batch`], each read, description and query also passing `gate`, where
+    /// it is set.
+    pub fn wrap_gated(
+        inner: Arc<dyn ImmutableStore>,
+        max_query_batch: Option<usize>,
+        gate: Option<Arc<CallGate>>,
+        hook: impl Fn(ImmutableCall, Partition, Address) -> Result<(), StoreError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             hook: Box::new(hook),
             max_query_batch,
+            gate,
+            describe: None,
         })
+    }
+
+    /// [`Self::wrap_gated`], each description `inner` answers changed by `describe` before it is
+    /// answered.
+    pub fn wrap_describing(
+        inner: Arc<dyn ImmutableStore>,
+        max_query_batch: Option<usize>,
+        gate: Option<Arc<CallGate>>,
+        hook: impl Fn(ImmutableCall, Partition, Address) -> Result<(), StoreError>
+        + Send
+        + Sync
+        + 'static,
+        describe: impl Fn(Address, &mut StoreGetData) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            hook: Box::new(hook),
+            max_query_batch,
+            gate,
+            describe: Some(Box::new(describe)),
+        })
+    }
+
+    /// Waits for the gate, if any, to let `call` of `addresses` through.
+    async fn pass(&self, call: ImmutableCall, addresses: &[Address]) {
+        if let Some(gate) = &self.gate {
+            gate.pass(call, addresses).await;
+        }
     }
 }
 
@@ -1285,6 +1381,7 @@ impl ImmutableStore for HookedImmutableStore {
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
         (self.hook)(ImmutableCall::Get, partition, address)?;
+        self.pass(ImmutableCall::Get, &[address]).await;
         self.inner.clone().get(partition, address).await
     }
 
@@ -1295,6 +1392,7 @@ impl ImmutableStore for HookedImmutableStore {
         dst: &mut CallerBuffer,
     ) -> Result<(Fragment, PayloadRead), StoreError> {
         (self.hook)(ImmutableCall::Get, partition, address)?;
+        self.pass(ImmutableCall::Get, &[address]).await;
         self.inner.clone().get_into(partition, address, dst).await
     }
 
@@ -1318,6 +1416,7 @@ impl ImmutableStore for HookedImmutableStore {
         for address in addresses {
             (self.hook)(ImmutableCall::Query, partition, *address)?;
         }
+        self.pass(ImmutableCall::Query, addresses).await;
         self.inner
             .clone()
             .query(partition, addresses, results)
@@ -1330,7 +1429,12 @@ impl ImmutableStore for HookedImmutableStore {
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
         (self.hook)(ImmutableCall::GetMetadata, partition, address)?;
-        self.inner.clone().get_metadata(partition, address).await
+        self.pass(ImmutableCall::GetMetadata, &[address]).await;
+        let mut described = self.inner.clone().get_metadata(partition, address).await?;
+        if let Some(describe) = &self.describe {
+            describe(address, &mut described);
+        }
+        Ok(described)
     }
 
     async fn put(
