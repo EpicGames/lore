@@ -87,6 +87,8 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::repository::verify::verify_state_for_commit;
 use crate::revision::sync;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
 use crate::state;
 use crate::state::LinkMergeEntry;
 use crate::state::LinkPinAgreement;
@@ -9654,11 +9656,20 @@ fn string_key_is_unset(metadata: &Metadata, key: &str) -> bool {
 /// every payload is durable: an unreferenced revision is an orphan the
 /// content-addressed store tolerates and a retry reproduces, where a tip pointing at
 /// payloads that never landed is not.
+///
+/// A cancel of the call stops the commit while it reads the branch from the remote, while
+/// [`verify_state_for_commit`] walks the staged directories, and at a check right after the
+/// metadata is stamped: it returns `Cancelled` as a rejection, with the tree as it was and nothing
+/// written but what its reads fetch from the remote into the local store. From that check to its
+/// end it holds a `no_cancel` guard, so no check, in shared code included, stops it part way: it
+/// frees, snapshots, freezes and publishes as with no cancel. The detached subtrees it frees, the
+/// staged changes and the blocks they dirty, written twice and uploaded first where the upload is
+/// on, bound that stretch.
 pub async fn commit_in_memory_revision(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     state_staged: Arc<State>,
-    metadata: Metadata,
+    mut metadata: Metadata,
     parent_self: Hash,
     parent_other: Hash,
     branch: BranchId,
@@ -9667,9 +9678,15 @@ pub async fn commit_in_memory_revision(
         .await
         .map_err(InMemoryCommitFailure::rejected)?;
 
-    let observed_tip = branch::load_latest(repository.clone(), branch)
-        .await
-        .unwrap_or_default();
+    let observed_tip = match branch::load_latest(repository.clone(), branch).await {
+        Ok(tip) => tip,
+        Err(error) if error.is_cancelled() => {
+            return Err(error)
+                .forward::<CommitError>("Failed to read the branch's latest revision")
+                .map_err(InMemoryCommitFailure::rejected);
+        }
+        Err(_) => Hash::default(),
+    };
     if !observed_tip.is_zero() && observed_tip != parent_self {
         lore_debug!(
             "Branch {branch} is at {observed_tip}, not at the loaded revision {parent_self}"
@@ -9693,10 +9710,12 @@ pub async fn commit_in_memory_revision(
         .await
         .map_err(InMemoryCommitFailure::rejected)?;
 
-    let mut metadata = metadata;
     stamp_commit_metadata(repository.clone(), &mut metadata, branch)
         .await
         .map_err(InMemoryCommitFailure::rejected)?;
+
+    check_cancelled().map_err(InMemoryCommitFailure::rejected)?;
+    let _tail = no_cancel();
 
     // The subtrees C API deletes detached, and every slot a dropped or failed call left detached
     // or in flight, freed after the last refusal and before the snapshot (C15): a commit refused

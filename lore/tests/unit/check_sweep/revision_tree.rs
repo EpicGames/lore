@@ -11,6 +11,10 @@
 //! cancelled after an entry failed, each time removing nothing; cancelled once it removes, it runs
 //! to its end; and its batch has ended by its `COMPLETE`.
 //!
+//! The commit is swept, and cancelled while another call holds its handle and while it reads its
+//! branch from the remote, each time committing nothing; cancelled once it starts to free and
+//! write, it commits. An add waiting behind a commit that holds the handle stops at a cancel.
+//!
 //! Stopped at a check, the add or the modify reports each entry once, with its own result where it
 //! started and as cancelled where it did not, then the batch terminal, `COMPLETE` with the
 //! cancelled status and `END`. The tree then holds exactly the entries reported applied, an add
@@ -29,6 +33,9 @@ use lore::interface::LoreGlobalArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddEntry;
 use lore::revision_tree::add::add;
+use lore::revision_tree::commit::LoreRevisionTreeCommitArgs;
+use lore::revision_tree::commit::LoreRevisionTreeCommitOptions;
+use lore::revision_tree::commit::commit;
 use lore::revision_tree::delete::LoreRevisionTreeDeleteArgs;
 use lore::revision_tree::delete::LoreRevisionTreeDeleteEntry;
 use lore::revision_tree::delete::delete;
@@ -72,11 +79,16 @@ use lore_revision::node::NodeBlock;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
+use lore_transport::test_util::held_protocol::HeldProtocol;
+use lore_transport::test_util::held_protocol::register_scheme;
+use lore_transport::test_util::revision_server::Reply;
+use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 
 use super::Queued;
 use super::Recorded;
 use super::assert_completed_once;
 use super::by_file;
+use super::distinct_sites;
 use super::within_ten_seconds;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
@@ -88,6 +100,7 @@ use crate::revision_tree::support::dirty_move;
 use crate::revision_tree::support::handle_state;
 use crate::revision_tree::support::listed_children;
 use crate::revision_tree::support::load_handle;
+use crate::revision_tree::support::load_tree;
 use crate::revision_tree::support::release;
 use crate::revision_tree::support::run_commit;
 use crate::revision_tree::support::set_branch;
@@ -1128,14 +1141,19 @@ const MOVE_FILE: &str = "lore/src/revision_tree/move_node.rs";
 /// The source of [`MOVE_FILE`].
 const MOVE_SOURCE: &str = include_str!("../../../src/revision_tree/move_node.rs");
 
+/// The site in `file`, whose source is `source`, of the one line of it that holds `wait`.
+fn wait_site(file: &str, source: &str, wait: &str) -> (String, u32) {
+    let mut lines = (1..)
+        .zip(source.lines())
+        .filter(|(_, line)| line.contains(wait));
+    let (line, _) = lines.next().expect("the call waits there");
+    assert!(lines.next().is_none(), "the call waits there once");
+    (file.to_string(), line)
+}
+
 /// The site in [`MOVE_FILE`] of the one line of [`MOVE_SOURCE`] that holds `wait`.
 fn move_wait(wait: &str) -> (String, u32) {
-    let mut lines = (1..)
-        .zip(MOVE_SOURCE.lines())
-        .filter(|(_, line)| line.contains(wait));
-    let (line, _) = lines.next().expect("the move waits there");
-    assert!(lines.next().is_none(), "the move waits there once");
-    (MOVE_FILE.to_string(), line)
+    wait_site(MOVE_FILE, MOVE_SOURCE, wait)
 }
 
 /// How many entries the swept move has: `x` out of `base` to the root, `y` renamed in `base`, and
@@ -1927,6 +1945,554 @@ async fn a_delete_has_ended_its_batch_by_complete() {
         "run to its end, the batch has ended by COMPLETE"
     );
 
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// The file the commit waits for its handle in.
+const COMMIT_FILE: &str = "lore/src/revision_tree/commit.rs";
+
+/// The source of [`COMMIT_FILE`].
+const COMMIT_SOURCE: &str = include_str!("../../../src/revision_tree/commit.rs");
+
+/// The file the commit checks in once its validator has walked the staged tree, right before it
+/// starts to free and write.
+const IN_MEMORY_COMMIT_FILE: &str = "lore-revision/src/commit.rs";
+
+/// The file the commit's validator checks in, before each staged directory it walks.
+const VERIFY_FILE: &str = "lore-revision/src/repository/verify.rs";
+
+/// The staged directories the validator of a commit of [`commit_tree`] walks: the root, `/moved`,
+/// `/moved/a`, `/c` and `/c/c1`.
+const STAGED_DIRECTORIES: usize = 5;
+
+/// The call id of every swept commit.
+const COMMIT_ID: u64 = 90;
+
+/// The commit of `handle`, carrying `token`.
+fn commit_with(
+    handle: LoreRevisionTree,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    commit(
+        LoreGlobalArgs {
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        LoreRevisionTreeCommitArgs {
+            id: COMMIT_ID,
+            handle,
+            options: LoreRevisionTreeCommitOptions::default(),
+        },
+        callback,
+    )
+}
+
+/// The code each `LORE_EVENT_REVISION_TREE_COMMIT_COMPLETE` of `events` reports, in order.
+fn commit_codes(events: &Recorded) -> Vec<LoreErrorCode> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::RevisionTreeCommitComplete(data) => {
+                assert_eq!(data.id, COMMIT_ID, "the terminal carries the call id");
+                Some(data.error_code)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a commit can change on a handle: the revision its tree is on, the tree it serves, every
+/// path the tree holds, its free node slots, and the metadata pending on the handle.
+#[derive(Debug, PartialEq)]
+struct HandleAt {
+    revision: Hash,
+    tree: usize,
+    paths: BTreeSet<(String, u32, u32, u64)>,
+    free_slots: usize,
+    pending_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// What `handle` holds that a commit can change.
+async fn handle_at(handle: LoreRevisionTree) -> HandleAt {
+    let (state, _) = handle_state(handle);
+    let mut pending_metadata = Vec::new();
+    rt_handle::lookup(handle)
+        .expect("the handle resolves")
+        .pending_metadata
+        .read()
+        .walk(|key, value, _| pending_metadata.push((key.to_vec(), value.to_vec())));
+    HandleAt {
+        revision: state.revision(),
+        tree: Arc::as_ptr(&state) as usize,
+        paths: tree_paths(handle).await,
+        free_slots: free_slots(handle).await,
+        pending_metadata,
+    }
+}
+
+/// Asserts that a commit after a cancelled one commits: an add, a listing that shows it and a
+/// commit on `handle` succeed.
+async fn commits_after_the_cancel(handle: LoreRevisionTree, what: &str) {
+    let after = added(
+        handle,
+        vec![entry(100, (ROOT_NODE, 0), "after", LoreNodeType::File)],
+    )
+    .await[0];
+    assert!(
+        children_of(handle, ROOT_NODE)
+            .await
+            .iter()
+            .any(|(node_id, _)| *node_id == after),
+        "an add after the cancel lists, {what}"
+    );
+    run_commit(handle, 2).await;
+}
+
+/// A tree as [`seeded_tree`] makes it, with [`BATCH`] added, so a commit's validator walks
+/// [`STAGED_DIRECTORIES`] staged directories, an added directory holding a file removed, which a
+/// commit frees, and [`KEY`] set on the handle. Answers the handle and the store's handle id.
+async fn commit_tree(label: &str) -> (LoreRevisionTree, u64) {
+    let (handle, store_handle_id, base) = seeded_tree(label).await;
+    added(handle, batch(base)).await;
+    let removed = added(
+        handle,
+        vec![
+            entry(1, (ROOT_NODE, 0), "r", LoreNodeType::Directory),
+            entry(2, (INVALID_NODE, 0), "r1", LoreNodeType::File),
+        ],
+    )
+    .await;
+    deleted(handle, &removed[..1]).await;
+    let (_, callback) = recording_callback();
+    assert_eq!(set_key(handle, 0, callback).await, 0, "the metadata set");
+    (handle, store_handle_id)
+}
+
+/// The commit makes the checks it is documented to, before each staged directory its validator
+/// walks and once right before it starts to free and write, and stopped at each of them commits
+/// nothing: it reports `LORE_EVENT_REVISION_TREE_COMMIT_COMPLETE` once with the cancelled code and
+/// `COMPLETE` with the cancelled status, and the handle serves the same tree, on the same revision,
+/// with the same paths, free node slots and pending metadata, and keeps the upload choice the commit
+/// resolved. An add, a listing and a commit on the handle then succeed. The sweep stops the commit
+/// at every site it counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_stopped_at_each_check_commits_nothing() {
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+
+    let (handle, store_handle_id) = commit_tree("check-sweep-commit-count").await;
+    let before = handle_at(handle).await;
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = commit_with(handle, token, callback).await;
+    end_sweep(&counting);
+    assert_eq!(status, 0, "the commit run to its end");
+    assert_completed_once(&events, 0);
+    assert_eq!(commit_codes(&events), [LoreErrorCode::None]);
+    let committed = handle_at(handle).await;
+    assert_ne!(committed.revision, before.revision, "the commit commits");
+    assert!(
+        committed.free_slots > before.free_slots,
+        "the commit frees the removed directory"
+    );
+    let sites = counting.sites();
+    assert_eq!(
+        by_file(&sites),
+        BTreeMap::from([
+            (VERIFY_FILE.to_string(), STAGED_DIRECTORIES),
+            (IN_MEMORY_COMMIT_FILE.to_string(), 1),
+        ]),
+        "the commit checks where it is documented to"
+    );
+    release(handle, store_handle_id);
+
+    let mut stopped = BTreeSet::new();
+    for stop in 1..=sites.len() {
+        let (handle, store_handle_id) =
+            commit_tree(&format!("check-sweep-commit-stop-{stop}")).await;
+        let before = handle_at(handle).await;
+        let (_, context) = handle_state(handle);
+        context.set_disable_upload(false);
+        let sweep = start_sweep(&within, stop);
+        let (events, callback) = recording_callback();
+        let status = commit_with(handle, token, callback).await;
+        end_sweep(&sweep);
+        stopped.insert(
+            sweep
+                .stopped_at()
+                .unwrap_or_else(|| panic!("stopped at check {stop}"))
+                .to_string(),
+        );
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at check {stop}");
+        assert_completed_once(&events, status);
+        assert_eq!(
+            commit_codes(&events),
+            [LoreErrorCode::Cancelled],
+            "one terminal reports the cancel, stopped at check {stop}"
+        );
+        assert_eq!(
+            handle_at(handle).await,
+            before,
+            "the commit commits nothing, stopped at check {stop}"
+        );
+        assert!(
+            context.disable_upload(),
+            "the upload choice the commit resolved stays on the handle, stopped at check {stop}"
+        );
+        commits_after_the_cancel(handle, &format!("stopped at check {stop}")).await;
+        release(handle, store_handle_id);
+    }
+    assert_eq!(
+        stopped,
+        distinct_sites(&sites).into_keys().collect(),
+        "the sweep stops the commit at every site it counted"
+    );
+    lore::cancel::destroy(token);
+}
+
+/// A commit waiting for its exclusive hold on its handle while another call holds the handle stops
+/// at a cancel: it reports the cancel on its terminal and `COMPLETE`, and leaves the handle as it
+/// was, its upload choice included, and an add, a listing and a commit on the handle then succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_cancelled_while_another_call_holds_its_handle_commits_nothing() {
+    let (handle, store_handle_id) = commit_tree("check-sweep-commit-held").await;
+    let before = handle_at(handle).await;
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    internal.repository_context.set_disable_upload(false);
+    let shared = internal.access_shared().await;
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(commit_with(handle, token, callback));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel_at(),
+        wait_site(
+            COMMIT_FILE,
+            COMMIT_SOURCE,
+            "unless_cancelled(internal.access_exclusive())"
+        ),
+        "the commit waits for the handle"
+    );
+    let status = within_ten_seconds(call).await;
+    drop(shared);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(commit_codes(&events), [LoreErrorCode::Cancelled]);
+    assert_eq!(
+        handle_at(handle).await,
+        before,
+        "the commit commits nothing"
+    );
+    assert!(
+        !internal.repository_context.disable_upload(),
+        "a commit that never held the handle resolves no upload choice on it"
+    );
+
+    commits_after_the_cancel(handle, "after a cancelled wait").await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// A tree on a new store named `label` that holds, added, a directory `d` of more files than a node
+/// block holds and a file `e` beside it, with `d` then removed, which the next commit frees, and a
+/// thread that holds the second node block, which holds files of `d`, until the sender it answers
+/// sends. A commit then waits for that block once it starts to free, and runs on once the thread
+/// lets go. Answers the handle, the store's handle id, the node of `e`, the thread and the sender.
+async fn tree_held_while_it_frees(
+    label: &str,
+) -> (
+    LoreRevisionTree,
+    u64,
+    NodeID,
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (handle, store_handle_id) = load_handle(label, Partition::from(REPOSITORY)).await;
+    let seeded = added(
+        handle,
+        vec![
+            entry(1, (ROOT_NODE, 0), "d", LoreNodeType::Directory),
+            entry(2, (ROOT_NODE, 0), "e", LoreNodeType::File),
+        ],
+    )
+    .await;
+    let (directory, file) = (seeded[0], seeded[1]);
+    let files = (1..)
+        .take(SPANNING_FILES)
+        .map(|id| entry(id, (directory, 0), &format!("f{id}"), LoreNodeType::File))
+        .collect();
+    added(handle, files).await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+    deleted(handle, &[directory]).await;
+    assert_eq!(
+        (NodeBlock::index(directory), NodeBlock::index(file)),
+        (0, 0),
+        "the directory and the file are in the first block"
+    );
+
+    let (state, repository) = handle_state(handle);
+    let second = state.block(repository, 1).await.expect("the second block");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let writer = second.write_for_tests();
+        held_tx.send(()).expect("the test waits");
+        release_rx.recv().expect("the test lets go");
+        drop(writer);
+    });
+    held_rx.recv().expect("the second block is held");
+    (handle, store_handle_id, file, holder, release_tx)
+}
+
+/// No check stops a commit once it starts to free and write: on a tree of
+/// [`tree_held_while_it_frees`], the commit checks the root and, right before it starts to free,
+/// once more, then waits for the held block while it frees the removed directory, is cancelled
+/// there, and once the block is let go commits and reports its own status. A wait on the call's
+/// cancellation, as shared code reached from the stretch would make, goes on waiting while the
+/// commit frees and writes, under the commit's `no_cancel` guard, and ends once the call does. The
+/// test cancels once the commit has taken the removed directory out of the tree's pending queue,
+/// which it does only once it holds its guard and starts to free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_cancelled_once_it_starts_to_free_and_write_commits() {
+    let (handle, store_handle_id, file, holder, release_tx) =
+        tree_held_while_it_frees("check-sweep-commit-stretch").await;
+    let (state, _) = handle_state(handle);
+    assert_eq!(
+        state.pending_roots_for_tests(),
+        1,
+        "the removed directory waits to be freed"
+    );
+
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let checked = Arc::new(Mutex::new(None));
+    let at = checked.clone();
+    let last_check = start_sweep_with(&within, 2, move |cancellation| {
+        *at.lock().unwrap() = Some(cancellation.clone());
+    });
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(commit_with(handle, token, callback));
+    assert!(
+        super::until(|| checked.lock().unwrap().is_some()).await,
+        "the commit checks before it starts to free"
+    );
+    end_sweep(&last_check);
+    let committing = checked
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the commit checks the root, then once more");
+    assert!(
+        super::until(|| state.pending_roots_for_tests() == 0).await,
+        "the commit starts to free the removed directory"
+    );
+    lore::cancel::cancel(token);
+    assert!(
+        !call.is_finished(),
+        "the commit waits for the held block when the cancel comes"
+    );
+    assert!(
+        committing.is_cancelled() && committing.cancelled().now_or_never().is_none(),
+        "a wait on the call's cancellation goes on waiting while the commit frees and writes"
+    );
+    release_tx.send(()).expect("the holder waits");
+    holder.join().expect("the holder ends");
+
+    let status = within_ten_seconds(call).await;
+    assert!(
+        committing.cancelled().now_or_never().is_some(),
+        "a wait on the call's cancellation ends once the call does"
+    );
+    assert_eq!(status, 0, "the call reports its own status");
+    assert_completed_once(&events, 0);
+    assert_eq!(commit_codes(&events), [LoreErrorCode::None]);
+    assert!(
+        !state.revision().is_zero(),
+        "the tree is on the new revision"
+    );
+    assert_eq!(
+        children_of(handle, ROOT_NODE).await,
+        [(file, LoreNodeStagedAction::None as u32)],
+        "the file is committed and the removed directory is gone"
+    );
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// An add waiting for its handle behind a commit that holds it, while the commit waits for the held
+/// block of [`tree_held_while_it_frees`], stops at a cancel and adds nothing, and the commit then
+/// commits once the block is let go, and the add made again adds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_cancelled_while_a_commit_holds_its_handle_adds_nothing() {
+    let (handle, store_handle_id, _, holder, release_tx) =
+        tree_held_while_it_frees("check-sweep-commit-holds").await;
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    let (commit_events, commit_callback) = recording_callback();
+    let committing = lore_base::lore_spawn!(commit_with(handle, 0, commit_callback));
+    assert!(
+        super::until(|| internal.access_shared().now_or_never().is_none()).await,
+        "the commit holds the handle"
+    );
+
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let entries = vec![entry(1, (ROOT_NODE, 0), "g", LoreNodeType::File)];
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(add_with(handle, entries.clone(), token, callback));
+    queued.waiting().await;
+    assert_eq!(queued.cancel(), ADD_FILE, "the add waits for the handle");
+    let status = within_ten_seconds(call).await;
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(
+        codes_of(&events, 1, LoreErrorCode::Cancelled, |event| match event {
+            LoreEvent::RevisionTreeAddComplete(data) => Some((data.entry_id, data.error_code)),
+            _ => None,
+        }),
+        [LoreErrorCode::Cancelled],
+        "the entry is reported cancelled"
+    );
+    assert!(
+        !committing.is_finished(),
+        "the commit still waits for the held block"
+    );
+
+    release_tx.send(()).expect("the holder waits");
+    holder.join().expect("the holder ends");
+    assert_eq!(within_ten_seconds(committing).await, 0, "the commit");
+    assert_eq!(commit_codes(&commit_events), [LoreErrorCode::None]);
+    assert!(
+        !root_lists(handle, "g").await,
+        "the cancelled add adds nothing"
+    );
+    added(handle, entries).await;
+    assert!(root_lists(handle, "g").await, "the add made again adds");
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// A tree loaded from the zero revision on a store opened on an instance at a new directory of
+/// `prefix`, online, with a remote whose revision service `server` serves, which answers every
+/// branch get with a branch that holds no latest and no metadata where it answers. Answers the
+/// directory, the handle, the store's handle id and the server.
+async fn tree_on_a_remote(
+    prefix: &str,
+) -> (
+    lore_base::test_util::TempDir,
+    LoreRevisionTree,
+    u64,
+    Arc<ScriptedRevisionServer>,
+) {
+    let root = lore_base::test_util::TempDir::new(prefix);
+    crate::call::new_local_repository(root.path()).await;
+    let server = ScriptedRevisionServer::new(Default::default());
+    let revision = server.revision().await;
+    let protocol = HeldProtocol::holding_environment().serving_revision(move || revision.clone());
+    protocol.release();
+    let scheme = register_scheme(Arc::new(protocol));
+    let store =
+        super::storage::open_handle_on_remote(root.path(), &format!("{scheme}://remote.invalid"))
+            .await;
+    let handle = load_tree(store, Partition::from(REPOSITORY)).await;
+    (root, handle, store.handle_id, server)
+}
+
+/// A commit on a branch the local store holds neither the latest revision nor the metadata of
+/// reads the branch from the remote. Cancelled while that read waits after a throttled answer, the
+/// commit stops there, making no check after it, commits nothing, and reports the cancel on its
+/// terminal and `COMPLETE`, and the commit made again with no token commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_cancelled_while_it_reads_its_branch_from_the_remote_commits_nothing() {
+    let (_root, handle, store_handle_id, server) =
+        tree_on_a_remote("lore-check-sweep-commit-latest-").await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+    added(
+        handle,
+        vec![entry(1, (ROOT_NODE, 0), "f", LoreNodeType::File)],
+    )
+    .await;
+    let before = handle_at(handle).await;
+
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    server.script_gets([Reply::Throttled, Reply::Answered]);
+    let sweep = start_sweep(&within, 1);
+    let (events, callback) = recording_callback();
+    let status = commit_with(handle, token, callback).await;
+    end_sweep(&sweep);
+    let sites = sweep.sites();
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().replace('\\', "/").starts_with("lore-transport/")),
+        "the commit stops in its read of the remote and checks nothing after it: {sites:?}"
+    );
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(commit_codes(&events), [LoreErrorCode::Cancelled]);
+    assert_eq!(
+        handle_at(handle).await,
+        before,
+        "the commit commits nothing"
+    );
+
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// A commit that starts a branch whose metadata the local store doesn't hold reads it from the
+/// remote. Cancelled while that read waits after a throttled answer, the commit reports the cancel,
+/// not invalid arguments, on its terminal and `COMPLETE`, and commits nothing, and the commit made
+/// again on the branch it continues commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_cancelled_while_it_reads_the_branch_it_starts_reports_the_cancel() {
+    let (_root, handle, store_handle_id, server) =
+        tree_on_a_remote("lore-check-sweep-commit-branch-").await;
+    let continued = Context::from(uuid::Uuid::now_v7());
+    set_branch(handle, continued).await;
+    added(
+        handle,
+        vec![entry(1, (ROOT_NODE, 0), "f", LoreNodeType::File)],
+    )
+    .await;
+    run_commit(handle, 1).await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+    added(
+        handle,
+        vec![entry(2, (ROOT_NODE, 0), "g", LoreNodeType::File)],
+    )
+    .await;
+    let before = handle_at(handle).await;
+
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    server.script_gets([Reply::Throttled, Reply::Answered]);
+    let sweep = start_sweep(&within, 1);
+    let (events, callback) = recording_callback();
+    let status = commit_with(handle, token, callback).await;
+    end_sweep(&sweep);
+    assert!(
+        sweep.stopped_at().is_some_and(|site| site
+            .file()
+            .replace('\\', "/")
+            .starts_with("lore-transport/")),
+        "the commit stops in its read of the remote"
+    );
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(commit_codes(&events), [LoreErrorCode::Cancelled]);
+    assert_eq!(
+        handle_at(handle).await,
+        before,
+        "the commit commits nothing"
+    );
+
+    set_branch(handle, continued).await;
+    run_commit(handle, 2).await;
     lore::cancel::destroy(token);
     release(handle, store_handle_id);
 }

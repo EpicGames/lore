@@ -2270,7 +2270,7 @@ async fn a_put_sharing_a_write_with_a_cancelled_put_succeeds() {
 const UNREACHED_REMOTE: &str = "lore://remote.invalid:1";
 
 /// Opens a storage handle on the instance at `root` whose remote is at `url`.
-async fn open_handle_on_remote(root: &Path, url: &str) -> LoreStore {
+pub(super) async fn open_handle_on_remote(root: &Path, url: &str) -> LoreStore {
     let (events, callback) = recording_callback();
     let status = lore::storage::open::open(
         LoreGlobalArgs {

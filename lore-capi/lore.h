@@ -16550,7 +16550,18 @@ void lore_revision_tree_metadata_clear_async(const struct lore_global_args_t *gl
 
 // Freeze a loaded revision tree into a new revision and advance its branch tip.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call while it waits for another call on the handle to end, while it reads
+// the branch from the remote, while it checks the staged tree, and right before it starts to free
+// and write. Stopped there, the call commits nothing and reports `LORE_ERROR_CODE_CANCELLED` on
+// `LORE_EVENT_REVISION_TREE_COMMIT_COMPLETE` and `LORE_EVENT_COMPLETE`. The tree, the handle and
+// its pending metadata stay as they were, but for the upload choice the call resolved once it
+// held the handle, which stays on the handle as after a rejected commit. Apart from what its reads
+// fetch from the remote and keep in the local store, the call changes nothing on disk. Once it
+// starts to free and write, the call takes no cancel: it commits, or fails as it does with no
+// cancel, and reports its own status. The staged changes, the added subtrees
+// `lore_revision_tree_delete` removed, and the blocks they change, written twice and with
+// `remote_write` uploaded first, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The
+// handle stays usable.
 //
 // **The branch is not an argument.** It is the revision's own, read from the
 // `branch` metadata key: set it with `lore_revision_tree_metadata_set` to start a
@@ -16626,7 +16637,18 @@ int32_t lore_revision_tree_commit(const struct lore_global_args_t *globals,
 
 // Freeze a loaded revision tree into a new revision (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call while it waits for another call on the handle to end, while it reads
+// the branch from the remote, while it checks the staged tree, and right before it starts to free
+// and write. Stopped there, the call commits nothing and reports `LORE_ERROR_CODE_CANCELLED` on
+// `LORE_EVENT_REVISION_TREE_COMMIT_COMPLETE` and `LORE_EVENT_COMPLETE`. The tree, the handle and
+// its pending metadata stay as they were, but for the upload choice the call resolved once it
+// held the handle, which stays on the handle as after a rejected commit. Apart from what its reads
+// fetch from the remote and keep in the local store, the call changes nothing on disk. Once it
+// starts to free and write, the call takes no cancel: it commits, or fails as it does with no
+// cancel, and reports its own status. The staged changes, the added subtrees
+// `lore_revision_tree_delete` removed, and the blocks they change, written twice and with
+// `remote_write` uploaded first, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The
+// handle stays usable.
 void lore_revision_tree_commit_async(const struct lore_global_args_t *globals,
                                      const struct lore_revision_tree_commit_args_t *args,
                                      struct lore_event_callback_config_t callback);

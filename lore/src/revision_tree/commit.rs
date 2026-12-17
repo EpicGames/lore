@@ -10,6 +10,9 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use lore_base::cancellation::no_cancel;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::types::BranchId;
 use lore_base::types::Hash;
@@ -27,6 +30,7 @@ use lore_revision::metadata::Metadata;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::State;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -84,14 +88,15 @@ pub struct LoreRevisionTreeCommitArgs {
     pub options: LoreRevisionTreeCommitOptions,
 }
 
-/// Two variants on purpose: every one a caller can act on through the arguments is
-/// `InvalidArguments`, and everything else is `Internal` with the reason in the
-/// error detail.
+/// Three variants on purpose: every one a caller can act on through the arguments is
+/// `InvalidArguments`, a commit a cancel stopped before it started to change the tree is
+/// `Cancelled`, and everything else is `Internal` with the reason in the error detail.
 ///
 /// Nothing finer is worth adding: a tip collision and an empty commit report `Internal` with
 /// the reason in the detail, and a collision also carries `new_tip_hash`.
 #[error_set]
 enum CommitVerbError {
+    Cancelled,
     InvalidArguments,
 }
 
@@ -108,6 +113,18 @@ fn emit_commit_complete(
         error_code,
     })
     .send();
+}
+
+/// Sends the terminal of the call `id`, which committed nothing, with the code of `error`, and
+/// answers `error`.
+fn committed_nothing(id: u64, error: CommitVerbError) -> CommitVerbError {
+    emit_commit_complete(
+        id,
+        Hash::default(),
+        Hash::default(),
+        LoreErrorCode::from_ffi_code(error.ffi_code()),
+    );
+    error
 }
 
 /// Freeze the handle's tree into a new revision and advance its branch tip.
@@ -185,6 +202,13 @@ fn emit_commit_complete(
 /// compare-and-swap decides which one publishes and the loser fails carrying the tip
 /// the winner set, having possibly left orphan tree blocks behind. They are
 /// content-addressed and no revision references them.
+///
+/// A cancel stops the commit while it waits for the handle, while its reads of the branch wait
+/// for the remote, while the validator walks the staged directories, and at a check right before
+/// it starts to free and write. Stopped there, it reports `CANCELLED` on its terminal, leaves the
+/// tree and the pending metadata as they were, and leaves on the handle's context, as a rejection
+/// does, the upload choice it resolved once it held the handle. From that check on it takes no
+/// cancel: it commits, or fails and restores as with no cancel, and reports its own status.
 pub fn commit(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeCommitArgs,
@@ -199,7 +223,7 @@ async fn commit_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -214,9 +238,9 @@ async fn commit_impl(
             );
         },
         async move |internal, args: LoreRevisionTreeCommitArgs| {
-            commit_revision(internal, args).await
+            commit_revision(internal, args.id, args.options).await
         },
-    )
+    ))
     .await
 }
 
@@ -238,26 +262,26 @@ fn resolve_upload(
 /// runs is the race the exclusive access exists to remove. Resolving the flags stays
 /// outside the claim, where a contradiction is rejected without waiting for the
 /// handle.
+///
+/// The wait for the claim gives way at a cancel, and a cancel the branch resolution or the
+/// commit returns is reported as one. A failure is handled under a `no_cancel` guard, from the
+/// read of the branch's latest revision to the restore of the tree, so no check stops a restore
+/// part way.
+///
+/// It takes the call's id and options alone, so its future holds no other argument.
 async fn commit_revision(
     internal: Arc<RevisionTreeInternal>,
-    args: LoreRevisionTreeCommitArgs,
+    id: u64,
+    options: LoreRevisionTreeCommitOptions,
 ) -> Result<(), CommitVerbError> {
-    let id = args.id;
-
-    let upload = match resolve_upload(&internal, args.options.remote_write) {
+    let upload = match resolve_upload(&internal, options.remote_write) {
         Ok(upload) => upload,
-        Err(error) => {
-            emit_commit_complete(
-                id,
-                Hash::default(),
-                Hash::default(),
-                LoreErrorCode::InvalidArguments,
-            );
-            return Err(error);
-        }
+        Err(error) => return Err(committed_nothing(id, error)),
     };
     let repository_context = internal.repository_context.clone();
-    let mut access = internal.access_exclusive().await;
+    let Ok(mut access) = unless_cancelled(internal.access_exclusive()).await else {
+        return Err(committed_nothing(id, Cancelled.into()));
+    };
     internal.repository_context.set_disable_upload(!upload);
     let state = access.state();
     let current_revision = state.revision();
@@ -272,16 +296,17 @@ async fn commit_revision(
     .await
     {
         Ok(branch) => branch,
+        Err(error) if error.is_cancelled() => {
+            return Err(committed_nothing(id, map_commit_error(error)));
+        }
         Err(error) => {
-            emit_commit_complete(
+            return Err(committed_nothing(
                 id,
-                Hash::default(),
-                Hash::default(),
-                LoreErrorCode::InvalidArguments,
-            );
-            return Err(CommitVerbError::from(InvalidArguments {
-                reason: error.to_string(),
-            }));
+                InvalidArguments {
+                    reason: error.to_string(),
+                }
+                .into(),
+            ));
         }
     };
 
@@ -292,7 +317,7 @@ async fn commit_revision(
         state.clone(),
         metadata,
         current_revision,
-        args.options.parent_other,
+        options.parent_other,
         branch,
     )
     .await
@@ -314,6 +339,7 @@ async fn commit_revision(
             Ok(())
         }
         Err(failure) => {
+            let _tail = no_cancel();
             let branch_advanced = failure.error.is_branch_advanced();
             let new_tip_hash = if branch_advanced {
                 lore_revision::branch::load_latest(repository_context.clone(), branch)
@@ -415,9 +441,9 @@ fn emit_commit_telemetry(
 }
 
 /// Carry a commit failure into the verb's error set: what a caller can fix through
-/// the arguments stays `InvalidArguments`, everything else becomes `Internal`. An
-/// oversized metadata buffer lands in the latter — the reason names the size, which
-/// is what a caller needs to shed keys and retry.
+/// the arguments stays `InvalidArguments`, a cancel stays `Cancelled`, and everything
+/// else becomes `Internal`. An oversized metadata buffer lands in the latter — the
+/// reason names the size, which is what a caller needs to shed keys and retry.
 ///
 /// The error keeps its trace, so it reaches the completion detail. This is the
 /// deepest chain in the namespace — the freeze walks a tree, `rehash_directory` fans

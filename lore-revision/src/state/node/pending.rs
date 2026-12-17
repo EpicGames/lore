@@ -251,3 +251,17 @@ impl Drop for Popped<'_> {
         }
     }
 }
+
+/// The accessors a `test-util` build adds to the pending queue, for tests.
+#[cfg(feature = "test-util")]
+mod test_util {
+    use super::State;
+
+    impl State {
+        /// For tests: how many detached roots the pending queue holds, which a C API commit takes
+        /// out of it all at once when it starts to free them ([`State::node_free_pending`]).
+        pub fn pending_roots_for_tests(&self) -> usize {
+            self.pending.get().map_or(0, |queue| queue.len())
+        }
+    }
+}
