@@ -30,7 +30,6 @@ use lore_storage::StoreObliterateStats;
 use lore_storage::immutable_store::CopyBehavior;
 use lore_storage::immutable_store::ImmutableStore;
 use lore_storage::local::immutable_store::ImmutableStoreSettings;
-use lore_storage::local::immutable_store::Lookup;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 
@@ -1676,10 +1675,7 @@ impl Work {
                     .put(partition, address, fragment, payload, false)
                     .await;
                 if result.is_ok()
-                    && let Ok(found) = self
-                        .immutable()
-                        .find(partition, address, Lookup::Read)
-                        .await
+                    && let Ok(found) = self.immutable().find(partition, address).await
                     && !kept_sanitized(&found)
                 {
                     self.violation(

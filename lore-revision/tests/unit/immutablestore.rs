@@ -98,11 +98,7 @@ async fn store_single_item() {
                 .await
                 .expect("Failed to store entry");
             let entry = store
-                .find(
-                    repository,
-                    address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(repository, address)
                 .await
                 .expect("Failed query after store");
             assert_eq!(
@@ -167,7 +163,7 @@ async fn store_multiple_items() {
                         .expect("Failed to store entry");
 
                     let entry = store
-                        .find(repository, address, lore_storage::local::immutable_store::Lookup::Read)
+                        .find(repository, address)
                         .await
                         .expect("Failed query after store");
                     assert_eq!(
@@ -200,7 +196,7 @@ async fn store_multiple_items() {
                         .await
                         .expect("Failed to store entry");
                     let entry = store
-                        .find(repository, address, lore_storage::local::immutable_store::Lookup::Read)
+                        .find(repository, address)
                         .await
                         .expect("Failed query after second store");
                     assert_eq!(
@@ -253,7 +249,7 @@ async fn store_multiple_items() {
                         size_content: (1000 + i) as u64,
                     };
                     let entry = store
-                        .find(repository, address, lore_storage::local::immutable_store::Lookup::Read)
+                        .find(repository, address)
                         .await
                         .expect("Failed query after store");
                     assert_eq!(
@@ -299,7 +295,7 @@ async fn store_multiple_items() {
                     "Repeated store with different repository and no payload should succeed");
 
                     let entry = store
-                        .find(other_repository, address, lore_storage::local::immutable_store::Lookup::Read)
+                        .find(other_repository, address)
                         .await
                         .expect("Failed query after store");
                     assert_eq!(
@@ -339,7 +335,7 @@ async fn store_multiple_items() {
                     };
 
                     let entry = store
-                        .find(other_repository, address, lore_storage::local::immutable_store::Lookup::Read)
+                        .find(other_repository, address)
                         .await
                         .expect("Failed query after store");
                     assert_eq!(
@@ -453,11 +449,7 @@ async fn store_query() {
                 hash: rand::random::<Hash>(),
             };
             let entry = store
-                .find(
-                    repository,
-                    address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(repository, address)
                 .await
                 .expect("Failed to query store entry");
             assert_eq!(
@@ -471,11 +463,7 @@ async fn store_query() {
                 hash: hash[8],
             };
             let entry = store
-                .find(
-                    repository,
-                    address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(repository, address)
                 .await
                 .expect("Failed to query store entry");
             assert_eq!(
@@ -494,11 +482,7 @@ async fn store_query() {
                 hash: hash[0],
             };
             let entry = store
-                .find(
-                    repository,
-                    address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(repository, address)
                 .await
                 .expect("Failed to query store entry");
             assert_eq!(
@@ -512,11 +496,7 @@ async fn store_query() {
                 hash: hash[1],
             };
             let entry = store
-                .find(
-                    repository,
-                    address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(repository, address)
                 .await
                 .expect("Failed to query store entry");
             assert_eq!(
@@ -530,11 +510,7 @@ async fn store_query() {
                 hash: hash[7],
             };
             let entry = store
-                .find(
-                    repository_other,
-                    address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(repository_other, address)
                 .await
                 .expect("Failed to query store entry");
             assert_eq!(
@@ -548,11 +524,7 @@ async fn store_query() {
                 hash: hash[1],
             };
             let entry = store
-                .find(
-                    repository,
-                    address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(repository, address)
                 .await
                 .expect("Failed to query store entry");
             assert_eq!(
@@ -562,11 +534,7 @@ async fn store_query() {
             );
 
             let entry = store
-                .find(
-                    repository_other,
-                    address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(repository_other, address)
                 .await
                 .expect("Failed to query store entry");
             assert_eq!(
@@ -639,11 +607,7 @@ async fn store_load() {
                     hash: hash[i],
                 };
                 let entry = store
-                    .find(
-                        repository,
-                        address,
-                        lore_storage::local::immutable_store::Lookup::Read,
-                    )
+                    .find(repository, address)
                     .await
                     .expect("Failed to query store entry");
 
@@ -669,11 +633,7 @@ async fn store_load() {
                 };
                 let repository = random::<RepositoryId>();
                 let entry = store
-                    .find(
-                        repository,
-                        address,
-                        lore_storage::local::immutable_store::Lookup::Read,
-                    )
+                    .find(repository, address)
                     .await
                     .expect("Failed to query store entry");
 
@@ -694,11 +654,7 @@ async fn store_load() {
 
                 // Should fail, repository don't match
                 let entry = store
-                    .find(
-                        repository,
-                        address,
-                        lore_storage::local::immutable_store::Lookup::Read,
-                    )
+                    .find(repository, address)
                     .await
                     .expect("Failed to query store entry");
                 assert_eq!(
@@ -794,11 +750,7 @@ async fn store_serialize_deserialize() {
                         hash: hash[i],
                     };
                     let entry = store
-                        .find(
-                            repository,
-                            address,
-                            lore_storage::local::immutable_store::Lookup::Read,
-                        )
+                        .find(repository, address)
                         .await
                         .expect("Failed to query store entry");
                     assert_eq!(
@@ -905,11 +857,7 @@ async fn store_and_update() {
                         hash: hash[i],
                     };
                     let entry = store
-                        .find(
-                            repository,
-                            address,
-                            lore_storage::local::immutable_store::Lookup::Read,
-                        )
+                        .find(repository, address)
                         .await
                         .expect("Failed to query store entry");
                     assert_eq!(
@@ -955,11 +903,7 @@ async fn store_and_update() {
                         hash: hash[i],
                     };
                     let entry = store
-                        .find(
-                            repository,
-                            address,
-                            lore_storage::local::immutable_store::Lookup::Read,
-                        )
+                        .find(repository, address)
                         .await
                         .expect("Failed to query store entry");
                     assert_eq!(

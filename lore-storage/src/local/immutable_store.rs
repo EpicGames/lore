@@ -401,21 +401,19 @@ pub struct ImmutableStoreGroup {
     /// Dirty flag per bucket, kept outside the bucket's `RwLock` so `flush_all`
     /// can scan for work with lock-free atomic loads.
     ///
-    /// Set by a modification, which is why it keeps the store's flock: a process must
-    /// not sit on changes another process cannot see.
+    /// Set by an add, a modification or a delete, which is why it keeps the store's flock: a
+    /// process must not sit on changes another process cannot see. A delayed flush and an
+    /// immediate flush both write a bucket with this set.
     pub dirty: [AtomicBool; BUCKET_COUNT],
-    /// Bucket has an access stamp worth writing, and nothing else.
+    /// Set by an access stamp that moved [`ATIME_GRANULARITY_SECONDS`]. Access stamps rank
+    /// fragments for eviction. A bucket with only this set differs from its file in access stamps
+    /// and nothing else.
     ///
-    /// Access stamps rank fragments for eviction, and a client reads far more than it
-    /// writes — so ranking that ignored reads would be ranking on almost nothing. But a
-    /// stamp is recorded under a *read* claim, which never advances the epoch, and it
-    /// is not a change another process needs to be told about.
-    ///
-    /// So this marks the bucket for the next flush and nothing more. A flush writes it
-    /// out — under a read claim when stamps are all there is to write, so a read's stamp
-    /// reaches disk without announcing a change — and the store's answer about unflushed
-    /// buckets ignores it, so stamps alone never hold the flock and never keep a store
-    /// claimed after the work is done.
+    /// Only an immediate flush writes a bucket for this flag alone, under a read claim when
+    /// stamps are all it has to write, so that no other process is told the store changed. A
+    /// delayed flush leaves it, and a write of the bucket for any other reason carries its
+    /// stamps. The store's answer about unflushed buckets ignores it, so stamps alone never hold
+    /// the flock.
     pub soft_dirty: [AtomicBool; BUCKET_COUNT],
     /// Number of active buckets in this group. Slots `[0..bucket_count]` are addressable;
     /// `[bucket_count..BUCKET_COUNT]` are pre-allocated but unused (always empty, never dirty,
@@ -484,12 +482,23 @@ pub struct ImmutableStoreGroup {
 }
 
 impl ImmutableStoreGroup {
-    /// Whether this bucket has anything a flush should write — a modification, or an
-    /// access stamp recorded since the last one.
+    /// Whether this bucket is changed, or holds an access stamp recorded since its last write.
     #[inline]
     pub fn needs_flush(&self, bucket_index: usize) -> bool {
         self.dirty[bucket_index].load(atomic::Ordering::Relaxed)
             || self.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this bucket is changed since its last write.
+    #[inline]
+    pub fn is_dirty(&self, bucket_index: usize) -> bool {
+        self.dirty[bucket_index].load(atomic::Ordering::Relaxed)
+    }
+
+    /// Whether any bucket of this group is changed since its last write.
+    #[inline]
+    pub fn has_changes(&self) -> bool {
+        (0..BUCKET_COUNT).any(|bucket| self.is_dirty(bucket))
     }
 
     /// What a flush of this group's buckets would write, which decides the claim that
@@ -587,8 +596,8 @@ enum BackgroundClaim {
 enum PendingFlush {
     /// Nothing is flagged: no claim is taken and nothing is written.
     Nothing,
-    /// Only access stamps, which change no entry: written under a read claim, so no
-    /// other process is told the store changed.
+    /// Only access stamps, which change no entry: written by an immediate flush alone, under a
+    /// read claim, so no other process is told the store changed.
     Stamps,
     /// A modification: written under a write claim, which advances the epoch before
     /// anything reaches disk.
@@ -700,9 +709,9 @@ impl Eviction {
 /// Holds back a disk-backed store's background index writes while it lives: a delayed group flush
 /// that wakes, or an eviction pass that ends, meanwhile writes nothing and leaves its buckets
 /// flagged. The store's explicit flushes write as they do without it. As the last hold on the
-/// store drops, the store schedules the delayed flush of each group still flagged, as an eviction
-/// pass of a store that defers its eviction writes does, unless its garbage collection was asked
-/// to stop. Until they are written, flagged buckets keep the store's flock.
+/// store drops, the store schedules the delayed flush of each group with a changed bucket, as an
+/// eviction pass of a store that defers its eviction writes does, unless its garbage collection
+/// was asked to stop. Until they are written, changed buckets keep the store's flock.
 pub struct BackgroundFlushHold {
     store: Weak<LocalImmutableStore>,
 }
@@ -720,7 +729,7 @@ impl Drop for BackgroundFlushHold {
         {
             atomic::fence(atomic::Ordering::SeqCst);
             drop(lore_base::lore_spawn_nocontext!(async move {
-                store.schedule_eviction_flushes(true).await;
+                store.schedule_eviction_flushes().await;
             }));
         }
     }
@@ -776,29 +785,6 @@ pub struct LocalImmutableStore {
 
 /// How far a last-access stamp has to move before the bucket holding it is marked for rewrite.
 const ATIME_GRANULARITY_SECONDS: u64 = 60 * 60;
-
-/// Why a lookup is happening, which decides whether the access stamp it records is
-/// worth keeping.
-///
-/// The stamp ranks fragments for eviction, so losing one costs a slightly worse
-/// eviction choice and nothing else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lookup {
-    /// The caller is reading. **The stamp marks the bucket for flush, not as changed.**
-    ///
-    /// A read's stamp is not a change another process needs to be told about, and a
-    /// bucket flagged as changed keeps the flock until a flush writes it, so stamps
-    /// counted as changes would have a read-heavy process hold the store against every
-    /// other one and advance the epoch for nothing. So the stamp sets the bucket's soft
-    /// flag, which a flush writes under a read claim.
-    Read,
-    /// The caller is writing and the lookup is part of that write.
-    ///
-    /// The write has already advanced the epoch, so keeping the stamp costs nothing —
-    /// and a `put` of content the store already has is still a touch of that content,
-    /// which is exactly what the ranking is for.
-    Write,
-}
 
 pub struct ImmutableStoreSettings {
     /// Protect local fragments during eviction/compaction (true for clients, false for server)
@@ -1722,24 +1708,25 @@ impl ImmutableStoreGroup {
             || self.fan_out_uncommitted()
     }
 
-    /// Writes out the group's flagged buckets after `delay`, unless a [`BackgroundFlushHold`]
-    /// holds them back then. Once the delay is up, a sweep with something to write waits for room
-    /// under [`ImmutableStoreSettings::max_parallel_background_flushes`]. Before writing each
-    /// bucket, rolls forward a fan-out commit the group left pending and commits a level marker
-    /// the group has yet to write.
+    /// Writes out the group's changed buckets after `delay`, unless a [`BackgroundFlushHold`]
+    /// holds them back then. A bucket with only `soft_dirty` set is left to an immediate flush
+    /// unless a fan-out commit rewrites it, and a group holding only access stamps counts as having
+    /// nothing to write. Once the delay is up, a sweep with changes to write waits for room under
+    /// [`ImmutableStoreSettings::max_parallel_background_flushes`]. Before writing each bucket,
+    /// rolls forward a fan-out commit the group left pending and commits a level marker the group
+    /// has yet to write.
     ///
-    /// On a store that defers its eviction writes, a group with changes is written in full when it
-    /// may still need to fan out or its fan-out awaits commit. Writing the whole group can change
-    /// its layout on disk.
+    /// On a store that defers its eviction writes, a group is written by a flush of the whole
+    /// group when it may still need to fan out or its fan-out awaits commit. Writing the whole
+    /// group can change its layout on disk.
     ///
-    /// **Claimed before anything is written, with a guard of its own, and only as far as the
-    /// work needs**: to write for changes, to read for access stamps alone. This wakes long
+    /// **Claimed to write before anything is written, with a guard of its own.** This wakes long
     /// after the operation that scheduled it, by which time the span that operation ran in may
     /// be gone, or may end while this runs. Writing without a claim would put bucket files and a
     /// level marker on disk with no flock and no epoch advance, over whatever another process
     /// has since written, and tell nobody. A guard of its own keeps the flock for the whole pass
     /// whether or not a span covers it, and its drop releases the flock once the pass has left
-    /// nothing flagged.
+    /// no bucket changed.
     #[lore_macro::test_pub]
     async fn flush_delayed(
         weak_ref: Weak<LocalImmutableStore>,
@@ -1757,12 +1744,8 @@ impl ImmutableStoreGroup {
         };
         // A sweep that is to write nothing takes no turn under the cap, and isn't counted as a
         // flush. Changes made after this look are still written by the sweep, without a turn.
-        let flushes = (!store.background_flush_held()
-            && !matches!(
-                store.group[group_index].pending_flush(),
-                PendingFlush::Nothing
-            ))
-        .then(|| store.background_flushes.clone());
+        let flushes = (!store.background_flush_held() && store.group[group_index].has_changes())
+            .then(|| store.background_flushes.clone());
         // Waits without a strong reference, so that a store dropped meanwhile isn't kept alive by
         // the flushes queued behind the cap. The group's `scheduled` flag stays set while this
         // waits, so a change made meanwhile is written by this sweep rather than queueing another.
@@ -1788,28 +1771,20 @@ impl ImmutableStoreGroup {
             // the store stale reloads first, which empties the buckets and leaves
             // nothing to write. That is the right answer: state already invalidated must
             // not reach disk.
-            let intent = match group.pending_flush() {
-                PendingFlush::Changes => Intent::Write,
-                PendingFlush::Stamps => Intent::Read,
-                PendingFlush::Nothing => {
-                    store.note_flushed();
-                    return;
-                }
-            };
-            let Ok(claim) = store.claim(intent).await else {
+            if !group.has_changes() {
+                store.note_flushed();
+                return;
+            }
+            let Ok(claim) = store.claim(Intent::Write).await else {
                 return;
             };
             let _claim = claim;
 
-            // A store that defers eviction writes leaves all of them to this flush. Fanning out
-            // requires a claim to write; access stamps alone use the single-bucket writes below,
-            // which never fan out the group. The check runs first without the flush lock to keep
-            // the lock off the common path, then again under it. If a commit fails between the
-            // two checks, its buckets wait for the next eviction pass.
-            if intent == Intent::Write
-                && store.defers_eviction_flush()
-                && group.needs_whole_group_flush()
-            {
+            // A store that defers eviction writes leaves all of them to this flush. The check runs
+            // first without the flush lock to keep the lock off the common path, then again under
+            // it. If a commit fails between the two checks, its buckets wait for the next eviction
+            // pass.
+            if store.defers_eviction_flush() && group.needs_whole_group_flush() {
                 let flush_guard =
                     crate::local::fan_out::lock_flush(&group.flush_lock, &group.writes).await;
                 if group.needs_whole_group_flush() {
@@ -1819,6 +1794,7 @@ impl ImmutableStoreGroup {
                         group_index,
                         path.clone(),
                         FlushOptions::default(),
+                        ImmutableStoreGroup::is_dirty,
                     )
                     .await
                     {
@@ -1831,7 +1807,7 @@ impl ImmutableStoreGroup {
 
             for bucket_index in 0..group.bucket.len() {
                 // Atomic pre-check avoids acquiring the bucket RwLock for clean buckets.
-                if !group.needs_flush(bucket_index) {
+                if !group.is_dirty(bucket_index) {
                     continue;
                 }
                 let Some(bucket) = group.try_bucket(bucket_index).cloned() else {
@@ -1846,7 +1822,7 @@ impl ImmutableStoreGroup {
                 // Re-check under the lock: a flush that ran while we waited may already
                 // have written this bucket. The read above happened before the lock, so
                 // it is stale.
-                if !group.needs_flush(bucket_index) {
+                if !group.is_dirty(bucket_index) {
                     continue;
                 }
 
@@ -3145,7 +3121,7 @@ impl LocalImmutableStore {
         crate::test_util::pause_point(crate::test_util::PausePoint::Verifying).await;
         let gate = self.group[group_index].payload_gate.hold();
         let find = self
-            .find(partition, address, Lookup::Write)
+            .find(partition, address)
             .await
             .inspect_err(|err| {
                 lore_base::lore_warn!(
@@ -3212,7 +3188,7 @@ impl LocalImmutableStore {
         fragment: &Fragment,
         has_payload: bool,
     ) -> bool {
-        let Ok(find) = self.find(partition, address, Lookup::Read).await else {
+        let Ok(find) = self.find(partition, address).await else {
             return false;
         };
         let durable = FragmentFlags::PayloadStoredDurable.bits();
@@ -3483,12 +3459,12 @@ impl LocalImmutableStore {
 
     /// Resolve an address to the best match the bucket holds, at full strength. Callers gate the
     /// answer afterwards against the scope they serve or report at; searching at a scope instead
-    /// would cap the level and lose the distinction the caller is asking for.
+    /// would cap the level and lose the distinction the caller is asking for. Moves the access
+    /// stamp of the entry found where the store records access.
     pub async fn find(
         &self,
         partition: Partition,
         address: Address,
-        lookup: Lookup,
     ) -> Result<ImmutableStoreFindResult, LocalImmutableStoreError> {
         let group_index = address.hash.data()[0] as usize;
         let group = &self.group[group_index];
@@ -3564,13 +3540,7 @@ impl LocalImmutableStore {
                 }
             } else {
                 if self.settings.atime {
-                    Self::stamp_last_access(
-                        data,
-                        match lookup {
-                            Lookup::Write => &group.dirty[bucket_index],
-                            Lookup::Read => &group.soft_dirty[bucket_index],
-                        },
-                    );
+                    Self::stamp_last_access(data, &group.soft_dirty[bucket_index]);
                 }
 
                 *data
@@ -3768,9 +3738,15 @@ impl LocalImmutableStore {
             );
             group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
             if group.fan_out_uncommitted() {
-                return flush_locked_group(group, group_index, path, FlushOptions::SYNC_DATA)
-                    .await
-                    .forward::<StoreError>("committing the group of an obliterated entry");
+                return flush_locked_group(
+                    group,
+                    group_index,
+                    path,
+                    FlushOptions::SYNC_DATA,
+                    ImmutableStoreGroup::needs_flush,
+                )
+                .await
+                .forward::<StoreError>("committing the group of an obliterated entry");
             }
             crate::local::fan_out::commit_if_initial_level(
                 &flush_guard,
@@ -3868,29 +3844,20 @@ impl LocalImmutableStore {
         flush_delay / GROUP_COUNT as u32 * (group_index as u32 + 1)
     }
 
-    /// Starts delayed flushes for groups with pending writes, spreading them across one flush
-    /// delay. Changes always require a write; access stamps require one only after a pass that
-    /// `evicted`.
+    /// Starts delayed flushes for groups with changed buckets, spreading them across one flush
+    /// delay. A group holding only access stamps is left to an immediate flush.
     ///
-    /// Run at every eviction pass, even if it evicted nothing, to retry groups left flagged by a
+    /// Run at every eviction pass, even if it evicted nothing, to retry groups left changed by a
     /// failed delayed flush. Scheduling takes no claim. Each delayed flush claims the store for
-    /// itself and releases the flock once nothing is flagged. Until then, unwritten buckets hold
+    /// itself and releases the flock once no bucket is changed. Until then, changed buckets hold
     /// the flock.
-    async fn schedule_eviction_flushes(self: &Arc<Self>, evicted: bool) {
+    async fn schedule_eviction_flushes(self: &Arc<Self>) {
         let flush_delay = Duration::from_secs(self.settings.flush_delay_seconds);
         for (group_index, group) in self.group.iter().enumerate() {
             if group.scheduled.load(atomic::Ordering::Relaxed) {
                 continue;
             }
-            let worth_writing = match group.pending_flush() {
-                PendingFlush::Changes => true,
-                // A fan-out awaiting commit blocks single-bucket writes. Access stamps use only
-                // single-bucket writes, so they must wait for a change that triggers a whole-group
-                // write.
-                PendingFlush::Stamps => evicted && !group.fan_out_uncommitted(),
-                PendingFlush::Nothing => false,
-            };
-            if worth_writing {
+            if group.has_changes() {
                 self.schedule_flush(
                     group_index,
                     Self::eviction_flush_delay(flush_delay, group_index),
@@ -5353,32 +5320,30 @@ impl LocalImmutableStore {
             .load(atomic::Ordering::Relaxed)
     }
 
-    /// Move an entry's last-access stamp to now, marking `dirty` only when the move reaches
-    /// [`ATIME_GRANULARITY_SECONDS`].
+    /// Move an entry's last-access stamp to now, setting `soft_dirty` only when the move reaches
+    /// [`ATIME_GRANULARITY_SECONDS`], which marks the bucket for the next immediate flush.
     ///
-    /// An entry serializes inside its whole bucket, so dirtying on every read would have each
+    /// An entry serializes inside its whole bucket, so flagging on every read would have each
     /// read rewrite the bucket it touched. The stamp advances regardless, so a bucket written for
     /// any other reason carries the current time.
     ///
-    /// Dirtying here schedules no flush of its own.
+    /// Setting the flag here schedules no flush of its own.
     ///
     /// The stamp is swapped rather than loaded and stored, so that two resolves racing cannot both
-    /// read the old stamp and both dirty the bucket. It carries no ordering of its own; `dirty` is
-    /// released, and claimed with an acquire in [`ImmutableStoreBucket::serialize`] and
+    /// read the old stamp and both flag the bucket. It carries no ordering of its own; `soft_dirty`
+    /// is released, and claimed with an acquire in [`ImmutableStoreBucket::serialize`] and
     /// [`ImmutableStoreBucket::serialize_to_new`], which is what orders the stamp before the bytes
     /// a flusher writes. Every other mutation of an entry takes the bucket write lock, whose
     /// release a flusher's read lock already synchronizes with; this one holds a read lock, so the
     /// flag has to carry the edge.
-    fn stamp_last_access(data: &ImmutableData, dirty: &AtomicBool) {
+    fn stamp_last_access(data: &ImmutableData, soft_dirty: &AtomicBool) {
         // SAFETY: as `load_last_access`.
         let stamp = unsafe { AtomicU64::from_ptr(&data.last_access as *const u64 as *mut u64) };
         let now = Self::last_access();
 
         let previous = stamp.swap(now, atomic::Ordering::Relaxed);
-        // Which flag this is depends on why the lookup happened — see [`Lookup`]. A
-        // read marks the bucket for the next flush; a write marks it as changed.
         if now.saturating_sub(previous) >= ATIME_GRANULARITY_SECONDS {
-            dirty.store(true, atomic::Ordering::Release);
+            soft_dirty.store(true, atomic::Ordering::Release);
         }
     }
 
@@ -5426,7 +5391,14 @@ impl LocalImmutableStore {
                     crate::local::fan_out::lock_flush(&group.flush_lock, &group.writes).await;
                 let _in_flight = crate::local::fan_out::write_share(&group.writes);
 
-                flush_locked_group(group, group_index, path, options).await
+                flush_locked_group(
+                    group,
+                    group_index,
+                    path,
+                    options,
+                    ImmutableStoreGroup::needs_flush,
+                )
+                .await
             };
             lore_base::lore_spawn!(
                 tasks,
@@ -5628,7 +5600,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
 
         for (address, result) in addresses.iter().zip(results.iter_mut()) {
             let found = self
-                .find(partition, *address, Lookup::Read)
+                .find(partition, *address)
                 .await
                 .forward_with::<StoreError, _>(|| {
                     format!("Failed to resolve immutable store {}.", address.hash)
@@ -5667,7 +5639,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         // then gated on scope: asking `find` for the scope directly would cap the answer there and
         // a full match would come back indistinguishable from a partition one.
         let find = self
-            .find(partition, address, Lookup::Read)
+            .find(partition, address)
             .await
             .forward_with::<StoreError, _>(|| {
                 format!("Failed to read immutable store metadata {}.", address.hash)
@@ -5715,7 +5687,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         // Resolved at full strength and then gated on scope, the same way `get_metadata` does it,
         // so the level reported back is the one actually found rather than the one searched at.
         let find = self
-            .find(partition, address, Lookup::Read)
+            .find(partition, address)
             .await
             .forward_with::<StoreError, _>(|| {
                 format!("Failed to query immutable store for get {}.", address.hash)
@@ -5776,7 +5748,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             .payload_gate
             .hold();
         let find = self
-            .find(partition, address, Lookup::Read)
+            .find(partition, address)
             .await
             .forward_with::<StoreError, _>(|| {
                 format!(
@@ -5925,7 +5897,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         }
 
         let find = self
-            .find(partition, address, Lookup::Write)
+            .find(partition, address)
             .await
             .forward_with::<StoreError, _>(|| {
                 format!(
@@ -6035,7 +6007,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
                 let group = &self.group[address.hash.data()[0] as usize];
                 let gate = group.payload_gate.hold();
                 let found = self
-                    .find(partition, address, Lookup::Write)
+                    .find(partition, address)
                     .await
                     .forward::<StoreError>("Failed to deserialize store data.")?;
 
@@ -6139,7 +6111,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         // delayed flushes do not claim the store after background work is asked to stop.
         let held = self.background_flush_held();
         if !held && self.defers_eviction_flush() && !sync_data && !self.gc_stop_requested() {
-            self.schedule_eviction_flushes(evicted_any).await;
+            self.schedule_eviction_flushes().await;
         } else if !held && evicted_any {
             // The write uses the eviction's claim because it lasts until the write finishes. It
             // can't rely on the span of another use of the store: that span may end while the write
@@ -7075,11 +7047,29 @@ impl ImmutableStoreCreateOptions {
     }
 }
 
+/// Write the buckets `selects` picks in a group whose flush lock the caller holds, completing a
+/// pending level transition.
+///
+/// At an unchanged level, the selected buckets are written in place and the level marker is left
+/// as it is.
+///
+/// In a store at [`ImmutableStoreVersion::LazyFanOut`], a level transition is a two-phase commit.
+/// Every selected bucket, and every bucket below the committed level whatever `selects` answers,
+/// is written to its `.new` file: a bucket below the committed level overwrites its file of the
+/// old layout, empty where it holds nothing, and a selected bucket is written even when empty,
+/// since a bucket write outside a flush, or a layout older than the level markers, may have left
+/// it a file holding entries since removed. A bucket at or past the committed level that is not
+/// selected has no file, or one that matches it in entries. Once every `.new` file is durable,
+/// `level.pending` records the commit, the `.new` files are renamed over the bucket files, the
+/// level marker is written and `level.pending` is removed. A transition that writes no `.new`
+/// file writes the level marker alone. The next store open rolls a commit left pending forward.
+/// A store at an older version writes the selected buckets in place at any level.
 pub(crate) async fn flush_locked_group(
     group: Arc<ImmutableStoreGroup>,
     group_index: usize,
     path: Arc<PathBuf>,
     options: FlushOptions,
+    selects: impl Fn(&ImmutableStoreGroup, usize) -> bool,
 ) -> Result<(), LocalImmutableStoreError> {
     let sync_data = options.sync_data;
     let mut first_err: Option<LocalImmutableStoreError> = None;
@@ -7106,7 +7096,7 @@ pub(crate) async fn flush_locked_group(
     // two-phase branch - the needless level-marker write. A pending level
     // transition (`committed_level != active_buckets`) still has to be
     // completed even with no dirty bucket, so it is never skipped.
-    if !(0..group.dirty.len()).any(|bucket| group.needs_flush(bucket))
+    if !(0..group.dirty.len()).any(|bucket| selects(&group, bucket))
         && group.committed_level.load(atomic::Ordering::Relaxed)
             == group.bucket_count.load(atomic::Ordering::Relaxed)
     {
@@ -7144,7 +7134,6 @@ pub(crate) async fn flush_locked_group(
     }
 
     if needs_two_phase_commit && first_err.is_none() {
-        // T10 two-phase commit. Every flagged bucket, and every bucket below committed_level, gets a .new file; a clean bucket at or past committed_level has no file, or one that matches it. A flagged bucket is written empty as well: a bucket write outside a flush, or a layout older than the level markers, may have left it a file holding entries since removed. After all .new files are durable, write level.pending as the commit point. Then rename .new -> final, write the level marker, delete level.pending. Recovery on the next store open rolls forward from any pending state.
         if let Err(e) = lore_io::IoDriver::global()
             .create_dir_all(&group_path)
             .await
@@ -7161,10 +7150,8 @@ pub(crate) async fn flush_locked_group(
         let mut commit = crate::local::fan_out::UnfinishedCommit::new(&group.dirty);
         if first_err.is_none() {
             for bucket_index in 0..active_buckets {
-                // Fast path: skip the bucket entirely (no lock acquire) when it's neither dirty nor an old-level slot we need to overwrite. The dirty flag is the cheap proxy for "this bucket has data to flush"; combined with the index < committed_level check (which forces an empty .new to overwrite stale level-N files), this avoids 256× read-lock acquires per group on the common server-fresh-store first flush where most buckets are empty and committed_level == 0.
                 let must_overwrite_old = bucket_index < committed_level;
-                let dirty = group.needs_flush(bucket_index);
-                if !must_overwrite_old && !dirty {
+                if !must_overwrite_old && !selects(&group, bucket_index) {
                     continue;
                 }
                 let bucket = group.bucket(bucket_index).clone().read_owned().await;
@@ -7308,9 +7295,8 @@ pub(crate) async fn flush_locked_group(
             }
         }
     } else if first_err.is_none() {
-        // Regular flush at unchanged level, for flagged buckets only, access stamps included. No marker write — marker already reflects the current level.
         for bucket_index in 0..active_buckets {
-            if !group.needs_flush(bucket_index) {
+            if !selects(&group, bucket_index) {
                 continue;
             }
             let Some(bucket) = group.try_bucket(bucket_index).cloned() else {

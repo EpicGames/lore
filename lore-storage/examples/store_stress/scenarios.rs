@@ -23,7 +23,6 @@ use lore_storage::StoreObliterateStats;
 use lore_storage::immutable_store::ImmutableStore;
 use lore_storage::local::immutable_store::CompactionInstruments;
 use lore_storage::local::immutable_store::ImmutableStoreGroup;
-use lore_storage::local::immutable_store::Lookup;
 use lore_storage::test_util::Pause;
 use lore_storage::test_util::PausePoint;
 use lore_storage::test_util::pause_at;
@@ -1714,7 +1713,7 @@ async fn put_refuses_invalid_fragments(dir: PathBuf) -> Outcome {
             .await;
         if result.is_ok() {
             let found = store
-                .find(config.partition(0), config.address(key, 0), Lookup::Read)
+                .find(config.partition(0), config.address(key, 0))
                 .await;
             if let Ok(found) = &found
                 && crate::work::kept_sanitized(found)
@@ -1766,7 +1765,7 @@ async fn flags_agree_with_payload_after_deduplication(dir: PathBuf) -> Outcome {
         )
         .await;
     let found = store
-        .find(config.partition(2), config.address(key, 2), Lookup::Read)
+        .find(config.partition(2), config.address(key, 2))
         .await;
     match (stored, found) {
         (Ok(()), Ok(found)) => {

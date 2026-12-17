@@ -1169,7 +1169,7 @@ fn parse_bucket_file(bytes: &[u8]) -> Option<Vec<EntryRecord>> {
 }
 
 /// Each bucket of `store` whose file on disk records other entries than its memory holds, leaving
-/// out buckets flagged for a flush: what an older write of a bucket file landing over a newer one
+/// out changed buckets: what an older write of a bucket file landing over a newer one
 /// leaves, which reads from memory never see and the next flush of the bucket repairs. Each group
 /// is held under its flush lock, so that no write of it is in flight.
 pub async fn files_behind_memory(store: &Arc<LocalImmutableStore>) -> Vec<String> {
@@ -1196,7 +1196,7 @@ pub async fn files_behind_memory(store: &Arc<LocalImmutableStore>) -> Vec<String
                 continue;
             };
             let bucket = bucket.read().await;
-            if !bucket.deserialized || group.needs_flush(bucket_index) {
+            if !bucket.deserialized || group.is_dirty(bucket_index) {
                 continue;
             }
             let mut memory: Vec<EntryRecord> = bucket.entry.iter().map(record_of).collect();

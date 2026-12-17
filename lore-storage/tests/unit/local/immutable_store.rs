@@ -421,7 +421,7 @@ async fn a_durable_mark_on_a_local_entry_reaches_the_index_only_with_background_
         }
         let found = open_flushing(dir.path(), flush_background)
             .await
-            .find(partition, address, Lookup::Read)
+            .find(partition, address)
             .await
             .expect("the local entry was flushed");
         assert_eq!(
@@ -474,7 +474,7 @@ async fn a_durable_copy_reaches_the_index_only_with_background_flush() {
         }
         let found = open_flushing(dir.path(), flush_background)
             .await
-            .find(destination, address, Lookup::Read)
+            .find(destination, address)
             .await
             .expect("the source entry was flushed");
         assert_eq!(
@@ -3385,13 +3385,12 @@ async fn backdated_fragment(
     ((group_index, bucket_index), partition, address)
 }
 
-/// Resolves one backdated fragment and reports its stamp and its bucket's dirty
-/// flag.
-///
-/// `lookup` decides which half of the stamping rule is under test: a read updates
-/// the stamp and marks the bucket for flush without marking it changed, and a write
-/// marks it changed.
-async fn resolve_one_fragment(atime: bool, stamp: u64, lookup: Lookup) -> (u64, bool) {
+/// An in-memory store recording access where `atime`, holding the fragment [`backdated_fragment`]
+/// stores with `stamp`, with that fragment's bucket, partition and address.
+async fn store_with_backdated_fragment(
+    atime: bool,
+    stamp: u64,
+) -> (Arc<LocalImmutableStore>, (usize, usize), Partition, Address) {
     let store = LocalImmutableStore::new(
         None,
         ImmutableStoreSettings {
@@ -3401,10 +3400,17 @@ async fn resolve_one_fragment(atime: bool, stamp: u64, lookup: Lookup) -> (u64, 
     )
     .await
     .unwrap();
+    let (bucket, partition, address) = backdated_fragment(&store, stamp).await;
+    (store, bucket, partition, address)
+}
 
-    let ((group_index, bucket_index), partition, address) = backdated_fragment(&store, stamp).await;
+/// Resolves one backdated fragment and reports its stamp and its bucket's `dirty` and
+/// `soft_dirty` flags.
+async fn resolve_one_fragment(atime: bool, stamp: u64) -> (u64, bool, bool) {
+    let (store, (group_index, bucket_index), partition, address) =
+        store_with_backdated_fragment(atime, stamp).await;
 
-    store.find(partition, address, lookup).await.unwrap();
+    store.find(partition, address).await.unwrap();
 
     let group = store.group[group_index].clone();
     (
@@ -3412,6 +3418,7 @@ async fn resolve_one_fragment(atime: bool, stamp: u64, lookup: Lookup) -> (u64, 
             .data
             .last_access,
         group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+        group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
     )
 }
 
@@ -3420,32 +3427,171 @@ async fn resolve_one_fragment(atime: bool, stamp: u64, lookup: Lookup) -> (u64, 
 /// one nothing has touched since it landed. A move this small rides along with whatever
 /// writes the bucket next rather than rewriting it on its own.
 #[tokio::test]
-async fn a_small_move_advances_the_stamp_without_dirtying_the_bucket() {
+async fn a_small_move_advances_the_stamp_without_flagging_the_bucket() {
     let recent = LocalImmutableStore::last_access().saturating_sub(10);
 
-    // On a write, so that the granularity threshold is the only thing keeping the
-    // bucket clean — on a read it would stay clean whatever the move.
-    let (last_access, dirty) = resolve_one_fragment(true, recent, Lookup::Write).await;
+    let (last_access, dirty, soft_dirty) = resolve_one_fragment(true, recent).await;
 
     assert!(last_access > recent, "a resolve always advances the stamp");
-    assert!(!dirty, "a small move must not schedule a rewrite");
+    assert!(!dirty);
+    assert!(!soft_dirty);
 }
 
-/// A stamp that moved past the window is worth a bucket rewrite of its own.
+/// A stamp that moved past the window sets only `soft_dirty` on its bucket.
 #[tokio::test]
-async fn a_stale_stamp_dirties_the_bucket_holding_it() {
-    let (_last_access, dirty) = resolve_one_fragment(true, STALE_ACCESS, Lookup::Write).await;
-    assert!(
-        dirty,
-        "a stamp this far behind, on a write, has to reach disk"
-    );
+async fn a_stale_stamp_sets_only_soft_dirty() {
+    let (_last_access, dirty, soft_dirty) = resolve_one_fragment(true, STALE_ACCESS).await;
+    assert!(!dirty);
+    assert!(soft_dirty);
+}
 
-    let (_last_access, dirty) = resolve_one_fragment(true, STALE_ACCESS, Lookup::Read).await;
-    assert!(
-        !dirty,
-        "but a read does not mark it changed: a read holds no write claim, so a \
-         change it recorded would be unaccounted for"
-    );
+/// Puts the payload of [`backdated_fragment`] at `address` with `flags`, writing it again where
+/// `force`, and answers the `dirty` and `soft_dirty` flags of `bucket` after.
+async fn put_stale_payload(
+    store: &Arc<LocalImmutableStore>,
+    (group_index, bucket_index): (usize, usize),
+    partition: Partition,
+    address: Address,
+    flags: FragmentFlags,
+    force: bool,
+) -> (bool, bool) {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let payload = vec![0x22u8; 128];
+    let fragment = Fragment {
+        flags: flags.bits(),
+        size_payload: payload.len() as u32,
+        size_content: payload.len() as u64,
+    };
+    store
+        .clone()
+        .put(
+            partition,
+            address,
+            fragment,
+            Some(Bytes::from(payload)),
+            force,
+        )
+        .await
+        .unwrap();
+    let group = &store.group[group_index];
+    (
+        group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+        group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
+    )
+}
+
+/// A put of a row no other row shares a hash with sets only `dirty`.
+#[tokio::test]
+async fn a_put_of_a_new_row_sets_only_dirty() {
+    let store = LocalImmutableStore::new(
+        None,
+        ImmutableStoreSettings {
+            atime: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    put_payload(
+        &store,
+        Partition::from([0x11u8; 16]),
+        Context::default(),
+        &[0x55u8; 128],
+        false,
+    )
+    .await;
+
+    let (group_index, bucket_index) = populated_bucket(&store).await;
+    let group = &store.group[group_index];
+    assert!(group.dirty[bucket_index].load(atomic::Ordering::Relaxed));
+    assert!(!group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed));
+}
+
+/// A put of a new row whose lookup stamped a stale row of the same hash sets both flags.
+#[tokio::test]
+async fn a_put_of_a_new_row_beside_a_stale_row_of_its_hash_sets_both_flags() {
+    let (store, bucket, partition, address) =
+        store_with_backdated_fragment(true, STALE_ACCESS).await;
+    let other = Address {
+        context: Context::from([0x44u8; 16]),
+        ..address
+    };
+
+    let (dirty, soft_dirty) = put_stale_payload(
+        &store,
+        bucket,
+        partition,
+        other,
+        FragmentFlags::empty(),
+        false,
+    )
+    .await;
+
+    assert!(dirty);
+    assert!(soft_dirty);
+}
+
+/// A put that modifies the row it matches in full sets `dirty`, and `soft_dirty` from the stamp of
+/// its lookup.
+#[tokio::test]
+async fn a_put_that_modifies_a_stale_row_sets_both_flags() {
+    let (store, bucket, partition, address) =
+        store_with_backdated_fragment(true, STALE_ACCESS).await;
+
+    let (dirty, soft_dirty) = put_stale_payload(
+        &store,
+        bucket,
+        partition,
+        address,
+        FragmentFlags::PayloadStoredLocal | FragmentFlags::PayloadStoredDurable,
+        false,
+    )
+    .await;
+
+    assert!(dirty);
+    assert!(soft_dirty);
+}
+
+/// A put that matches a stale row in full and has nothing to change sets only `soft_dirty`.
+#[tokio::test]
+async fn a_put_with_nothing_to_change_sets_only_soft_dirty() {
+    let (store, bucket, partition, address) =
+        store_with_backdated_fragment(true, STALE_ACCESS).await;
+
+    let (dirty, soft_dirty) = put_stale_payload(
+        &store,
+        bucket,
+        partition,
+        address,
+        FragmentFlags::empty(),
+        false,
+    )
+    .await;
+
+    assert!(!dirty);
+    assert!(soft_dirty);
+}
+
+/// A forced put on a full match rewrites the row without a lookup, and sets only `dirty`.
+#[tokio::test]
+async fn a_forced_put_on_a_full_match_sets_only_dirty() {
+    let (store, bucket, partition, address) =
+        store_with_backdated_fragment(true, STALE_ACCESS).await;
+
+    let (dirty, soft_dirty) = put_stale_payload(
+        &store,
+        bucket,
+        partition,
+        address,
+        FragmentFlags::empty(),
+        true,
+    )
+    .await;
+
+    assert!(dirty);
+    assert!(!soft_dirty);
 }
 
 /// The future of `LocalImmutableStore::new_claimed`, which runs the upgrade of a store an earlier
@@ -3524,62 +3670,6 @@ async fn a_legacy_packfile_upgrade_runs_under_a_claim() {
     assert!(
         !store.lock.as_ref().unwrap().is_held(),
         "and the claim must not outlive the open that took it"
-    );
-}
-
-/// **A read's access stamp marks the bucket for flush but not as changed.**
-///
-/// The stamp ranks fragments for eviction. Recorded on a read it has no claim
-/// behind it — a read hold never marks the store dirty — so a dirtied bucket would
-/// be unflushed state nothing accounts for: released over, then dropped by the next
-/// reload, or worse, enough to make `note_flushed` refuse to clear so that a
-/// read-heavy process holds the store against every other one for as long as it
-/// runs.
-///
-/// On a write there is already a write claim and the epoch has already moved, so
-/// keeping it costs nothing — and a `put` of content the store already has is still
-/// a touch of that content, which is what the ranking is for.
-#[tokio::test]
-async fn a_read_stamp_leaves_the_bucket_clean_and_a_write_stamp_does_not() {
-    let dir = lore_base::test_util::TempDir::new("is_atime_dirty_");
-    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
-        .await
-        .unwrap();
-
-    let ((group_index, bucket_index), partition, address) =
-        backdated_fragment(&store, STALE_ACCESS).await;
-    let group = store.group[group_index].clone();
-    let dirty = || group.dirty[bucket_index].load(atomic::Ordering::Relaxed);
-    assert!(!dirty(), "the helper leaves the bucket clean");
-
-    store
-        .find(partition, address, Lookup::Read)
-        .await
-        .expect("finds");
-    assert!(
-        !dirty(),
-        "a read's stamp is not a change: it holds no write claim, so it must not \
-         mark the store as having unflushed modifications"
-    );
-    assert!(
-        group.needs_flush(bucket_index),
-        "but it is worth writing — a client reads far more than it writes, so \
-         ranking that ignored reads would rank on almost nothing"
-    );
-
-    // Backdate again: the first lookup moved the stamp to now, so a second would
-    // not cross the granularity threshold.
-    group.bucket(bucket_index).write().await.entry[0]
-        .data
-        .last_access = STALE_ACCESS;
-
-    store
-        .find(partition, address, Lookup::Write)
-        .await
-        .expect("finds");
-    assert!(
-        dirty(),
-        "a write's stamp is worth keeping: the claim and the epoch are already paid"
     );
 }
 
@@ -4159,13 +4249,14 @@ async fn a_store_reloads_the_info_another_one_wrote() {
 }
 
 /// A store that never reclaims records no access, so a resolve neither moves the stamp nor
-/// dirties the bucket holding it.
+/// flags the bucket holding it.
 #[tokio::test]
 async fn a_resolve_records_nothing_without_atime() {
-    let (last_access, dirty) = resolve_one_fragment(false, STALE_ACCESS, Lookup::Write).await;
+    let (last_access, dirty, soft_dirty) = resolve_one_fragment(false, STALE_ACCESS).await;
 
     assert_eq!(last_access, STALE_ACCESS);
     assert!(!dirty);
+    assert!(!soft_dirty);
 }
 
 /// Ranking by access is only worth anything if a stamp outlives the process that made it, so
@@ -4182,11 +4273,7 @@ async fn a_stamp_reaches_the_bucket_file() {
     let ((group_index, bucket_index), partition, address) =
         backdated_fragment(&store, STALE_ACCESS).await;
 
-    // Driven as a read, which is the case that matters: a client reads far more
-    // than it writes, so a stamp that only outlived writes would rank on almost
-    // nothing. A read marks the bucket for the next flush without marking the store
-    // as changed, so the flush writes it under a read claim.
-    store.find(partition, address, Lookup::Read).await.unwrap();
+    store.find(partition, address).await.unwrap();
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     let root = store.path.clone().expect("a disk-backed store has a path");
@@ -4199,7 +4286,7 @@ async fn a_stamp_reaches_the_bucket_file() {
     .unwrap()
     .entry;
 
-    assert_eq!(entry.len(), 1, "the stamp must have dirtied the bucket");
+    assert_eq!(entry.len(), 1, "the flush wrote the bucket");
     assert!(
         entry[0].data.last_access > STALE_ACCESS,
         "the stamp a resolve made must survive the flush"
@@ -4255,7 +4342,7 @@ async fn a_read_stamp_reaches_disk_without_announcing_a_change() {
 
     let epoch = dir.to_path_buf().join("immutable").join("epoch");
     let before = std::fs::read(&epoch).ok();
-    store.find(partition, address, Lookup::Read).await.unwrap();
+    store.find(partition, address).await.unwrap();
     lore_storage::immutable_store::ImmutableStore::flush(store.clone(), FlushOptions::SYNC_DATA)
         .await
         .unwrap();
@@ -4572,7 +4659,7 @@ async fn a_verify_heals_a_corrupt_payload_a_fan_out_would_move_out_of_its_walk()
         .expect("a payload a fan-out to 32 buckets moves out of bucket 0");
     let found = store
         .clone()
-        .find(partition, corrupt, Lookup::Read)
+        .find(partition, corrupt)
         .await
         .expect("the entry is there to corrupt");
     store.group[group_index]
@@ -5003,7 +5090,7 @@ async fn a_stamp_that_fails_to_reach_disk_stays_a_stamp() {
         store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
         block_bucket_file(&store, group_index, bucket_index);
-        store.find(partition, address, Lookup::Read).await.unwrap();
+        store.find(partition, address).await.unwrap();
         assert!(
             group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
             "the read stamped the bucket"
@@ -5181,10 +5268,10 @@ async fn a_flush_of_a_change_announces_it_without_a_write_claim_behind_it() {
     );
 }
 
-/// **A delayed flush writes access stamps without announcing a change.** It claims only
-/// as far as its work needs, as an explicit flush does: stamps under a read claim.
+/// **A delayed flush of a group holding only access stamps writes nothing and claims nothing.**
+/// The stamps are left to an immediate flush.
 #[tokio::test]
-async fn a_delayed_flush_writes_stamps_without_announcing_them() {
+async fn a_delayed_flush_leaves_a_group_holding_only_stamps() {
     use lore_storage::immutable_store::ImmutableStore;
 
     let dir = lore_base::test_util::TempDir::new("is_delayed_stamps_");
@@ -5199,7 +5286,7 @@ async fn a_delayed_flush_writes_stamps_without_announcing_them() {
 
     let epoch = dir.to_path_buf().join("immutable").join("epoch");
     let before = std::fs::read(&epoch).ok();
-    store.find(partition, address, Lookup::Read).await.unwrap();
+    store.find(partition, address).await.unwrap();
     ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), group_index, Duration::ZERO).await;
 
     let root = store.path.clone().expect("a disk-backed store has a path");
@@ -5211,16 +5298,10 @@ async fn a_delayed_flush_writes_stamps_without_announcing_them() {
     .await
     .unwrap()
     .entry;
-    assert!(
-        entry[0].data.last_access > STALE_ACCESS,
-        "the stamp reached disk"
-    );
-    assert_eq!(
-        std::fs::read(&epoch).ok(),
-        before,
-        "without announcing a change"
-    );
-    assert!(!lock.is_held(), "and without keeping the store claimed");
+    assert_eq!(entry[0].data.last_access, STALE_ACCESS);
+    assert!(store.group[group_index].soft_dirty[bucket_index].load(atomic::Ordering::Relaxed));
+    assert_eq!(std::fs::read(&epoch).ok(), before);
+    assert!(!lock.is_held());
 }
 
 /// **A bucket flagged while a sweep runs schedules the next sweep.** The running sweep
@@ -5448,7 +5529,7 @@ async fn a_store_kept_over_its_deleted_directory_reloads_it_recreated_and_empty(
         .await
         .expect("claims the store over its recreated directory");
 
-    let found = store.find(partition, address, Lookup::Read).await.unwrap();
+    let found = store.find(partition, address).await.unwrap();
     assert_ne!(
         found.matching,
         StoreMatch::MatchFull,
@@ -6166,7 +6247,7 @@ async fn healing_a_corrupt_payload_drops_the_associations_that_named_it() {
     let group_index = hash.data()[0] as usize;
     let found = store
         .clone()
-        .find(partition, address, Lookup::Read)
+        .find(partition, address)
         .await
         .expect("the entry is there to corrupt");
     store.group[group_index]
@@ -6402,7 +6483,7 @@ async fn healing_the_last_entry_in_a_bucket_survives_reopening_the_store() {
         let group_index = hash.data()[0] as usize;
         let found = store
             .clone()
-            .find(partition, address, Lookup::Read)
+            .find(partition, address)
             .await
             .expect("the entry is there to corrupt");
         store.group[group_index]
@@ -6510,7 +6591,7 @@ async fn verifying_an_obliterated_fragment_reports_nothing_and_heals_nothing() {
 
     let tombstone = store
         .clone()
-        .find(partition, address, Lookup::Read)
+        .find(partition, address)
         .await
         .expect("the tombstone is in the index");
     assert_eq!(tombstone.matching, StoreMatch::MatchFull);
@@ -6542,7 +6623,7 @@ async fn verifying_an_obliterated_fragment_reports_nothing_and_heals_nothing() {
 
     let after = store
         .clone()
-        .find(partition, address, Lookup::Read)
+        .find(partition, address)
         .await
         .expect("the tombstone is still in the index");
     assert_eq!(
@@ -8432,10 +8513,7 @@ mod put_validation {
             .await
             .expect("put of the representation alone");
         for partition in [stored, described] {
-            let found = store
-                .find(partition, address, Lookup::Read)
-                .await
-                .expect("find");
+            let found = store.find(partition, address).await.expect("find");
             assert_ne!(found.data.pack_file, 0, "the entry holds the payload");
             assert_ne!(
                 found.data.flags & F::PayloadStoredLocal,
@@ -8454,10 +8532,7 @@ mod put_validation {
             )
             .await
             .expect("put of the representation marked durable");
-        let found = store
-            .find(stored, address, Lookup::Read)
-            .await
-            .expect("find");
+        let found = store.find(stored, address).await.expect("find");
         assert_eq!(
             found.data.flags & F::PayloadStored,
             (F::PayloadStoredLocal | F::PayloadStoredDurable).bits(),
@@ -8479,7 +8554,7 @@ mod put_validation {
             )
             .await
             .expect("put of a representation claimed local");
-        let found = store.find(stored, other, Lookup::Read).await.expect("find");
+        let found = store.find(stored, other).await.expect("find");
         assert_eq!(found.data.pack_file, 0);
         assert_eq!(
             found.data.flags & F::PayloadStored,
@@ -8536,10 +8611,7 @@ mod put_validation {
         let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), client_settings())
             .await
             .expect("store reopens");
-        let found = store
-            .find(partition, address, Lookup::Read)
-            .await
-            .expect("find");
+        let found = store.find(partition, address).await.expect("find");
         assert_eq!(found.data.flags & F::PayloadStoredLocal, 0);
         let dyn_store: Arc<dyn ImmutableStore> = store.clone();
         let got = dyn_store
@@ -10503,6 +10575,20 @@ mod evict {
         .len()
     }
 
+    /// Waits until the delayed flush `flush` of `group_index` holds its turn under
+    /// [`ImmutableStoreSettings::max_parallel_background_flushes`]. Once admitted, a flush clears
+    /// its group's `scheduled` flag, which must be set when it starts. Fails after 10 s, or if
+    /// the flush ends first.
+    pub(super) async fn wait_until_admitted(
+        store: &LocalImmutableStore,
+        group_index: usize,
+        flush: &tokio::task::JoinHandle<()>,
+    ) {
+        let scheduled = &store.group[group_index].scheduled;
+        wait_until(|| !scheduled.load(atomic::Ordering::Relaxed), flush).await;
+        assert!(!flush.is_finished(), "the flush is admitted and held");
+    }
+
     /// Polls until the bucket's file holds no entry, failing after `within`.
     pub(super) async fn wait_until_written(
         store: &LocalImmutableStore,
@@ -10589,10 +10675,10 @@ mod evict {
         );
     }
 
-    /// **An evicting pass schedules a group holding only access stamps, and a pass that evicts
-    /// nothing leaves it alone**, since stamps never hold the flock.
+    /// **An evicting pass schedules no flush for a group holding only access stamps**, which are
+    /// left to an immediate flush.
     #[tokio::test]
-    async fn a_deferring_store_schedules_a_group_holding_only_stamps_after_an_evicting_pass() {
+    async fn an_evicting_pass_schedules_no_flush_for_a_group_holding_only_stamps() {
         let dir = lore_base::test_util::TempDir::new("is_evict_defer_stamps_");
         let settings = ImmutableStoreSettings {
             protect_local_fragment: true,
@@ -10610,21 +10696,10 @@ mod evict {
             "the pass evicts only the durable fragment"
         );
         assert!(
-            store.group[stamped]
-                .scheduled
-                .load(atomic::Ordering::Relaxed),
-            "the stamped group has a delayed flush due after an evicting pass"
-        );
-
-        store.group[stamped]
-            .scheduled
-            .store(false, atomic::Ordering::Relaxed);
-        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 0);
-        assert!(
             !store.group[stamped]
                 .scheduled
                 .load(atomic::Ordering::Relaxed),
-            "a pass that evicts nothing schedules no flush for stamps alone"
+            "the stamped group has no delayed flush due"
         );
     }
 
@@ -10831,6 +10906,7 @@ mod flush_delayed {
     use super::evict::entries_on_disk;
     use super::evict::store_with_written;
     use super::evict::two_groups;
+    use super::evict::wait_until_admitted;
     use super::evict::wait_until_written;
     use super::*;
 
@@ -10867,8 +10943,7 @@ mod flush_delayed {
             first_group,
             Duration::ZERO
         ));
-        // The first flush runs until it waits on the held lock, admitted by then.
-        tokio::task::yield_now().await;
+        wait_until_admitted(&store, first_group, &first).await;
         let second_flush = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
             Arc::downgrade(&store),
             second.0,
@@ -11033,6 +11108,301 @@ mod flush_delayed {
             bucket_count,
             "and committed its new layout"
         );
+    }
+}
+
+mod background_stamps {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    use super::evict::background_settings;
+    use super::evict::entries_on_disk;
+    use super::evict::store_with_written;
+    use super::evict::wait_until_admitted;
+    use super::*;
+
+    /// The partition [`store_with_written`] stores in.
+    fn partition() -> Partition {
+        Partition::from([0x44u8; 16])
+    }
+
+    /// Settings for a store whose groups start at 32 buckets, flushing in the background,
+    /// deferring its eviction writes where `defer_eviction_flush`.
+    fn settings(defer_eviction_flush: bool) -> ImmutableStoreSettings {
+        ImmutableStoreSettings {
+            atime: true,
+            initial_fan_out_level: 32,
+            ..background_settings(defer_eviction_flush)
+        }
+    }
+
+    /// Two payloads of one group that land in distinct buckets at 32 buckets, the second in a
+    /// bucket below 16.
+    fn two_buckets_of_one_group() -> [Vec<u8>; 2] {
+        let (_, payloads) = payloads_in_one_group(16);
+        let bucket = |payload: &Vec<u8>| {
+            lore_storage::local::fan_out::bucket_index_for(&hash::hash_slice(payload), 32)
+        };
+        let low = payloads
+            .iter()
+            .find(|payload| bucket(payload) < 16)
+            .expect("a payload below bucket 16");
+        let other = payloads
+            .iter()
+            .find(|payload| bucket(payload) != bucket(low))
+            .expect("a payload in another bucket");
+        [other.clone(), low.clone()]
+    }
+
+    fn address_of(payload: &[u8]) -> Address {
+        Address {
+            hash: hash::hash_slice(payload),
+            context: Context::default(),
+        }
+    }
+
+    /// Sets the stamp of every entry of `payload` in memory to [`STALE_ACCESS`].
+    async fn backdate(
+        store: &LocalImmutableStore,
+        (group_index, bucket_index): (usize, usize),
+        payload: &[u8],
+    ) {
+        let hash = hash::hash_slice(payload);
+        let mut bucket = store.group[group_index].bucket(bucket_index).write().await;
+        for index in 0..bucket.entry.len() {
+            if bucket.entry[index].address.hash == hash {
+                bucket.entry[index].data.last_access = STALE_ACCESS;
+            }
+        }
+    }
+
+    /// Backdates `payload` and looks it up, which sets `soft_dirty` on its bucket.
+    async fn stamp(store: &LocalImmutableStore, bucket: (usize, usize), payload: &[u8]) {
+        backdate(store, bucket, payload).await;
+        store.find(partition(), address_of(payload)).await.unwrap();
+        assert!(store.group[bucket.0].soft_dirty[bucket.1].load(atomic::Ordering::Relaxed));
+    }
+
+    /// Adds a row for `payload` under another context, which sets `dirty` on its bucket and
+    /// schedules the group's sweep.
+    async fn add_row(store: &Arc<LocalImmutableStore>, payload: &[u8]) {
+        put_payload(
+            store,
+            partition(),
+            Context::from([0x55u8; 16]),
+            payload,
+            false,
+        )
+        .await;
+    }
+
+    /// The stamp the bucket file of `bucket` holds for the entry of `payload` under the default
+    /// context.
+    async fn stamp_on_disk(
+        store: &LocalImmutableStore,
+        (group_index, bucket_index): (usize, usize),
+        payload: &[u8],
+    ) -> u64 {
+        let root = store.path.clone().expect("a disk-backed store has a path");
+        let address = address_of(payload);
+        ImmutableStoreBucket::deserialize_files(format_bucket_path(
+            &root,
+            group_index,
+            bucket_index,
+        ))
+        .await
+        .unwrap()
+        .entry
+        .iter()
+        .find(|entry| entry.address == address)
+        .expect("the entry is on disk")
+        .data
+        .last_access
+    }
+
+    fn flags(
+        store: &LocalImmutableStore,
+        (group_index, bucket_index): (usize, usize),
+    ) -> (bool, bool) {
+        let group = &store.group[group_index];
+        (
+            group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+            group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Writes the two payloads of [`two_buckets_of_one_group`], with their stamps on disk at
+    /// [`STALE_ACCESS`], and returns the store and each payload's bucket.
+    async fn written_with_stale_stamps(
+        dir: &lore_base::test_util::TempDir,
+        defer_eviction_flush: bool,
+        payloads: &[Vec<u8>; 2],
+    ) -> (Arc<LocalImmutableStore>, [(usize, usize); 2]) {
+        let rows = [(payloads[0].clone(), false), (payloads[1].clone(), false)];
+        let (store, written) = store_with_written(dir, settings(defer_eviction_flush), &rows).await;
+        let buckets = [written[0], written[1]];
+        for (bucket, payload) in buckets.iter().zip(payloads) {
+            backdate(&store, *bucket, payload).await;
+            store.group[bucket.0].dirty[bucket.1].store(true, atomic::Ordering::Relaxed);
+        }
+        store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
+        (store, buckets)
+    }
+
+    /// **A sweep scheduled by a write to one bucket leaves a bucket of its group that holds only
+    /// access stamps unwritten and flagged.**
+    #[tokio::test]
+    async fn a_sweep_leaves_a_bucket_holding_only_stamps() {
+        let dir = lore_base::test_util::TempDir::new("is_sweep_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let (store, [changed, stamped]) = written_with_stale_stamps(&dir, false, &payloads).await;
+        stamp(&store, stamped, &payloads[1]).await;
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert_eq!(entries_on_disk(&store, changed.0, changed.1).await, 2);
+        assert_eq!(
+            stamp_on_disk(&store, stamped, &payloads[1]).await,
+            STALE_ACCESS
+        );
+        assert_eq!(flags(&store, stamped), (false, true));
+    }
+
+    /// **A sweep of a group holding only access stamps takes no turn under
+    /// [`ImmutableStoreSettings::max_parallel_background_flushes`]**, so it ends while another
+    /// group's sweep holds the only turn.
+    #[tokio::test]
+    async fn a_sweep_of_a_group_holding_only_stamps_takes_no_turn() {
+        let dir = lore_base::test_util::TempDir::new("is_sweep_stamps_turn_");
+        let payloads = super::evict::two_groups();
+        let settings = ImmutableStoreSettings {
+            max_parallel_background_flushes: std::num::NonZeroUsize::new(1),
+            ..settings(false)
+        };
+        let (store, written) = store_with_written(&dir, settings, &payloads).await;
+        let [changed, stamped] = written[..] else {
+            panic!("two groups were written");
+        };
+        stamp(&store, stamped, &payloads[1].0).await;
+        let group = &store.group[changed.0];
+        group.dirty[changed.1].store(true, atomic::Ordering::Relaxed);
+        group.scheduled.store(true, atomic::Ordering::Relaxed);
+        let stuck = group.flush_lock.clone().lock_owned().await;
+        let first = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
+            Arc::downgrade(&store),
+            changed.0,
+            Duration::ZERO
+        ));
+        wait_until_admitted(&store, changed.0, &first).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), stamped.0, Duration::ZERO),
+        )
+        .await
+        .expect("the sweep of the stamped group ends without a turn");
+        assert_eq!(flags(&store, stamped), (false, true));
+
+        drop(stuck);
+        first.await.expect("the delayed flush runs to its end");
+    }
+
+    /// **A sweep writes a changed bucket with its access stamps, and clears both its flags.**
+    #[tokio::test]
+    async fn a_sweep_writes_the_stamps_of_a_changed_bucket() {
+        let dir = lore_base::test_util::TempDir::new("is_sweep_changed_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let (store, [changed, _]) = written_with_stale_stamps(&dir, false, &payloads).await;
+        stamp(&store, changed, &payloads[0]).await;
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert!(stamp_on_disk(&store, changed, &payloads[0]).await > STALE_ACCESS);
+        assert_eq!(flags(&store, changed), (false, false));
+    }
+
+    /// **The whole-group write of a store that defers its eviction writes leaves a bucket that
+    /// holds only access stamps, at an unchanged level.**
+    #[tokio::test]
+    async fn a_whole_group_sweep_at_an_unchanged_level_leaves_a_bucket_holding_only_stamps() {
+        let dir = lore_base::test_util::TempDir::new("is_whole_group_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let (store, [changed, stamped]) = written_with_stale_stamps(&dir, true, &payloads).await;
+        let group = &store.group[changed.0];
+        assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
+        stamp(&store, stamped, &payloads[1]).await;
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert_eq!(entries_on_disk(&store, changed.0, changed.1).await, 2);
+        assert_eq!(
+            stamp_on_disk(&store, stamped, &payloads[1]).await,
+            STALE_ACCESS
+        );
+        assert_eq!(flags(&store, stamped), (false, true));
+        assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
+    }
+
+    /// **A fan-out commit of a delayed flush writes every bucket below the committed level**, one
+    /// holding only access stamps included. The committed level is set directly to half the
+    /// group's bucket count.
+    #[tokio::test]
+    async fn a_background_fan_out_commit_writes_a_bucket_holding_only_stamps_below_the_committed_level()
+     {
+        let dir = lore_base::test_util::TempDir::new("is_commit_low_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let (store, [changed, stamped]) = written_with_stale_stamps(&dir, true, &payloads).await;
+        let group = &store.group[changed.0];
+        group.committed_level.store(16, atomic::Ordering::Relaxed);
+        stamp(&store, stamped, &payloads[1]).await;
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
+        assert!(stamp_on_disk(&store, stamped, &payloads[1]).await > STALE_ACCESS);
+        assert_eq!(flags(&store, stamped), (false, false));
+    }
+
+    /// **A fan-out commit of a delayed flush skips a bucket holding only access stamps at or past
+    /// the committed level**, which a group whose level no marker records holds once its buckets
+    /// are loaded from their files. The buckets are loaded from files, and the committed level is
+    /// then set directly to 0.
+    #[tokio::test]
+    async fn a_background_fan_out_commit_skips_a_bucket_holding_only_stamps_of_a_group_with_no_level_marker()
+     {
+        let dir = lore_base::test_util::TempDir::new("is_commit_unmarked_stamps_");
+        let payloads = two_buckets_of_one_group();
+        let [changed, stamped] = {
+            let (store, buckets) = written_with_stale_stamps(&dir, true, &payloads).await;
+            for group in store.group.iter() {
+                group.flush.lock().await.abort_all();
+            }
+            buckets
+        };
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings(true))
+            .await
+            .unwrap();
+        let group = &store.group[changed.0];
+        group.committed_level.store(0, atomic::Ordering::Relaxed);
+        store
+            .find(partition(), address_of(&payloads[1]))
+            .await
+            .unwrap();
+        assert_eq!(flags(&store, stamped), (false, true));
+        add_row(&store, &payloads[0]).await;
+
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
+
+        assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
+        assert_eq!(entries_on_disk(&store, changed.0, changed.1).await, 2);
+        assert_eq!(
+            stamp_on_disk(&store, stamped, &payloads[1]).await,
+            STALE_ACCESS
+        );
+        assert_eq!(flags(&store, stamped), (false, true));
     }
 }
 
@@ -11212,6 +11582,37 @@ mod background_flush_hold {
         )
         .await;
         wait_for(async || !lock.is_held(), "and let the store go").await;
+    }
+
+    /// **The last hold to drop schedules no delayed flush for a group holding only access
+    /// stamps, and schedules one for a group with a change.** Groups are scheduled in order, so
+    /// the stamped group, the lower of the two, has been passed once the changed one is scheduled.
+    #[tokio::test]
+    async fn the_last_hold_to_drop_leaves_a_group_holding_only_stamps_unscheduled() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_stamps_");
+        let (store, mut written) =
+            store_with_written(&dir, background_settings(false), &two_groups()).await;
+        written.sort_unstable();
+        let [(stamped, stamped_bucket), (changed, changed_bucket)] = written[..] else {
+            panic!("two groups were written");
+        };
+        let hold = store.clone().hold_background_flush();
+        store.group[stamped].soft_dirty[stamped_bucket].store(true, atomic::Ordering::Relaxed);
+        store.group[changed].dirty[changed_bucket].store(true, atomic::Ordering::Relaxed);
+
+        drop(hold);
+
+        let scheduled = |group_index: usize| {
+            store.group[group_index]
+                .scheduled
+                .load(atomic::Ordering::Relaxed)
+        };
+        wait_for(
+            async || scheduled(changed),
+            "the changed group has a delayed flush due",
+        )
+        .await;
+        assert!(!scheduled(stamped), "the stamped group has none");
     }
 
     /// **A flush that fails under a hold leaves the evicted buckets flagged, and the hold's drop
