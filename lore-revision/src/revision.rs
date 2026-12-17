@@ -53,6 +53,7 @@ use crate::lore_debug;
 use crate::lore_warn;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataError;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
 use crate::node::NodeDelta;
@@ -274,23 +275,25 @@ pub struct Diff3Summary {
 /// revision list leaves the states of a segment in the local store without the metadata they
 /// name, so a revision read out of that cache offline has nothing to take those fields from,
 /// which is ordinary rather than damage.
-pub(crate) async fn reported_metadata(
-    repository: Arc<RepositoryContext>,
+///
+/// `read` reads the blob, and is not polled for a zero hash. Not an `async fn`, which would hold
+/// `read` twice: the answer is `read` with its output mapped.
+pub(crate) fn reported_metadata(
     metadata_hash: Hash,
-) -> Option<Metadata> {
-    if metadata_hash.is_zero() {
-        return None;
-    }
-
-    match Metadata::deserialize(repository, metadata_hash).await {
-        Ok(metadata) => Some(metadata),
-        Err(err) => {
-            lore_warn!(
-                "Reporting revision without branch, date and message, metadata {metadata_hash} could not be read: {err}"
-            );
-            None
-        }
-    }
+    read: impl Future<Output = Result<Metadata, MetadataError>>,
+) -> impl Future<Output = Option<Metadata>> {
+    futures::FutureExt::map(
+        futures::future::OptionFuture::from((!metadata_hash.is_zero()).then_some(read)),
+        move |read| match read? {
+            Ok(metadata) => Some(metadata),
+            Err(err) => {
+                lore_warn!(
+                    "Reporting revision without branch, date and message, metadata {metadata_hash} could not be read: {err}"
+                );
+                None
+            }
+        },
+    )
 }
 
 /// A filter whose view scopes target's walk to what `source_changes` touch:
@@ -3887,7 +3890,7 @@ async fn branch_latest(
 /// The remote answers from its revision list where it can, since that costs one
 /// request against a walk of every revision in between. The number the list
 /// labels an item with picks it, and the item's state, which its signature fixes,
-/// confirms it, as [`find::verified_state`] reads it. Where no item is picked or
+/// confirms it, as [`find::listed_revision`] reads it. Where no item is picked or
 /// confirmed, whichever latest the list did not answer from anchors that walk.
 ///
 /// Numbering starts at one, so zero names no revision and is refused before any
@@ -3938,14 +3941,8 @@ async fn resolve_revision_number(
     {
         // A page the remote serves from a cached segment holds the number at any
         // position, not first.
-        if let Some(item) = response
-            .items
-            .iter()
-            .find(|item| item.number == revision_number)
-            && find::verified_state(item)
-                .is_some_and(|state| state.revision_number == revision_number)
-        {
-            revision = item.signature;
+        if let Ok(Some((listed, _))) = find::listed_revision(&response.items, revision_number) {
+            revision = listed;
             lore_debug!("response revision {}", revision);
         }
         find::cache_revision_list_states(repository.clone(), &response.items).await;

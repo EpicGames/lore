@@ -486,6 +486,116 @@ mod revision_by_number_local {
             })
             .await;
     }
+
+    /// A walk checks for a cancel of the call at each step, before its read, so a cancel at that
+    /// check ends the walk as cancelled.
+    #[tokio::test]
+    async fn number_walk_checks_for_a_cancel_at_each_step() {
+        use lore_base::cancellation::test_util;
+        use lore_revision::find::FindError;
+
+        let stores = LORE_CONTEXT
+            .scope(setup_test_execution(), crate::paged_remote::client_stores())
+            .await;
+        let line = LORE_CONTEXT
+            .scope(
+                setup_test_execution(),
+                write_line(&stores.writer, Hash::default(), 1, 3),
+            )
+            .await;
+        let in_the_walk = |site: &&'static std::panic::Location<'static>| {
+            std::path::Path::new(site.file()).ends_with(std::path::Path::new("src").join("find.rs"))
+        };
+
+        let call = lore_revision::runtime::Cancellation::new();
+        let counting = test_util::start_sweep(&call, 0);
+        let walk = LORE_CONTEXT
+            .scope(
+                crate::helper::cancellable_test_execution(call.clone()),
+                revision_by_number_local(&stores.writer, line[2], 1),
+            )
+            .await;
+        test_util::end_sweep(&counting);
+        let sites: Vec<_> = counting.sites().into_iter().filter(in_the_walk).collect();
+        assert!(
+            matches!(walk, Ok(NumberWalk::Found { revision, .. }) if revision == line[0]),
+            "{walk:?}"
+        );
+        assert_eq!(sites.len(), 3, "{:?}", counting.sites());
+
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep_at(&call, sites[0]);
+        let walk = LORE_CONTEXT
+            .scope(
+                crate::helper::cancellable_test_execution(call.clone()),
+                revision_by_number_local(&stores.writer, line[2], 1),
+            )
+            .await;
+        test_util::end_sweep(&stopping);
+        assert!(matches!(walk, Err(FindError::Cancelled(_))), "{walk:?}");
+    }
+}
+
+mod listed_revision {
+    use bytes::Bytes;
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_base::types::Hash;
+    use lore_revision::find::listed_revision;
+    use lore_transport::RevisionItem;
+
+    use crate::helper::setup_test_execution;
+    use crate::paged_remote::remote_revision;
+
+    /// A remote page's item for a revision, labelled `number`, carrying `state`.
+    fn item(number: u64, signature: Hash, state: Bytes) -> RevisionItem {
+        RevisionItem {
+            number,
+            signature,
+            metadata: Hash::from([5; 32]),
+            state,
+        }
+    }
+
+    /// A remote page yields the revision whose own state has the number asked for, wherever the
+    /// page holds it, with the metadata its state records rather than the item's, and none where
+    /// no item is labelled the number. An item labelled the number whose state has another number,
+    /// or isn't its revision's own though it has that number, fails as internal.
+    #[tokio::test]
+    async fn a_remote_page_yields_the_revision_its_state_numbers() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let metadata = Hash::from([9; 32]);
+                let first = remote_revision(1, Hash::default(), metadata).await;
+                let second = remote_revision(2, first.signature, metadata).await;
+                let third = remote_revision(3, second.signature, metadata).await;
+                let elsewhere = remote_revision(2, Hash::from([0xB0; 32]), metadata).await;
+
+                let page = [
+                    item(3, third.signature, third.state.clone()),
+                    item(2, second.signature, second.state.clone()),
+                    item(1, first.signature, first.state.clone()),
+                ];
+                assert_eq!(
+                    listed_revision(&page, 2).expect("the page holds number 2"),
+                    Some((second.signature, metadata))
+                );
+                assert_eq!(
+                    listed_revision(&page, 4).expect("no item is labelled 4"),
+                    None
+                );
+                let mislabelled = [item(2, third.signature, third.state.clone())];
+                let not_its_own = [item(2, second.signature, elsewhere.state)];
+                for (named, page) in [("mislabelled", mislabelled), ("not its own", not_its_own)] {
+                    let listed = listed_revision(&page, 2);
+
+                    assert!(
+                        listed.as_ref().is_err_and(|err| err.is_internal()),
+                        "{named}: {listed:?}"
+                    );
+                }
+            })
+            .await;
+    }
 }
 
 mod verified_state {
@@ -585,7 +695,6 @@ mod line_pager {
     use lore_base::types::BranchId;
     use lore_base::types::Hash;
     use lore_revision::find::LINES_AHEAD;
-    use lore_revision::find::LinePager;
     use lore_revision::find::PAGES_AHEAD;
     use lore_revision::find::lines_ahead;
     use lore_revision::metadata::Metadata;
@@ -612,6 +721,9 @@ mod line_pager {
     use crate::paged_remote::span;
     use crate::paged_remote::stored_locally;
     use crate::paged_remote::without_its_own_state;
+
+    /// The pager of the walks these tests read, caching states alone.
+    type LinePager = lore_revision::find::LinePager;
 
     /// The branch of the remote's line.
     fn branch() -> BranchId {
@@ -643,7 +755,10 @@ mod line_pager {
         while !revision.is_zero() {
             if pager.paging() {
                 let below = numbers.last().copied().unwrap_or(u64::MAX);
-                pager.page_in(revision, below, floor).await;
+                pager
+                    .page_in(revision, below, floor)
+                    .await
+                    .expect("no cancel ends a listing");
             }
             let Ok(state) = State::deserialize(client.clone(), revision).await else {
                 break;
@@ -1132,7 +1247,10 @@ mod line_pager {
                     let client = client_on(&stores, Arc::new(remote));
                     let mut pager = LinePager::new(client.clone(), permits());
 
-                    pager.page_in(line[4].signature, u64::MAX, 0).await;
+                    pager
+                        .page_in(line[4].signature, u64::MAX, 0)
+                        .await
+                        .expect("no cancel ends a listing");
 
                     assert!(!pager.paging(), "{kind}: the pager stops paging");
                     assert_eq!(
@@ -1471,8 +1589,14 @@ mod line_pager {
                 let client = client_on(&stores, remote.clone());
                 let mut pager = LinePager::new(client.clone(), permits());
 
-                pager.page_in(line[999].signature, u64::MAX, 0).await;
-                pager.page_in(line[899].signature, 901, 0).await;
+                pager
+                    .page_in(line[999].signature, u64::MAX, 0)
+                    .await
+                    .expect("no cancel ends a listing");
+                pager
+                    .page_in(line[899].signature, 901, 0)
+                    .await
+                    .expect("no cancel ends a listing");
                 remote.unanswered(PAGES_AHEAD).await;
                 tokio::task::yield_now().await;
 
@@ -1499,8 +1623,14 @@ mod line_pager {
                 let client = client_on(&stores, remote.clone());
                 let lines_ahead = permits();
                 let mut pager = LinePager::new(client.clone(), lines_ahead.clone());
-                pager.page_in(line[999].signature, u64::MAX, 0).await;
-                pager.page_in(line[899].signature, 901, 0).await;
+                pager
+                    .page_in(line[999].signature, u64::MAX, 0)
+                    .await
+                    .expect("no cancel ends a listing");
+                pager
+                    .page_in(line[899].signature, 901, 0)
+                    .await
+                    .expect("no cancel ends a listing");
                 remote.unanswered(PAGES_AHEAD).await;
 
                 pager.finish().await;
@@ -2036,7 +2166,10 @@ mod line_pager {
 
                 walk_until(&mut pager, &client, line[999].signature, 0, 701).await;
                 remote.unanswered(2).await;
-                pager.page_in(line[699].signature, 701, 0).await;
+                pager
+                    .page_in(line[699].signature, 701, 0)
+                    .await
+                    .expect("no cancel ends a listing");
 
                 assert!(!pager.paging());
                 assert_eq!(remote.lists_unanswered(), 0, "the pages ahead have ended");
@@ -2067,8 +2200,14 @@ mod line_pager {
                     let remote = Arc::new(remote);
                     let client = client_on(&stores, remote.clone());
                     let mut pager = LinePager::new(client.clone(), lines_ahead.clone());
-                    pager.page_in(line[999].signature, u64::MAX, 0).await;
-                    pager.page_in(line[899].signature, 901, 0).await;
+                    pager
+                        .page_in(line[999].signature, u64::MAX, 0)
+                        .await
+                        .expect("no cancel ends a listing");
+                    pager
+                        .page_in(line[899].signature, 901, 0)
+                        .await
+                        .expect("no cancel ends a listing");
                     walks.push((pager, remote));
                 }
                 for (_, remote) in &walks[..LINES_AHEAD] {
@@ -2126,7 +2265,10 @@ mod line_pager {
                 let client = client_on(&stores, remote.clone());
                 let mut pager = LinePager::new(client.clone(), permits());
 
-                pager.page_in(line[4].signature, u64::MAX, 3).await;
+                pager
+                    .page_in(line[4].signature, u64::MAX, 3)
+                    .await
+                    .expect("no cancel ends a listing");
 
                 assert!(pager.paging());
                 assert_eq!(remote.lists(), 1);
@@ -2149,7 +2291,10 @@ mod line_pager {
                 let client = client_on(&stores, remote.clone());
                 let mut pager = LinePager::new(client, permits());
 
-                pager.page_in(local, u64::MAX, 3).await;
+                pager
+                    .page_in(local, u64::MAX, 3)
+                    .await
+                    .expect("no cancel ends a listing");
 
                 assert!(pager.paging());
                 assert_eq!(remote.lists(), 0);
@@ -2167,7 +2312,10 @@ mod line_pager {
                 let client = client_on(&stores, remote);
                 let mut pager = LinePager::new(client.clone(), permits());
 
-                pager.page_in(line[4].signature, u64::MAX, 3).await;
+                pager
+                    .page_in(line[4].signature, u64::MAX, 3)
+                    .await
+                    .expect("no cancel ends a listing");
 
                 assert!(!pager.paging());
                 assert_eq!(
@@ -2194,7 +2342,10 @@ mod line_pager {
                 let client = client_on(&stores, remote.clone());
                 let mut pager = LinePager::new(client, permits());
 
-                pager.page_in(newest, u64::MAX, 3).await;
+                pager
+                    .page_in(newest, u64::MAX, 3)
+                    .await
+                    .expect("no cancel ends a listing");
 
                 assert!(!pager.paging());
                 assert_eq!(remote.lists(), 1);
@@ -2215,11 +2366,574 @@ mod line_pager {
                 counting.take_reads();
                 let mut pager = LinePager::new(stores.writer.clone(), permits());
 
-                pager.page_in(revision, u64::MAX, 0).await;
+                pager
+                    .page_in(revision, u64::MAX, 0)
+                    .await
+                    .expect("no cancel ends a listing");
 
                 assert!(!pager.paging());
                 assert_eq!(counting.take_reads().payloads, 0);
             })
             .await;
+    }
+}
+
+mod find_walk {
+    use std::sync::Arc;
+
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_base::types::BranchId;
+    use lore_base::types::Hash;
+    use lore_revision::branch::BranchError;
+    use lore_revision::find::FindError;
+    use lore_revision::find::revision_by_metadata;
+    use lore_revision::find::revision_by_number;
+    use lore_revision::find::walk_floor;
+    use lore_revision::interface::LoreGlobalArgs;
+    use lore_revision::repository::RepositoryContext;
+    use lore_transport::ProtocolError;
+
+    use crate::helper::cancellable_test_execution;
+    use crate::helper::setup_test_execution;
+    use crate::helper::test_execution_with;
+    use crate::paged_remote::Anchor;
+    use crate::paged_remote::MARK;
+    use crate::paged_remote::PagedRemote;
+    use crate::paged_remote::RemoteRevision;
+    use crate::paged_remote::ServedLine;
+    use crate::paged_remote::anchors;
+    use crate::paged_remote::client_stores;
+    use crate::paged_remote::signature_of;
+    use crate::paged_remote::span;
+    use crate::paged_remote::store_damaged;
+    use crate::paged_remote::stored_locally;
+    use crate::paged_remote::thousand_pages;
+
+    /// The branch of the remote's line.
+    fn branch() -> BranchId {
+        BranchId::from([7; 16])
+    }
+
+    /// The pages of a walk down a line of 300 revisions from its newest: two of its own by hash
+    /// signature, and the one below by number.
+    fn walk_pages(line: &[RemoteRevision]) -> [(Anchor, u64, u64); 3] {
+        [
+            (signature_of(line, 300), 300, 201),
+            (signature_of(line, 200), 200, 101),
+            (Anchor::Number(100), 100, 1),
+        ]
+    }
+
+    /// Finds the marked revision from the branch latest of the remote of `client`.
+    async fn find_marked(client: Arc<RepositoryContext>) -> Result<Hash, FindError> {
+        revision_by_metadata(client, branch(), Hash::default(), MARK, None).await
+    }
+
+    /// Finds the revision numbered `number` from the branch latest of the remote of `client`, under
+    /// the global arguments `globals`.
+    async fn find_number(
+        client: Arc<RepositoryContext>,
+        number: u64,
+        globals: LoreGlobalArgs,
+    ) -> Result<Hash, FindError> {
+        LORE_CONTEXT
+            .scope(
+                test_execution_with(globals),
+                revision_by_number(client, branch(), Hash::default(), number),
+            )
+            .await
+    }
+
+    /// A find by metadata down a long line only the remote holds reads two pages of its own by
+    /// hash signature and keeps the pages below requested ahead by revision number: a request a
+    /// page, not a revision. The pages store every state and metadata blob of the line locally,
+    /// each metadata blob fetched once, the pages' fetches at once, and no state on its own. A
+    /// second find asks the remote's revision list and storage nothing.
+    #[tokio::test]
+    async fn a_long_find_by_metadata_reads_pages_ahead_with_their_metadata() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 1000, 1).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&thousand_pages(line, false)));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+
+                let found = find_marked(client.clone()).await;
+
+                assert_eq!(found.ok(), Some(line[0].signature));
+                assert_eq!(
+                    anchors(&remote),
+                    (
+                        vec![signature_of(line, 1000), signature_of(line, 900)],
+                        vec![800, 700, 600, 500, 400, 300, 200, 100]
+                    )
+                );
+                assert_eq!(remote.lists(), 10);
+                assert_eq!(served.states_asked(), 0);
+                assert_eq!(served.metadata_asked(), 1000);
+                assert_eq!(served.storage.gets(), 1000);
+                assert!(served.storage.peak() > 1, "{}", served.storage.peak());
+                assert_eq!(served.stored_in(&client).await, (true, true));
+
+                let again = find_marked(client).await;
+
+                assert_eq!(again.ok(), Some(line[0].signature));
+                assert_eq!(remote.lists(), 10);
+                assert_eq!(served.storage.gets(), 1000);
+            })
+            .await;
+    }
+
+    /// A find by number down a long line the remote cannot list by that number reads its pages as
+    /// a find by metadata does, and stores every state of the line locally, but fetches no metadata
+    /// but that of the revision its pager reads the line's branch from. A second find walks the
+    /// local store alone, and asks the remote's revision list and storage nothing.
+    #[tokio::test]
+    async fn a_long_find_by_number_reads_pages_ahead_without_metadata() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 1000, 0).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&thousand_pages(line, false)));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+
+                let found = find_number(client.clone(), 1, LoreGlobalArgs::default()).await;
+
+                assert_eq!(found.ok(), Some(line[0].signature));
+                assert_eq!(
+                    anchors(&remote),
+                    (
+                        vec![signature_of(line, 1000), signature_of(line, 900)],
+                        vec![800, 700, 600, 500, 400, 300, 200, 100, 1]
+                    )
+                );
+                assert_eq!(remote.lists(), 11);
+                assert_eq!(served.states_asked(), 0);
+                assert_eq!(served.metadata_asked(), 1);
+                assert!(served.stored_in(&client).await.0);
+                let gets = served.storage.gets();
+
+                let again = find_number(client, 1, LoreGlobalArgs::default()).await;
+
+                assert_eq!(again.ok(), Some(line[0].signature));
+                assert_eq!(remote.lists(), 11);
+                assert_eq!(served.storage.gets(), gets);
+            })
+            .await;
+    }
+
+    /// A find by number above that of the branch latest, on a line the local store holds, walks
+    /// the store alone and finds no revision, asking the remote's revision list nothing.
+    #[tokio::test]
+    async fn a_find_by_number_above_the_line_the_store_holds_finds_none() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 0).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&walk_pages(line)));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+                let found = find_number(client.clone(), 250, LoreGlobalArgs::default()).await;
+                assert_eq!(found.ok(), Some(line[249].signature));
+                let lists = remote.lists();
+
+                let above = find_number(client, 301, LoreGlobalArgs::default()).await;
+
+                assert!(matches!(above, Err(FindError::Internal(_))), "{above:?}");
+                assert_eq!(remote.lists(), lists);
+            })
+            .await;
+    }
+
+    /// A find with a search limit reads its pages no further down the line than the last revision
+    /// the limit lets it read.
+    #[tokio::test]
+    async fn a_find_with_a_search_limit_reads_its_pages_down_to_the_limit() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 1000, 0).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&thousand_pages(line, false)));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+
+                let found = lore_revision::find::find_revision(
+                    client.clone(),
+                    branch(),
+                    Hash::default(),
+                    false,
+                    Some(250),
+                    |_, _| lore_revision::find::FindMatchResult::Continue,
+                )
+                .await;
+
+                assert!(matches!(found, Err(FindError::Internal(_))), "{found:?}");
+                assert_eq!(
+                    stored_locally(&client, &[line[750].signature, line[749].signature]).await,
+                    vec![true, false]
+                );
+            })
+            .await;
+    }
+
+    /// A find that ends within its first page requests no page ahead.
+    #[tokio::test]
+    async fn a_short_find_requests_no_pages_ahead() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 250).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&walk_pages(line)));
+                let stores = client_stores().await;
+
+                let found = find_marked(served.client(&stores, remote.clone())).await;
+
+                assert_eq!(found.ok(), Some(line[249].signature));
+                assert_eq!(
+                    anchors(&remote),
+                    (vec![signature_of(line, 300)], Vec::new())
+                );
+                assert_eq!(served.states_asked(), 0);
+            })
+            .await;
+    }
+
+    /// Where the remote refuses to list the line, a find reads each revision on its own.
+    #[tokio::test]
+    async fn a_find_the_remote_refuses_to_page_reads_each_revision_on_its_own() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 290).await;
+                let line = &served.line;
+                let remote = Arc::new(
+                    served
+                        .remote(&[])
+                        .failing(signature_of(line, 300), ProtocolError::internal("refused")),
+                );
+                let stores = client_stores().await;
+
+                let found = find_marked(served.client(&stores, remote.clone())).await;
+
+                assert_eq!(found.ok(), Some(line[289].signature));
+                assert_eq!(remote.lists(), 1);
+                assert_eq!(served.states_asked(), 11);
+            })
+            .await;
+    }
+
+    /// A find by number from the branch latest asks the remote for the page holding the number,
+    /// and walks nothing.
+    #[tokio::test]
+    async fn a_find_by_number_asks_for_the_page_holding_it() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 0).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&[(Anchor::Number(150), 199, 101)]));
+                let stores = client_stores().await;
+
+                let found = find_number(
+                    served.client(&stores, remote.clone()),
+                    150,
+                    LoreGlobalArgs::default(),
+                )
+                .await;
+
+                assert_eq!(found.ok(), Some(line[149].signature));
+                assert_eq!(anchors(&remote), (Vec::new(), vec![150]));
+                assert_eq!(served.states_asked(), 0);
+                assert_eq!(served.metadata_asked(), 0);
+            })
+            .await;
+    }
+
+    /// Where the remote lists no page for the number, a find by number walks the line down to it,
+    /// its pages read no further down than the number, and fetches no metadata.
+    #[tokio::test]
+    async fn a_find_by_number_the_remote_cannot_list_walks_down_to_it() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 0).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&walk_pages(line)));
+                let stores = client_stores().await;
+
+                let found = find_number(
+                    served.client(&stores, remote.clone()),
+                    150,
+                    LoreGlobalArgs::default(),
+                )
+                .await;
+
+                assert_eq!(found.ok(), Some(line[149].signature));
+                assert_eq!(
+                    anchors(&remote),
+                    (
+                        vec![signature_of(line, 300), signature_of(line, 200)],
+                        vec![150]
+                    )
+                );
+                assert_eq!(served.states_asked(), 0);
+                assert_eq!(served.metadata_asked(), 0);
+            })
+            .await;
+    }
+
+    /// Where the page the remote lists for the number holds that revision without its own state, a
+    /// find by number walks the line down to it, and reads none of the states that page carries on
+    /// its own.
+    #[tokio::test]
+    async fn a_find_by_number_whose_listed_revision_lacks_its_state_walks_down_to_it() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 0).await;
+                let line = &served.line;
+                let held: Vec<RemoteRevision> = line
+                    .iter()
+                    .filter(|revision| revision.signature != line[149].signature)
+                    .cloned()
+                    .collect();
+                let remote = Arc::new(
+                    PagedRemote::new(branch(), line[299].signature)
+                        .holding(&held)
+                        .page(Anchor::Number(150), span(line, 199, 101), Hash::default()),
+                );
+                let stores = client_stores().await;
+
+                let found = find_number(
+                    served.client(&stores, remote.clone()),
+                    150,
+                    LoreGlobalArgs::default(),
+                )
+                .await;
+
+                assert_eq!(found.ok(), Some(line[149].signature));
+                assert_eq!(anchors(&remote).1, [150]);
+                assert_eq!(served.states_asked(), 102);
+            })
+            .await;
+    }
+
+    /// A find by number from a given revision asks the remote nothing by number, and walks the
+    /// line from that revision.
+    #[tokio::test]
+    async fn a_find_by_number_from_a_given_revision_asks_nothing_by_number() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 0).await;
+                let line = &served.line;
+                let mut pages = walk_pages(line).to_vec();
+                pages.push((Anchor::Number(150), 199, 101));
+                let remote = Arc::new(served.remote(&pages));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+
+                let found = revision_by_number(client, branch(), line[299].signature, 150).await;
+
+                assert_eq!(found.ok(), Some(line[149].signature));
+                assert_eq!(anchors(&remote).1, Vec::<u64>::new());
+            })
+            .await;
+    }
+
+    /// A find by number from the branch latest whose local read of a state fails other than on a
+    /// miss, on a client that tells the two apart, fails, and asks the remote's revision list
+    /// nothing.
+    #[tokio::test]
+    async fn a_find_by_number_over_a_damaged_local_state_fails() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 0).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&[(Anchor::Number(150), 199, 101)]));
+                let stores = client_stores().await;
+                let client = served.strict_client(&stores, remote.clone());
+                store_damaged(&client, line[299].signature).await;
+
+                let found = find_number(client, 150, LoreGlobalArgs::default()).await;
+
+                assert!(
+                    found.as_ref().is_err_and(|err| err.is_internal()),
+                    "{found:?}"
+                );
+                assert_eq!(remote.lists(), 0);
+            })
+            .await;
+    }
+
+    /// A local-only find by number asks the remote nothing, and walks the local branch alone.
+    #[tokio::test]
+    async fn a_local_only_find_by_number_asks_the_remote_nothing() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 0).await;
+                let remote = Arc::new(served.remote(&[(Anchor::Number(150), 199, 101)]));
+                let stores = client_stores().await;
+                let globals = LoreGlobalArgs {
+                    local: 1,
+                    ..Default::default()
+                };
+
+                let found = find_number(served.client(&stores, remote.clone()), 150, globals).await;
+
+                assert!(
+                    found.as_ref().is_err_and(|err| err.is_internal()),
+                    "{found:?}"
+                );
+                assert_eq!(remote.lists(), 0);
+            })
+            .await;
+    }
+
+    /// A find by metadata over a line whose states the local store holds, as a find by number
+    /// leaves them, without their metadata, reads the line's pages again for the metadata: the
+    /// pages' fetches at once rather than a blob a request.
+    #[tokio::test]
+    async fn a_find_by_metadata_over_states_stored_without_metadata_reads_their_pages() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 1000, 1).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&thousand_pages(line, false)));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+                find_number(client.clone(), 1, LoreGlobalArgs::default())
+                    .await
+                    .expect("the line holds revision number 1");
+                assert_eq!(served.stored_in(&client).await, (true, false));
+                assert_eq!(served.storage.peak(), 1);
+                let lists = remote.lists();
+
+                let found = find_marked(client.clone()).await;
+
+                assert_eq!(found.ok(), Some(line[0].signature));
+                assert_eq!(remote.lists(), lists + 10);
+                assert_eq!(served.states_asked(), 0);
+                assert_eq!(served.metadata_asked(), 1000);
+                assert!(served.storage.peak() > 1, "{}", served.storage.peak());
+                assert_eq!(served.stored_in(&client).await, (true, true));
+            })
+            .await;
+    }
+
+    /// A walk for whether a revision is on the history of another reads the page of its first
+    /// revision down to the revision's number, in one request, and stores no state below it.
+    #[tokio::test]
+    async fn an_on_history_walk_reads_its_first_page_down_to_the_revision() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 0).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&walk_pages(line)));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+
+                let on_history = lore_revision::find::try_is_on_history(
+                    client.clone(),
+                    line[299].signature,
+                    line[249].signature,
+                    250,
+                    Some(lore_revision::branch::MAX_DIVERGENT_HISTORY_LENGTH),
+                )
+                .await;
+
+                assert_eq!(on_history.ok(), Some(true));
+                assert_eq!(
+                    anchors(&remote),
+                    (vec![signature_of(line, 300)], Vec::new())
+                );
+                assert_eq!(
+                    crate::paged_remote::stored_locally(
+                        &client,
+                        &[line[249].signature, line[248].signature]
+                    )
+                    .await,
+                    [true, false]
+                );
+            })
+            .await;
+    }
+
+    /// A common-ancestor search whose walks' page listing a cancel of the call ends fails as
+    /// cancelled, and its walks read no revision on their own.
+    #[tokio::test]
+    async fn a_common_ancestor_search_whose_listing_a_cancel_of_the_call_ends_fails_as_cancelled() {
+        let call = lore_revision::runtime::Cancellation::new();
+        let served = ServedLine::new(branch(), 300, 0).await;
+        let line = &served.line;
+        let remote = Arc::new(
+            served
+                .remote(&[])
+                .cancelling(signature_of(line, 300), call.clone()),
+        );
+        let stores = client_stores().await;
+        let client = served.client(&stores, remote.clone());
+
+        let search = LORE_CONTEXT
+            .scope(
+                cancellable_test_execution(call),
+                Box::pin(lore_revision::branch::search_common_ancestor_from_merges(
+                    client,
+                    branch(),
+                    line[299].signature,
+                    branch(),
+                    line[299].signature,
+                    Hash::default(),
+                )),
+            )
+            .await;
+
+        assert!(
+            matches!(search, Err(BranchError::Cancelled(_))),
+            "{search:?}"
+        );
+        assert_eq!(served.states_asked(), 0);
+    }
+
+    /// A common-ancestor search whose walks' page listing the remote answers as cancelled, on a
+    /// call that is not cancelled, stops paging: its walks read the revision on their own and find
+    /// it as the common ancestor.
+    #[tokio::test]
+    async fn a_common_ancestor_search_the_remote_answers_as_cancelled_reads_on() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 300, 0).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&[]).failing(
+                    signature_of(line, 300),
+                    ProtocolError::from(lore_base::error::Cancelled),
+                ));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+
+                let search = Box::pin(lore_revision::branch::search_common_ancestor_from_merges(
+                    client,
+                    branch(),
+                    line[299].signature,
+                    branch(),
+                    line[299].signature,
+                    Hash::default(),
+                ))
+                .await
+                .expect("the search reads each revision on its own");
+
+                assert_eq!(search.found, Some(line[299].signature));
+                assert!(served.states_asked() > 0);
+            })
+            .await;
+    }
+
+    /// The floor of a walk with a limit is the number of the last revision it can read on a line
+    /// that skips no number, raised to the walk's own floor, and that own floor without a limit.
+    /// Before the first revision the floor is above any revision number.
+    #[test]
+    fn a_walk_floor_bounds_the_pages_by_the_revisions_left() {
+        assert_eq!(walk_floor(300, Some(4), 0), 296);
+        assert_eq!(walk_floor(300, Some(4), 298), 298);
+        assert_eq!(walk_floor(300, Some(400), 7), 7);
+        assert_eq!(walk_floor(300, None, 7), 7);
+        assert_eq!(walk_floor(u64::MAX, Some(5), 0), u64::MAX - 5);
     }
 }

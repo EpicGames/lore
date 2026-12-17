@@ -57,6 +57,7 @@ use futures::future::Either;
 use lore_base::error::InvalidPath;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
+use lore_storage::options::ReadOptions;
 pub use node::ServedNodes;
 pub use node::SwapNodes;
 pub use node::attach::Absent;
@@ -2473,56 +2474,74 @@ impl State {
         Ok(state)
     }
 
-    /// The state of revision `signature`, empty for a zero signature.
+    /// The state of revision `signature`, empty for a zero signature, read as
+    /// [`Self::deserialize_with`] reads it with the read options of `repository`.
+    pub fn deserialize(
+        repository: Arc<RepositoryContext>,
+        signature: Hash,
+    ) -> impl Future<Output = Result<Arc<Self>, StateError>> + Send {
+        let options = read_options_from_repository(&repository);
+        Self::deserialize_with(repository, signature, options)
+    }
+
+    /// The state of revision `signature`, empty for a zero signature, read with `options`.
     ///
     /// The read is boxed. Inline, it would make every future awaiting a state, several at once
     /// in a three-way diff, as large as the read.
-    pub async fn deserialize(
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub fn deserialize_with(
         repository: Arc<RepositoryContext>,
         signature: Hash,
-    ) -> Result<Arc<Self>, StateError> {
-        if signature.is_zero() {
-            return Ok(State::new());
-        }
-        let address = Address::zero_context_hash(signature);
-        let options = read_options_from_repository(&repository);
-        // Under `state-hooks`, the repository the State is read from, as the log names it.
-        #[cfg(feature = "state-hooks")]
-        let from = Arc::as_ptr(&repository) as usize;
-        let mut data =
-            match Box::pin(StateData::read_from_immutable(repository, address, options)).await {
+        options: ReadOptions,
+    ) -> impl Future<Output = Result<Arc<Self>, StateError>> + Send {
+        async move {
+            if signature.is_zero() {
+                return Ok(State::new());
+            }
+            let address = Address::zero_context_hash(signature);
+            // Under `state-hooks`, the repository the State is read from, as the log names it.
+            #[cfg(feature = "state-hooks")]
+            let from = Arc::as_ptr(&repository) as usize;
+            let mut data = match Box::pin(StateData::read_from_immutable(
+                repository, address, options,
+            ))
+            .await
+            {
                 Ok(data) => data,
                 Err(err) => return Err(state_data_read_failure(err)),
             };
 
-        if !data.has_state_magic() {
-            Err(StateError::internal("Corrupt header"))
-        } else if data.format == 0 || data.format > StateFormat::LinkMergeState as u32 {
-            if data.format > StateFormat::LinkMergeState as u32 && data.format < 0xFFF {
-                Err(StateError::internal(format!(
-                    "Upgrade format: {}",
-                    data.format
-                )))
+            if !data.has_state_magic() {
+                Err(StateError::internal("Corrupt header"))
+            } else if data.format == 0 || data.format > StateFormat::LinkMergeState as u32 {
+                if data.format > StateFormat::LinkMergeState as u32 && data.format < 0xFFF {
+                    Err(StateError::internal(format!(
+                        "Upgrade format: {}",
+                        data.format
+                    )))
+                } else {
+                    Err(StateError::internal(format!(
+                        "Invalid format: {}",
+                        data.format
+                    )))
+                }
             } else {
-                Err(StateError::internal(format!(
-                    "Invalid format: {}",
-                    data.format
-                )))
+                // If old version, set rehash flag
+                let rehash_node_names = data.format < StateFormat::LowerCaseHash as u32;
+                // Clean flags
+                data.flags &= !StateFlags::Dirty;
+                let state = State::new_shared(&data, signature, rehash_node_names);
+                #[cfg(feature = "state-hooks")]
+                crate::state::node::hooks::log::record(
+                    &state.hooks,
+                    crate::state::node::hooks::log::Effect::Created {
+                        from: Some((from, signature)),
+                    },
+                );
+                Ok(state)
             }
-        } else {
-            // If old version, set rehash flag
-            let rehash_node_names = data.format < StateFormat::LowerCaseHash as u32;
-            // Clean flags
-            data.flags &= !StateFlags::Dirty;
-            let state = State::new_shared(&data, signature, rehash_node_names);
-            #[cfg(feature = "state-hooks")]
-            crate::state::node::hooks::log::record(
-                &state.hooks,
-                crate::state::node::hooks::log::Effect::Created {
-                    from: Some((from, signature)),
-                },
-            );
-            Ok(state)
         }
     }
 

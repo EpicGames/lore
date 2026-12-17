@@ -36,7 +36,8 @@ use super::session_tests::under_execution_context;
 /// `NotSupported`, as a remote that does not support the request; whether it fails every get on
 /// the first session it started, as a server that lost its sessions; the gate it holds each get at
 /// until as many as the gate takes are in; the content whose first get it holds for a
-/// notification; the refusal of the credentials it answers every get, verify and mutable load
+/// notification; the content it serves alone, where set, answering every get of any other
+/// `NotFound`; the refusal of the credentials it answers every get, verify and mutable load
 /// with; the switch that, while on, has it answer every get with an error, as a remote that
 /// stopped or fails; the delay it answers each get after, counted as in flight; and the permits
 /// each get takes one of before it is answered, counted as in flight while it waits.
@@ -53,6 +54,7 @@ pub(crate) struct Serving {
     pub(super) hold: Option<(Hash, Arc<tokio::sync::Notify>)>,
     pub(super) refusal: Option<ProtocolError>,
     pub(super) stopped: Option<(Arc<AtomicBool>, ProtocolError)>,
+    pub(super) alone: Option<Hash>,
     pub(super) delay: Option<std::time::Duration>,
     pub(super) permits: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -78,6 +80,14 @@ impl Serving {
     pub(crate) fn stopping(stopped: Arc<AtomicBool>, error: ProtocolError) -> Self {
         Self {
             stopped: Some((stopped, error)),
+            ..Self::default()
+        }
+    }
+
+    /// Serving the content `hash` alone, and answering every get of any other `NotFound`.
+    pub(crate) fn alone(hash: Hash) -> Self {
+        Self {
+            alone: Some(hash),
             ..Self::default()
         }
     }
@@ -162,6 +172,13 @@ impl lore_transport::Storage for ServingStorage {
             && *hash == address.hash
         {
             hold.notified().await;
+        }
+        if self
+            .serving
+            .alone
+            .is_some_and(|alone| alone != address.hash)
+        {
+            return Err(ProtocolError::from(NotFound));
         }
         if self.serving.slow_down == Some(*address) && !self.slowed.swap(true, Ordering::SeqCst) {
             return Err(ProtocolError::from(lore_base::error::SlowDown));

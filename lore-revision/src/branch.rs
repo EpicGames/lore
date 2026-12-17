@@ -7036,7 +7036,8 @@ async fn find_ancestor_walker(
     let mut tasks = JoinSet::new();
 
     let mut revision = revision_start;
-    let mut pager = find::LinePager::new(repository.clone(), walk.lines_ahead.clone());
+    let mut pager: find::LinePager =
+        find::LinePager::new(repository.clone(), walk.lines_ahead.clone());
     let mut below = u64::MAX;
     let cancellation = CancellationCheck::current();
     while revision != Hash::default() {
@@ -7049,7 +7050,9 @@ async fn find_ancestor_walker(
         // leaves each state to be read on its own below.
         if pager.paging() {
             let floor = walk.prune_at_or_below().await;
-            pager.page_in(revision, below, floor).await;
+            if pager.page_in(revision, below, floor).await.is_err() {
+                break;
+            }
         }
         let state = match state::State::deserialize(repository.clone(), revision).await {
             Ok(state) => state,

@@ -32,6 +32,7 @@ mod fast_forward_merge;
 mod file_id_churn;
 mod file_unmergeable;
 mod held_before_replacement;
+mod history;
 mod info;
 pub(crate) mod instance;
 mod interrupted_commit;

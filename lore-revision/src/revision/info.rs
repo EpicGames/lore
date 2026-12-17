@@ -250,8 +250,12 @@ pub(crate) async fn info(
     event::LoreEvent::RevisionInfo(LoreRevisionInfoEventData::new(repository.id, state.clone()))
         .send();
 
-    if let Some(metadata) =
-        revision::reported_metadata(repository.clone(), state.metadata_hash()).await
+    let metadata_hash = state.metadata_hash();
+    if let Some(metadata) = revision::reported_metadata(
+        metadata_hash,
+        Metadata::deserialize(repository.clone(), metadata_hash),
+    )
+    .await
     {
         event::metadata::send(&metadata);
     }

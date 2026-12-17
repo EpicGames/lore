@@ -35,6 +35,7 @@ use lore_base::error::AddressNotFound;
 use lore_base::error::BranchAdvanced;
 use lore_base::error::BranchAlreadyExists;
 use lore_base::error::BranchNotFound;
+use lore_base::error::Cancelled;
 use lore_base::error::DeleteCurrent;
 use lore_base::error::DeleteDefault;
 use lore_base::error::DeleteProtected;
@@ -74,6 +75,7 @@ pub enum RevisionGraphError {
     RevisionNotFound,
     NoRemote,
     Oversized,
+    Cancelled,
 }
 
 impl RevisionGraphError {

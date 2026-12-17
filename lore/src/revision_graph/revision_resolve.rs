@@ -27,7 +27,6 @@ use lore_revision::metadata::Metadata;
 use lore_revision::protocol::RemoteEndpoint;
 use lore_revision::repository::RepositoryContext;
 use lore_transport::Revision;
-use lore_transport::RevisionItem;
 use lore_transport::RevisionListIdentifier;
 
 use crate::call_delegation::dispatch_call;
@@ -166,19 +165,19 @@ fn report(id: u64, location: LoreBranchLocation, answer: &LocationAnswer<Resolve
 /// in the local store, which `ctx` reads strictly ([`local_read_context`]).
 ///
 /// The latest revision of a branch is the one [`latest_at`] reads. A revision number names the
-/// revision the remote's revision list holds with it ([`listed_revision`]), or the one a walk of
-/// the line from the local latest finds ([`find::revision_by_number_local`]); a walk that reaches a
-/// state the store lacks finds none. A hash names its revision. A revision's number and branch are
-/// read as [`state_record`] reads them, except for a revision a number names, whose metadata hash
-/// the list or the walk read from its state.
+/// revision the remote's revision list holds with it ([`find::listed_revision`]), or the one a walk
+/// of the line from the local latest finds ([`find::revision_by_number_local`]); a walk that
+/// reaches a state the store lacks finds none. A hash names its revision. A revision's number and
+/// branch are read as [`state_record`] reads them, except for a revision a number names, whose
+/// metadata hash the list or the walk read from its state.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 ///
 /// # Errors
 ///
 /// A failed or corrupt read, a failed request, a remote list item labelled the number without a
-/// state of its own with that number, and a latest revision or a walked parent that is not a
-/// revision state.
+/// state of its own with that number, a latest revision or a walked parent that is not a revision
+/// state, and a cancel of the call during a walk, which fails as cancelled.
 #[allow(clippy::manual_async_fn)]
 pub(crate) fn resolve_at<'a>(
     ctx: &'a Arc<RepositoryContext>,
@@ -333,9 +332,9 @@ pub(crate) fn latest_at<'a>(
 
 /// The revision numbered `number` on `branch` at one location, and the hash of its metadata: at
 /// the remote, given its revision service `service`, the one its revision list holds with that
-/// number, as [`listed_revision`] reads it, and otherwise the one a walk of the line from the local
-/// latest finds ([`find::revision_by_number_local`]), where a state the store lacks ends the walk
-/// without one, since the local answer counts a block the store doesn't hold as absent. Lore
+/// number, as [`find::listed_revision`] reads it, and otherwise the one a walk of the line from the
+/// local latest finds ([`find::revision_by_number_local`]), where a state the store lacks ends the
+/// walk without one, since the local answer counts a block the store doesn't hold as absent. Lore
 /// Server answers a list `NotFound` both for a branch it doesn't hold and for a number it can't
 /// resolve, so a `NotFound` is followed by the branch's [`latest_at`], which tells the two apart.
 ///
@@ -344,7 +343,8 @@ pub(crate) fn latest_at<'a>(
 /// # Errors
 ///
 /// A failed or corrupt read, a failed request, a list item labelled the number without a state of
-/// its own with that number, and a walked parent that is not a revision state.
+/// its own with that number, a walked parent that is not a revision state, and a cancel of the
+/// call during the walk, which fails as cancelled.
 #[allow(clippy::manual_async_fn)]
 pub(crate) fn numbered_at<'a>(
     ctx: &'a Arc<RepositoryContext>,
@@ -377,10 +377,10 @@ pub(crate) fn numbered_at<'a>(
 }
 
 /// The revision the remote's revision list for `branch` numbers `number`, and the hash of its
-/// metadata, through the remote's revision service `service`, as [`listed_revision`] reads the page
-/// that holds it: `Some` of the page's answer, `None` within it for a page that lists no revision
-/// with that number. `None` where the list answers `NotFound`, which Lore Server answers both for
-/// a branch it doesn't hold and for a number it can't resolve.
+/// metadata, through the remote's revision service `service`, as [`find::listed_revision`] reads
+/// the page that holds it: `Some` of the page's answer, `None` within it for a page that lists no
+/// revision with that number. `None` where the list answers `NotFound`, which Lore Server answers
+/// both for a branch it doesn't hold and for a number it can't resolve.
 ///
 /// # Errors
 ///
@@ -395,38 +395,10 @@ pub(crate) async fn listed_at(
         .revision_list(RevisionListIdentifier { branch, number }.into())
         .await
     {
-        Ok(page) => listed_revision(&page.items, number).map(Some),
+        Ok(page) => find::listed_revision(&page.items, number)
+            .map(Some)
+            .forward_any::<RevisionGraphError>("reading the listed revision"),
         Err(err) if err.is_not_found() => Ok(None),
         Err(err) => Err(err).forward_any::<RevisionGraphError>("listing the remote's revisions"),
-    }
-}
-
-/// The revision `items`, a page of the remote's revision list, holds with `number`, and the hash of
-/// its metadata, both read from the state its item carries, where that state is the revision's own
-/// ([`find::verified_state`]): the number and the metadata beside a state are the server's claim.
-/// Lore Server labels a number once per page and sends each item's own state. `None` where no item
-/// is labelled `number`.
-///
-/// # Errors
-///
-/// `Internal` where the item labelled `number` carries no state of its own, or one with another
-/// number.
-#[lore_macro::test_pub]
-fn listed_revision(
-    items: &[RevisionItem],
-    number: u64,
-) -> Result<Option<(Hash, Hash)>, RevisionGraphError> {
-    let Some(item) = items.iter().find(|item| item.number == number) else {
-        return Ok(None);
-    };
-    match find::verified_state(item) {
-        Some(state) if state.revision_number == number => {
-            Ok(Some((item.signature, state.metadata_hash())))
-        }
-        _ => Err(RevisionGraphError::internal(format!(
-            "the remote listed revision {} as number {number} without a state of its own with \
-             that number",
-            item.signature
-        ))),
     }
 }

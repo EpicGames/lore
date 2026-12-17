@@ -487,10 +487,10 @@ async fn a_read_of_the_repository_metadata_a_cancel_ends_fails_as_cancelled() {
     );
 }
 
-/// **A load of history that a cancel of the call ends while the remote lists it fails as
-/// cancelled**, not as the history the local store holds.
+/// **A load of history whose listing the remote answers as cancelled fails as cancelled**, not as
+/// the history the local store holds.
 #[tokio::test]
-async fn a_load_of_history_a_cancel_ends_fails_as_cancelled() {
+async fn a_load_of_history_the_remote_answers_as_cancelled_fails_as_cancelled() {
     let repository = answered_by(Arc::new(RefusingRevision::listing(
         ListingAnswer::Cancelled,
     )))
@@ -508,13 +508,14 @@ async fn a_load_of_history_a_cancel_ends_fails_as_cancelled() {
 /// ends the remote's listing of it**, before it reads the revision.
 #[tokio::test]
 async fn a_walk_whose_listing_a_cancel_ends_fails_as_cancelled() {
+    let call = lore_revision::runtime::Cancellation::new();
     let repository = answered_by(Arc::new(RefusingRevision::listing(
-        ListingAnswer::Cancelled,
+        ListingAnswer::CancellingTheCall(call.clone()),
     )))
     .await;
     let answer = LORE_CONTEXT
         .scope(
-            setup_test_execution(),
+            cancellable_test_execution(call),
             find::find_revision(
                 repository,
                 unknown_branch(),
@@ -528,10 +529,143 @@ async fn a_walk_whose_listing_a_cancel_ends_fails_as_cancelled() {
     assert!(matches!(answer, Err(FindError::Cancelled(_))), "{answer:?}");
 }
 
-/// **A walk for a branch point whose listing a cancel of the call ends fails as cancelled in that
-/// round**, at its one check, and walks no further.
+/// **A walk for deleted paths whose listing a cancel of the call ends fails as cancelled**, before
+/// it reads the revision the local store lacks.
 #[tokio::test]
-async fn a_branch_point_walk_whose_listing_a_cancel_ends_fails_in_that_round() {
+async fn a_deleted_path_walk_whose_listing_a_cancel_ends_fails_as_cancelled() {
+    use lore_revision::revision::deletions::LineWalks;
+    use lore_revision::revision::deletions::walk_line;
+    use lore_revision::state::State;
+
+    let call = lore_revision::runtime::Cancellation::new();
+    let repository = answered_by(Arc::new(RefusingRevision::listing(
+        ListingAnswer::CancellingTheCall(call.clone()),
+    )))
+    .await;
+    let answer = LORE_CONTEXT
+        .scope(cancellable_test_execution(call), async {
+            let line = crate::branch::write_line(&repository, Hash::from([5; 32]), 2, 1).await;
+            let start = State::deserialize(repository.clone(), line[0])
+                .await
+                .expect("reading the walk's start");
+            walk_line(
+                repository.clone(),
+                start,
+                vec!["gone.txt".to_string()],
+                0,
+                &LineWalks::new(1),
+            )
+            .await
+        })
+        .await;
+    assert!(
+        matches!(answer, Err(StateError::Cancelled(_))),
+        "{answer:?}"
+    );
+}
+
+/// **A history listing whose listing of a page a cancel of the call ends fails as cancelled**,
+/// before it reads the revision the local store lacks.
+#[tokio::test]
+async fn a_history_listing_whose_listing_a_cancel_ends_fails_as_cancelled() {
+    use lore_revision::revision::history::HistoryOptions;
+    use lore_revision::revision::history::RevisionHistoryError;
+    use lore_revision::revision::history::history_boxed;
+
+    let call = lore_revision::runtime::Cancellation::new();
+    let repository = answered_by(Arc::new(RefusingRevision::listing(
+        ListingAnswer::CancellingTheCall(call.clone()),
+    )))
+    .await;
+    let answer = LORE_CONTEXT
+        .scope(cancellable_test_execution(call), async {
+            let line = crate::branch::write_line(&repository, Hash::from([5; 32]), 2, 1).await;
+            history_boxed(
+                repository.clone(),
+                HistoryOptions {
+                    revision: Some(line[0].to_string()),
+                    branch: None,
+                    date: 0,
+                    length: 10,
+                    only_branch: false,
+                },
+            )
+            .await
+        })
+        .await;
+    assert!(
+        matches!(answer, Err(RevisionHistoryError::Cancelled(_))),
+        "{answer:?}"
+    );
+}
+
+/// **A history listing checks for a cancel at each revision**, so a cancel at that check ends the
+/// listing as cancelled.
+#[tokio::test]
+async fn a_history_listing_checks_for_a_cancel_at_each_revision() {
+    use lore_base::cancellation::test_util;
+    use lore_revision::revision::history::HistoryOptions;
+    use lore_revision::revision::history::RevisionHistoryError;
+    use lore_revision::revision::history::history_boxed;
+
+    let repository = answered_by(Arc::new(RefusingRevision::listing(
+        ListingAnswer::Cancelled,
+    )))
+    .await;
+    let line = LORE_CONTEXT
+        .scope(
+            setup_test_execution(),
+            crate::branch::write_line(&repository, Hash::default(), 1, 3),
+        )
+        .await;
+    let options = HistoryOptions {
+        revision: Some(line[2].to_string()),
+        branch: None,
+        date: 0,
+        length: 10,
+        only_branch: false,
+    };
+    let in_the_listing = |site: &&'static std::panic::Location<'static>| {
+        std::path::Path::new(site.file())
+            .ends_with(std::path::Path::new("revision").join("history.rs"))
+    };
+
+    let call = lore_revision::runtime::Cancellation::new();
+    let counting = test_util::start_sweep(&call, 0);
+    let listed = LORE_CONTEXT
+        .scope(
+            cancellable_test_execution(call.clone()),
+            history_boxed(repository.clone(), options.clone()),
+        )
+        .await;
+    test_util::end_sweep(&counting);
+    let sites: Vec<_> = counting
+        .sites()
+        .into_iter()
+        .filter(in_the_listing)
+        .collect();
+    assert!(listed.is_ok(), "{listed:?}");
+    assert_eq!(sites.len(), 3, "{:?}", counting.sites());
+
+    let call = lore_revision::runtime::Cancellation::new();
+    let stopping = test_util::start_sweep_at(&call, sites[0]);
+    let answer = LORE_CONTEXT
+        .scope(
+            cancellable_test_execution(call.clone()),
+            history_boxed(repository.clone(), options),
+        )
+        .await;
+    test_util::end_sweep(&stopping);
+    assert!(
+        matches!(answer, Err(RevisionHistoryError::Cancelled(_))),
+        "{answer:?}"
+    );
+}
+
+/// **A walk for a branch point whose listing the remote answers as cancelled fails as cancelled in
+/// that round**, at its one check, and walks no further.
+#[tokio::test]
+async fn a_branch_point_walk_whose_listing_the_remote_answers_as_cancelled_fails_in_that_round() {
     use lore_base::cancellation::test_util;
 
     let repository = answered_by(Arc::new(RefusingRevision::listing(

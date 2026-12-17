@@ -34,10 +34,13 @@ use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_trace;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataError;
 use crate::repository::RepositoryContext;
 use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
 use crate::state::State;
 use crate::state::StateData;
+use crate::state::StateError;
 
 pub const DEFAULT_SEARCH_LIMIT: usize = 1000;
 
@@ -58,117 +61,194 @@ pub enum FindMatchResult {
 /// A zero `revision` starts from the branch latest, preferring the remote one so
 /// a search covers revisions the local store has not seen. An offline or
 /// local-only operation takes the local latest alone, since waiting on the
-/// connect is the whole cost such an operation asked to avoid. A revision the
-/// local store lacks is loaded with a batch of its history first, whose failure
-/// the walk passes over unless it is a cancel of the call.
+/// connect is the whole cost such an operation asked to avoid. Revisions the
+/// local store lacks are read from the remote a page at a time by a
+/// [`LinePager`], whose pages cache the metadata of the revisions they list where
+/// `with_metadata` is set ([`WithMetadata`]).
 pub async fn find_revision<F>(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     revision: Hash,
     with_metadata: bool,
     search_limit: Option<usize>,
-    mut matcher: F,
+    matcher: F,
 ) -> Result<Hash, FindError>
 where
     F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult,
 {
-    let mut revision = revision;
-    if revision.is_zero() {
-        if !execution_context().globals().offline_or_local()
-            && let Some(remote) = absent_unless::<_, _, FindError>(
-                repository.remote_unless_cancelled().await,
-                ProtocolError::is_cancelled,
-                "connecting to the remote",
-            )?
-        {
-            // A throttled or unreachable remote is what the local fallback below exists for, so
-            // it stays a zero latest rather than a failure.
-            revision = absent_unless::<_, _, FindError>(
-                branch::load_remote_latest(remote, repository.id, branch).await,
-                branch::BranchError::is_cancelled,
-                "loading the remote branch latest",
-            )?
-            .unwrap_or_default();
-        }
-        if revision.is_zero() {
-            revision = absent_unless::<_, _, FindError>(
-                branch::load_latest(repository.clone(), branch).await,
-                slowed_or_cancelled,
-                "loading branch latest",
-            )?
-            .unwrap_or_default();
-        }
-    }
-    lore_debug!("Find start revision {}", revision);
-    let mut search_count = 0;
-    let cancellation = CancellationCheck::current();
-    while !revision.is_zero() {
-        cancellation.check()?;
-        search_count += 1;
-        if let Some(search_limit) = search_limit
-            && search_count > search_limit
-        {
-            return Err(FindError::internal("search limit reached"));
-        }
-
-        // Check if we have the revision cached locally
-        if !stored_local(&repository, revision).await {
-            // Batch load a chunk of history
-            // TODO(mjansson): Hide batch cache latency by issuing requests while iterating
-            //                 previous batch of history, trying to stay ahead of the load curve
-            absent_unless::<_, _, FindError>(
-                batch_load_history(repository.clone(), revision).await,
-                FindError::is_cancelled,
-                "loading a batch of history",
-            )?;
-        }
-
-        let state = State::deserialize(repository.clone(), revision)
+    if with_metadata {
+        find_down_to::<WithMetadata, F>(repository, branch, revision, 0, search_limit, matcher)
             .await
-            .forward_any::<FindError>("deserializing state")?;
+    } else {
+        find_down_to::<StatesOnly, F>(repository, branch, revision, 0, search_limit, matcher).await
+    }
+}
 
-        let metadata = if with_metadata {
-            Some(
-                Metadata::deserialize(repository.clone(), state.metadata_hash())
-                    .await
-                    .forward_any::<FindError>("deserializing metadata")?,
-            )
-        } else {
-            None
-        };
+/// [`find_revision`], whose pager reads pages down to the line's first revision numbered at or
+/// below the floor [`walk_floor`] answers: the higher of `floor` (the lowest revision number the
+/// walk reads, where the matcher stops it there) and the number of the last revision
+/// `search_limit` lets the walk read on a line that skips no revision number. The page of the
+/// walk's first revision is read down to `floor`. The matcher is given each revision's metadata
+/// as `C` reads it.
+///
+/// A revision the local store lacks is read with its page by [`LinePager::read_state`]. Where the
+/// remote cannot list the page, the pager stops paging and the walk reads each revision on its
+/// own; a cancel of the call fails the walk.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn find_down_to<C: PageCache, F>(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+    revision: Hash,
+    floor: u64,
+    search_limit: Option<usize>,
+    mut matcher: F,
+) -> impl Future<Output = Result<Hash, FindError>>
+where
+    F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult,
+{
+    async move {
+        let revision = walk_start(&repository, branch, revision).await?;
+        lore_debug!("Find start revision {}", revision);
+        let mut pager = LinePager::<C>::new(repository, lines_ahead());
+        let found = find_on_line(&mut pager, revision, floor, search_limit, &mut matcher).await;
+        pager.finish().await;
+        found
+    }
+}
 
-        match matcher(state.clone(), metadata) {
-            FindMatchResult::Continue => {
-                lore_trace!(
-                    "Revision {} does not match, continue to parent revision {}",
-                    revision,
-                    state.parent_self()
-                );
+/// The walk of [`find_down_to`] from `revision` back through first parents, each revision read
+/// with `pager`: its state as [`LinePager::read_state`] reads it, and its metadata as `C` reads it,
+/// so the walk reads the remote only for what the local store lacks.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn find_on_line<C: PageCache, F>(
+    pager: &mut LinePager<C>,
+    mut revision: Hash,
+    floor: u64,
+    search_limit: Option<usize>,
+    matcher: &mut F,
+) -> impl Future<Output = Result<Hash, FindError>>
+where
+    F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult,
+{
+    async move {
+        let mut search_count = 0;
+        let mut below = u64::MAX;
+        let cancellation = CancellationCheck::current();
+        while !revision.is_zero() {
+            cancellation.check()?;
+            search_count += 1;
+            if let Some(search_limit) = search_limit
+                && search_count > search_limit
+            {
+                return Err(FindError::internal("search limit reached"));
             }
-            FindMatchResult::Match => {
-                lore_debug!(
-                    "Found matching revision {} after {} iterations",
-                    revision,
-                    search_count
-                );
-                return Ok(revision);
+
+            let remaining = search_limit
+                .filter(|_| below != u64::MAX)
+                .map(|limit| (limit - search_count + 1) as u64);
+            let bound = walk_floor(below, remaining, floor);
+            pager.advance(below, bound).await;
+            let state = pager
+                .read_state(revision, bound)
+                .await
+                .forward_any::<FindError>("deserializing state")?;
+            let metadata = C::walk_metadata(pager, &state, bound).await?;
+
+            match matcher(state.clone(), metadata) {
+                FindMatchResult::Continue => {
+                    lore_trace!(
+                        "Revision {} does not match, continue to parent revision {}",
+                        revision,
+                        state.parent_self()
+                    );
+                }
+                FindMatchResult::Match => {
+                    lore_debug!(
+                        "Found matching revision {} after {} iterations",
+                        revision,
+                        search_count
+                    );
+                    return Ok(revision);
+                }
+                FindMatchResult::Abort => {
+                    lore_debug!("Revision {} does not match, abort search", revision,);
+                    break;
+                }
             }
-            FindMatchResult::Abort => {
-                lore_debug!("Revision {} does not match, abort search", revision,);
-                break;
-            }
+
+            below = state.revision_number();
+            revision = state.parent_self();
         }
 
-        revision = state.parent_self();
+        lore_debug!(
+            "Found NO matching revision after {} iterations",
+            search_count
+        );
+
+        // No emit, let caller decide if it is an error or not
+        Err(FindError::internal("no revision found"))
     }
+}
 
-    lore_debug!(
-        "Found NO matching revision after {} iterations",
-        search_count
-    );
+/// Where a walk of `branch` from `revision` starts: `revision`, or for a zero `revision` the
+/// branch latest, preferring the remote one so a search covers revisions the local store has not
+/// seen. An offline or local-only operation takes the local latest alone, since waiting on the
+/// connect is the whole cost such an operation asked to avoid. A throttled or unreachable remote
+/// leaves the local latest.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn walk_start(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    mut revision: Hash,
+) -> impl Future<Output = Result<Hash, FindError>> {
+    async move {
+        if revision.is_zero() {
+            if !execution_context().globals().offline_or_local()
+                && let Some(remote) = absent_unless::<_, _, FindError>(
+                    repository.remote_unless_cancelled().await,
+                    ProtocolError::is_cancelled,
+                    "connecting to the remote",
+                )?
+            {
+                // A throttled or unreachable remote is what the local fallback below exists for, so
+                // it stays a zero latest rather than a failure.
+                revision = absent_unless::<_, _, FindError>(
+                    branch::load_remote_latest(remote, repository.id, branch).await,
+                    branch::BranchError::is_cancelled,
+                    "loading the remote branch latest",
+                )?
+                .unwrap_or_default();
+            }
+            if revision.is_zero() {
+                revision = absent_unless::<_, _, FindError>(
+                    branch::load_latest(repository.clone(), branch).await,
+                    slowed_or_cancelled,
+                    "loading branch latest",
+                )?
+                .unwrap_or_default();
+            }
+        }
+        Ok(revision)
+    }
+}
 
-    // No emit, let caller decide if it is an error or not
-    Err(FindError::internal("no revision found"))
+/// The floor a walk passes its [`LinePager`] for its next revision: the higher of `floor`
+/// and, where the walk reads at most `remaining` more revisions, the next included,
+/// `below - remaining`, the number of the last of them on a line that skips no revision number.
+/// `below` is the revision number of the revision read before, or `u64::MAX` before the first,
+/// whose page then lists it alone where `remaining` is given. A line that skips numbers lowers the
+/// floor at each next revision, as `below` falls faster than `remaining`.
+#[lore_macro::test_pub]
+pub(crate) fn walk_floor(below: u64, remaining: Option<u64>, floor: u64) -> u64 {
+    remaining.map_or(floor, |remaining| {
+        floor.max(below.saturating_sub(remaining))
+    })
 }
 
 /// Whether `ancestor`, numbered `ancestor_number`, is on the history of `revision`: `revision`
@@ -177,7 +257,8 @@ where
 ///
 /// The walk stops at the first revision numbered at or below `ancestor_number`, so it reads at most
 /// one revision for each revision number between the two, and after `search_limit` revisions where
-/// one is given. It fails where it cannot decide: where a revision cannot be read, `search_limit`
+/// one is given. Its pages read no further down the line than that revision, as [`find_down_to`]
+/// describes. It fails where it cannot decide: where a revision cannot be read, `search_limit`
 /// is spent, or the walk ends before passing `ancestor_number`.
 ///
 /// The branch module's history-line search walks a line too, but over batches of revision numbers
@@ -197,11 +278,11 @@ pub async fn try_is_on_history(
     }
     let mut passed = false;
     // The branch names where a zero revision starts, so a walk from `revision` never reads it.
-    let found = find_revision(
+    let found = find_down_to::<StatesOnly, _>(
         repository,
         BranchId::default(),
         revision,
-        false,
+        ancestor_number,
         search_limit,
         |state, _metadata| {
             if state.revision() == ancestor || state.parent_other() == ancestor {
@@ -323,7 +404,18 @@ pub async fn revision_by_metadata(
     .await
 }
 
-/// Find revision by number in the current branch
+/// The revision numbered `revision_number` on the line of `branch` from `revision_start` back
+/// through first parents, a zero `revision_start` naming the branch latest.
+///
+/// From the branch latest, on a call that is neither offline nor local-only, the line is walked
+/// in the local store first, as [`revision_by_number_local`] walks it, which asks the remote
+/// nothing. Where that walk reaches a state the store lacks, the remote's page of the branch's
+/// history line that holds the number answers, as [`listed_number`] reads it. Where that walk
+/// finds no revision with the number, the find fails at once, and where one of its reads fails
+/// other than on a miss, or the call is cancelled, the find fails with that error, without
+/// reading the line from the remote. Otherwise the line is walked as
+/// [`find_down_to`] walks it, down to the number: from `revision_start`, or from the revision the
+/// store lacks where the remote cannot answer.
 pub async fn revision_by_number(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -331,11 +423,30 @@ pub async fn revision_by_number(
     revision_number: u64,
 ) -> Result<Hash, FindError> {
     lore_debug!("Find revision {}", revision_number);
-    find_revision(
+    let mut start = revision_start;
+    if revision_start.is_zero()
+        && revision_number > 0
+        && !execution_context().globals().offline_or_local()
+    {
+        start = walk_start(&repository, branch, revision_start).await?;
+        match revision_by_number_local(&repository, start, revision_number).await? {
+            NumberWalk::Found { revision, .. } => return Ok(revision),
+            NumberWalk::Absent => return Err(FindError::internal("no revision found")),
+            NumberWalk::Missing(missing) => {
+                if let Some(revision) =
+                    Box::pin(listed_number(&repository, branch, revision_number)).await?
+                {
+                    return Ok(revision);
+                }
+                start = missing;
+            }
+        }
+    }
+    find_down_to::<StatesOnly, _>(
         repository.clone(),
         branch,
-        revision_start,
-        false, /* No metadata */
+        start,
+        revision_number,
         None,
         |state, _metadata| {
             let state_revision_number = state.revision_number();
@@ -373,6 +484,79 @@ pub async fn revision_by_number(
     .await
 }
 
+/// The revision the remote's revision list of `branch` holds with `number`, as [`listed_revision`]
+/// reads the page holding it, whose states are cached as [`cache_revision_list_states`] caches
+/// them. `None` where the repository has no remote, the remote cannot list the page, or the page
+/// holds no item labelled `number` that carries its own state with that number; a cancelled
+/// status from the remote fails the read. Its caller boxes it: a remote request on a cold path,
+/// once a call.
+async fn listed_number(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    number: u64,
+) -> Result<Option<Hash>, FindError> {
+    let Some(remote) = absent_unless::<_, _, FindError>(
+        repository.remote_unless_cancelled().await,
+        ProtocolError::is_cancelled,
+        "connecting to the remote",
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(revision_protocol) = absent_unless::<_, _, FindError>(
+        remote.revision_unless_cancelled(repository.id).await,
+        ProtocolError::is_cancelled,
+        "connecting to the remote revision service",
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(page) = absent_unless::<_, _, FindError>(
+        revision_protocol
+            .revision_list(RevisionListIdentifier { branch, number }.into())
+            .await,
+        ProtocolError::is_cancelled,
+        "listing the remote revisions",
+    )?
+    else {
+        return Ok(None);
+    };
+    cache_revision_list_states(repository.clone(), &page.items).await;
+    Ok(listed_revision(&page.items, number)
+        .ok()
+        .flatten()
+        .map(|(revision, _)| revision))
+}
+
+/// The revision `items`, a page of the remote's revision list, holds with `number`, and the hash of
+/// its metadata, both read from the state its item carries, where that state is the revision's own
+/// ([`verified_state`]): the number and the metadata beside a state are the server's claim. Lore
+/// Server labels a number once per page and sends each item's own state. `None` where no item is
+/// labelled `number`.
+///
+/// # Errors
+///
+/// `Internal` where the item labelled `number` carries no state of its own, or one with another
+/// number.
+pub fn listed_revision(
+    items: &[lore_transport::RevisionItem],
+    number: u64,
+) -> Result<Option<(Hash, Hash)>, FindError> {
+    let Some(item) = items.iter().find(|item| item.number == number) else {
+        return Ok(None);
+    };
+    match verified_state(item) {
+        Some(state) if state.revision_number == number => {
+            Ok(Some((item.signature, state.metadata_hash())))
+        }
+        _ => Err(FindError::internal(format!(
+            "the remote listed revision {} as number {number} without a state of its own with \
+             that number",
+            item.signature
+        ))),
+    }
+}
+
 /// What a walk of a revision's line in the local store finds for a revision number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumberWalk {
@@ -396,14 +580,11 @@ pub enum NumberWalk {
 
 /// Find the revision numbered `number` on the line from `revision` back through self parents, in
 /// the local store alone. The walk stops at the first revision numbered at or below `number`, as
-/// [`revision_by_number`] does, and where the line ends or leaves the store. Each step reads one
-/// [`pointed_state`], with the options `repository` gives its reads and the remote off. A state
-/// the store lacks is [`NumberWalk::Missing`]; any other read error fails the walk, a failed or
-/// corrupt read among them on a strict-local context, and so does a blob that is not a revision
-/// state.
-///
-/// [`revision_by_number`] costs more per step: it probes the store, builds a [`State`], and fetches
-/// and caches from the remote what the store lacks.
+/// [`revision_by_number`] does, and where the line ends or leaves the store. Each step checks for
+/// a cancel of the call, which fails the walk as cancelled, then reads one [`pointed_state`], with
+/// the options `repository` gives its reads and the remote off. A state the store lacks is
+/// [`NumberWalk::Missing`]; any other read error fails the walk, a failed or corrupt read among
+/// them on a strict-local context, and so does a blob that is not a revision state.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -414,7 +595,9 @@ pub fn revision_by_number_local(
 ) -> impl Future<Output = Result<NumberWalk, FindError>> + '_ {
     async move {
         let options = immutable::read_options_from_repository(repository).no_remote();
+        let cancellation = CancellationCheck::current();
         while !revision.is_zero() {
+            cancellation.check()?;
             let (revision_number, parent, metadata) =
                 match pointed_state(repository, revision, options).await {
                     Ok(Some(state)) => (
@@ -550,7 +733,13 @@ pub async fn batch_load_history(
     }
     // Boxed: a remote request, a cold path once a page, whose future would otherwise make every
     // caller's as large as the page's caching.
-    Box::pin(remote_page(repository, revision, None, Some(&mut history))).await?;
+    Box::pin(remote_page::<WithMetadata>(
+        repository,
+        revision,
+        None,
+        Some(&mut history),
+    ))
+    .await?;
     Ok(history)
 }
 
@@ -590,26 +779,135 @@ fn page_floor(number: u64) -> u64 {
     number.saturating_sub(1) / PAGE_NUMBERS * PAGE_NUMBERS + 1
 }
 
+/// What the pages a [`LinePager`] reads cache beside the states of the revisions they list, and
+/// what its walk reads of each revision's metadata: [`StatesOnly`] or [`WithMetadata`].
+#[lore_macro::test_pub]
+pub(crate) trait PageCache: Send + Sync + Sized + 'static {
+    /// What a page gathers of the revisions it lists on the line, to cache beside their states.
+    type Listed: Send;
+
+    /// An empty [`Self::Listed`] for a page of up to `count` items.
+    fn listing(count: usize) -> Self::Listed;
+
+    /// Gathers into `listed` what a page caches of a revision of the line it lists, whose state,
+    /// checked to be the revision's own as [`line_state`] checks it, names `metadata`.
+    fn list(listed: &mut Self::Listed, metadata: Hash);
+
+    /// Caches what `listed` gathered of a page. A page caches it before its states, so a walk that
+    /// finds a state stored finds it stored too, unless that cache failed.
+    fn cache_listed(
+        repository: Arc<RepositoryContext>,
+        listed: Self::Listed,
+    ) -> impl Future<Output = ()> + Send;
+
+    /// The metadata a walk reads of the revision of `state`, read by `pager` with pages down to
+    /// `floor`.
+    fn walk_metadata<'a>(
+        pager: &'a mut LinePager<Self>,
+        state: &'a State,
+        floor: u64,
+    ) -> impl Future<Output = Result<Option<Metadata>, FindError>> + Send + 'a;
+}
+
+/// Pages cache the states of the revisions they list alone, and the walk reads no metadata.
+#[lore_macro::test_pub]
+pub(crate) struct StatesOnly;
+
+impl PageCache for StatesOnly {
+    type Listed = ();
+
+    fn listing(_count: usize) {}
+
+    fn list(_listed: &mut (), _metadata: Hash) {}
+
+    fn cache_listed(
+        _repository: Arc<RepositoryContext>,
+        _listed: (),
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    fn walk_metadata<'a>(
+        _pager: &'a mut LinePager<Self>,
+        _state: &'a State,
+        _floor: u64,
+    ) -> impl Future<Output = Result<Option<Metadata>, FindError>> + Send + 'a {
+        std::future::ready(Ok(None))
+    }
+}
+
+/// Pages also cache the metadata of the revisions they list, the metadata each listed state names,
+/// fetched in one cache of the page's metadata addresses, and the walk reads each revision's
+/// metadata.
+pub(crate) struct WithMetadata;
+
+impl PageCache for WithMetadata {
+    type Listed = Vec<Address>;
+
+    fn listing(count: usize) -> Vec<Address> {
+        Vec::with_capacity(count)
+    }
+
+    fn list(listed: &mut Vec<Address>, metadata: Hash) {
+        listed.push(Address::zero_context_hash(metadata));
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn cache_listed(
+        repository: Arc<RepositoryContext>,
+        listed: Vec<Address>,
+    ) -> impl Future<Output = ()> + Send {
+        async move {
+            if !listed.is_empty() {
+                let _ = immutable::cache(repository, listed, true).await;
+            }
+        }
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn walk_metadata<'a>(
+        pager: &'a mut LinePager<Self>,
+        state: &'a State,
+        floor: u64,
+    ) -> impl Future<Output = Result<Option<Metadata>, FindError>> + Send + 'a {
+        async move {
+            pager
+                .read_metadata(state, floor)
+                .await
+                .map(Some)
+                .forward_any::<FindError>("deserializing metadata")
+        }
+    }
+}
+
 /// Reads the history line a walk follows back through first parents from the remote into the
 /// local store a page at a time, so that the walk reads a page per request rather than a revision,
 /// and on a long line, requests [`PAGES_AHEAD`] pages at once.
 ///
-/// The walk asks for each revision before it reads it, as [`Self::page_in`] describes. A revision
+/// The walk asks for each revision before it reads it, as [`Self::page_in`] describes, or reads it
+/// with [`Self::read_state`], which asks only where the local store lacks it. A revision
 /// the store lacks is read with its page, by hash signature. Once the walk has read
 /// [`OWN_PAGES_BEFORE_AHEAD`] such pages, and the pager holds one of the permits its search shares
 /// between its pagers, it also requests the pages below, as [`PagesAhead`] describes. A pager
 /// without a permit asks for one again at its walk's next page of its own.
 ///
+/// The pages cache what `C` caches beside the states of the revisions they list.
+///
 /// Dropped, a pager aborts the pages it requested. Every page task it stops holding has ended,
 /// and [`Self::finish`] ends the rest.
 #[lore_macro::test_pub]
-pub(crate) struct LinePager {
+pub(crate) struct LinePager<C = StatesOnly> {
     repository: Arc<RepositoryContext>,
     lines_ahead: Arc<Semaphore>,
     /// Whether the remote lists pages: once it lists none, the walk reads each revision on its own.
     paging: bool,
     own_pages: usize,
+    /// The lowest revision number a page the pager read listed, `u64::MAX` before its first.
+    lowest_listed: u64,
+    /// Whether the walk has read on its own the metadata of a revision whose page the pager read.
+    metadata_missed: bool,
     ahead: Ahead,
+    cache: std::marker::PhantomData<fn() -> C>,
 }
 
 /// Whether a [`LinePager`] requests pages ahead of its walk.
@@ -661,19 +959,23 @@ struct PagesAhead {
 /// A page requested ahead of a walk. Its task can be awaited only once, so the page keeps the
 /// task's answer once waited for.
 enum PageAhead {
-    /// The task, which answers whether the page listed any of the line.
-    Requested(AbortOnDropHandle<bool>),
-    /// Whether the page listed any of the line.
-    Answered(bool),
+    /// The task, which answers the lowest revision number the page listed of the line, if any.
+    Requested(AbortOnDropHandle<Option<u64>>),
+    /// The lowest revision number the page listed of the line, none where it listed none.
+    Answered(Option<u64>),
 }
 
 impl PageAhead {
-    /// Waits for the page, and answers whether it listed any of the line.
-    async fn listed(&mut self) -> bool {
+    /// Waits for the page, and answers the lowest revision number it listed of the line, none
+    /// where it listed none or its task was aborted.
+    async fn listed(&mut self) -> Option<u64> {
         if let Self::Requested(task) = self {
-            *self = Self::Answered(matches!(task.await, Ok(true)));
+            *self = Self::Answered(task.await.ok().flatten());
         }
-        matches!(self, Self::Answered(true))
+        match self {
+            Self::Answered(listed) => *listed,
+            Self::Requested(_) => None,
+        }
     }
 
     /// Aborts the page's task where it is still in flight.
@@ -697,7 +999,7 @@ enum Waited {
     NotHeld,
 }
 
-impl LinePager {
+impl<C: PageCache> LinePager<C> {
     /// A pager for one walk of a search, whose pagers share the permits of `lines_ahead`.
     #[lore_macro::test_pub]
     pub(crate) fn new(repository: Arc<RepositoryContext>, lines_ahead: Arc<Semaphore>) -> Self {
@@ -706,7 +1008,10 @@ impl LinePager {
             lines_ahead,
             paging: true,
             own_pages: 0,
+            lowest_listed: u64::MAX,
+            metadata_missed: false,
             ahead: Ahead::NotYet,
+            cache: std::marker::PhantomData,
         }
     }
 
@@ -717,17 +1022,10 @@ impl LinePager {
     }
 
     /// Makes the local store hold the state of `revision`, the next revision the walk reads, where
-    /// the remote lists it. `below` is the revision number of the revision the walk read before
-    /// it, or `u64::MAX` for the first. Where the store lacks the revision, the pager waits for the
-    /// pages requested ahead, in order, and where none of them holds it, reads its page by hash
-    /// signature, a remote request on a cold path, once a page, so its future is boxed.
-    ///
-    /// The pages are read only down to the line's first revision numbered `floor` or lower, and
-    /// only the states of the revisions they list are cached, without their metadata: the remote
-    /// answers a page whole, so the bound saves no request, but keeps the walk from storing what
-    /// it won't read. Once the remote lists no page by hash signature, as where the repository has
-    /// no remote, such as on a server, or the remote lists nothing, the pager stops paging, and the
-    /// walk reads each revision on its own.
+    /// the remote lists it: [`Self::advance`], then, where the store lacks the state,
+    /// [`Self::fetch`]. `below` is the revision number of the revision the walk read before it, or
+    /// `u64::MAX` for the first. Fails where the call itself is cancelled while the remote lists
+    /// the page, as [`Self::fetch`] describes.
     ///
     /// Not an `async fn`, which would hold a second copy of its arguments.
     #[lore_macro::test_pub]
@@ -737,52 +1035,170 @@ impl LinePager {
         revision: Hash,
         below: u64,
         floor: u64,
-    ) -> impl Future<Output = ()> + Send + '_ {
+    ) -> impl Future<Output = Result<(), Cancelled>> + Send + '_ {
         async move {
             if !self.paging {
-                return;
+                return Ok(());
             }
-            if let Ahead::On(ahead) = &mut self.ahead {
-                ahead.pass(below).await;
-                ahead.request(&self.repository, floor);
-            }
+            self.advance(below, floor).await;
             if stored_local(&self.repository, revision).await {
-                return;
+                return Ok(());
+            }
+            self.fetch(revision, floor).await
+        }
+    }
+
+    /// The state of `revision`, the next revision the walk reads, read from the local store, and
+    /// where the store lacks it, read once more after [`Self::fetch`] has read its page down to
+    /// `floor`. A line the store holds costs the read alone. Where the pager does not page, and
+    /// where the local read fails other than on a miss, the state is read as
+    /// [`State::deserialize`] reads it, which repairs a local payload from the remote. Fails as
+    /// cancelled where [`Self::fetch`] does.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub(crate) fn read_state(
+        &mut self,
+        revision: Hash,
+        floor: u64,
+    ) -> impl Future<Output = Result<Arc<State>, StateError>> + Send + '_ {
+        async move {
+            if !self.paging {
+                return State::deserialize(self.repository.clone(), revision).await;
+            }
+            let local = immutable::read_options_from_repository(&self.repository).no_remote();
+            match State::deserialize_with(self.repository.clone(), revision, local).await {
+                Err(StateError::NotFound(_)) => {
+                    self.fetch(revision, floor).await?;
+                    State::deserialize(self.repository.clone(), revision).await
+                }
+                Err(_) => State::deserialize(self.repository.clone(), revision).await,
+                read => read,
+            }
+        }
+    }
+
+    /// The metadata `state` names, read from the local store, and where the store lacks it, read
+    /// once more after [`Self::fetch`] has read the page of the revision of `state` down to
+    /// `floor`. Where the revision is numbered at or above the lowest revision number a page the
+    /// pager read listed, the walk has read its page, as the walk reads its line down through
+    /// first parents, so a miss there reads the metadata on its own rather than the page again.
+    /// The first such miss of a walk is logged. Where the pager does not page, where the local
+    /// read fails other than on a miss, and after a miss, the metadata is read as
+    /// [`Metadata::deserialize`] reads it, which repairs a local payload from the remote. Fails as
+    /// cancelled where [`Self::fetch`] does.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub(crate) fn read_metadata<'a>(
+        &'a mut self,
+        state: &'a State,
+        floor: u64,
+    ) -> impl Future<Output = Result<Metadata, MetadataError>> + Send + 'a {
+        async move {
+            let metadata = state.metadata_hash();
+            if !self.paging {
+                return Metadata::deserialize(self.repository.clone(), metadata).await;
+            }
+            let local = immutable::read_options_from_repository(&self.repository).no_remote();
+            match Metadata::read_with(self.repository.clone(), metadata, local).await {
+                Ok(read) => read,
+                Err(ImmutableError::AddressNotFound(_)) => {
+                    if state.revision_number() < self.lowest_listed {
+                        self.fetch(state.revision(), floor).await?;
+                    } else if !self.metadata_missed {
+                        self.metadata_missed = true;
+                        lore_debug!(
+                            "The metadata {metadata} of revision {} is not stored though its page \
+                             was read; reading such metadata on its own",
+                            state.revision()
+                        );
+                    }
+                    Metadata::deserialize(self.repository.clone(), metadata).await
+                }
+                Err(_) => Metadata::deserialize(self.repository.clone(), metadata).await,
+            }
+        }
+    }
+
+    /// The step of a walk at each revision, which reads no store: retires the pages requested
+    /// ahead that the walk has read below, `below` the revision number of the revision it read
+    /// last, and requests the next down to `floor`, so the pages requested run ahead of the walk.
+    pub(crate) async fn advance(&mut self, below: u64, floor: u64) {
+        if let Ahead::On(ahead) = &mut self.ahead {
+            ahead.pass(below, &mut self.lowest_listed).await;
+            ahead.request::<C>(&self.repository, floor);
+        }
+    }
+
+    /// Reads the page holding `revision`, which the walk found the local store lacks, with its
+    /// state or what `C` caches beside it: the pager waits for the pages requested ahead, in order,
+    /// and where none of them holds the revision, reads its page by hash signature, a remote
+    /// request on a cold path, once a page, so its future is boxed.
+    ///
+    /// The pages are read only down to the line's first revision numbered `floor` or lower, and
+    /// cache the states of the revisions they list, and what `C` caches beside them: the remote
+    /// answers a page whole, so the bound saves no request, but keeps the walk from storing what
+    /// it won't read. Once the remote lists no page by hash signature, as where the repository has
+    /// no remote, such as on a server, or the remote lists nothing, the pager stops paging, and the
+    /// walk reads each revision on its own. A listing the remote answers as cancelled stops paging
+    /// too, and fails where the call itself has been cancelled, as [`check_cancelled`] answers.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn fetch(
+        &mut self,
+        revision: Hash,
+        floor: u64,
+    ) -> impl Future<Output = Result<(), Cancelled>> + Send + '_ {
+        async move {
+            if !self.paging {
+                return Ok(());
             }
             let mut listed_nothing = None;
             if let Ahead::On(ahead) = &mut self.ahead {
-                match ahead.wait_for(&self.repository, revision).await {
+                match ahead
+                    .wait_for(&self.repository, revision, &mut self.lowest_listed)
+                    .await
+                {
                     Waited::Held => {
-                        ahead.request(&self.repository, floor);
-                        return;
+                        ahead.request::<C>(&self.repository, floor);
+                        return Ok(());
                     }
                     Waited::ListedNothing(number) => listed_nothing = Some(number),
                     Waited::NotHeld => {}
                 }
             }
-            let Ok(Some(page)) = Box::pin(remote_page(
+            let page = match Box::pin(remote_page::<C>(
                 self.repository.clone(),
                 revision,
                 Some(floor),
                 None,
             ))
             .await
-            else {
-                self.paging = false;
-                self.finish().await;
-                return;
+            {
+                Ok(Some(page)) => page,
+                read => {
+                    self.paging = false;
+                    self.finish().await;
+                    return match read {
+                        Err(FindError::Cancelled(_)) => check_cancelled(),
+                        _ => Ok(()),
+                    };
+                }
             };
             self.own_pages += 1;
+            self.lowest_listed = self.lowest_listed.min(page.oldest);
             match &mut self.ahead {
                 Ahead::On(ahead)
                     if ahead.held || listed_nothing.is_some_and(|number| page.newest < number) =>
                 {
-                    ahead.pass(page.oldest).await;
+                    ahead.pass(page.oldest, &mut self.lowest_listed).await;
                     if ahead.pages.is_empty() {
                         ahead.next = page.oldest.saturating_sub(1);
                     }
                     ahead.held = false;
-                    ahead.request(&self.repository, floor);
+                    ahead.request::<C>(&self.repository, floor);
                 }
                 Ahead::On(_) => self.finish().await,
                 Ahead::NotYet
@@ -793,6 +1209,7 @@ impl LinePager {
                 }
                 Ahead::NotYet | Ahead::Off => {}
             }
+            Ok(())
         }
     }
 
@@ -827,7 +1244,7 @@ impl LinePager {
                 held: false,
                 _permit: permit,
             };
-            ahead.request(&self.repository, floor);
+            ahead.request::<C>(&self.repository, floor);
             self.ahead = Ahead::On(ahead);
         }
     }
@@ -845,11 +1262,13 @@ impl LinePager {
 
 impl PagesAhead {
     /// Requests pages until [`PAGES_AHEAD`] are requested and not retired, or the next would list
-    /// only revisions numbered `floor` or lower.
-    fn request(&mut self, repository: &Arc<RepositoryContext>, floor: u64) {
+    /// only revisions numbered `floor` or lower. Each page caches what `C` caches beside its
+    /// states.
+    fn request<C: PageCache>(&mut self, repository: &Arc<RepositoryContext>, floor: u64) {
         while self.pages.len() < PAGES_AHEAD && self.next > floor {
             let bottom = page_floor(self.next);
-            let page = page_by_number(repository.clone(), self.branch, self.next, bottom, floor);
+            let page =
+                page_by_number::<C>(repository.clone(), self.branch, self.next, bottom, floor);
             self.pages.push_back((
                 self.next,
                 PageAhead::Requested(AbortOnDropHandle::new(lore_spawn!(page))),
@@ -861,8 +1280,8 @@ impl PagesAhead {
     /// Retires the pages whose revision numbers down to the next page are all `below` or higher,
     /// the store holding the line down to the revision numbered `below`: a page still in flight is
     /// aborted, and each has ended once retired. A retired page that listed any of the line sets
-    /// [`Self::held`].
-    async fn pass(&mut self, below: u64) {
+    /// [`Self::held`], and lowers `lowest_listed` to the lowest revision number it listed.
+    async fn pass(&mut self, below: u64, lowest_listed: &mut u64) {
         loop {
             let Some((number, page)) = self.pages.front_mut() else {
                 return;
@@ -871,18 +1290,20 @@ impl PagesAhead {
                 return;
             }
             page.abort();
-            if page.listed().await {
+            if let Some(listed) = page.listed().await {
                 self.held = true;
+                *lowest_listed = (*lowest_listed).min(listed);
             }
             self.pages.pop_front();
         }
     }
 
     /// Waits for the pages not waited for before, in the order requested, until the local store
-    /// holds the state of `revision`, or a page lists none of the line, which stops the wait and is
-    /// removed. A page waited for before listed the line, and had ended when the walk found the
-    /// store lacked `revision`. The pages that list the line stay requested until [`Self::pass`]
-    /// retires them or [`Self::end`] ends them.
+    /// holds the state of `revision`, or a page lists none of the line, which stops the wait
+    /// and is removed. A page waited for before listed the line, and had ended when the walk found
+    /// the store lacked `revision`. The pages that list the line stay requested until
+    /// [`Self::pass`] retires them or [`Self::end`] ends them, and lower `lowest_listed` to the
+    /// lowest revision number they listed.
     ///
     /// Not an `async fn`, which would hold a second copy of its arguments.
     #[allow(clippy::manual_async_fn)]
@@ -890,6 +1311,7 @@ impl PagesAhead {
         &'a mut self,
         repository: &'a Arc<RepositoryContext>,
         revision: Hash,
+        lowest_listed: &'a mut u64,
     ) -> impl Future<Output = Waited> + Send + 'a {
         async move {
             loop {
@@ -902,11 +1324,12 @@ impl PagesAhead {
                     else {
                         return Waited::NotHeld;
                     };
-                    if !page.listed().await {
+                    let Some(listed) = page.listed().await else {
                         let number = *number;
                         self.pages.remove(index);
                         return Waited::ListedNothing(number);
-                    }
+                    };
+                    *lowest_listed = (*lowest_listed).min(listed);
                 }
                 if stored_local(repository, revision).await {
                     self.held = true;
@@ -941,32 +1364,32 @@ fn stored_local(
 
 /// Reads the history line of `branch` from revision number `number` from the remote into the local
 /// store, down to revision number `bottom` or to the line's first revision numbered `floor` or
-/// lower, as [`LinePager::page_in`] reads a page by hash signature. The remote's page holds the
+/// lower, as [`LinePager::fetch`] reads a page by hash signature. The remote's page holds the
 /// revision its request names somewhere among the revisions it lists, newest first, and the remote
 /// picks the page's size. So the line starts at the first revision the page lists as numbered
 /// `number` or lower. Where a page ends above `bottom`, the page below it is read by the page's
 /// cursor, or where it has none, from the revision number below its oldest revision, and the line
-/// continues at the first parent of the line's last revision. Only the states of the line are
-/// cached, and the line ends at the first state that isn't its revision's own, isn't numbered
-/// below the one above it, or isn't the first parent of the one above it, and at a page whose
-/// cursor isn't the first parent of the line's last revision. Answers whether a page listed any
-/// of the line.
+/// continues at the first parent of the line's last revision. The states of the line are cached,
+/// and what `C` caches beside them, and the line ends at the first state that isn't its revision's
+/// own, isn't numbered below the one above it, or isn't the first parent of the one above it, and
+/// at a page whose cursor isn't the first parent of the line's last revision. Answers the lowest
+/// revision number the pages listed of the line, none where they listed none.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
-fn page_by_number(
+fn page_by_number<C: PageCache>(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     number: u64,
     bottom: u64,
     floor: u64,
-) -> impl Future<Output = bool> + Send {
+) -> impl Future<Output = Option<u64>> + Send {
     async move {
         let Ok(remote) = repository.remote().await else {
-            return false;
+            return None;
         };
         let Ok(revision_protocol) = remote.revision(repository.id).await else {
-            return false;
+            return None;
         };
         let mut start: RevisionListStart = RevisionListIdentifier { branch, number }.into();
         let mut above = number.saturating_add(1);
@@ -985,7 +1408,7 @@ fn page_by_number(
                             "The remote lists no page of branch {branch} from revision number {number}: {err}"
                         );
                     }
-                    return listed_any;
+                    return listed_any.then_some(above);
                 }
             };
             let line = match next {
@@ -997,14 +1420,23 @@ fn page_by_number(
                     .map_or(&[][..], |first| &response.items[first..]),
             };
             let mut listed = 0;
+            let mut gathered = C::listing(line.len());
             for item in line {
-                let Some((item_number, parent)) = line_state(item, next.unwrap_or(item.signature))
-                    .ok()
-                    .map(|state| (state.revision_number, state.parent[0]))
-                    .filter(|&(item_number, _)| item_number < above)
+                let Some((item_number, parent, metadata)) =
+                    line_state(item, next.unwrap_or(item.signature))
+                        .ok()
+                        .map(|state| {
+                            (
+                                state.revision_number,
+                                state.parent[0],
+                                state.metadata_hash(),
+                            )
+                        })
+                        .filter(|&(item_number, ..)| item_number < above)
                 else {
                     break;
                 };
+                C::list(&mut gathered, metadata);
                 listed += 1;
                 above = item_number;
                 next = Some(parent);
@@ -1013,15 +1445,16 @@ fn page_by_number(
                 }
             }
             if listed == 0 {
-                return listed_any;
+                return listed_any.then_some(above);
             }
+            C::cache_listed(repository.clone(), gathered).await;
             cache_page_states(repository.clone(), &line[..listed], 0).await;
             listed_any = true;
             if above <= bottom.max(floor)
                 || listed < line.len()
                 || !response.next_revision.is_zero() && next != Some(response.next_revision)
             {
-                return true;
+                return Some(above);
             }
             // `above` is above `bottom`, so the request's revision number is never 0, which the
             // remote reads as naming the branch's latest revision.
@@ -1054,14 +1487,15 @@ struct Listed {
 /// read by [`verified_state`]. The line runs from `revision` through the first parent each state
 /// names. A cancel of the call while the remote lists the page fails the read.
 ///
-/// Without a floor the page's states and the metadata of the revisions on the line are cached, as
-/// [`batch_load_history`] describes. The read fails where the page doesn't hold `revision`, lists
-/// a revision of the line without its own state, or lists one that isn't the first parent of the
-/// revision above it, and where the page's cursor, if set, isn't the first parent of its last
-/// revision. With a floor, only the states of the listed revisions are cached, as
-/// [`LinePager::page_in`] describes, and the line ends at the first revision that isn't the first
-/// parent of the one above it. A revision without its own state fails the read either way.
-async fn remote_page(
+/// Without a floor the page's states and what `C` caches of the revisions on the line are cached,
+/// as [`batch_load_history`] describes. The read fails where the page doesn't hold `revision`,
+/// lists a revision of the line without its own state, or lists one that isn't the first parent of
+/// the revision above it, and where the page's cursor, if set, isn't the first parent of its last
+/// revision. With a floor, the states of the listed revisions are cached, and what `C` caches of
+/// them, as [`LinePager::fetch`] describes, and the line ends at the first revision that isn't
+/// the first parent of the one above it. A revision without its own state fails the read either
+/// way.
+async fn remote_page<C: PageCache>(
     repository: Arc<RepositoryContext>,
     revision: Hash,
     floor: Option<u64>,
@@ -1098,6 +1532,7 @@ async fn remote_page(
         )));
     }
     let mut listed = 0;
+    let mut gathered = C::listing(line.len());
     let mut page: Option<Listed> = None;
     let mut next = revision;
     for item in line {
@@ -1108,6 +1543,7 @@ async fn remote_page(
         };
         next = state.parent[0];
         let number = state.revision_number;
+        C::list(&mut gathered, state.metadata_hash());
         if let Some(history) = history.as_deref_mut() {
             history.push((number, item.signature));
         }
@@ -1122,6 +1558,7 @@ async fn remote_page(
         }
     }
     if floor.is_some() {
+        C::cache_listed(repository.clone(), gathered).await;
         cache_page_states(repository, &line[..listed], 0).await;
         return Ok(page);
     }
@@ -1131,13 +1568,9 @@ async fn remote_page(
         return Err(FindError::internal(fault.to_string()));
     }
 
-    let metadata_addresses: Vec<Address> = line
-        .iter()
-        .map(|item| Address::zero_context_hash(item.metadata))
-        .collect();
     let unverified = response.items.len() - line.len();
 
-    let _ = immutable::cache(repository.clone(), metadata_addresses, true).await;
+    C::cache_listed(repository.clone(), gathered).await;
     cache_page_states(repository, &response.items, unverified).await;
 
     Ok(page)

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use bytes::Bytes;
 use lore::interface::LoreGlobalArgs;
 use lore::revision_graph::LoreRevisionIdentifier;
 use lore::revision_graph::RevisionForm;
@@ -14,7 +13,6 @@ use lore::revision_graph::locations::local_read_context;
 use lore::revision_graph::locations::local_write_context;
 use lore::revision_graph::revision_resolve::LoreRevisionGraphRevisionResolveArgs;
 use lore::revision_graph::revision_resolve::Resolved;
-use lore::revision_graph::revision_resolve::listed_revision;
 use lore::revision_graph::revision_resolve::revision_resolve;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddEntry;
@@ -59,7 +57,6 @@ use lore_revision::state::StateData;
 use lore_revision::test_util::write_not_a_state;
 use lore_revision::test_util::write_state_revision;
 use lore_storage::test_util::StoreCall;
-use lore_transport::RevisionItem;
 use lore_transport::test_util::MemoryPeer;
 
 use crate::call::test_support::recording_callback;
@@ -350,6 +347,58 @@ async fn a_number_on_a_local_branch_walks_to_it() {
         resolved(&events),
         [(LoreBranchLocation::Local, line[1], 2, branch)]
     );
+}
+
+/// A cancel of the call, armed as a function that takes a cancel runs, at the check of the walk to
+/// a revision number fails the call as cancelled.
+#[tokio::test]
+async fn a_cancel_in_the_walk_to_a_number_fails_the_call_as_cancelled() {
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::start_sweep;
+    use lore_base::cancellation::test_util::start_sweep_at;
+    use lore_base::error::Cancelled;
+    use lore_error_set::FfiError;
+
+    let (_store, handle) = open_in_memory_handle().await;
+    let repository = new_repository();
+    let branch = new_branch();
+    commit_line(handle, repository, branch, 3).await;
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let globals = LoreGlobalArgs {
+        cancel_token: token,
+        ..Default::default()
+    };
+    let in_the_walk = |site: &&'static std::panic::Location<'static>| {
+        std::path::Path::new(site.file()).ends_with(std::path::Path::new("src").join("find.rs"))
+    };
+
+    let counting = start_sweep(&within, 0);
+    let (status, _) = lore::call::armed(resolve_with(
+        globals.clone(),
+        handle,
+        repository,
+        numbered(branch, 1),
+    ))
+    .await;
+    end_sweep(&counting);
+    let sites: Vec<_> = counting.sites().into_iter().filter(in_the_walk).collect();
+    assert_eq!(status, 0);
+    assert_eq!(sites.len(), 3, "{:?}", counting.sites());
+
+    let stopping = start_sweep_at(&within, sites[0]);
+    let (status, _) = lore::call::armed(resolve_with(
+        globals,
+        handle,
+        repository,
+        numbered(branch, 1),
+    ))
+    .await;
+    end_sweep(&stopping);
+    lore::cancel::destroy(token);
+    close_handle(handle).await;
+
+    assert_eq!(status, Cancelled.ffi_code());
 }
 
 /// A hash resolves to its revision's number and the branch the revision's metadata names, though
@@ -925,76 +974,5 @@ fn a_call_without_a_record_fails_branch_not_found_only_where_no_location_holds_t
         let err = outcome.expect_err("no location resolved the revision");
         assert_eq!(err.is_branch_not_found(), branch_missing, "{misses:?}");
         assert_eq!(err.is_revision_not_found(), !branch_missing, "{misses:?}");
-    }
-}
-
-/// The bytes of the state of `revision`, read through `ctx`.
-async fn state_bytes(ctx: &Arc<RepositoryContext>, revision: Hash) -> Bytes {
-    immutable::read(
-        ctx.clone(),
-        Address::zero_context_hash(revision),
-        None,
-        immutable::read_options_from_repository(ctx),
-    )
-    .await
-    .expect("reads the state")
-}
-
-/// A remote page's item for a revision, labelled `number`, carrying `state`.
-fn item(number: u64, signature: Hash, state: Bytes) -> RevisionItem {
-    RevisionItem {
-        number,
-        signature,
-        metadata: hash(5),
-        state,
-    }
-}
-
-/// A remote page yields the revision whose own state has the number asked for, wherever the page
-/// holds it, with the metadata its state records rather than the item's, and none where no item is
-/// labelled the number. An item labelled the number whose state has another number, or isn't its
-/// revision's own though it has that number, fails as internal.
-#[tokio::test]
-async fn a_remote_page_yields_the_revision_its_state_numbers() {
-    let (store, handle) = open_in_memory_handle().await;
-    let repository = new_repository();
-    let branch = new_branch();
-    let write = local_write_context(&store, repository);
-    let (line, states, metadata, elsewhere) = in_setup_context(async {
-        let line = write_line(&write, branch, 3).await;
-        let metadata = metadata_naming(&write, branch).await;
-        let mut states = Vec::new();
-        for revision in &line {
-            states.push(state_bytes(&write, *revision).await);
-        }
-        let elsewhere = write_state_revision(&write, hash(0xB0), 2, metadata).await;
-        let elsewhere = state_bytes(&write, elsewhere).await;
-        (line, states, metadata, elsewhere)
-    })
-    .await;
-    close_handle(handle).await;
-
-    let page = [
-        item(3, line[2], states[2].clone()),
-        item(2, line[1], states[1].clone()),
-        item(1, line[0], states[0].clone()),
-    ];
-    assert_eq!(
-        listed_revision(&page, 2).expect("the page holds number 2"),
-        Some((line[1], metadata))
-    );
-    assert_eq!(
-        listed_revision(&page, 4).expect("no item is labelled 4"),
-        None
-    );
-    let mislabelled = [item(2, line[2], states[2].clone())];
-    let not_its_own = [item(2, line[1], elsewhere)];
-    for (named, page) in [("mislabelled", mislabelled), ("not its own", not_its_own)] {
-        let listed = listed_revision(&page, 2);
-
-        assert!(
-            listed.as_ref().is_err_and(|err| err.is_internal()),
-            "{named}: {listed:?}"
-        );
     }
 }

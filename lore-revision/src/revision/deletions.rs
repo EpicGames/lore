@@ -370,7 +370,8 @@ async fn walk_line(
     let mut issued = 0usize;
     let mut newer = start;
     let mut line_ended = newer.revision_number() <= bound;
-    let mut pager = find::LinePager::new(repository.clone(), shared.lines_ahead.clone());
+    let mut pager: find::LinePager =
+        find::LinePager::new(repository.clone(), shared.lines_ahead.clone());
     let mut failure = None;
     let cancellation = CancellationCheck::current();
     loop {
@@ -402,7 +403,11 @@ async fn walk_line(
                 line_ended = true;
                 break;
             }
-            pager.page_in(parent, newer.revision_number(), bound).await;
+            if let Err(cancelled) = pager.page_in(parent, newer.revision_number(), bound).await {
+                failure = Some(cancelled.into());
+                line_ended = true;
+                break;
+            }
             let older = match State::deserialize(repository.clone(), parent).await {
                 Ok(older) => older,
                 Err(err) => {

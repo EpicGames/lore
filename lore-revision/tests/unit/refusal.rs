@@ -152,8 +152,10 @@ pub(crate) enum ListingAnswer {
     /// The refusal.
     #[default]
     Refusal,
-    /// A cancel of the call.
+    /// A cancelled status, the call itself not cancelled.
     Cancelled,
+    /// A cancel of the call, which cancels `call` and answers a cancelled status.
+    CancellingTheCall(lore_revision::runtime::Cancellation),
     /// A cancel of the call for a listing from `cancelled`, and for any other, the refusal once
     /// `release` has a permit.
     CancelledFromElseHeld {
@@ -287,6 +289,10 @@ impl Revision for RefusingRevision {
         match &self.listing {
             ListingAnswer::Refusal => Err(refusal()),
             ListingAnswer::Cancelled => Err(ProtocolError::from(Cancelled)),
+            ListingAnswer::CancellingTheCall(call) => {
+                call.cancel();
+                Err(ProtocolError::from(Cancelled))
+            }
             ListingAnswer::CancelledFromElseHeld { cancelled, .. } if matches!(start, RevisionListStart::Signature(from) if from == *cancelled) => {
                 Err(ProtocolError::from(Cancelled))
             }
