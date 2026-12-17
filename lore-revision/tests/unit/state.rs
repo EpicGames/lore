@@ -1916,6 +1916,47 @@ async fn reading_the_link_list_leaves_it_editable() {
     );
 }
 
+/// One removal takes every row its selector selects out of the registry, of several repositories,
+/// and leaves the others in their order; selecting rows the registry doesn't hold changes nothing.
+#[tokio::test]
+async fn a_removal_takes_every_row_it_selects_out_of_the_link_list() {
+    let repository = null_repository().await;
+    let state = State::new();
+    for (link, node) in [(1, 2), (2, 3), (1, 4), (3, 5)] {
+        state
+            .link_add(
+                repository.clone(),
+                link_id(link),
+                BranchId::default(),
+                Hash::from([link; 32]),
+                node,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a link");
+    }
+
+    state
+        .link_remove_if_present(repository.clone(), |row| {
+            row.registers(link_id(1), 2) || row.registers(link_id(3), 5)
+        })
+        .await
+        .expect("removing the rows");
+    state
+        .link_remove_if_present(repository.clone(), |row| row.registers(link_id(2), 4))
+        .await
+        .expect("removing a row the registry doesn't hold");
+
+    let rows: Vec<(RepositoryId, NodeID)> = state
+        .link_list(repository)
+        .await
+        .expect("reading the registry")
+        .iter()
+        .map(|row| (row.repository(), row.local_node()))
+        .collect();
+    assert_eq!(rows, vec![(link_id(2), 3), (link_id(1), 4)]);
+}
+
 /// Replacing the row of a link the registry doesn't hold fails as not found, and leaves the
 /// registry as it was.
 #[tokio::test]

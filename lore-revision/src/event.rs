@@ -99,6 +99,7 @@ use crate::event::revision_tree::LoreRevisionTreeCloseCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeCommitCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeDeleteCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeInfoEventData;
+use crate::event::revision_tree::LoreRevisionTreeLinkEventData;
 use crate::event::revision_tree::LoreRevisionTreeListChildrenBeginEventData;
 use crate::event::revision_tree::LoreRevisionTreeLoadedEventData;
 use crate::event::revision_tree::LoreRevisionTreeMetadataClearCompleteEventData;
@@ -1430,6 +1431,8 @@ pub enum LoreEvent {
     /// A prefetch has failed to fetch more items than it reports one by one, and counts the
     /// rest.
     RepositoryPrefetchManyFailed(LoreRepositoryPrefetchManyFailedEventData),
+    /// One link of a revision tree.
+    RevisionTreeLink(LoreRevisionTreeLinkEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

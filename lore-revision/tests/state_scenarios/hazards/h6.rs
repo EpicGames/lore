@@ -155,6 +155,7 @@ async fn a_pending_discard_and_its_drain_whose_blocks_fail_to_load() {
                 d,
                 p,
                 lore_storage::hash::hash_string("d"),
+                &mut Vec::new(),
             )
             .await;
         assert!(
@@ -232,6 +233,7 @@ async fn a_pending_discard_marks_the_chains_after_one_that_fails() {
                 d,
                 p,
                 lore_storage::hash::hash_string("d"),
+                &mut Vec::new(),
             )
             .await;
         store.fail(false);
@@ -290,6 +292,7 @@ fn a_drain_dropped_while_it_loads_leaves_the_queue() {
                         d,
                         p,
                         lore_storage::hash::hash_string("d"),
+                        &mut Vec::new(),
                     )
                     .await;
                 store.fail(false);

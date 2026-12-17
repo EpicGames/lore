@@ -3009,7 +3009,7 @@ async fn stage_delete_replaced(
 ) -> Result<(), StageError> {
     if let Some(link) = link {
         state
-            .link_remove_if_present(repository.clone(), link, node_id)
+            .link_remove_if_present(repository.clone(), |row| row.registers(link, node_id))
             .await
             .forward::<StageError>("Failed to remove link")?;
     }
@@ -3072,11 +3072,10 @@ pub(crate) async fn stage_delete(
             let child_path = relative_path.join(child_name);
             if child_node.is_link() {
                 // Boxed: only a link reaches it, and inline it would sit in every delete's future.
-                Box::pin(state.link_remove_if_present(
-                    repository.clone(),
-                    child_node.address.context.into(),
-                    child_node_id,
-                ))
+                let link = child_node.address.context.into();
+                Box::pin(state.link_remove_if_present(repository.clone(), |row| {
+                    row.registers(link, child_node_id)
+                }))
                 .await
                 .forward::<StageError>("Failed to remove link")?;
             }

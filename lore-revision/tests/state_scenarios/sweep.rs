@@ -409,7 +409,13 @@ fn a_pending_subtree_drained_by_the_sweep_leaves_nothing_for_the_next() {
                 let tree = Tree::spread(&["s/t/a", "q"], "fill", &["s/t/b"]).await;
                 let (s, t) = (tree.id("s"), tree.id("s/t"));
                 tree.state
-                    .node_discard_pending(tree.repository.clone(), t, s, hash_string("t"))
+                    .node_discard_pending(
+                        tree.repository.clone(),
+                        t,
+                        s,
+                        hash_string("t"),
+                        &mut Vec::new(),
+                    )
                     .await
                     .expect("the delete")
                     .expect("'s/t' stands where it was found");

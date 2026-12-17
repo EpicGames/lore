@@ -6207,12 +6207,10 @@ async fn graft_unregister_deleted_links(
         .iter()
         .filter(|change| change.action == FileAction::Delete && change.from.is_link())
     {
+        let link = deleted.from.address.context.into();
+        let node = deleted.from.mapping.node;
         state_staged
-            .link_remove_if_present(
-                repository.clone(),
-                deleted.from.address.context.into(),
-                deleted.from.mapping.node,
-            )
+            .link_remove_if_present(repository.clone(), |row| row.registers(link, node))
             .await
             .forward::<MergeError>("removing adopted link")?;
     }
@@ -7676,9 +7674,10 @@ async fn restore_conflicted_paths(
         .forward::<MergeError>("listing the rolled-back link's links")?;
     for nested in nested_links {
         // The rollback removes a link the merge brought in, with all it holds.
-        if !base_links.iter().any(|row| {
-            row.local_node == nested.local_node && row.repository == nested.base.repository
-        }) {
+        if !base_links
+            .iter()
+            .any(|row| row.registers(nested.base.repository, nested.local_node))
+        {
             continue;
         }
         let (nested_base, base_link_node, nested_merged) = tokio::try_join!(

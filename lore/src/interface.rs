@@ -10304,6 +10304,52 @@ pub extern "C" fn lore_revision_tree_list_children_async(
     run_asynchronously(globals, args, callback, dispatch_command);
 }
 
+pub type LoreRevisionTreeLinkListArgs =
+    crate::revision_tree::link_list::LoreRevisionTreeLinkListArgs;
+
+/// Stream the links of a loaded revision tree, one event per link, in the order the tree's link
+/// list holds them.
+///
+/// This call does not take a cancel yet.
+///
+/// A link is a row of the link list whose node is a link node of the tree, not staged for
+/// deletion, mounting the repository the row names; a row whose node is anything else is passed
+/// over. Each event carries the link node, the linked repository, the revision the link list pins
+/// it at, the stored branch (zero: the link follows the branch of the revision holding it), the
+/// link flags and the folder the link node exposes, a node id of the revision the link node names.
+/// Nothing is read from the linked repository, so the call reports no paths and no branch names.
+/// Memory while the call runs is one row per row of the link list, those it passes over included.
+/// Adds and deletions on the same handle may run beside the call, so a link they add or delete
+/// meanwhile may be reported or not. An unknown or closed handle completes with
+/// `LORE_ERROR_CODE_INVALID_ARGUMENTS` and no event. A link list or link node that cannot be read
+/// completes the call with `LORE_ERROR_CODE_INTERNAL` after the events before it, or with
+/// `LORE_ERROR_CODE_SLOW_DOWN` where the store asked the read to slow down, which a caller can
+/// retry.
+///
+/// | Terminal event                  | Payload                                | Notes                                           |
+/// |---------------------------------|----------------------------------------|-------------------------------------------------|
+/// | `LORE_EVENT_REVISION_TREE_LINK` | `lore_revision_tree_link_event_data_t` | One per link; none where the tree holds no link |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_revision_tree_link_list(
+    globals: &LoreGlobalArgs,
+    args: &LoreRevisionTreeLinkListArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Stream the links of a loaded revision tree (async variant).
+///
+/// This call does not take a cancel yet.
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_revision_tree_link_list_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreRevisionTreeLinkListArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
 pub type LoreRevisionTreeNodeInfoArgs =
     crate::revision_tree::node_info::LoreRevisionTreeNodeInfoArgs;
 
@@ -10529,7 +10575,10 @@ pub type LoreRevisionTreeDeleteArgs = crate::revision_tree::delete::LoreRevision
 /// revision yet, so it leaves the tree outright instead: it stops being listed,
 /// `lore_revision_tree_node_info` answers for it as for a freed id, and the next
 /// commit that goes ahead frees its node id. A link is removed as one node — its
-/// subtree belongs to the linked repository's tree.
+/// subtree belongs to the linked repository's tree. The row of every link node the
+/// call removes, an entry's own or one below it, leaves the tree's link list, so
+/// `lore_revision_tree_link_list` reports it no more and the commit registers it no
+/// more; a link node with no row in the list is removed as any node is.
 ///
 /// A staged deletion is reversible: `lore_revision_tree_add` of the same name
 /// under the same parent with the same kind restores the node. A zero
@@ -10537,7 +10586,10 @@ pub type LoreRevisionTreeDeleteArgs = crate::revision_tree::delete::LoreRevision
 /// replaces it, as on `lore_revision_tree_modify`. Only the named node comes back
 /// — restoring a directory leaves its children staged for deletion, so each has to
 /// be added back in turn. An added node that left the tree is not restorable:
-/// adding its name again creates a new node.
+/// adding its name again creates a new node. A link node restored so has no row in
+/// the link list: its row left the list with the deletion, and the add writes none,
+/// so `lore_revision_tree_link_list` doesn't report it and the commit doesn't
+/// register it.
 ///
 /// Each entry's subtree is checked before any of it is staged: an added directory
 /// in it holding a live node the loaded revision holds, moved there, fails the
@@ -10547,10 +10599,10 @@ pub type LoreRevisionTreeDeleteArgs = crate::revision_tree::delete::LoreRevision
 /// one directory run one after another. Memory while the call runs is proportional to
 /// the entry count times the tasks the work spreads over, plus two adjacent depth
 /// levels of the tracked subtrees being removed, plus one record per added subtree
-/// root found, plus, while an entry's subtree is checked, its directories still to
-/// walk. Entries report in entry order once the whole batch has been walked.
-/// The root cannot be deleted, and an entry whose ancestor another entry deletes
-/// is rejected rather than removed twice.
+/// root found and one per link node reached, plus, while an entry's subtree is
+/// checked, its directories still to walk. Entries report in entry order once the
+/// whole batch has been walked. The root cannot be deleted, and an entry whose
+/// ancestor another entry deletes is rejected rather than removed twice.
 ///
 /// A delete or move call waits for any other delete or move call on the same handle
 /// to finish, so they apply one after the other, each checking its entries against

@@ -808,6 +808,7 @@ fn a_pending_discard_logs_its_detach_its_queue_and_its_marks() {
                         tree.id("d"),
                         ROOT_NODE,
                         hash_string("d"),
+                        &mut Vec::new(),
                     )
                     .await
                     .expect("'d' is discarded");

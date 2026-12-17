@@ -3,7 +3,8 @@
 //! `lore_revision_tree_delete` — remove a batch of subtrees from the revision
 //! being built. A node the loaded revision holds is staged for deletion and
 //! stays in the tree until commit freezes it; a node this handle added has
-//! nothing to delete and is discarded outright.
+//! nothing to delete and is discarded outright. The row of a link node removed
+//! either way leaves the tree's link list.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use lore_base::error::InvalidArguments;
 use lore_base::error::SlowDown;
 use lore_base::lore_spawn;
 use lore_base::runtime::processor_count;
+use lore_base::types::RepositoryId;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
@@ -204,6 +206,7 @@ struct Planned {
     name_hash: u64,
     staged_add: bool,
     directory: bool,
+    link: bool,
 }
 
 /// Checks `entries` as a call does, reporting a rejection on its entry, or each entry cancelled.
@@ -293,6 +296,7 @@ async fn plan(
             name_hash: node.name_hash,
             staged_add: node.is_staged_add(),
             directory: node.is_directory(),
+            link: node.is_link(),
         });
     }
 
@@ -348,8 +352,8 @@ struct AddedRoot {
     entry_index: usize,
 }
 
-/// What a group of a level found: its nodes staged and its failures per entry, in `T`, the
-/// tracked children making the next level, and the added children.
+/// What a group of a level found: its nodes staged, its failures per entry and the link nodes it
+/// reached, in `T`, the tracked children making the next level, and the added children.
 #[derive(Default)]
 struct LevelFound<T> {
     tally: T,
@@ -357,17 +361,29 @@ struct LevelFound<T> {
     added: Vec<AddedRoot>,
 }
 
-/// Per entry of the batch, how many nodes the delete removed, and how it failed.
+/// Per entry of the batch, how many nodes the delete removed and how it failed, and the link nodes
+/// the delete reached.
 struct Applied {
     counts: Vec<u64>,
     failed: Vec<EntryFailure>,
+    links: Vec<ReachedLink>,
 }
 
-/// Per entry a fan-out task's items reached, a count and how it failed, consecutive items of one
-/// entry folded into one run, so a task's memory and its merge follow its items, not the batch's
-/// entries.
+/// The link nodes a fan-out task reached, and per entry its items reached, a count and how it
+/// failed, consecutive items of one entry folded into one run, so a task's memory and its merge
+/// follow its items, not the batch's entries.
 #[derive(Default)]
-struct Runs(Vec<Run>);
+struct Runs {
+    runs: Vec<Run>,
+    links: Vec<ReachedLink>,
+}
+
+/// A link node the delete reached, and the entry that reached it.
+#[derive(Clone, Copy)]
+struct ReachedLink {
+    node_id: NodeID,
+    entry: usize,
+}
 
 /// What consecutive items of one entry counted, and how they failed.
 #[derive(Clone, Copy)]
@@ -377,14 +393,18 @@ struct Run {
     failure: EntryFailure,
 }
 
-/// Where a group counts its entries' nodes and failures: the call's [`Applied`], or a fan-out
-/// task's [`Runs`].
+/// Where a group counts its entries' nodes and failures and notes the link nodes they reach: the
+/// call's [`Applied`], or a fan-out task's [`Runs`].
 trait Tally: Send {
     /// Counts `by` more nodes removed for `entry`.
     fn count(&mut self, entry: usize, by: u64);
 
     /// Fails `entry` as `failure` says, keeping the stronger failure.
     fn fail(&mut self, entry: usize, failure: EntryFailure);
+
+    /// Notes `node_id`, a link node `entry` reached, whose row leaves the link list where the
+    /// delete removes the node ([`drop_link_rows`]).
+    fn reach_link(&mut self, entry: usize, node_id: NodeID);
 }
 
 impl Tally for Applied {
@@ -395,13 +415,17 @@ impl Tally for Applied {
     fn fail(&mut self, entry: usize, failure: EntryFailure) {
         self.failed[entry].merge(failure);
     }
+
+    fn reach_link(&mut self, entry: usize, node_id: NodeID) {
+        self.links.push(ReachedLink { node_id, entry });
+    }
 }
 
 impl Tally for Runs {
     fn count(&mut self, entry: usize, by: u64) {
-        match self.0.last_mut() {
+        match self.runs.last_mut() {
             Some(run) if run.entry == entry => run.count += by,
-            _ => self.0.push(Run {
+            _ => self.runs.push(Run {
                 entry,
                 count: by,
                 failure: EntryFailure::NONE,
@@ -410,14 +434,18 @@ impl Tally for Runs {
     }
 
     fn fail(&mut self, entry: usize, failure: EntryFailure) {
-        match self.0.last_mut() {
+        match self.runs.last_mut() {
             Some(run) if run.entry == entry => run.failure.merge(failure),
-            _ => self.0.push(Run {
+            _ => self.runs.push(Run {
                 entry,
                 count: 0,
                 failure,
             }),
         }
+    }
+
+    fn reach_link(&mut self, entry: usize, node_id: NodeID) {
+        self.links.push(ReachedLink { node_id, entry });
     }
 }
 
@@ -427,6 +455,7 @@ impl Applied {
         Self {
             counts: vec![0u64; entry_count],
             failed: vec![EntryFailure::NONE; entry_count],
+            links: Vec::new(),
         }
     }
 
@@ -438,12 +467,13 @@ impl Applied {
         self
     }
 
-    /// Takes in what a fan-out task counted.
-    fn take_runs(&mut self, runs: Runs) {
-        for run in runs.0 {
+    /// Takes in what a fan-out task counted, and the link nodes it reached.
+    fn take_runs(&mut self, mut runs: Runs) {
+        for run in &runs.runs {
             self.count(run.entry, run.count);
             self.fail(run.entry, run.failure);
         }
+        take_all(&mut self.links, &mut runs.links);
     }
 
     /// Reports each entry's outcome, an entry that failed with a count of zero, whatever part
@@ -641,8 +671,8 @@ fn take_all<T>(into: &mut Vec<T>, from: &mut Vec<T>) {
 }
 
 /// Sorts the children of `item`, its chain starting at `head`, into `found`: tracked ones for
-/// the next level, added ones as roots to detach.
-async fn sort_children<T>(
+/// the next level, a tracked link noted as reached as well, and added ones as roots to detach.
+async fn sort_children<T: Tally>(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     item: &Tracked,
@@ -679,6 +709,9 @@ async fn sort_children<T>(
                 entry_index: item.entry_index,
             });
         } else {
+            if child.is_link() {
+                found.tally.reach_link(item.entry_index, child_id);
+            }
             found.next.push(Tracked {
                 node_id: child_id,
                 parent: item.node_id,
@@ -774,21 +807,76 @@ async fn detach_added(
 }
 
 /// Detaches `roots` one after another onto the State's pending queue, counting each root's
-/// subtree for its entry; a root no longer where the delete found it fails its entry.
+/// subtree for its entry and noting the link nodes it discards; a root no longer where the delete
+/// found it fails its entry.
 async fn detach_group<T: Tally>(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     roots: &[AddedRoot],
     tally: &mut T,
 ) {
+    let mut links = Vec::new();
     for root in roots {
         match state
-            .node_discard_pending(context.clone(), root.node_id, root.parent, root.name_hash)
+            .node_discard_pending(
+                context.clone(),
+                root.node_id,
+                root.parent,
+                root.name_hash,
+                &mut links,
+            )
             .await
         {
             Ok(Some(count)) => tally.count(root.entry_index, count),
             Ok(None) => tally.fail(root.entry_index, EntryFailure::INTERNAL),
             Err(error) => tally.fail(root.entry_index, EntryFailure::of(&error)),
+        }
+        for node_id in links.drain(..) {
+            tally.reach_link(root.entry_index, node_id);
+        }
+    }
+}
+
+/// Takes the rows of the link nodes the delete reached out of the tree's link list, in one edit
+/// for the batch, each where the delete left its node staged for deletion or discarded: a link
+/// node it did not remove keeps its row, and a link node with no row is removed as any node is. A
+/// link node that cannot be read fails the entry that reached it, and a link list that cannot be
+/// read fails every entry that removed a link node.
+///
+/// A cold path, boxed by [`apply`]: only a batch that reaches a link node runs it, and its reads
+/// would otherwise sit in the future of every delete.
+async fn drop_link_rows(
+    state: &Arc<State>,
+    context: &Arc<RepositoryContext>,
+    applied: &mut Applied,
+) {
+    let links = std::mem::take(&mut applied.links);
+    let mut rows: Vec<(RepositoryId, NodeID, usize)> = Vec::with_capacity(links.len());
+    for link in links {
+        match state.node(context.clone(), link.node_id).await {
+            Ok(node) if node.is_link() && (node.is_staged_delete() || node.is_discarded()) => {
+                rows.push((node.address.context.into(), link.node_id, link.entry));
+            }
+            Ok(_) => {}
+            Err(error) => applied.fail(link.entry, EntryFailure::of(&error)),
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    rows.sort_unstable();
+    let removed = state
+        .link_remove_if_present(context.clone(), |row| {
+            rows.binary_search_by(|&(repository, node_id, _)| {
+                (repository, node_id).cmp(&(row.repository(), row.local_node()))
+            })
+            .is_ok()
+        })
+        .await;
+    if let Err(error) = removed {
+        let failure = EntryFailure::of(&error);
+        for &(_, _, entry) in &rows {
+            applied.fail(entry, failure);
         }
     }
 }
@@ -818,7 +906,8 @@ pub async fn apply_plan(
 /// stage. Tracked nodes are staged for deletion a level at a time, top-down, each level read from
 /// the chain heads the level above read under its marks' locks, so a child added or restored
 /// meanwhile is reached, staged and counted, or refused under the lock, and the added subtrees the
-/// entries that have not failed reached are detached onto the pending queue.
+/// entries that have not failed reached are detached onto the pending queue. Last, the rows of the
+/// link nodes it removed leave the link list ([`drop_link_rows`]).
 ///
 /// No added subtree is checked again after the marks: an added directory the check did not see,
 /// added since, holds only added nodes. A tracked node stands below an added directory only where
@@ -848,6 +937,9 @@ fn apply<'a>(
             &mut found.tally,
         )
         .await;
+        if !found.tally.links.is_empty() {
+            Box::pin(drop_link_rows(state, context, &mut found.tally)).await;
+        }
         found.tally
     }
 }
@@ -855,7 +947,8 @@ fn apply<'a>(
 /// Checks each entry's subtree ([`mixed`]), failing in the [`LevelFound`] it answers an entry whose
 /// subtree holds a tracked node below an added directory, or cannot be read, with nothing staged or
 /// detached, and sorts the entries left: an added root into the [`LevelFound`], a tracked one into
-/// the level answered beside it, the first to stage. Mutates nothing. A subtree is walked only
+/// the level answered beside it, the first to stage, a tracked link noted in the [`LevelFound`] as
+/// reached as well. Mutates nothing. A subtree is walked only
 /// while the State may hold a tracked node below an added directory
 /// ([`State::may_hold_tracked_below_added`]): unset, no subtree can be mixed, whatever the staged
 /// marks of its directories, since a move notes it before any mark, under the moves permit this
@@ -898,6 +991,9 @@ async fn check_entries(
                 entry_index,
             });
         } else {
+            if item.link {
+                found.tally.reach_link(entry_index, item.node_id);
+            }
             level.push(Tracked {
                 node_id: item.node_id,
                 parent: item.parent,
@@ -925,7 +1021,10 @@ async fn check_entries(
 /// `node_info` reads it as a freed id does, and the next commit that goes ahead frees
 /// its node id.
 /// A link is staged or discarded as one node; its subtree lives in the linked
-/// repository's tree, which this verb does not touch.
+/// repository's tree, which this verb does not touch. The row of every link node the
+/// delete stages or discards, an entry's own or one below it, leaves the tree's link
+/// list, so the commit registers it no more; a link node with no row in the list is
+/// removed as any node is.
 ///
 /// A staged deletion is reversible through `add`: adding the same name under the
 /// same parent with the same kind restores the node, staged as a modification.
@@ -934,7 +1033,9 @@ async fn check_entries(
 /// on `modify`. Only the node named comes back: restoring a directory leaves every
 /// child still staged for deletion, since a restore cannot know which of them the
 /// caller wants, so each has to be added back in turn. A discarded node is not
-/// restorable — its id is gone, and adding the name again creates a new node.
+/// restorable — its id is gone, and adding the name again creates a new node. A
+/// link node restored so has no row in the link list: its row left the list with
+/// the deletion, and the add writes none.
 ///
 /// The call as a whole reports on `RevisionTreeBatchComplete`, carrying the
 /// call's own `batch_id` and firing exactly once — after any per-entry
@@ -971,9 +1072,9 @@ async fn check_entries(
 /// a count and a failure only for the entries its own items reach. Added to
 /// that are two adjacent levels of the tracked subtrees being removed, the one
 /// being staged and the next, collected from the chain heads its marks read, at a
-/// few dozen bytes per node; one record per added subtree root found, held to the
-/// end of the batch; and, while an entry's subtree is checked, its directories
-/// still to walk.
+/// few dozen bytes per node; one record per added subtree root found, and one per
+/// link node reached, held to the end of the batch; and, while an entry's subtree is
+/// checked, its directories still to walk.
 ///
 /// Each entry's subtree is checked before any of it is staged, walking every
 /// directory of it but those staged for deletion: an added directory holding a

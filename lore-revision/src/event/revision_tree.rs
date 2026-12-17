@@ -4,12 +4,13 @@
 //!
 //! Each verb in the `lore_revision_tree_*` namespace terminates a call with
 //! one of these events. Successful reads (`resolve_path`, `list_children`,
-//! `node_info`, `node_path`, `metadata_get`) carry the result on the event
+//! `node_info`, `node_path`, `metadata_get`, `link_list`) carry the result on the event
 //! payload; writes (`add`, `delete`, `modify`, `move`, `metadata_set`,
 //! `commit`, `close`) carry an outcome discriminator. All structs are
 //! `#[repr(C)]` PODs that cbindgen emits into the public capi header.
 
 use lore_base::types::Address;
+use lore_base::types::BranchId;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::RepositoryId;
@@ -498,5 +499,41 @@ pub struct LoreRevisionTreeListChildrenBeginEventData {
     pub revision: Hash,
     /// The outcome: on a failure of the State, any code of the State's error set, while
     /// `Complete` reports the verb's own code.
+    pub error_code: LoreErrorCode,
+}
+
+/// Per-link event from `link_list`, one per row of the tree's link list whose node is a live link,
+/// in the order the list holds them. The caller correlates entries by `id` and detects the end of
+/// the list by the trailing `Complete` event.
+#[repr(C)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    PartialEq,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreRevisionTreeLinkEventData {
+    /// Correlation id of the originating call.
+    pub id: u64,
+    /// The link node.
+    pub node_id: NodeID,
+    /// The linked repository.
+    pub repository: RepositoryId,
+    /// The revision of the linked repository the link pins, as the link list holds it.
+    pub revision: Hash,
+    /// The branch of the linked repository the link follows, zero where it follows the branch of
+    /// the revision holding it.
+    pub branch: BranchId,
+    /// The link flags. Bit 0 set: the link does not follow its parent onto new branches.
+    pub flags: u32,
+    /// The folder the link exposes, as the link node holds it: a node id of the revision the
+    /// link node names, the root node where the link exposes the whole linked repository.
+    pub source_node_id: NodeID,
+    /// The outcome of the call.
     pub error_code: LoreErrorCode,
 }

@@ -7,6 +7,7 @@ mod commit;
 mod delete;
 mod handle;
 mod info;
+mod link_list;
 mod list_children;
 mod load;
 mod metadata_clear;

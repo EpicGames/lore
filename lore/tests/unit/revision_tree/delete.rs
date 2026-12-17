@@ -18,15 +18,18 @@ use lore::revision_tree::node_info::LoreRevisionTreeNodeInfoArgs;
 use lore::revision_tree::node_info::node_info;
 use lore::storage::handle as storage_handle;
 use lore_base::types::Address;
+use lore_base::types::BranchId;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
+use lore_base::types::RepositoryId;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
+use lore_revision::link::LinkFlags;
 use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::NodeFileMode;
@@ -38,20 +41,32 @@ use crate::call::test_support::Recorded;
 use crate::call::test_support::complete_message;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
+use crate::revision_tree::support::DELETE_BATCH_ID;
+use crate::revision_tree::support::add_link_node;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::added_nodes;
 use crate::revision_tree::support::assert_entries_then_batch_then_complete;
 use crate::revision_tree::support::batch_outcomes;
 use crate::revision_tree::support::children_of;
+use crate::revision_tree::support::link_events;
+use crate::revision_tree::support::link_rows;
+use crate::revision_tree::support::linked_revision;
 use crate::revision_tree::support::load_handle;
+use crate::revision_tree::support::load_tree_at;
 use crate::revision_tree::support::node_info_event;
+use crate::revision_tree::support::obliterate_link_list;
+use crate::revision_tree::support::register_link_row;
 use crate::revision_tree::support::release;
+use crate::revision_tree::support::run_commit;
+use crate::revision_tree::support::run_delete;
+use crate::revision_tree::support::run_link_list;
+use crate::revision_tree::support::seed;
 use crate::revision_tree::support::set_mode_bits;
 use crate::revision_tree::support::settle;
 
 /// Call-level id every test batch is submitted under, distinct from the
 /// per-entry ids so the two cannot be confused in an assertion.
-const CALL_ID: u64 = 700;
+const CALL_ID: u64 = DELETE_BATCH_ID;
 
 fn delete_outcomes(events: &[LoreEvent]) -> Vec<(u64, u64, LoreErrorCode)> {
     events
@@ -117,38 +132,6 @@ fn add_entry(
         size: 10,
         address: address(1, file_id()),
     }
-}
-
-/// Seed one node under `parent` and return its node id.
-async fn seed(handle: LoreRevisionTree, parent: NodeID, name: &str, kind: LoreNodeType) -> NodeID {
-    let (status, events) = run_add(handle, vec![add_entry(1, parent, name, kind)]).await;
-    assert_eq!(status, 0, "seeding {name} must succeed");
-    let (node_id, error_code) = add_outcome(&events, 1).expect("seeding must report a node id");
-    assert_eq!(
-        error_code,
-        LoreErrorCode::None,
-        "seeding {name} must report no error"
-    );
-    node_id
-}
-
-async fn run_delete(
-    handle: LoreRevisionTree,
-    entries: Vec<LoreRevisionTreeDeleteEntry>,
-) -> (i32, Recorded) {
-    let (sink, callback) = recording_callback();
-    let status = delete(
-        LoreGlobalArgs::default(),
-        LoreRevisionTreeDeleteArgs {
-            batch_id: CALL_ID,
-            handle,
-            entries: LoreArray::from_vec(entries),
-        },
-        callback,
-    )
-    .await;
-    let events = take_recorded(&sink);
-    (status, events)
 }
 
 /// The common deletion: a subtree the loaded revision holds is staged, every
@@ -2151,4 +2134,278 @@ async fn an_added_root_moved_from_its_place_fails_its_entry_alone() {
         "the entry whose root moved fails alone"
     );
     release(handle, store_handle_id);
+}
+
+/// The rows of the link list of the tree behind `handle`, as `(repository, link node)`.
+async fn link_row_nodes(handle: LoreRevisionTree) -> Vec<(RepositoryId, NodeID)> {
+    link_rows(handle)
+        .await
+        .into_iter()
+        .map(|(repository, node, ..)| (repository, node))
+        .collect()
+}
+
+/// The link node of every link `link_list` reports for the tree behind `handle`.
+async fn listed_links(handle: LoreRevisionTree) -> Vec<NodeID> {
+    let (status, events) = run_link_list(handle, 60).await;
+    assert_eq!(status, 0, "listing the links must succeed, got {events:?}");
+    link_events(&events)
+        .into_iter()
+        .map(|(_, node, ..)| node)
+        .collect()
+}
+
+/// Deleting a link the loaded revision holds takes its row out of the link list, so the link is
+/// no longer listed and the revision the next commit makes registers it no more. The other link's
+/// row stays.
+#[tokio::test]
+async fn deleting_a_link_the_loaded_revision_holds_takes_its_row_out_of_the_link_list() {
+    let (linked, committer) =
+        linked_revision("delete-loaded-link-row", Partition::from([0xe1u8; 16])).await;
+    let handle = load_tree_at(linked.store, linked.partition, linked.revision).await;
+
+    let (status, events) = run_delete(handle, vec![entry(10, linked.tools)]).await;
+
+    assert_eq!(status, 0, "deleting the link must succeed, got {events:?}");
+    assert_eq!(delete_outcomes(&events), vec![(10, 1, LoreErrorCode::None)]);
+    assert_eq!(
+        link_row_nodes(handle).await,
+        vec![(linked.lib_row.0, linked.lib)]
+    );
+    assert_eq!(listed_links(handle).await, vec![linked.lib]);
+
+    let committed = run_commit(handle, 61).await;
+    let reloaded = load_tree_at(linked.store, linked.partition, committed).await;
+    assert_eq!(
+        link_row_nodes(reloaded).await,
+        vec![(linked.lib_row.0, linked.lib)],
+        "the committed revision registers the deleted link no more"
+    );
+    rt_handle::unregister(reloaded);
+    rt_handle::unregister(handle);
+    release(committer, linked.store.handle_id);
+}
+
+/// Deleting a directory the loaded revision holds takes the rows of the links below it out of the
+/// link list.
+#[tokio::test]
+async fn deleting_a_directory_takes_the_rows_of_the_links_below_it_out_of_the_link_list() {
+    let (linked, committer) = linked_revision(
+        "delete-loaded-directory-link-row",
+        Partition::from([0xe2u8; 16]),
+    )
+    .await;
+    let handle = load_tree_at(linked.store, linked.partition, linked.revision).await;
+
+    let (status, events) = run_delete(handle, vec![entry(10, linked.vendor)]).await;
+
+    assert_eq!(
+        status, 0,
+        "deleting the directory must succeed, got {events:?}"
+    );
+    assert_eq!(delete_outcomes(&events), vec![(10, 2, LoreErrorCode::None)]);
+    assert_eq!(
+        link_row_nodes(handle).await,
+        vec![(linked.tools_row.0, linked.tools)]
+    );
+    assert_eq!(listed_links(handle).await, vec![linked.tools]);
+    rt_handle::unregister(handle);
+    release(committer, linked.store.handle_id);
+}
+
+/// Deleting links the delete reaches in tasks of their own, on a level of tracked directories it
+/// spreads over tasks and among added roots of several directories, takes every one of their rows
+/// out of the link list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_links_reached_over_several_tasks_takes_every_row_out_of_the_link_list() {
+    let (handle, store_handle_id) =
+        load_handle("delete-link-rows-over-tasks", Partition::from([0xe8u8; 16])).await;
+    let repository = RepositoryId::from([0xd3u8; 16]);
+    let pin = (repository, Hash::from_u64(0xd3), BranchId::default());
+    let mount = (repository, pin.1, ROOT_NODE);
+    let outer = seed(handle, ROOT_NODE, "outer", LoreNodeType::Directory).await;
+    let mut tracked = vec![outer];
+    let mut links = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let directory = seed(handle, outer, name, LoreNodeType::Directory).await;
+        let link = add_link_node(handle, directory, "lib", mount).await;
+        tracked.extend([directory, link]);
+        links.push(link);
+    }
+    let mut added = Vec::new();
+    for name in ["p", "q"] {
+        let directory = seed(handle, ROOT_NODE, name, LoreNodeType::Directory).await;
+        tracked.push(directory);
+        added.push(add_link_node(handle, directory, "lib", mount).await);
+    }
+    settle(handle, &tracked).await;
+    let kept = add_link_node(handle, ROOT_NODE, "kept", mount).await;
+    for &node in links.iter().chain(&added).chain([&kept]) {
+        register_link_row(handle, node, pin, LinkFlags::NoFlags).await;
+    }
+
+    let (status, events) = run_delete(
+        handle,
+        vec![entry(10, outer), entry(11, added[0]), entry(12, added[1])],
+    )
+    .await;
+
+    assert_eq!(status, 0, "deleting the links must succeed, got {events:?}");
+    assert_eq!(
+        delete_outcomes(&events),
+        vec![
+            (10, 9, LoreErrorCode::None),
+            (11, 1, LoreErrorCode::None),
+            (12, 1, LoreErrorCode::None)
+        ]
+    );
+    assert_eq!(link_row_nodes(handle).await, vec![(repository, kept)]);
+    release(handle, store_handle_id);
+}
+
+/// A delete the checks reject changes no row of the link list.
+#[tokio::test]
+async fn a_rejected_delete_keeps_the_rows_of_its_links() {
+    let (linked, committer) =
+        linked_revision("delete-rejected-link-row", Partition::from([0xe3u8; 16])).await;
+    let handle = load_tree_at(linked.store, linked.partition, linked.revision).await;
+
+    let (status, events) =
+        run_delete(handle, vec![entry(10, linked.tools), entry(11, ROOT_NODE)]).await;
+
+    assert_eq!(status, LoreErrorCode::InvalidArguments as i32);
+    assert_eq!(
+        delete_outcomes(&events),
+        vec![(11, 0, LoreErrorCode::InvalidArguments)]
+    );
+    assert_eq!(
+        link_row_nodes(handle).await,
+        vec![
+            (linked.lib_row.0, linked.lib),
+            (linked.tools_row.0, linked.tools)
+        ]
+    );
+    rt_handle::unregister(handle);
+    release(committer, linked.store.handle_id);
+}
+
+/// Deleting a link this handle added takes its row out of the link list, and deleting a link node
+/// with no row leaves the other rows as they were.
+#[tokio::test]
+async fn deleting_a_link_this_handle_added_takes_its_row_out_of_the_link_list() {
+    let (handle, store_handle_id) =
+        load_handle("delete-added-link-row", Partition::from([0xe4u8; 16])).await;
+    let repository = RepositoryId::from([0xd1u8; 16]);
+    let pin = (repository, Hash::from_u64(0xd1), BranchId::default());
+    let added = add_link_node(handle, ROOT_NODE, "added", (repository, pin.1, ROOT_NODE)).await;
+    let kept = add_link_node(handle, ROOT_NODE, "kept", (repository, pin.1, ROOT_NODE)).await;
+    let bare = add_link_node(handle, ROOT_NODE, "bare", (repository, pin.1, ROOT_NODE)).await;
+    register_link_row(handle, added, pin, LinkFlags::NoFlags).await;
+    register_link_row(handle, kept, pin, LinkFlags::NoFlags).await;
+
+    let (status, events) = run_delete(handle, vec![entry(10, added), entry(11, bare)]).await;
+
+    assert_eq!(status, 0, "deleting the links must succeed, got {events:?}");
+    assert_eq!(
+        delete_outcomes(&events),
+        vec![(10, 1, LoreErrorCode::None), (11, 1, LoreErrorCode::None)]
+    );
+    assert_eq!(link_row_nodes(handle).await, vec![(repository, kept)]);
+    release(handle, store_handle_id);
+}
+
+/// Deleting a directory this handle added, which the delete detaches whole, takes the rows of the
+/// links it holds at any depth out of the link list.
+#[tokio::test]
+async fn deleting_an_added_directory_takes_the_rows_of_the_links_it_holds_out_of_the_link_list() {
+    let (handle, store_handle_id) = load_handle(
+        "delete-added-directory-link-row",
+        Partition::from([0xe5u8; 16]),
+    )
+    .await;
+    let repository = RepositoryId::from([0xd2u8; 16]);
+    let pin = (repository, Hash::from_u64(0xd2), BranchId::default());
+    let outer = seed(handle, ROOT_NODE, "outer", LoreNodeType::Directory).await;
+    let inner = seed(handle, outer, "inner", LoreNodeType::Directory).await;
+    let shallow = add_link_node(handle, outer, "shallow", (repository, pin.1, ROOT_NODE)).await;
+    let deep = add_link_node(handle, inner, "deep", (repository, pin.1, ROOT_NODE)).await;
+    let kept = add_link_node(handle, ROOT_NODE, "kept", (repository, pin.1, ROOT_NODE)).await;
+    for node in [shallow, deep, kept] {
+        register_link_row(handle, node, pin, LinkFlags::NoFlags).await;
+    }
+
+    let (status, events) = run_delete(handle, vec![entry(10, outer)]).await;
+
+    assert_eq!(
+        status, 0,
+        "deleting the directory must succeed, got {events:?}"
+    );
+    assert_eq!(delete_outcomes(&events), vec![(10, 4, LoreErrorCode::None)]);
+    assert_eq!(link_row_nodes(handle).await, vec![(repository, kept)]);
+    release(handle, store_handle_id);
+}
+
+/// A link list the delete cannot read to take a removed link node's row out fails the entry that
+/// removed the node with the code of the read, and the call with `INTERNAL`, keeping the node
+/// staged for deletion.
+#[tokio::test]
+async fn a_link_list_the_delete_cannot_read_fails_the_entry_whose_row_it_holds() {
+    let (linked, committer) =
+        linked_revision("delete-unreadable-link-list", Partition::from([0xe6u8; 16])).await;
+    let handle = load_tree_at(linked.store, linked.partition, linked.revision).await;
+    obliterate_link_list(handle, linked.store, linked.partition).await;
+
+    let (status, events) = run_delete(handle, vec![entry(10, linked.tools)]).await;
+
+    assert_eq!(status, LoreErrorCode::Internal as i32, "got {events:?}");
+    assert_eq!(
+        delete_outcomes(&events),
+        vec![(10, 0, LoreErrorCode::AddressNotFound)]
+    );
+    assert_eq!(
+        node_kind_and_staged_action(handle, linked.tools).await,
+        (
+            linked.tools,
+            LoreNodeType::Link as u32,
+            LoreNodeStagedAction::Delete as u32
+        ),
+    );
+    rt_handle::unregister(handle);
+    release(committer, linked.store.handle_id);
+}
+
+/// A link node a delete staged for deletion, restored through `add`, comes back without its row:
+/// the row left the link list with the deletion and the add writes none, so the link isn't listed.
+#[tokio::test]
+async fn a_deleted_link_restored_through_add_has_no_row() {
+    let (linked, committer) =
+        linked_revision("delete-restored-link-row", Partition::from([0xe7u8; 16])).await;
+    let handle = load_tree_at(linked.store, linked.partition, linked.revision).await;
+    let (status, events) = run_delete(handle, vec![entry(10, linked.tools)]).await;
+    assert_eq!(status, 0, "deleting the link must succeed, got {events:?}");
+
+    let restored = add_link_node(
+        handle,
+        ROOT_NODE,
+        "tools",
+        (linked.tools_row.0, linked.tools_row.1, ROOT_NODE),
+    )
+    .await;
+
+    assert_eq!(restored, linked.tools, "the add restores the staged node");
+    assert_eq!(
+        node_kind_and_staged_action(handle, linked.tools).await,
+        (
+            linked.tools,
+            LoreNodeType::Link as u32,
+            LoreNodeStagedAction::Modify as u32
+        ),
+    );
+    assert_eq!(
+        link_row_nodes(handle).await,
+        vec![(linked.lib_row.0, linked.lib)]
+    );
+    assert_eq!(listed_links(handle).await, vec![linked.lib]);
+    rt_handle::unregister(handle);
+    release(committer, linked.store.handle_id);
 }

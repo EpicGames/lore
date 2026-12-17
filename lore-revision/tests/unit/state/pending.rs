@@ -19,6 +19,7 @@ use super::add;
 use super::directory;
 use super::file;
 use super::fill;
+use super::link;
 use super::null_repository;
 use super::record;
 use super::reload;
@@ -94,7 +95,13 @@ async fn a_staged_add_refuses_a_parent_staged_for_deletion_or_discarded() {
             .await
             .expect("the delete's mark");
         state
-            .node_discard_pending(repository.clone(), n, ROOT_NODE, hash_string("n"))
+            .node_discard_pending(
+                repository.clone(),
+                n,
+                ROOT_NODE,
+                hash_string("n"),
+                &mut Vec::new(),
+            )
             .await
             .expect("the delete's detach")
             .expect("n stands where it was found");
@@ -175,7 +182,13 @@ async fn a_pending_discard_keeps_its_subtree_until_the_drain_frees_it() {
         let e = added(&state, &repository, m, file("e"), "e").await;
 
         let count = state
-            .node_discard_pending(repository.clone(), n, ROOT_NODE, hash_string("n"))
+            .node_discard_pending(
+                repository.clone(),
+                n,
+                ROOT_NODE,
+                hash_string("n"),
+                &mut Vec::new(),
+            )
             .await
             .expect("the discard")
             .expect("n stands where it was found");
@@ -226,6 +239,50 @@ async fn a_pending_discard_keeps_its_subtree_until_the_drain_frees_it() {
     .await;
 }
 
+/// A pending discard notes every link node it marks, its root and those at any depth below it, and
+/// no other node.
+#[tokio::test]
+async fn a_pending_discard_notes_the_link_nodes_it_marks() {
+    with_state(|repository, state| async move {
+        let kept = added(
+            &state,
+            &repository,
+            ROOT_NODE,
+            link("kept", 1, ROOT_NODE),
+            "kept",
+        )
+        .await;
+        let n = added(&state, &repository, ROOT_NODE, directory("n"), "n").await;
+        let shallow = added(&state, &repository, n, link("shallow", 2, 7), "shallow").await;
+        added(&state, &repository, n, file("c"), "c").await;
+        let m = added(&state, &repository, n, directory("m"), "m").await;
+        let deep = added(&state, &repository, m, link("deep", 3, ROOT_NODE), "deep").await;
+        let root = added(&state, &repository, ROOT_NODE, link("root", 4, 5), "root").await;
+
+        let mut links = Vec::new();
+        for (node, name) in [(n, "n"), (root, "root")] {
+            state
+                .node_discard_pending(
+                    repository.clone(),
+                    node,
+                    ROOT_NODE,
+                    hash_string(name),
+                    &mut links,
+                )
+                .await
+                .expect("the discard")
+                .expect("the node stands where it was found");
+        }
+
+        links.sort_unstable();
+        let mut expected = vec![shallow, deep, root];
+        expected.sort_unstable();
+        assert_eq!(links, expected);
+        assert!(!links.contains(&kept));
+    })
+    .await;
+}
+
 /// A pending discard registers each block its marks turn dirty, so a save writes them: here
 /// block 1, loaded clean and held in memory (C14).
 #[tokio::test]
@@ -248,7 +305,7 @@ async fn a_pending_discard_registers_the_clean_blocks_it_marks() {
         );
 
         let count = state
-            .node_discard_pending(repository.clone(), d, p, hash_string("d"))
+            .node_discard_pending(repository.clone(), d, p, hash_string("d"), &mut Vec::new())
             .await
             .expect("the discard")
             .expect("'d' stands where it was found");
@@ -270,7 +327,7 @@ async fn a_pending_discard_of_a_node_moved_away_detaches_nothing() {
         let q = add(&state, &repository, ROOT_NODE, directory("q"), "q").await;
 
         let moved = state
-            .node_discard_pending(repository.clone(), n, q, hash_string("n"))
+            .node_discard_pending(repository.clone(), n, q, hash_string("n"), &mut Vec::new())
             .await
             .expect("the discard");
 
@@ -497,7 +554,13 @@ async fn a_pending_discard_ends_a_chain_that_loops() {
         state.node_edit_for_tests(&block, c, |node| node.sibling = m);
 
         let looped = state
-            .node_discard_pending(repository.clone(), n, ROOT_NODE, hash_string("n"))
+            .node_discard_pending(
+                repository.clone(),
+                n,
+                ROOT_NODE,
+                hash_string("n"),
+                &mut Vec::new(),
+            )
             .await;
 
         assert!(looped.is_err(), "the loop is a broken chain");
@@ -540,7 +603,13 @@ async fn a_pending_discard_and_its_drain_fail_at_a_misparented_child() {
         let before = free_slots(&state, &repository).await;
 
         let marked = state
-            .node_discard_pending(repository.clone(), n, ROOT_NODE, hash_string("n"))
+            .node_discard_pending(
+                repository.clone(),
+                n,
+                ROOT_NODE,
+                hash_string("n"),
+                &mut Vec::new(),
+            )
             .await;
 
         assert!(marked.is_err(), "the misparented child breaks its chain");
@@ -626,7 +695,13 @@ async fn a_drain_meeting_a_later_block_first_frees_each_root() {
         );
         for (root, name) in [(late, "late"), (early, "early")] {
             state
-                .node_discard_pending(repository.clone(), root, ROOT_NODE, hash_string(name))
+                .node_discard_pending(
+                    repository.clone(),
+                    root,
+                    ROOT_NODE,
+                    hash_string(name),
+                    &mut Vec::new(),
+                )
                 .await
                 .expect("the discard")
                 .expect("the root stands where it was found");
@@ -702,7 +777,13 @@ async fn a_pending_discard_counts_nothing_below_a_node_staged_for_deletion() {
         );
 
         let marked = state
-            .node_discard_pending(repository.clone(), n, ROOT_NODE, hash_string("n"))
+            .node_discard_pending(
+                repository.clone(),
+                n,
+                ROOT_NODE,
+                hash_string("n"),
+                &mut Vec::new(),
+            )
             .await
             .expect("the discard")
             .expect("n stands where it was found");
@@ -739,7 +820,13 @@ fn a_drain_whose_chain_leads_back_to_its_root_fails_and_keeps_it() {
             let m = added(&state, &repository, n, directory("m"), "m").await;
             added(&state, &repository, m, file("e"), "e").await;
             state
-                .node_discard_pending(repository.clone(), n, ROOT_NODE, hash_string("n"))
+                .node_discard_pending(
+                    repository.clone(),
+                    n,
+                    ROOT_NODE,
+                    hash_string("n"),
+                    &mut Vec::new(),
+                )
                 .await
                 .expect("the discard")
                 .expect("n stands where it was found");

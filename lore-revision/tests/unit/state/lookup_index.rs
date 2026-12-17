@@ -976,7 +976,13 @@ async fn pending_discard_and_free_pending_clears_lookup_index() {
         assert!(is_dir_indexed(&state, big));
 
         let detached = state
-            .node_discard_pending(repository.clone(), outer, ROOT_NODE, hash_string("outer"))
+            .node_discard_pending(
+                repository.clone(),
+                outer,
+                ROOT_NODE,
+                hash_string("outer"),
+                &mut Vec::new(),
+            )
             .await
             .unwrap();
         assert!(detached.is_some());

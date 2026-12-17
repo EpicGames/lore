@@ -5541,8 +5541,9 @@ pub(crate) async fn stage_realized_delete(
     };
 
     if deleted.is_link() {
+        let link = deleted.address.context.into();
         state_stage
-            .link_remove_if_present(repository.clone(), deleted.address.context.into(), node)
+            .link_remove_if_present(repository.clone(), |row| row.registers(link, node))
             .await
             .forward::<SyncError>("Failed to remove link from the link registry")?;
     }

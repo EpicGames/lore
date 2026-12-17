@@ -256,7 +256,13 @@ async fn a_sweep_frees_a_pending_subtree_once() {
         }
         sweep(&state, &repository).await;
         let marked = state
-            .node_discard_pending(repository.clone(), p, ROOT_NODE, hash_string("p"))
+            .node_discard_pending(
+                repository.clone(),
+                p,
+                ROOT_NODE,
+                hash_string("p"),
+                &mut Vec::new(),
+            )
             .await
             .expect("the pending discard runs");
         assert_eq!(marked, Some(3));
@@ -729,7 +735,13 @@ async fn a_sweep_freeing_only_a_pending_subtree_makes_older_marks_stale() {
         let before = state.reclaims();
         assert_eq!(
             state
-                .node_discard_pending(repository.clone(), p, ROOT_NODE, hash_string("p"))
+                .node_discard_pending(
+                    repository.clone(),
+                    p,
+                    ROOT_NODE,
+                    hash_string("p"),
+                    &mut Vec::new()
+                )
                 .await
                 .expect("the pending discard runs"),
             Some(1)

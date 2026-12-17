@@ -205,6 +205,7 @@ pub enum LoreCommand {
     FileUnmergeableShow(crate::file::LoreFileUnmergeableShowArgs),
     ScopePurge(crate::scope::LoreScopePurgeArgs),
     RepositoryPrefetch(crate::repository::LoreRepositoryPrefetchArgs),
+    RevisionTreeLinkList(crate::revision_tree::link_list::LoreRevisionTreeLinkListArgs),
 }
 
 impl LoreCommand {

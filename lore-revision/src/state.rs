@@ -1596,6 +1596,11 @@ impl LinkReference {
         self.local_node
     }
 
+    /// Whether this row registers the link of `repository` at `local_node`.
+    pub fn registers(&self, repository: RepositoryId, local_node: NodeID) -> bool {
+        self.repository == repository && self.local_node == local_node
+    }
+
     /// See [`crate::link::LinkFlags`].
     pub fn flags(&self) -> u32 {
         self.flags
@@ -7170,11 +7175,9 @@ impl State {
         link_id: RepositoryId,
         edit: impl FnOnce(&mut Vec<LinkReference>) -> Result<(), StateError>,
     ) -> Result<(), StateError> {
-        let populated = self.runtime_read().link_list.is_some();
-        let loaded = if populated {
-            vec![]
-        } else {
-            self.serialized_link_list(repository).await?
+        let loaded = match self.unedited_link_list(repository) {
+            Some(read) => read.await?,
+            None => Vec::new(),
         };
 
         let mut runtime = self.runtime_write();
@@ -7199,6 +7202,18 @@ impl State {
             runtime.link_touched.push(link_id);
         }
         result
+    }
+
+    /// The read of the serialized link registry for an edit to populate the runtime copy with,
+    /// awaited before the edit takes the runtime lock, as reading awaits; `None` where an edit has
+    /// populated it already, which the edit then keeps. Handed back rather than awaited, so the
+    /// edit's future holds the read alone.
+    fn unedited_link_list(
+        &self,
+        repository: Arc<RepositoryContext>,
+    ) -> Option<impl Future<Output = Result<Vec<LinkReference>, StateError>> + '_> {
+        let edited = self.runtime_read().link_list.is_some();
+        (!edited).then(|| self.serialized_link_list(repository))
     }
 
     /// Fails with [`LinkPinsDiverge`] where the rows in `link_list` of one of `repositories`
@@ -7248,7 +7263,7 @@ impl State {
         };
 
         for link in link_list.iter() {
-            if link.repository == link_id && link.local_node == local_node {
+            if link.registers(link_id, local_node) {
                 return Ok(*link);
             }
         }
@@ -7270,7 +7285,7 @@ impl State {
     ) -> Result<(), StateError> {
         self.edit_link_list(repository, link_id, |link_list| {
             for link in link_list.iter_mut() {
-                if link.repository == link_id && link.local_node == local_node {
+                if link.registers(link_id, local_node) {
                     link.signature = signature;
                     return Ok(());
                 }
@@ -7392,7 +7407,7 @@ impl State {
         self.edit_link_list(repository, *link_id, |link_list| {
             let link = link_list
                 .iter_mut()
-                .find(|link| link.repository == *link_id && link.local_node == *local_node)
+                .find(|link| link.registers(*link_id, *local_node))
                 .ok_or(LinkNotFound)?;
             edit(link);
             Ok(())
@@ -7410,7 +7425,7 @@ impl State {
         self.edit_link_list(repository, link_id, |link_list| {
             if let Some(index) = link_list
                 .iter()
-                .position(|link| link.repository == link_id && link.local_node == local_node)
+                .position(|link| link.registers(link_id, local_node))
             {
                 link_list.remove(index);
                 return Ok(());
@@ -7421,17 +7436,23 @@ impl State {
         .await
     }
 
-    /// [`Self::link_remove`] for a link the registry may not hold.
-    pub(crate) async fn link_remove_if_present(
+    /// Takes every row `remove` selects out of the link registry, in one pass under one hold of
+    /// the lock, where the registry holds any. Removing rows leaves the other rows of a repository
+    /// as they were, so no save checks them for it ([`Self::check_link_rows_agree`]).
+    pub async fn link_remove_if_present(
         &self,
         repository: Arc<RepositoryContext>,
-        link_id: RepositoryId,
-        local_node: NodeID,
+        remove: impl Fn(&LinkReference) -> bool,
     ) -> Result<(), StateError> {
-        match self.link_remove(repository, link_id, local_node).await {
-            Err(err) if err.is_link_not_found() => Ok(()),
-            result => result,
-        }
+        let loaded = match self.unedited_link_list(repository) {
+            Some(read) => read.await?,
+            None => Vec::new(),
+        };
+        self.runtime_write()
+            .link_list
+            .get_or_insert(loaded)
+            .retain(|row| !remove(row));
+        Ok(())
     }
 
     pub fn force_rehash_names(&self) {

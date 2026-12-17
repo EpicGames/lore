@@ -4185,6 +4185,30 @@ typedef struct lore_repository_prefetch_many_failed_event_data_t {
   uint64_t reported;
 } lore_repository_prefetch_many_failed_event_data_t;
 
+// Per-link event from `link_list`, one per row of the tree's link list whose node is a live link,
+// in the order the list holds them. The caller correlates entries by `id` and detects the end of
+// the list by the trailing `Complete` event.
+typedef struct lore_revision_tree_link_event_data_t {
+  // Correlation id of the originating call.
+  uint64_t id;
+  // The link node.
+  lore_node_id_t node_id;
+  // The linked repository.
+  lore_repository_id_t repository;
+  // The revision of the linked repository the link pins, as the link list holds it.
+  struct lore_hash_t revision;
+  // The branch of the linked repository the link follows, zero where it follows the branch of
+  // the revision holding it.
+  lore_branch_id_t branch;
+  // The link flags. Bit 0 set: the link does not follow its parent onto new branches.
+  uint32_t flags;
+  // The folder the link exposes, as the link node holds it: a node id of the revision the
+  // link node names, the root node where the link exposes the whole linked repository.
+  lore_node_id_t source_node_id;
+  // The outcome of the call.
+  enum lore_error_code_t error_code;
+} lore_revision_tree_link_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
 //
@@ -4733,6 +4757,8 @@ enum lore_event_id_t {
   // A prefetch has failed to fetch more items than it reports one by one, and counts the
   // rest.
   LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED,
+  // One link of a revision tree.
+  LORE_EVENT_REVISION_TREE_LINK,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -5008,6 +5034,7 @@ typedef struct lore_event_t {
     struct lore_repository_prefetch_item_failed_event_data_t repository_prefetch_item_failed;
     struct lore_repository_prefetch_end_event_data_t repository_prefetch_end;
     struct lore_repository_prefetch_many_failed_event_data_t repository_prefetch_many_failed;
+    struct lore_revision_tree_link_event_data_t revision_tree_link;
   };
 } lore_event_t;
 
@@ -7284,6 +7311,14 @@ typedef struct lore_revision_tree_list_children_args_t {
   // Directory node whose children are streamed
   lore_node_id_t parent_node_id;
 } lore_revision_tree_list_children_args_t;
+
+// Arguments for `lore_revision_tree_link_list`.
+typedef struct lore_revision_tree_link_list_args_t {
+  // Per-call correlation id echoed back in events
+  uint64_t id;
+  // Loaded revision-tree handle to read from
+  struct lore_revision_tree_t handle;
+} lore_revision_tree_link_list_args_t;
 
 // Arguments for `lore_revision_tree_node_info`.
 typedef struct lore_revision_tree_node_info_args_t {
@@ -16007,6 +16042,39 @@ void lore_revision_tree_list_children_async(const struct lore_global_args_t *glo
                                             const struct lore_revision_tree_list_children_args_t *args,
                                             struct lore_event_callback_config_t callback);
 
+// Stream the links of a loaded revision tree, one event per link, in the order the tree's link
+// list holds them.
+//
+// This call does not take a cancel yet.
+//
+// A link is a row of the link list whose node is a link node of the tree, not staged for
+// deletion, mounting the repository the row names; a row whose node is anything else is passed
+// over. Each event carries the link node, the linked repository, the revision the link list pins
+// it at, the stored branch (zero: the link follows the branch of the revision holding it), the
+// link flags and the folder the link node exposes, a node id of the revision the link node names.
+// Nothing is read from the linked repository, so the call reports no paths and no branch names.
+// Memory while the call runs is one row per row of the link list, those it passes over included.
+// Adds and deletions on the same handle may run beside the call, so a link they add or delete
+// meanwhile may be reported or not. An unknown or closed handle completes with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` and no event. A link list or link node that cannot be read
+// completes the call with `LORE_ERROR_CODE_INTERNAL` after the events before it, or with
+// `LORE_ERROR_CODE_SLOW_DOWN` where the store asked the read to slow down, which a caller can
+// retry.
+//
+// | Terminal event                  | Payload                                | Notes                                           |
+// |---------------------------------|----------------------------------------|-------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_LINK` | `lore_revision_tree_link_event_data_t` | One per link; none where the tree holds no link |
+int32_t lore_revision_tree_link_list(const struct lore_global_args_t *globals,
+                                     const struct lore_revision_tree_link_list_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Stream the links of a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_link_list_async(const struct lore_global_args_t *globals,
+                                        const struct lore_revision_tree_link_list_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
 // Fetch the per-node record for a single node id in a loaded revision tree.
 //
 // This call does not take a cancel yet.
@@ -16180,7 +16248,10 @@ void lore_revision_tree_add_async(const struct lore_global_args_t *globals,
 // revision yet, so it leaves the tree outright instead: it stops being listed,
 // `lore_revision_tree_node_info` answers for it as for a freed id, and the next
 // commit that goes ahead frees its node id. A link is removed as one node — its
-// subtree belongs to the linked repository's tree.
+// subtree belongs to the linked repository's tree. The row of every link node the
+// call removes, an entry's own or one below it, leaves the tree's link list, so
+// `lore_revision_tree_link_list` reports it no more and the commit registers it no
+// more; a link node with no row in the list is removed as any node is.
 //
 // A staged deletion is reversible: `lore_revision_tree_add` of the same name
 // under the same parent with the same kind restores the node. A zero
@@ -16188,7 +16259,10 @@ void lore_revision_tree_add_async(const struct lore_global_args_t *globals,
 // replaces it, as on `lore_revision_tree_modify`. Only the named node comes back
 // — restoring a directory leaves its children staged for deletion, so each has to
 // be added back in turn. An added node that left the tree is not restorable:
-// adding its name again creates a new node.
+// adding its name again creates a new node. A link node restored so has no row in
+// the link list: its row left the list with the deletion, and the add writes none,
+// so `lore_revision_tree_link_list` doesn't report it and the commit doesn't
+// register it.
 //
 // Each entry's subtree is checked before any of it is staged: an added directory
 // in it holding a live node the loaded revision holds, moved there, fails the
@@ -16198,10 +16272,10 @@ void lore_revision_tree_add_async(const struct lore_global_args_t *globals,
 // one directory run one after another. Memory while the call runs is proportional to
 // the entry count times the tasks the work spreads over, plus two adjacent depth
 // levels of the tracked subtrees being removed, plus one record per added subtree
-// root found, plus, while an entry's subtree is checked, its directories still to
-// walk. Entries report in entry order once the whole batch has been walked.
-// The root cannot be deleted, and an entry whose ancestor another entry deletes
-// is rejected rather than removed twice.
+// root found and one per link node reached, plus, while an entry's subtree is
+// checked, its directories still to walk. Entries report in entry order once the
+// whole batch has been walked. The root cannot be deleted, and an entry whose
+// ancestor another entry deletes is rejected rather than removed twice.
 //
 // A delete or move call waits for any other delete or move call on the same handle
 // to finish, so they apply one after the other, each checking its entries against

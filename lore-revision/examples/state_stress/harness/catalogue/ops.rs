@@ -3045,7 +3045,13 @@ pub async fn pend(
         window(&tree.state, holding).await;
         match tree
             .state
-            .node_discard_pending(tree.repository.clone(), node, parent, name_hash)
+            .node_discard_pending(
+                tree.repository.clone(),
+                node,
+                parent,
+                name_hash,
+                &mut Vec::new(),
+            )
             .await
         {
             Ok(Some(_)) => (true, Outcome::Done(Answer::None)),
@@ -3327,7 +3333,7 @@ async fn detached_added(
     };
     call_on(state, (&super::DETACH_ADDED, on), async {
         match state
-            .node_discard_pending(repository.clone(), node, parent, name_hash)
+            .node_discard_pending(repository.clone(), node, parent, name_hash, &mut Vec::new())
             .await
         {
             Ok(Some(_)) => (Step::Done(()), Outcome::Done(Answer::None)),

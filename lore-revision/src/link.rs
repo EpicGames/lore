@@ -2686,7 +2686,7 @@ impl ResolvedLinkChain {
 
 /// Whether `row`, a row of a link registry, names no live link node: `node`, its local node, is not
 /// a link node mounting the repository the row names, or is discarded or staged for deletion.
-pub(crate) fn is_stale_row(row: &LinkReference, node: &Node) -> bool {
+pub fn is_stale_row(row: &LinkReference, node: &Node) -> bool {
     !node.is_link()
         || node.is_discarded()
         || node.is_staged_delete()
