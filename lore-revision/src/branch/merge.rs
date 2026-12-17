@@ -1363,7 +1363,7 @@ async fn merge_start_link(
         signature: link_signature,
         outcome,
         ..
-    }) = Box::pin(write_link_merge(
+    }) = write_link_merge(
         MergeWrite {
             token,
             inherit: &options.inherit_metadata,
@@ -1371,7 +1371,7 @@ async fn merge_start_link(
         },
         planned,
         &mut reached,
-    ))
+    )
     .await?
     else {
         return Ok(state.revision());
@@ -2895,7 +2895,7 @@ async fn merge_start_all(
             eligible,
             signature,
             mut outcome,
-        }) = Box::pin(write_link_merge(write, planned, &mut reached)).await?
+        }) = write_link_merge(write, planned, &mut reached).await?
         else {
             continue;
         };
@@ -3967,61 +3967,68 @@ struct WrittenLink {
 /// Writes `planned`'s merge, and in it the merges of the links its repository holds, recording
 /// each in `reached`. A link pinned at the merge of a repository another link reaches takes that
 /// merge, or `None` where that link's merge wrote nothing.
-async fn write_link_merge(
-    write: MergeWrite<'_>,
+///
+/// Boxes the future because only a merge that reaches links writes a link merge. Returning a
+/// `dyn Future` stops the compiler's proof that a caller's future is `Send` at the box. With a
+/// concrete future type, boxed or not, the proof walks on through the merge's working tree writes
+/// and can exceed the compiler's default recursion limit.
+fn write_link_merge<'a>(
+    write: MergeWrite<'a>,
     planned: PlannedLinkMerge,
-    reached: &mut FirstReaches,
-) -> Result<Option<WrittenLink>, MergeError> {
-    let PlannedLinkMerge { eligible, own } = planned;
-    let Some(OwnLinkMerge {
-        source,
-        current,
-        nested,
-    }) = own
-    else {
-        return Ok(reached
-            .get(&eligible.link_context.id)
-            .and_then(|reached| reached.merged)
-            .map(|signature| WrittenLink {
-                eligible,
-                signature,
-                outcome: LinkMergeOutcome::default(),
-            }));
-    };
-    let link_context = &eligible.link_context;
-    let merge = prepare_written(
-        link_context,
-        source,
-        current,
-        nested.as_ref(),
-        write.dry_run,
-    )
-    .await
-    .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.shown_path()))?;
-    let (signature, conflict_context, nested_outcome) = write_repository_merge(
-        write,
-        link_context,
-        merge,
-        nested,
-        eligible.shown_path(),
-        reached,
-    )
-    .await?;
+    reached: &'a mut FirstReaches,
+) -> crate::BoxFuture<'a, Result<Option<WrittenLink>, MergeError>> {
+    Box::pin(async move {
+        let PlannedLinkMerge { eligible, own } = planned;
+        let Some(OwnLinkMerge {
+            source,
+            current,
+            nested,
+        }) = own
+        else {
+            return Ok(reached
+                .get(&eligible.link_context.id)
+                .and_then(|reached| reached.merged)
+                .map(|signature| WrittenLink {
+                    eligible,
+                    signature,
+                    outcome: LinkMergeOutcome::default(),
+                }));
+        };
+        let link_context = &eligible.link_context;
+        let merge = prepare_written(
+            link_context,
+            source,
+            current,
+            nested.as_ref(),
+            write.dry_run,
+        )
+        .await
+        .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.shown_path()))?;
+        let (signature, conflict_context, nested_outcome) = write_repository_merge(
+            write,
+            link_context,
+            merge,
+            nested,
+            eligible.shown_path(),
+            reached,
+        )
+        .await?;
 
-    // The markers are realized once `stage_link_pin` puts the link's pre-merge content on disk,
-    // whose file-system verify would otherwise reject the on-disk size as locally modified
-    // ([`conflicts_at_every_mount`]).
-    reached
-        .entry(eligible.link_context.id)
-        .and_modify(|reached| {
-            reached.merged = Some(signature);
-            reached.conflict = conflict_context.filter(|_| !write.dry_run);
-        });
-    Ok(Some(WrittenLink {
-        eligible,
-        signature,
-        outcome: nested_outcome,
-    }))
+        // The markers are realized once `stage_link_pin` puts the link's pre-merge content on disk,
+        // whose file-system verify would otherwise reject the on-disk size as locally modified
+        // ([`conflicts_at_every_mount`]).
+        reached
+            .entry(eligible.link_context.id)
+            .and_modify(|reached| {
+                reached.merged = Some(signature);
+                reached.conflict = conflict_context.filter(|_| !write.dry_run);
+            });
+        Ok(Some(WrittenLink {
+            eligible,
+            signature,
+            outcome: nested_outcome,
+        }))
+    })
 }
 
 /// The merge of `link_context` from `source`, worked out again to be written, with its folders
@@ -4110,9 +4117,7 @@ async fn stage_nested(
                 && reached
                     .get(&planned.eligible.link_context.id)
                     .is_some_and(|reached| reached.shared);
-            if shared
-                && let Some(written) = Box::pin(write_link_merge(write, planned, reached)).await?
-            {
+            if shared && let Some(written) = write_link_merge(write, planned, reached).await? {
                 outcome.absorb(written.outcome);
             }
             continue;
@@ -4121,7 +4126,7 @@ async fn stage_nested(
             eligible,
             signature,
             outcome: link_outcome,
-        }) = Box::pin(write_link_merge(write, planned, reached)).await?
+        }) = write_link_merge(write, planned, reached).await?
         else {
             continue;
         };
