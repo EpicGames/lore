@@ -1222,6 +1222,20 @@ pub(crate) fn writing_client_on(
     )
 }
 
+/// [`writing_client_on`] whose remote stores its fragments on `storage`, uploading what it writes.
+pub(crate) fn uploading_client_on(
+    stores: &ClientStores,
+    remote: Arc<PagedRemote>,
+    storage: Vec<Arc<dyn lore_transport::Storage>>,
+) -> Arc<RepositoryContext> {
+    let client = Arc::new(
+        client_context(stores, Some(remote), storage, (Arc::default(), None))
+            .with_write_token(in_memory::token()),
+    );
+    client.set_disable_upload(false);
+    client
+}
+
 fn client_context(
     stores: &ClientStores,
     remote: Option<Arc<PagedRemote>>,

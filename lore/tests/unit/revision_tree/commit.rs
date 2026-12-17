@@ -23,6 +23,7 @@ use lore::revision_tree::metadata_set::metadata_set;
 use lore::revision_tree::modify::LoreRevisionTreeModifyArgs;
 use lore::revision_tree::modify::LoreRevisionTreeModifyEntry;
 use lore::revision_tree::modify::modify;
+use lore::storage::handle as storage_handle;
 use lore::storage::handle::LoreStore;
 use lore::storage::store::in_memory_for_tests;
 use lore_base::error::InvalidArguments;
@@ -56,12 +57,16 @@ use lore_revision::state::Mark;
 use lore_revision::state::State;
 use lore_storage::hash::hash_string;
 use lore_storage::test_util::StoreCall;
+use lore_transport::test_util::MemoryPeer;
 
 use crate::call::test_support::Recorded;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
+use crate::revision_graph::support::NamingRevision;
+use crate::revision_graph::support::QueryAnswer;
 use crate::revision_graph::support::handle_failing;
 use crate::revision_graph::support::latest_in;
+use crate::revision_graph::support::store_with_remote_storage;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::load_tree;
@@ -448,6 +453,68 @@ async fn a_commit_the_rehash_refuses_restores_the_pre_commit_state() {
     );
 
     release(handle, store_handle_id);
+}
+
+/// With `remote_write = 1`, a commit the rehash refuses restores the handle from the snapshot it
+/// keeps in the local store, uploading none of it: the handle comes back on its revision with the
+/// edit staged, and commits once the edit is corrected.
+#[tokio::test]
+async fn a_commit_with_remote_write_the_rehash_refuses_restores_the_pre_commit_state() {
+    let repository = Partition::from([0x4eu8; 16]);
+    let peer = MemoryPeer::new();
+    let store = storage_handle::register(Arc::new(
+        store_with_remote_storage(
+            repository,
+            NamingRevision::new(QueryAnswer::NotFound),
+            vec![peer.clone()],
+        )
+        .await,
+    ));
+    let handle = load_tree(store, repository).await;
+    let uploading = || LoreRevisionTreeCommitOptions {
+        remote_write: 1,
+        ..Default::default()
+    };
+    add_file(handle, 1, "a.bin", 0x11).await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+    let (first_status, first_events) =
+        run_commit_with(handle, 11, LoreGlobalArgs::default(), uploading()).await;
+    assert_eq!(first_status, 0, "got {first_events:?}");
+    let (published, _, _) = commit_outcome(&first_events, 11);
+
+    let uploaded = peer.addresses();
+    assert!(
+        !uploaded.is_empty(),
+        "the first commit must upload its revision"
+    );
+
+    let node_id = add_file(handle, 2, "b.bin", 0).await;
+    let (status, events) =
+        run_commit_with(handle, 12, LoreGlobalArgs::default(), uploading()).await;
+    assert_eq!(status, -1, "got {events:?}");
+    assert_eq!(
+        peer.addresses(),
+        uploaded,
+        "the snapshot of a refused commit must stay in the local store"
+    );
+    assert!(
+        !upload_disabled(handle),
+        "the commit must ask for the upload"
+    );
+    assert!(
+        !is_poisoned(handle),
+        "a restored handle must not be poisoned"
+    );
+    let state = handle_state(handle);
+    assert_eq!(state.revision(), published);
+    assert!(state.is_dirty(), "the restored state carries the edit");
+
+    modify_file(handle, 3, node_id, 0x22).await;
+    let (retry_status, retry_events) =
+        run_commit_with(handle, 13, LoreGlobalArgs::default(), uploading()).await;
+    assert_eq!(retry_status, 0, "got {retry_events:?}");
+
+    release(handle, store.handle_id);
 }
 
 /// A metadata edit must not land inside a commit: the commit clones the pending

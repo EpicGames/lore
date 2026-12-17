@@ -9619,7 +9619,8 @@ fn string_key_is_unset(metadata: &Metadata, key: &str) -> bool {
 /// still records its second parent.
 ///
 /// The freeze cannot be undone, so it is snapshotted instead: the staged state is
-/// serialized just before it begins, and an error from there on returns that
+/// serialized to the local store just before it begins ([`State::serialize_local`]), which leaves
+/// what it wrote for the commit's own save to write again, and an error from there on returns that
 /// signature as [`InMemoryCommitFailure::restore_from`] for the caller to rebuild
 /// the tree from with [`State::deserialize`]. A restored state is a replacement, not
 /// a repair — the part-frozen one is dropped whole. Blocks written before the failure
@@ -9628,11 +9629,9 @@ fn string_key_is_unset(metadata: &Metadata, key: &str) -> bool {
 ///
 /// The snapshot is taken after the rejections, which leave the tree untouched and need
 /// none, and before `set_parent_self`, which already belongs to the commit rather than
-/// to the state the caller built. The state is marked dirty on either side of it: a
-/// clean state serializes to its existing signature without writing, so a
-/// metadata-only commit on a handle at the zero revision would snapshot to a zero hash
-/// — indistinguishable from "the freeze never started" — and the freeze's own writes
-/// re-dirty the state only when it has something to do.
+/// to the state the caller built. The state is marked dirty before the snapshot, as a
+/// clean state serializes to its existing signature without writing, so a metadata-only
+/// commit on a handle at the zero revision would snapshot to a zero hash.
 ///
 /// Between the last rejection and the snapshot, it frees the subtrees a C API delete
 /// detached and every slot a dropped or failed call left detached or in flight
@@ -9654,8 +9653,8 @@ fn string_key_is_unset(metadata: &Metadata, key: &str) -> bool {
 /// written but what its reads fetch from the remote into the local store. From that check to its
 /// end it holds a `no_cancel` guard, so no check, in shared code included, stops it part way: it
 /// frees, snapshots, freezes and publishes as with no cancel. The detached subtrees it frees, the
-/// staged changes and the blocks they dirty, written twice and uploaded first where the upload is
-/// on, bound that stretch.
+/// staged changes and the blocks they dirty, written twice, the snapshot to the local store only,
+/// bound that stretch.
 pub async fn commit_in_memory_revision(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -9716,7 +9715,7 @@ pub async fn commit_in_memory_revision(
 
     state_staged.mark_dirty();
     let restore_from = state_staged
-        .serialize(repository.clone(), token)
+        .serialize_local(repository.clone(), token)
         .await
         .forward::<CommitError>("Failed to snapshot the staged state")
         .map_err(InMemoryCommitFailure::rejected)?;
@@ -9724,7 +9723,6 @@ pub async fn commit_in_memory_revision(
         !restore_from.is_zero(),
         "the snapshot must be a real state, or a post-freeze failure has nothing to restore from"
     );
-    state_staged.mark_dirty();
 
     state_staged.set_parent_self(parent_self);
     state_staged.set_parent_other(parent_other);

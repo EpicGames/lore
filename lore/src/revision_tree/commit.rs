@@ -151,12 +151,13 @@ fn committed_nothing(id: u64, error: CommitVerbError) -> CommitVerbError {
 /// state is consistent on the new revision, or it fails and the state is consistent
 /// on the state it had before the call. A failure the call is rejected on — nothing
 /// staged, an unusable branch, a tree the validator refuses, or a branch tip that has
-/// already moved — writes nothing at all. A failure once the freeze has begun leaves a
-/// part-frozen tree, which is discarded and rebuilt from a snapshot taken before the
-/// freeze started: the handle comes back on the revision it was on, dirty, with the
-/// edits still staged and still committable. Either way the recovery is to fix what
-/// the terminal reported and retry **on the same handle** — no close, no reload, no
-/// re-applying edits.
+/// already moved — writes nothing but the content its reads fetch from the remote into
+/// the local store and the branch metadata record its branch lookup keeps locally. A
+/// failure once the freeze has begun leaves a part-frozen tree, which is discarded and
+/// rebuilt from a snapshot taken before the freeze started: the handle comes back on
+/// the revision it was on, dirty, with the edits still staged and still committable.
+/// Either way the recovery is to fix what the terminal reported and retry **on the same
+/// handle** — no close, no reload, no re-applying edits.
 ///
 /// The one failure that still poisons is a restore that itself fails, leaving the
 /// handle on a tree neither committed nor restored. It reports `INTERNAL` saying so.
@@ -179,7 +180,7 @@ fn committed_nothing(id: u64, error: CommitVerbError) -> CommitVerbError {
 /// call's other reads do. A second parent claims that the revision holds that revision's
 /// history: name one only where merging brought in the whole of the merged line.
 ///
-/// `options.remote_write = 1` uploads the revision within the call. It is a
+/// `options.remote_write = 1` uploads within the call. It is a
 /// request, not a guarantee: a handle whose store is bound offline or local-only,
 /// or a call passing `globals.local`, silently commits local-only. So does a store
 /// opened without a remote configuration — the upload is resolved as requested and
@@ -377,8 +378,8 @@ async fn commit_revision(
 /// Put the tree back the way it was before the freeze started rewriting it.
 ///
 /// The part-frozen state is discarded rather than repaired: the snapshot is
-/// deserialized into a new `State` and takes its place. `serialize` left the snapshot's
-/// signature on itself and cleared its dirty flag, so both are restored — a handle with
+/// deserialized into a new `State` and takes its place. The snapshot reads back with its own
+/// signature and its dirty flag clear, so both are restored — a handle with
 /// unserialized edits sitting on the revision it was loaded at is exactly the state the
 /// caller had — and so are an unfinished change and a move below an added directory the replaced
 /// State noted, which no serialization carries.

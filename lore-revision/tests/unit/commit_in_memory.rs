@@ -2,14 +2,19 @@
 // SPDX-License-Identifier: MIT
 #![allow(clippy::disallowed_methods)] // Test fixture writes; not subject to repository write-token discipline.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use in_memory::add;
 use in_memory::branch_id;
+use in_memory::commit;
 use in_memory::directory;
 use in_memory::file;
+use in_memory::link_node;
 use in_memory::metadata_on;
+use in_memory::revision_state;
 use in_memory::token;
+use lore_base::error::NotFound;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
 use lore_base::types::Address;
@@ -21,19 +26,28 @@ use lore_revision::branch;
 use lore_revision::change::FileAction;
 use lore_revision::commit::commit_in_memory_revision;
 use lore_revision::commit::resolve_commit_branch;
+use lore_revision::link::LinkFlags;
+use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::CREATED_BY;
 use lore_revision::metadata::Metadata;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::Collection;
 use lore_revision::state::Ext;
 use lore_revision::state::Mark;
 use lore_revision::state::NameChange;
 use lore_revision::state::State;
 use lore_revision::state::StateNodeChildrenIterator;
+use lore_revision::state::collect_fragments;
+use lore_revision::util::request_tracker::StoreRequestTracker;
 use lore_storage::hash::hash_string;
 use lore_storage::local::immutable_store::LocalImmutableStore;
+use lore_transport::test_util::MemoryPeer;
 
 use crate::helper::*;
+use crate::paged_remote::PagedRemote;
+use crate::paged_remote::client_stores;
+use crate::paged_remote::uploading_client_on;
 
 /// A path-less context, as the memory-based revision tree handle builds, so the
 /// primitive is exercised against the shape it actually runs on.
@@ -1652,4 +1666,281 @@ async fn commit_in_memory_revision_leaves_out_a_copy_marked_dirty_only() {
         }))
         .await
         .expect("Task failed");
+}
+
+/// A context on fresh stores whose remote holds no branch and stores its fragments on `peer`,
+/// uploading what the context writes.
+async fn uploading_repository(peer: &Arc<MemoryPeer>) -> Arc<RepositoryContext> {
+    let stores = client_stores().await;
+    let remote = PagedRemote::new(branch_id(), Hash::default()).refusing(NotFound.into());
+    uploading_client_on(&stores, Arc::new(remote), vec![peer.clone()])
+}
+
+/// The addresses of the fragments of the State `to` stores that `from` does not, file content
+/// left out, which these trees name without storing.
+async fn stored_fragments(
+    repository: &Arc<RepositoryContext>,
+    from: Arc<State>,
+    to: Arc<State>,
+) -> BTreeSet<Address> {
+    collect_fragments(
+        repository.clone(),
+        from,
+        to,
+        Collection::All,
+        Arc::new(StoreRequestTracker::default()),
+    )
+    .await
+    .expect("the fragments must collect")
+    .into_iter()
+    .filter(|address| address.context == Context::default())
+    .collect()
+}
+
+/// Two commits with the upload on leave the remote holding the fragments of their revisions and
+/// none of the snapshots of the staged tree each takes before its freeze.
+#[tokio::test]
+async fn commits_with_the_upload_on_send_the_remote_their_revisions_alone() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let peer = MemoryPeer::new();
+            let repository = uploading_repository(&peer).await;
+            let branch = branch_id();
+            let state = State::new();
+            let dir = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                directory("dir"),
+                "dir",
+            )
+            .await;
+            add(&state, repository.clone(), dir, file("a.bin"), "a.bin").await;
+            add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                file("b.bin"),
+                "b.bin",
+            )
+            .await;
+
+            let first = commit(&repository, &state, Hash::default(), branch).await;
+            let mut expected = stored_fragments(
+                &repository,
+                State::new(),
+                revision_state(&repository, first).await,
+            )
+            .await;
+            let held: BTreeSet<Address> = peer.addresses().into_iter().collect();
+            assert_eq!(
+                held, expected,
+                "the remote must hold the first revision alone"
+            );
+
+            add(&state, repository.clone(), dir, file("c.bin"), "c.bin").await;
+            let second = commit(&repository, &state, first, branch).await;
+            expected.extend(
+                stored_fragments(
+                    &repository,
+                    revision_state(&repository, first).await,
+                    revision_state(&repository, second).await,
+                )
+                .await,
+            );
+            let held: BTreeSet<Address> = peer.addresses().into_iter().collect();
+            assert_eq!(
+                held, expected,
+                "the remote must hold the two revisions alone"
+            );
+        })
+        .await;
+}
+
+/// A freeze failing with the upload on hands back a snapshot that reads back from the local store
+/// with the edit staged, and that the remote holds none of.
+#[tokio::test]
+async fn a_freeze_failing_with_the_upload_on_restores_from_a_snapshot_kept_locally() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let peer = MemoryPeer::new();
+            let repository = uploading_repository(&peer).await;
+            let branch = branch_id();
+            let state = State::new();
+            let unhashed = Node {
+                address: Address::default(),
+                ..file("a.bin")
+            };
+            let node_id = add(&state, repository.clone(), ROOT_NODE, unhashed, "a.bin").await;
+
+            let failure = commit_in_memory_revision(
+                repository.clone(),
+                &token(),
+                state,
+                metadata_on(branch),
+                Hash::default(),
+                Hash::default(),
+                branch,
+            )
+            .await
+            .expect_err("a zero content hash must not reach a revision");
+            assert!(failure.tree_mutated(), "got {failure}");
+
+            let restored = State::deserialize(repository.clone(), failure.restore_from)
+                .await
+                .expect("the snapshot must read back");
+            let node = restored
+                .node(repository.clone(), node_id)
+                .await
+                .expect("the staged node must survive in the snapshot");
+            assert!(node.is_staged(), "flags 0x{:x}", node.flags);
+            let snapshot = stored_fragments(&repository, State::new(), restored).await;
+            assert!(
+                snapshot.contains(&Address::zero_context_hash(failure.restore_from)),
+                "the snapshot's fragments include its state"
+            );
+            let uploaded: Vec<Address> = peer
+                .addresses()
+                .into_iter()
+                .filter(|address| snapshot.contains(address))
+                .collect();
+            assert_eq!(
+                uploaded,
+                Vec::new(),
+                "the remote must hold none of the snapshot"
+            );
+        })
+        .await;
+}
+
+/// A commit with the upload on that frees an added subtree spanning blocks of its own uploads
+/// those blocks with its revision, which names them as its snapshot left them.
+#[tokio::test]
+async fn a_commit_with_the_upload_on_uploads_the_blocks_its_sweep_freed() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let peer = MemoryPeer::new();
+            let repository = uploading_repository(&peer).await;
+            let branch = branch_id();
+            let state = State::new();
+            add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                file("a.bin"),
+                "a.bin",
+            )
+            .await;
+            let first = commit(&repository, &state, Hash::default(), branch).await;
+
+            let gone = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                directory("gone"),
+                "gone",
+            )
+            .await;
+            for index in 0..2 * BLOCK_NODE_COUNT {
+                let name = format!("{index}.bin");
+                add(&state, repository.clone(), gone, file(&name), &name).await;
+            }
+            state
+                .node_discard_pending(
+                    repository.clone(),
+                    gone,
+                    ROOT_NODE,
+                    hash_string("gone"),
+                    &mut Vec::new(),
+                )
+                .await
+                .expect("the added subtree must detach")
+                .expect("the subtree must be where it was added");
+            add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                file("b.bin"),
+                "b.bin",
+            )
+            .await;
+
+            let second = commit(&repository, &state, first, branch).await;
+            let missing: Vec<Address> = stored_fragments(
+                &repository,
+                State::new(),
+                revision_state(&repository, second).await,
+            )
+            .await
+            .into_iter()
+            .filter(|address| peer.held(address).is_none())
+            .collect();
+            assert_eq!(
+                missing,
+                Vec::new(),
+                "the remote must hold the whole revision"
+            );
+        })
+        .await;
+}
+
+/// A commit with the upload on uploads the link list it records, which its snapshot wrote first.
+#[tokio::test]
+async fn a_commit_with_the_upload_on_uploads_its_link_list() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let peer = MemoryPeer::new();
+            let repository = uploading_repository(&peer).await;
+            let branch = branch_id();
+            let linked = RepositoryId::from(uuid::Uuid::now_v7());
+            repository.set_disable_upload(true);
+            let pin = in_memory::linked_revision(&repository, linked).await;
+            repository.set_disable_upload(false);
+            let state = State::new();
+            add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                file("a.bin"),
+                "a.bin",
+            )
+            .await;
+            let vendor = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                link_node("vendor", linked, pin),
+                "vendor",
+            )
+            .await;
+            state
+                .link_add(
+                    repository.clone(),
+                    linked,
+                    branch,
+                    pin,
+                    vendor,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("the link must register");
+
+            let revision = commit(&repository, &state, Hash::default(), branch).await;
+            let committed = revision_state(&repository, revision).await;
+            assert!(
+                !committed.link_list_hash().is_zero(),
+                "the revision must record a link list"
+            );
+            let missing: Vec<Address> = stored_fragments(&repository, State::new(), committed)
+                .await
+                .into_iter()
+                .filter(|address| peer.held(address).is_none())
+                .collect();
+            assert_eq!(
+                missing,
+                Vec::new(),
+                "the remote must hold the whole revision"
+            );
+        })
+        .await;
 }

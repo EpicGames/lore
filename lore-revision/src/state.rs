@@ -58,6 +58,7 @@ use lore_base::error::InvalidPath;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::options::ReadOptions;
+use lore_storage::options::WriteOptions;
 pub use node::ServedNodes;
 pub use node::SwapNodes;
 pub use node::attach::Absent;
@@ -1314,14 +1315,14 @@ const BLOCK_LOADING_PERMITS: usize = 256;
 
 /// The blocks a serialize wrote ([`State::serialize_keeping`]), held in memory while this lives.
 pub struct SerializedBlocks {
-    _nodes: Vec<(Arc<NodeBlock>, usize)>,
-    _metadata: Vec<(Arc<NodeFileMetadataBlock>, usize)>,
+    nodes: Vec<(Arc<NodeBlock>, usize)>,
+    metadata: Vec<(Arc<NodeFileMetadataBlock>, usize)>,
 }
 
 /// Marks a State dirty when dropped: a save clears the State's flag as it writes its data, and
 /// releases the blocks it wrote only after, so a save that fails or is dropped between leaves
 /// them registered, which the next save writes only with the State dirty. Disarmed once the
-/// blocks are released.
+/// save has settled them.
 struct Redirty<'a>(Option<&'a State>);
 
 impl Redirty<'_> {
@@ -2568,6 +2569,23 @@ impl State {
         self.serialize_keeping(repository, token, drop::<SerializedBlocks>)
     }
 
+    /// [`Self::serialize`] to the local store alone, for a state no revision refers to, which
+    /// leaves what it wrote unsaved ([`Self::keep_unsaved`]): the next save writes it again with
+    /// its own options.
+    pub(crate) fn serialize_local<'a>(
+        self: &'a Arc<Self>,
+        repository: Arc<RepositoryContext>,
+        token: &'a RepositoryWriteToken,
+    ) -> impl Future<Output = Result<Hash, StateError>> + Send + 'a {
+        self.serialize_agreeing(
+            repository,
+            token,
+            |state: &Self, _| state.keep_unsaved(),
+            LinkPinAgreement::Rows,
+            immutable::local_write_options_from_repository,
+        )
+    }
+
     /// [`Self::serialize`], handing `keep` the blocks it wrote once written: a block the State
     /// made, which only its registration held until the write released it, stays in memory while
     /// `keep` holds it, so a reader of the revision just written finds it there rather than
@@ -2589,17 +2607,25 @@ impl State {
         token: &'a RepositoryWriteToken,
         keep: impl FnOnce(SerializedBlocks) + Send + 'a,
     ) -> impl Future<Output = Result<Hash, StateError>> + Send + 'a {
-        self.serialize_agreeing(repository, token, keep, LinkPinAgreement::Rows)
+        self.serialize_agreeing(
+            repository,
+            token,
+            move |state: &Self, blocks| state.release_into(blocks, keep),
+            LinkPinAgreement::Rows,
+            immutable::write_options_from_repository,
+        )
     }
 
-    /// [`Self::serialize_keeping`], with the rows of each linked repository an edit changed agreeing
-    /// as `agreement` requires.
+    /// Writes the state as [`Self::serialize`] does, each fragment with the options `write_options`
+    /// gives, the rows of each linked repository an edit changed agreeing as `agreement` requires,
+    /// and hands `settle` the blocks it wrote once the state's record is written.
     async fn serialize_agreeing(
         self: &Arc<Self>,
         repository: Arc<RepositoryContext>,
         _token: &RepositoryWriteToken,
-        keep: impl FnOnce(SerializedBlocks) + Send,
+        settle: impl FnOnce(&Self, SerializedBlocks) + Send,
         agreement: LinkPinAgreement,
+        write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
     ) -> Result<Hash, StateError> {
         debug_assert!(
             self.runtime_read().fresh_blocks_from.is_none(),
@@ -2688,7 +2714,7 @@ impl State {
         let block_count = self.tree(repository.clone()).await?.block_count as usize;
 
         if !block_dirty.is_empty() {
-            self.serialize_node_blocks(&repository, &mut block_dirty, block_count)
+            self.serialize_node_blocks(&repository, &mut block_dirty, block_count, write_options)
                 .await?;
         }
         if !block_file_metadata_dirty.is_empty() {
@@ -2696,6 +2722,7 @@ impl State {
                 &repository,
                 &block_file_metadata_dirty,
                 block_count,
+                write_options,
             )
             .await?;
         }
@@ -2718,7 +2745,7 @@ impl State {
                         repository.clone(),
                         Context::default(),
                         bytes,
-                        immutable::write_options_from_repository(repository.clone())
+                        write_options(repository.clone())
                             .with_local_cache_priority()
                             .with_max_size_chunk(),
                     )
@@ -2735,7 +2762,7 @@ impl State {
             }
         }
 
-        self.serialize_tree(&repository).await?;
+        self.serialize_tree(&repository, write_options).await?;
 
         // Serialize the state
         let redirty = Redirty(Some(self));
@@ -2755,7 +2782,7 @@ impl State {
                 repository.clone(),
                 Context::default(),
                 buffer,
-                immutable::write_options_from_repository(repository.clone())
+                write_options(repository.clone())
                     .with_revision_state()
                     .with_local_cache_priority()
                     .with_max_size_chunk(),
@@ -2769,7 +2796,13 @@ impl State {
             runtime.signature = address.hash;
         }
 
-        self.release_serialized_blocks(&block_dirty, &block_file_metadata_dirty);
+        settle(
+            self,
+            SerializedBlocks {
+                nodes: block_dirty,
+                metadata: block_file_metadata_dirty,
+            },
+        );
         redirty.disarm();
 
         lore_trace!(
@@ -2778,10 +2811,6 @@ impl State {
             repository.id
         );
 
-        keep(SerializedBlocks {
-            _nodes: block_dirty,
-            _metadata: block_file_metadata_dirty,
-        });
         Ok(address.hash)
     }
 
@@ -2795,6 +2824,7 @@ impl State {
         repository: &Arc<RepositoryContext>,
         block_dirty: &mut Vec<(Arc<NodeBlock>, usize)>,
         block_count: usize,
+        write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
     ) -> Result<(), StateError> {
         lore_debug!("Serializing {} dirty blocks", block_dirty.len());
         self.thread_unused_blocks(repository, block_dirty, block_count)
@@ -2825,7 +2855,7 @@ impl State {
                                 repository.clone(),
                                 Context::default(),
                                 saving.name_table(),
-                                immutable::write_options_from_repository(repository.clone())
+                                write_options(repository.clone())
                                     .with_local_cache_priority()
                                     .with_max_size_chunk(),
                             )
@@ -2839,7 +2869,7 @@ impl State {
                         .write_to_immutable(
                             repository.clone(),
                             Context::default(),
-                            immutable::write_options_from_repository(repository.clone())
+                            write_options(repository.clone())
                                 .with_local_cache_priority()
                                 .with_max_size_chunk(),
                         )
@@ -2884,7 +2914,7 @@ impl State {
             repository.clone(),
             Context::default(),
             block_hash_bytes.clone(),
-            immutable::write_options_from_repository(repository.clone())
+            write_options(repository.clone())
                 .with_local_cache_priority()
                 .with_max_size_chunk(),
         )
@@ -3052,6 +3082,7 @@ impl State {
         repository: &Arc<RepositoryContext>,
         block_file_metadata_dirty: &[(Arc<NodeFileMetadataBlock>, usize)],
         block_count: usize,
+        write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
     ) -> Result<(), StateError> {
         lore_trace!(
             "Serializing {} dirty file metadata blocks",
@@ -3080,7 +3111,7 @@ impl State {
                         .write_to_immutable(
                             repository.clone(),
                             Context::default(),
-                            immutable::write_options_from_repository(repository.clone())
+                            write_options(repository.clone())
                                 .with_local_cache_priority()
                                 .with_max_size_chunk(),
                         )
@@ -3126,7 +3157,7 @@ impl State {
             repository.clone(),
             Context::default(),
             block_hash_bytes.clone(),
-            immutable::write_options_from_repository(repository.clone())
+            write_options(repository.clone())
                 .with_local_cache_priority()
                 .with_max_size_chunk(),
         )
@@ -3158,7 +3189,11 @@ impl State {
     ///
     /// Its own future, so that the copy of the tree it writes from is not held in every state
     /// of [`Self::serialize`].
-    async fn serialize_tree(&self, repository: &Arc<RepositoryContext>) -> Result<(), StateError> {
+    async fn serialize_tree(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
+    ) -> Result<(), StateError> {
         let tree = { self.runtime_read().tree.unwrap_or_default() };
         if tree.flags & TreeFlags::Dirty == 0 {
             return Ok(());
@@ -3168,7 +3203,7 @@ impl State {
             .write_to_immutable(
                 repository.clone(),
                 Context::default(),
-                immutable::write_options_from_repository(repository.clone())
+                write_options(repository.clone())
                     .with_local_cache_priority()
                     .with_max_size_chunk(),
             )
@@ -3224,6 +3259,23 @@ impl State {
         if registered {
             self.mark_dirty();
         }
+    }
+
+    /// Releases `blocks`, as [`Self::release_serialized_blocks`] does, then hands them to `keep`.
+    fn release_into(&self, blocks: SerializedBlocks, keep: impl FnOnce(SerializedBlocks)) {
+        self.release_serialized_blocks(&blocks.nodes, &blocks.metadata);
+        keep(blocks);
+    }
+
+    /// Leaves what a save wrote for the next save to write again: the blocks stay dirty and
+    /// registered, the tree and the state dirty, and a link list held in memory unrecorded.
+    fn keep_unsaved(&self) {
+        let link_list_held = self.runtime_read().link_list.is_some();
+        let mut data = self.data_write();
+        if link_list_held {
+            data.hash_link = Hash::default();
+        }
+        data.flags |= StateFlags::Dirty;
     }
 
     pub fn format(&self) -> u32 {
@@ -7026,7 +7078,13 @@ impl State {
         self.reset_merge_conflict_flags();
         self.clear_link_merge_state();
 
-        self.serialize_agreeing(repository, token, keep, LinkPinAgreement::Pins)
+        self.serialize_agreeing(
+            repository,
+            token,
+            move |state: &Self, blocks| state.release_into(blocks, keep),
+            LinkPinAgreement::Pins,
+            immutable::write_options_from_repository,
+        )
     }
 
     pub fn link_merge_hash(&self) -> Hash {
@@ -7081,8 +7139,7 @@ impl State {
             repository.clone(),
             Context::default(),
             Bytes::from(bytes),
-            immutable::write_options_from_repository(repository)
-                .no_remote_write()
+            immutable::local_write_options_from_repository(repository)
                 .with_local_cache_priority()
                 .with_max_size_chunk(),
         )

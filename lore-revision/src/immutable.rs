@@ -160,6 +160,14 @@ pub fn write_options_from_repository(repository: Arc<RepositoryContext>) -> Writ
     }
 }
 
+/// [`write_options_from_repository`] for a fragment no revision refers to, which goes to the local
+/// store alone.
+pub(crate) fn local_write_options_from_repository(
+    repository: Arc<RepositoryContext>,
+) -> WriteOptions {
+    write_options_from_repository(repository).no_remote_write()
+}
+
 /// Construct [`ReadOptions`] from a repository context and the command's globals. The remote is
 /// trusted as the context says where it says ([`RepositoryContext::with_remote_trust`]), and as
 /// the globals say otherwise.

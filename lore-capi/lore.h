@@ -16758,13 +16758,13 @@ void lore_revision_tree_metadata_clear_async(const struct lore_global_args_t *gl
 // and write. Stopped there, the call commits nothing and reports `LORE_ERROR_CODE_CANCELLED` on
 // `LORE_EVENT_REVISION_TREE_COMMIT_COMPLETE` and `LORE_EVENT_COMPLETE`. The tree, the handle and
 // its pending metadata stay as they were, but for the upload choice the call resolved once it
-// held the handle, which stays on the handle as after a rejected commit. Apart from what its reads
-// fetch from the remote and keep in the local store, the call changes nothing on disk. Once it
-// starts to free and write, the call takes no cancel: it commits, or fails as it does with no
-// cancel, and reports its own status. The staged changes, the added subtrees
-// `lore_revision_tree_delete` removed, and the blocks they change, written twice and with
-// `remote_write` uploaded first, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The
-// handle stays usable.
+// held the handle, which stays on the handle as after a rejected commit. Apart from the content
+// its reads fetch from the remote into the local store and the branch metadata record its branch
+// lookup keeps locally, the call changes nothing on disk. Once it starts to free and write, the
+// call takes no cancel: it commits, or fails as it does with no cancel, and reports its own
+// status. The staged changes, the added subtrees `lore_revision_tree_delete` removed, and the
+// blocks they change, written twice, the first time to the local store only, bound the time from
+// the cancel to `LORE_EVENT_COMPLETE`. The handle stays usable.
 //
 // **The branch is not an argument.** It is the revision's own, read from the
 // `branch` metadata key: set it with `lore_revision_tree_metadata_set` to start a
@@ -16785,19 +16785,21 @@ void lore_revision_tree_metadata_clear_async(const struct lore_global_args_t *gl
 //
 // **A commit is all-or-nothing against the handle.** Either it succeeds and the
 // handle is consistent on the new revision, or it fails and the handle is
-// consistent on the state it had before the call. A call rejected before any write
-// — nothing staged, an unusable branch, a tree the validator refuses, or a branch
-// tip that has already moved — writes nothing at all. A failure once the freeze has
-// begun leaves a part-frozen tree, which is discarded and rebuilt from a snapshot
-// taken before the freeze started, so the handle comes back on the revision it was
-// on with the edits still staged. Either way recovery is to fix what the terminal
-// reported and retry **on the same handle**: no close, no reload, no re-applying
-// edits. The one failure that still poisons the handle is a restore that itself
-// fails, which reports `INTERNAL` saying so. When the branch had advanced,
-// `new_tip_hash` on the terminal carries that tip, which is also how a caller tells
-// that failure apart: the call's error set holds neither `BRANCH_ADVANCED` nor
-// `NOTHING_STAGED`, which the file-system commit reports, so a tip collision and an
-// empty commit both report `INTERNAL` with the reason in the completion detail.
+// consistent on the state it had before the call. A call rejected by its checks —
+// nothing staged, an unusable branch, a tree the validator refuses, or a branch tip
+// that has already moved — writes nothing but the content its reads fetch from the
+// remote into the local store and the branch metadata record its branch lookup keeps
+// locally. A failure once the freeze has begun leaves a part-frozen tree, which is
+// discarded and rebuilt from a snapshot taken before the freeze started, so the handle
+// comes back on the revision it was on with the edits still staged. Either way
+// recovery is to fix what the terminal reported and retry **on the same handle**: no
+// close, no reload, no re-applying edits. The one failure that still poisons the
+// handle is a restore that itself fails, which reports `INTERNAL` saying so. When the
+// branch had advanced, `new_tip_hash` on the terminal carries that tip, which is also
+// how a caller tells that failure apart: the call's error set holds neither
+// `BRANCH_ADVANCED` nor `NOTHING_STAGED`, which the file-system commit reports, so a
+// tip collision and an empty commit both report `INTERNAL` with the reason in the
+// completion detail.
 //
 // **A merge revision.** `options.parent_other` names a second parent, the merged
 // revision; zero commits a revision with one parent. The loaded revision is always the
@@ -16845,13 +16847,13 @@ int32_t lore_revision_tree_commit(const struct lore_global_args_t *globals,
 // and write. Stopped there, the call commits nothing and reports `LORE_ERROR_CODE_CANCELLED` on
 // `LORE_EVENT_REVISION_TREE_COMMIT_COMPLETE` and `LORE_EVENT_COMPLETE`. The tree, the handle and
 // its pending metadata stay as they were, but for the upload choice the call resolved once it
-// held the handle, which stays on the handle as after a rejected commit. Apart from what its reads
-// fetch from the remote and keep in the local store, the call changes nothing on disk. Once it
-// starts to free and write, the call takes no cancel: it commits, or fails as it does with no
-// cancel, and reports its own status. The staged changes, the added subtrees
-// `lore_revision_tree_delete` removed, and the blocks they change, written twice and with
-// `remote_write` uploaded first, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The
-// handle stays usable.
+// held the handle, which stays on the handle as after a rejected commit. Apart from the content
+// its reads fetch from the remote into the local store and the branch metadata record its branch
+// lookup keeps locally, the call changes nothing on disk. Once it starts to free and write, the
+// call takes no cancel: it commits, or fails as it does with no cancel, and reports its own
+// status. The staged changes, the added subtrees `lore_revision_tree_delete` removed, and the
+// blocks they change, written twice, the first time to the local store only, bound the time from
+// the cancel to `LORE_EVENT_COMPLETE`. The handle stays usable.
 void lore_revision_tree_commit_async(const struct lore_global_args_t *globals,
                                      const struct lore_revision_tree_commit_args_t *args,
                                      struct lore_event_callback_config_t callback);
