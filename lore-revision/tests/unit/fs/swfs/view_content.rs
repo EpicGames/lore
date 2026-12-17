@@ -3,10 +3,8 @@
 // Each test drives an operation over its mount resources and a revision, whose future is
 // larger than the library's threshold; a test runs it once.
 #![allow(clippy::large_futures)]
-use std::sync::Arc;
 
 use lore_revision::fs::swfs::modified_tree::Change;
-use lore_revision::fs::swfs::renamed_at_risk::RenamedAtRisk;
 use lore_revision::fs::swfs::view::ContentAnswer;
 use lore_revision::fs::swfs::view::HoldsAnswer;
 use lore_revision::state::NodeComparison;
@@ -260,20 +258,19 @@ async fn a_frozen_file_without_bytes_and_no_known_origin_cannot_be_read() {
 }
 
 #[tokio::test]
-async fn a_renamed_file_swfs_lists_no_origin_for_reads_the_revision_where_a_kept_move_says() {
+async fn a_renamed_file_with_no_deletion_at_its_origin_reads_the_revision_at_its_source_path() {
     in_context(async {
         let f = fixture(
             &[("c1.txt", Held::File(b"x"))],
             vec![Change::Written("c2.txt".into())],
-            FakeFrozen::default().with_unreadable_file(r"\c2.txt", 4),
+            FakeFrozen::default()
+                .with_unreadable_file(r"\c2.txt", 4)
+                .with_renamed_from(r"\c2.txt", r"\c1.txt"),
             true,
         )
         .await;
-        let kept = Arc::new(RenamedAtRisk::default());
-        kept.moved("c1.txt", "c2.txt", false, true);
-        let view = f.view.with_kept_moves(kept);
 
-        let answer = view.content_source(&node("c2.txt")).await.unwrap();
+        let answer = f.view.content_source(&node("c2.txt")).await.unwrap();
         assert_eq!(bytes_of(answer).await, b"x");
     })
     .await;

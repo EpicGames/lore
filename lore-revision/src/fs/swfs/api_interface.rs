@@ -31,6 +31,7 @@ use crate::fs::swfs::mount_resources::SwfsExecutionToken;
 use crate::fs::swfs::operation_lock::OperationGuard;
 use crate::fs::swfs::operation_lock::OperationLock;
 use crate::fs::swfs::paths::RelativePathKey;
+use crate::fs::swfs::served_tree::ServedTree;
 use crate::global::SwfsSettings;
 use crate::service_state::ServiceStateImpl;
 
@@ -52,6 +53,47 @@ impl WrappedHandle {
 
 #[error_set]
 pub enum SwfsInterfaceError {}
+
+/// Why SWFS mounted nothing and gave no handle: the state of the machine, not a fault of the
+/// mount asked for. The same mount succeeds once the state is put right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountRefusal {
+    /// The `EpicVFS` driver has no volume, or no memory, left for another mount.
+    DriverFull,
+    /// The `EpicVFS` driver is not installed.
+    DriverNotInstalled,
+    /// The `EpicVFS` driver is installed and not loaded, and the process may not start it.
+    DriverNotLoaded,
+    /// The drive at the mount path stayed busy.
+    DriveBusy,
+    /// The `EpicVFS` driver is installed and did not start, with the Windows error for it.
+    DriverDidNotStart(u32),
+}
+
+impl std::fmt::Display for MountRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DriverFull => f.write_str(
+                "the EpicVFS driver has no volume or memory left for another mount; unmount an \
+                 SWFS instance or close another program that mounts through the driver, then \
+                 retry",
+            ),
+            Self::DriverNotInstalled => {
+                f.write_str("the EpicVFS driver is not installed; install it with SetupEpicVFS.exe")
+            }
+            Self::DriverNotLoaded => f.write_str(
+                "the EpicVFS driver is installed but not loaded, and this process is not allowed \
+                 to start it; run `sc start epicvfs` from an elevated prompt",
+            ),
+            Self::DriveBusy => f.write_str("the drive at the mount path stayed busy; retry later"),
+            Self::DriverDidNotStart(os_error) => write!(
+                f,
+                "the EpicVFS driver did not start: {}",
+                std::io::Error::from_raw_os_error(os_error.cast_signed())
+            ),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct SwfsInterface {
@@ -218,6 +260,29 @@ fn thaw_leftover(
     thaw_or_keep(frozen, files, swfs_thaw, kept)
 }
 
+/// Asks SWFS for a thaw with `thaw`, with SWFS's reads and listings answered from `describing`,
+/// the tree the thaw describes, from before it is asked for
+/// ([`MountResources::begin_describing`]), and from the tree described before it again where the
+/// thaw does not happen. A thaw that describes nothing gives `None`, and changes neither.
+#[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
+fn thaw_describing(
+    resources: &MountResources,
+    describing: Option<Arc<ServedTree>>,
+    thaw: impl FnOnce() -> Thaw,
+) -> Thaw {
+    let Some(describing) = describing else {
+        return thaw();
+    };
+    resources.begin_describing(describing);
+    let thaw = thaw();
+    if thaw == Thaw::Thawed {
+        resources.end_describing();
+    } else {
+        resources.abandon_describing();
+    }
+    thaw
+}
+
 /// Logic elsewhere should prevent an `SwfsInterface` from being constructed on a target SWFS
 /// isn't available on, but have this in case of logic errors.
 #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -301,6 +366,11 @@ mod swfs_impl {
     use lore_error_set::ForwardStrict;
     use lore_error_set::prelude::*;
     use tokio::task::yield_now;
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::Foundation::ERROR_BUSY;
+    use windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES;
+    use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    use windows_sys::Win32::Foundation::GetLastError;
 
     use super::*;
     use crate::fs::mount_manager_state::MountManagerState;
@@ -337,9 +407,8 @@ mod swfs_impl {
     use crate::fs::swfs::mount_resources::SwfsWorkError;
     use crate::fs::swfs::panic_guard::panic_guard_swfs_callback;
     use crate::fs::swfs::paths::SwfsPath;
-    use crate::fs::swfs::renamed_at_risk::note_move;
-    use crate::fs::swfs::served_tree::ServedTree;
     use crate::fs::swfs::state::ThawRemovals;
+    use crate::fs::swfs::state::source_only_files;
     use crate::fs::swfs::state::written_files;
     use crate::lore_debug;
     use crate::lore_warn;
@@ -438,14 +507,19 @@ mod swfs_impl {
                 Err(error) => (SwfsFileArray::empty(), None, None, None, Err(error)),
             };
             let conflicts = THAW_CONFLICTS.load(Ordering::Acquire);
+            let describing = served.clone().filter(|_| apply_changes);
             let thawed = self
                 .call_blocking("waiting on SWFS for the thaw", move |this, handle| {
-                    let thaw = thaw_or_keep(
-                        unsafe { swfsIsFrozen(handle) },
-                        files,
-                        |files, wait_ms| unsafe { swfsThaw(handle, files.array_ptr(), wait_ms) },
-                        &this.failed_thaw,
-                    );
+                    let thaw = thaw_describing(&this.resources, describing, || {
+                        thaw_or_keep(
+                            unsafe { swfsIsFrozen(handle) },
+                            files,
+                            |files, wait_ms| unsafe {
+                                swfsThaw(handle, files.array_ptr(), wait_ms)
+                            },
+                            &this.failed_thaw,
+                        )
+                    });
                     if thaw == Thaw::StillFrozen {
                         // Logged here as well as returned: the command may fail for another
                         // reason first, or be gone, and this says how to recover.
@@ -466,15 +540,11 @@ mod swfs_impl {
                 && THAW_CONFLICTS.load(Ordering::Acquire) == conflicts;
             let applied_named = named.as_deref().filter(|_| applied);
             self.resources.modified().end_thaw(applied_named).await;
-            if let Some(named) = applied_named {
-                self.resources.renamed().forget_named(named);
-            }
             // A failure to describe the files comes first, being what the command failed on.
             described.forward::<SwfsWorkError>("Describing the files the operation wrote")?;
             match thawed.forward::<SwfsWorkError>("Thawing the mount")? {
                 (Thaw::Thawed, Some(operation)) => {
-                    if let Some(served) = served.filter(|_| apply_changes) {
-                        self.resources.set_described(served);
+                    if served.is_some() && apply_changes {
                         match &directories {
                             Some(directories) => {
                                 self.resources.note_described_unlisted_among(directories);
@@ -650,6 +720,18 @@ mod swfs_impl {
                 .await?;
                 named = described;
                 directories = Some(holding);
+                if let Some(last_described) = self.resources.described_tree() {
+                    source_only_files(
+                        &mut files,
+                        &mut named,
+                        &listed,
+                        &last_described,
+                        &served,
+                        self.resources.mount_path(),
+                        written_paths,
+                    )
+                    .await?;
+                }
             }
             self.resources
                 .list_directories_described_again(written_paths)
@@ -664,11 +746,22 @@ mod swfs_impl {
         /// ended before its thaw, or by a service that ended mid-operation. Every freeze after it
         /// would be refused while it stood.
         fn end_leftover_freeze(&self, handle: SWFSHandle) -> Thaw {
-            thaw_leftover(
-                unsafe { swfsIsFrozen(handle) },
-                |files, wait_ms| unsafe { swfsThaw(handle, files.array_ptr(), wait_ms) },
-                &self.failed_thaw,
-            )
+            // A thaw kept with files described them from what the mount serves, which nothing
+            // has loaded again since: only an operation does, and each ends a leftover freeze
+            // before it loads.
+            let describes = self
+                .failed_thaw
+                .lock()
+                .as_ref()
+                .is_some_and(|files| !files.is_empty());
+            let describing = describes.then(|| self.resources.served_tree());
+            thaw_describing(&self.resources, describing, || {
+                thaw_leftover(
+                    unsafe { swfsIsFrozen(handle) },
+                    |files, wait_ms| unsafe { swfsThaw(handle, files.array_ptr(), wait_ms) },
+                    &self.failed_thaw,
+                )
+            })
         }
 
         /// What a mount asks of SWFS as `settings` say, in an `SWFSInit` whose other fields are
@@ -690,7 +783,25 @@ mod swfs_impl {
                 // mount's record of the listings SWFS holds, which says what a thaw describes,
                 // doesn't match what SWFS keeps: a sync that shrinks a file nobody has listed
                 // leaves the file at its old size (`test_swfs_sync_shrinks_a_file_never_listed`).
+                //
+                // `named_streams`, `hard_links` and `symbolic_links` stay off. With them SWFS
+                // asks the mount for paths it does not describe, such as `name:stream` and
+                // `name::$REPARSE`, and names them in its modified list. `change_journal` stays off: a store written with it cannot be
+                // read by an SWFS library that predates it.
                 ..unsafe { std::mem::zeroed::<SWFSInit>() }
+            }
+        }
+
+        /// Why `swfsInit` gave no handle, from the Windows error `os_error` it left as the
+        /// thread's last error.
+        #[lore_macro::test_pub]
+        fn mount_refusal(os_error: u32) -> MountRefusal {
+            match os_error {
+                ERROR_NO_SYSTEM_RESOURCES => MountRefusal::DriverFull,
+                ERROR_SERVICE_DOES_NOT_EXIST => MountRefusal::DriverNotInstalled,
+                ERROR_ACCESS_DENIED => MountRefusal::DriverNotLoaded,
+                ERROR_BUSY => MountRefusal::DriveBusy,
+                other => MountRefusal::DriverDidNotStart(other),
             }
         }
 
@@ -726,8 +837,17 @@ mod swfs_impl {
             // path, so that a mount's opening and closing can be matched in a debug log.
             let mount_path = resources.mount_path_nul_terminated.to_string_lossy();
             lore_debug!("swfsInit: mounting {mount_path}");
-            unsafe {
+            // The last error is read before anything else can set it: it says why `swfsInit` gave
+            // no handle.
+            let os_error = unsafe {
                 swfsInit(&mut init, &mut handle);
+                GetLastError()
+            };
+            if handle.is_null() {
+                return Err(SwfsInterfaceError::internal(format!(
+                    "SWFS mounted nothing at {mount_path}: {}",
+                    Self::mount_refusal(os_error)
+                )));
             }
             lore_debug!("swfsInit: mounted {mount_path} as SWFS handle {handle:?}");
 
@@ -898,7 +1018,6 @@ mod swfs_impl {
         fn notify_create(&self, file: *mut SWFSFile) {
             match Self::notified_node(file) {
                 Some((path, directory)) => {
-                    self.resources.renamed().created(&path, directory);
                     self.record_change(Change::Created { path, directory });
                 }
                 None => self.resources.modified().distrust(),
@@ -908,11 +1027,8 @@ mod swfs_impl {
         fn notify_move(&self, old_file: *mut SWFSFile, new_file: *mut SWFSFile) {
             match (Self::notified_node(old_file), Self::notified_node(new_file)) {
                 (Some((from, _)), Some((to, directory))) => {
-                    // Noted before the record takes the move in, as what it held at the origin
-                    // tells whether the moved node has bytes of its own.
                     self.resources
                         .run_in_runtime_with_context(async move |_token| {
-                            note_move(&self.resources, &from, &to, directory).await;
                             self.resources
                                 .modified()
                                 .record(Change::Moved {
@@ -930,7 +1046,6 @@ mod swfs_impl {
         fn notify_delete(&self, file: *mut SWFSFile) {
             match Self::notified_node(file) {
                 Some((path, directory)) => {
-                    self.resources.renamed().deleted(&path);
                     self.record_change(Change::Deleted { path, directory });
                 }
                 None => self.resources.modified().distrust(),

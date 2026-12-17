@@ -34,7 +34,6 @@ use crate::fs::swfs::modified_tree::ModifiedTree;
 use crate::fs::swfs::paths::MountPath;
 use crate::fs::swfs::paths::RelativePathKey;
 use crate::fs::swfs::paths::SwfsPath;
-use crate::fs::swfs::renamed_at_risk::RenamedAtRisk;
 use crate::fs::swfs::served_tree::Served;
 use crate::fs::swfs::served_tree::ServedTree;
 use crate::immutable;
@@ -139,6 +138,20 @@ impl std::fmt::Debug for InternalState {
     }
 }
 
+/// The trees SWFS's reads and listings are answered from.
+#[derive(Debug, Default)]
+struct Described {
+    /// What the mount last described to SWFS, `None` before the first load: the tree loaded when
+    /// it was mounted, then the one each thaw that applied changes describes, from before the
+    /// thaw is asked for. Links and layers that differ from it are described by their mount
+    /// paths, whatever moved them in between, such as a commit inside a link, which
+    /// moves its pin without a thaw.
+    current: Option<Arc<ServedTree>>,
+    /// While a thaw is asked for, the tree described before it, which SWFS reads moved files
+    /// from.
+    before: Option<Arc<ServedTree>>,
+}
+
 /// Everything that defines a SWFS-mounted repository, excluding the result of the actual mount
 /// itself.
 #[derive(Debug)]
@@ -150,18 +163,12 @@ pub struct MountResources {
     /// Names the remote a failed connect is retried against.
     config: RepositoryConfig,
     internal_state: RwLock<InternalState>,
-    /// What the mount last described to SWFS: the tree loaded when it was mounted, then the one
-    /// each thaw that applied changes described. Links and layers that differ from it are
-    /// described by their mount paths, whatever moved them in between, such as a commit inside a
-    /// link, which moves its pin without a thaw.
-    described: RwLock<Option<Arc<ServedTree>>>,
+    /// What the mount describes to SWFS, which SWFS's reads are answered from.
+    described: RwLock<Described>,
     /// The files SWFS has reported as modified. Fed by the `notify_*` callbacks.
     modified: Arc<ModifiedTree>,
     /// How often SWFS has called back for content and for directories.
     callbacks: CallbackCounters,
-    /// The moves SWFS has reported, and the renamed files to give bytes of their own: a
-    /// workaround until SWFS names a renamed file's origin ([`RenamedAtRisk`]).
-    renamed: Arc<RenamedAtRisk>,
     /// The ignore rules and the instance's view, of which the view decides what is served: a path
     /// it excludes is left out of listings and reads, as a plain instance never writes it
     /// (ADR-00034).
@@ -337,7 +344,6 @@ impl MountResources {
             context,
             modified: Arc::new(ModifiedTree::new(repository.clone())),
             callbacks: CallbackCounters::default(),
-            renamed: Arc::default(),
             served_filter: RwLock::new(Arc::default()),
             users_ignore: RwLock::default(),
             ignore_rules: parking_lot::Mutex::default(),
@@ -404,12 +410,39 @@ impl MountResources {
 
     /// What the mount last described to SWFS, `None` before the first load.
     pub fn described_tree(&self) -> Option<Arc<ServedTree>> {
-        self.described.read().clone()
+        self.described.read().current.clone()
     }
 
-    /// Notes that a thaw described `tree` to SWFS.
-    pub fn set_described(&self, tree: Arc<ServedTree>) {
-        *self.described.write() = Some(tree);
+    /// Has SWFS's reads and listings answered from `tree`, which a thaw about to be asked for
+    /// describes, and keeps the tree described before it for the reads of moved files, until
+    /// [`Self::end_describing`] or [`Self::abandon_describing`]. Called before `swfsThaw`, not
+    /// once it has returned: SWFS applies the thaw on a thread of its own, and a file the thaw
+    /// refreshed can be read before the call returns.
+    pub fn begin_describing(&self, tree: Arc<ServedTree>) {
+        let mut described = self.described.write();
+        described.before = described.current.replace(tree);
+    }
+
+    /// Ends what [`Self::begin_describing`] began, as a `swfsThaw` that happened returns: the
+    /// tree described before it is dropped.
+    pub fn end_describing(&self) {
+        self.described.write().before = None;
+    }
+
+    /// Ends what [`Self::begin_describing`] began, as a `swfsThaw` that did not happen returns:
+    /// SWFS's reads and listings are answered from the tree described before it again.
+    pub fn abandon_describing(&self) {
+        let mut described = self.described.write();
+        if let Some(before) = described.before.take() {
+            described.current = Some(before);
+        }
+    }
+
+    /// The tree SWFS's reads and listings are answered from: the one the mount last described,
+    /// or the one it serves before the first load.
+    fn described_or_served(&self) -> Arc<ServedTree> {
+        let described = self.described.read().current.clone();
+        described.unwrap_or_else(|| self.served_tree())
     }
 
     /// What the mount serves at each path of the working tree (ADR-00036).
@@ -433,11 +466,6 @@ impl MountResources {
 
     pub fn modified(&self) -> &Arc<ModifiedTree> {
         &self.modified
-    }
-
-    /// The moves SWFS has reported, and the renamed files to give bytes of their own.
-    pub fn renamed(&self) -> &Arc<RenamedAtRisk> {
-        &self.renamed
     }
 
     pub fn callbacks(&self) -> &CallbackCounters {
@@ -499,7 +527,7 @@ impl MountResources {
         self.internal_state.write().served = Some(served.clone());
         self.modified.set_served(served.clone());
         // The first load, at the mount, is what SWFS is serving from then on.
-        self.described.write().get_or_insert(served);
+        self.described.write().current.get_or_insert(served);
         self.update_ignore_filter(token).await;
         Ok(())
     }
@@ -570,8 +598,8 @@ impl MountResources {
 
     /// Lists through the mount each directory holding one of `written` that an earlier thaw
     /// described something in while SWFS had not listed it, shallowest first. Called while the
-    /// mount is frozen, before the thaw that describes `written`, with the state it describes
-    /// from loaded, which is what the listing answers from.
+    /// mount is frozen, before the thaw that describes `written`. The listing answers from what
+    /// the mount last described, as every listing does, and the thaw then changes what it names.
     ///
     /// A thaw naming a file in a directory SWFS has not listed makes SWFS an entry for it at the
     /// size described, and a later thaw naming it at another size leaves that size in place, even
@@ -747,8 +775,16 @@ impl MountResources {
     /// What the mount serves at `path`: what the served tree resolves it to, unless the view
     /// excludes it or the working tree leaves it absent (ADR-00034).
     async fn served(&self, path: &RelativePath) -> Result<Served, SwfsWorkError> {
-        let served = self
-            .served_tree()
+        self.served_in(&self.served_tree(), path).await
+    }
+
+    /// [`Self::served`], resolved in `tree`.
+    async fn served_in(
+        &self,
+        tree: &ServedTree,
+        path: &RelativePath,
+    ) -> Result<Served, SwfsWorkError> {
+        let served = tree
             .resolve(path)
             .await
             .forward::<SwfsWorkError>("Resolving a served path")?
@@ -771,6 +807,59 @@ impl MountResources {
     /// repository that serves it.
     pub async fn read_file(
         &self,
+        token: SwfsExecutionToken,
+        swfs_path: SwfsPath<'_>,
+        file_range: Range<usize>,
+        output_bytes: &mut [u8],
+    ) -> Result<(usize, FileInfo), SwfsWorkError> {
+        self.read_file_in(
+            &self.served_tree(),
+            token,
+            swfs_path,
+            file_range,
+            output_bytes,
+        )
+        .await
+    }
+
+    /// [`Self::read_file`] of the file the mount describes to SWFS at `swfs_path`, which is what
+    /// a read SWFS asks for is answered with (`swfsThaw` in `swfs.h`). That is the tree the mount
+    /// last described ([`Self::described_tree`]), whatever an operation has loaded to describe
+    /// since, and from before a thaw is asked for, the tree the thaw describes
+    /// ([`Self::begin_describing`]).
+    pub async fn read_file_as_described(
+        &self,
+        token: SwfsExecutionToken,
+        swfs_path: SwfsPath<'_>,
+        file_range: Range<usize>,
+        output_bytes: &mut [u8],
+    ) -> Result<(usize, FileInfo), SwfsWorkError> {
+        let tree = self.described_or_served();
+        self.read_file_in(&tree, token, swfs_path, file_range, output_bytes)
+            .await
+    }
+
+    /// [`Self::read_file_as_described`] for a read SWFS says is of a file the user moved, whose
+    /// move is not committed (`SWFSReadFlag_MovedSource`). While a thaw is asked for it is
+    /// answered from the tree described before the thaw: a thaw that names the path a moved file
+    /// is still read at has SWFS copy the bytes that path held before it takes the description.
+    pub async fn read_moved_file_as_described(
+        &self,
+        token: SwfsExecutionToken,
+        swfs_path: SwfsPath<'_>,
+        file_range: Range<usize>,
+        output_bytes: &mut [u8],
+    ) -> Result<(usize, FileInfo), SwfsWorkError> {
+        let before = self.described.read().before.clone();
+        let tree = before.unwrap_or_else(|| self.described_or_served());
+        self.read_file_in(&tree, token, swfs_path, file_range, output_bytes)
+            .await
+    }
+
+    /// [`Self::read_file`], of the file `tree` holds at the path.
+    async fn read_file_in(
+        &self,
+        tree: &ServedTree,
         _token: SwfsExecutionToken,
         swfs_path: SwfsPath<'_>,
         file_range: Range<usize>,
@@ -783,7 +872,7 @@ impl MountResources {
             node_path.0.as_str(),
             file_range
         );
-        let (repository, file_node) = match self.served(&node_path.0).await {
+        let (repository, file_node) = match self.served_in(tree, &node_path.0).await {
             Ok(Served::Node {
                 repository, node, ..
             }) if !node.is_directory() => (repository, node),
@@ -827,15 +916,17 @@ impl MountResources {
         Ok((read_size, file_info))
     }
 
-    /// The entries of the directory at `swfs_path`, as the served tree lists it: a link or layer
-    /// as the directory it mounts.
+    /// The entries of the directory at `swfs_path`, as the tree the mount describes to SWFS
+    /// lists it: a link or layer as the directory it mounts. That is the tree SWFS's reads are
+    /// answered from ([`Self::read_file_as_described`]), so a file reads as the size it is listed
+    /// at, whatever an operation has loaded to describe since.
     pub async fn enumerate_directory(
         &self,
         _token: SwfsExecutionToken,
         swfs_path: SwfsPath<'_>,
     ) -> Result<SwfsFileArray, SwfsWorkError> {
         let node_path = swfs_path.node_path()?;
-        let served = self.served_tree();
+        let served = self.described_or_served();
         // With no revision the mount serves nothing of its own, and what an operation wrote, such
         // as a clone's first files, is in SWFS's write cache: every directory, the root included,
         // lists as holding nothing more. None is recorded as listed, so the listing after the
@@ -930,7 +1021,6 @@ pub mod test_util {
                 )),
                 modified: Arc::new(ModifiedTree::new(repository.clone())),
                 callbacks: CallbackCounters::default(),
-                renamed: Arc::default(),
                 served_filter: RwLock::new(Arc::default()),
                 users_ignore: RwLock::default(),
                 ignore_rules: parking_lot::Mutex::default(),

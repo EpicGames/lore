@@ -35,7 +35,6 @@ Chosen option: "keep operations off the mount", because it removes the hang for 
 
 What an operation still reads and writes through the mount, each syscall with a permit from one process-wide bound (`MountIo`, a quarter of the syscall pool's threads, at least one), is:
 
-- the renamed files at risk, each read and written back through the mount, one at a time and before the freeze, by the operation that holds the mount (`give_renamed_files_at_risk_bytes_of_their_own`), a workaround until SWFS names a renamed file's origin;
 - the files an operation writes to the mount itself, which it writes, copies and removes there, and reads back within the operation: their information, listings and names, and their content as a source read a range at a time, each range with its own permit, so lore-storage reads it within the bound too;
 - the results it realizes and the old content it keeps, written to the mount, the store read within the permit;
 - whether the mount holds something at a path the operation removed, as the thaw describing it is built, at the paths an operation leaves alone below what it removes, and in the directories a thaw describes again;
@@ -44,7 +43,7 @@ What an operation still reads and writes through the mount, each syscall with a 
 - a removed directory the revision still serves that the operation wrote or made something in since, which it lists and removes entry by entry, keeping what it wrote or made (`remove_tree_keeping_what_was_made`);
 - any future code that walks the mount, which the bound does not cover unless it goes through the operation.
 
-A file SWFS froze without bytes of its own, whose origin neither SWFS nor the moves the mount kept name, is not read at all: the read fails rather than going through the mount.
+A file SWFS froze without bytes of its own, whose origin SWFS does not name, is not read at all: the read fails rather than going through the mount.
 
 ### Consequences
 

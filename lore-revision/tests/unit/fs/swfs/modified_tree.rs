@@ -779,6 +779,7 @@ fn listed(path: &str, mod_flags: u32, is_directory: bool) -> FrozenFile {
         time_create: 0,
         time_write: 0,
         is_directory,
+        source_path: None,
     }
 }
 

@@ -216,7 +216,7 @@ How the service mounts [SWFS](../glossary.md#swfs) instances, on Windows. Every 
 | `prefetch_max_jobs` | integer, 0 to 64 | `64` | Directories whose files a mount fetches ahead at once. SWFS takes `0` as 16. |
 | `prefetch_spread` | boolean | `true` | Whether, with `prefetch_mode = 1`, a first read in a second directory of one parent fetches the small files of every listed directory below that parent. |
 
-Each mount keeps its threads and memory in the service whether or not it is in use, so `mount_limit` multiplies the thread counts: 66 threads a mount and 4,224 in all by default, and up to 128 a mount and 32,768 in all at the top of every range. The SWFS driver attaches 256 mounts across the whole machine, and a process that asks for one more hangs, so leave room below 256 for other programs that mount through the driver.
+Each mount keeps its threads and memory in the service whether or not it is in use, so `mount_limit` multiplies the thread counts: 66 threads a mount and 4,224 in all by default, and up to 128 a mount and 32,768 in all at the top of every range. The SWFS driver attaches 256 mounts across the whole machine, and a mount past that fails with an error that says the driver has no room, so leave room below 256 for other programs that mount through the driver.
 
 ```toml
 [service.swfs]

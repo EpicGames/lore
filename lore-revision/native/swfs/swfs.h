@@ -1,12 +1,12 @@
 #ifndef SWFS_H_
 #define SWFS_H_
 
-#define SWFSDate    "2026-07-20"    
+#define SWFSDate    "2026-12-15"    
 #define SWFSCopyright "Copyright (C) 1994-2026, Epic Game Tools, Inc."
 
-#define SWFSVersion     "2026.07"
+#define SWFSVersion     "2026.12"
 #define SWFSMajorVersion    2026
-#define SWFSMinorVersion       7
+#define SWFSMinorVersion      12
 #define SWFSReleaseNumber      3
 
 #define SWFSCustomization      0
@@ -153,6 +153,16 @@ static const swfs_u32 SWFSThawFlag_WithOrigin		= 1u << 18;
 //at swfsThaw()).  Counted in SWFSThawResult::num_source_only
 static const swfs_u32 SWFSThawFlag_SourceOnly		= 1u << 19;
 
+//read_file, read_files only: in SWFSFile::mod_flags of the file a read is for.  The file is one the user moved or
+//renamed, or is below a directory the user moved or renamed, and the move is not committed: path is where the source
+//had it (SWFSFile::source_path of its entry in the modified list), not where it is.  The client answers such a read
+//from the source as it last described it to swfs - by the mount's listings and the last thaw that returned true -
+//and not from a state it is about to describe: one it holds ready for a thaw that has not returned yet.  For every
+//other read the client answers from the newest state it has described or is describing (THE CLIENT'S PART, at
+//swfsThaw()).  No other bit of mod_flags is set for a read.  Not bit 20: that is
+//SWFSNodeModFlag_ChangedSincePreviousFreeze in the lists
+static const swfs_u32 SWFSReadFlag_MovedSource		= 1u << 21;
+
 #define SWFS_LOG_FLAG_XM_LIST							\
 			SWFS_LOG_FLAG_XM(EventWrite,    0)			\
 			SWFS_LOG_FLAG_XM(EventRead,     1)			\
@@ -202,6 +212,22 @@ typedef struct {
 //write time for a new one.
 //Not covered: an application that read a file before a thaw and writes its output after it has an output newer than
 //bytes it never saw.
+//DIRECTORY TIMES.  A directory's write time moves when a name is added to it or removed from it, as on any file system:
+//a tool that keeps a directory's listing for as long as its time is the one it saw (a build's cache of its scans) must
+//see it move.  So a directory that has been listed, in which a thaw makes or removes a file or a directory - by an
+//entry, or by the listing of a directory it names - takes the time that thaw began for its write time, whatever time
+//the client gave it; its create time stays.  A thaw that only changes files that are there (their bytes, sizes, times)
+//moves no directory, and neither does the first listing of a directory; one that was never listed keeps its time
+//whatever a thaw makes in it, no application has seen its names.  The time is kept like a file's (across a remount too).
+//A name an application makes, removes or renames through the mount moves the write time of the directory it is in to
+//the time it is done (both directories of a move), as on any file system.  Needs a driver of 0.48.0.50 or later to
+//show at once: with an older one the time shows when the directory above is next listed.  It is not a change the
+//client is told of: a directory of the source is not on the modified list for its time.
+//SWFSInit::source_dir_time, when given, is the earliest write and create time a directory of the source has: one that
+//would be older - given an older time by the client, or dated before this was asked for - has that time instead, from
+//the mount on.  For a client whose directories had times that never moved: with the time of its first mount by a
+//library that moves them, kept and given at every mount since, every directory is newer than whatever was remembered
+//of it before.  The same value has to be given at every mount: it is not kept in the store.
 
 //ABI change: num_source_only and num_hydrated were added at the end of SWFSThawResult (40 -> 48 bytes), which
 //swfsGetThawResult() writes whole: a client that calls it must be rebuilt against this header.
@@ -267,6 +293,11 @@ typedef struct SWFSReadRequest {
 } SWFSReadRequest;
 typedef void					(SWFSReadFilesFn)			(SWFSHandle swfs_handle, SWFSReadRequest *requests, swfs_u32 num_requests);
 
+//notify_write: the first write of a file or directory since the last thaw, and for a file every later change of its
+//size or write time as the driver reports them - when a handle that wrote is closed or flushed, not at every write - so
+//more than once for a file between two thaws.  swfs_file->finfo is the file as it is at the call.  Not called for a
+//change of attributes alone, nor for writes through a mapped view once the file is modified - unless
+//SWFSInit::mapped_write_notify_ms asks for those
 typedef void					(SWFSNotifyWrite)			(SWFSHandle swfs_handle, SWFSFile *swfs_file);
 typedef void					(SWFSNotifyCreateFileFn)	(SWFSHandle swfs_handle, SWFSFile *swfs_file);
 typedef void					(SWFSNotifyMoveFn)			(SWFSHandle swfs_handle, SWFSFile *old_file, SWFSFile *new_file);
@@ -353,6 +384,10 @@ static const swfs_u32 SWFSInitFlag_BlockHashes						= 16;	//keep an XXH3-64 hash
 																			//Honoured only when the store is CREATED: a store has hashes for its whole life or never does.  Set
 																			//on an existing store without them, or left off for one that has them, it logs a warning and the
 																			//store's own setting is used
+//HANDING A MOUNT OVER (below): take over the drive a process left parked at mount_path with swfsCloseForHandoff(),
+//in place of mounting a new one.  Where the driver has no parked drive at mount_path the store is mounted as without
+//the flag; swfsWasAdopted() says which it was
+static const swfs_u32 SWFSInitFlag_Adopt							= 128;
 
 //How much of a state table's address space is committed at a time, as lg2 of bytes: SWFS_MIN_COMMIT_LG2 (16, 64 KiB) to
 //SWFS_MAX_COMMIT_LG2 (30, 1 GiB), or 0 for the default given beside each.  Every table reserves its whole range at
@@ -455,6 +490,103 @@ typedef struct {
 	int							prefetch_max_jobs;
 	int							prefetch_open_threads;
 	int							prefetch_spread;
+
+	//optional, Windows: 1 mounts the drive as a Dev Drive - a developer volume that is trusted, as `fsutil devdrv query`
+	//shows it.  Which file system filters Windows then attaches, and how Defender scans, is Windows' Dev Drive policy
+	//on that machine; the lists of filters allowed per volume (fsutil devdrv setfiltersallowed /volume) are not
+	//supported.  The process that mounts decides this, without an administrator; 0 (the default) mounts an ordinary
+	//volume.  Needs a driver of 0.48.0.21 or later: an older one mounts an ordinary volume
+	int							dev_drive;
+	//optional, DIRECTORY TIMES (above): no directory of the source is older than this, 0 for no such time.
+	//ABI change: added after dev_drive in SWFSInit, which swfsInit() reads whole: a client must be rebuilt against this header
+	swfs_u64					source_dir_time;
+
+	//optional, Windows: how much the driver keeps of this mount's directory listings, in MiB.  0 leaves it at the 1024
+	//the driver always had, which is about a million files and directories: a tree with more is listed again by
+	//swfs, a part at a time, every time something walks it.  256 to 65536; non-paged memory, taken as directories
+	//are listed and given back as they go unused - not reserved.  The driver keeps 1024 files and directories that
+	//nobody has open for each MiB (at most 12 million).  Needs a driver that has
+	//epicvfs_attach_params::listing_cache_mb: an older one keeps what it always kept
+	swfs_u32					driver_listing_cache_mb;
+
+	//optional, Windows: how long the driver keeps the listing of a directory nobody has open after it was last used,
+	//in seconds.  0 leaves it at the 300 the driver always had; 5 to 86400.  With more, a tree that was walked is
+	//still in the driver when it is walked again later (within driver_listing_cache_mb), and swfs is not asked for
+	//it again.  Needs a driver that has epicvfs_attach_params::listing_idle_seconds
+	swfs_u32					driver_listing_idle_seconds;
+
+	//optional, Windows: how long the driver keeps its cache of file data once nothing reads or writes the mount, in
+	//minutes.  0 leaves it at the minute the driver always had: the whole cache is then freed, and a program that
+	//starts again later reads everything from the host again.  1 to 254; 255 keeps it for as long as the mount
+	//stands.  The memory is the driver's, non-paged, up to driver_cache_mb (or what swfs sizes it to when that is 0,
+	//which shrinks when the machine's memory runs short).  Needs a driver that has
+	//epicvfs_attach_params::buffer_idle_minutes
+	swfs_u32					driver_cache_idle_minutes;
+
+	//optional, Windows: how much the driver keeps of files that fit in one block (64 KiB), whole, in GiB.  0 leaves it
+	//at the 2 the driver always had; 1 to 255.  Paged memory of the driver's, taken as files are read.  A tree with
+	//more than this in small files is read from the host again every time a program goes through it, a directory at
+	//a time (the files fetched ahead are these).  Needs a driver that has epicvfs_attach_params::small_cache_gb
+	swfs_u32					driver_small_cache_gb;
+
+	//optional, Windows: nonzero gives the volume a change journal (what NTFS calls the USN journal), so that an
+	//application can ask what changed on the drive since it last looked instead of walking it: FSCTL_QUERY_USN_JOURNAL,
+	//FSCTL_READ_USN_JOURNAL and FSCTL_READ_UNPRIVILEGED_USN_JOURNAL on a handle of the volume.  A record names a file or
+	//directory and the directory it is in by the ids a listing gives (FILE_ID_128, the id in the low 8 bytes), and has
+	//no name.  One is written for every name made, removed, renamed or changed through the mount, and for every
+	//directory a swfsThaw() or swfsInvalidate() has the driver list again - a change the source makes that swfs is not
+	//told of is in no record. Once enabled on a writable store, journal history, cursors and file generations
+	//replay with the event log. The last 1,048,576 records are readable. A later zero hides the journal while
+	//changes continue to be recorded. Older libraries cannot read stores containing these journal events.
+	//Metadata can be acknowledged before the deferred event log commit (normally 10 ms).
+	//A process crash can discard the uncommitted tail, including its journal entries.
+	//Reading the journal commits the log through the returned cursor before replying.
+	//Requires a driver with epicvfs_attach_params::journal.
+	swfs_u32					change_journal;
+
+	//optional, Windows: nonzero gives files and directories alternate data streams, as NTFS has them ("name:stream",
+	//the volume reports FILE_NAMED_STREAMS).  A stream is kept as a file of its own beside the one it belongs to, named
+	//"name:stream": no listing of the mount shows it, and it is removed and renamed with its file.  THE APPLICATION
+	//SEES IT AS A FILE: its path is in the modified and deleted lists, swfsFileInfo() and the read callback are asked
+	//for it, and a thaw that names it gives it a source like any file - so leave this zero unless paths with a ':' in
+	//their last name are something the application handles.  A store keeps the streams it has when a later mount
+	//leaves this zero: they are then files the mount lists under those names and does not open.  Needs a driver that knows
+	//EPICVFS_FEATURE_STREAMS; an older one refuses a name with a ':' as it always did.
+	swfs_u32					named_streams;
+
+	//optional, Windows: nonzero gives files hard links (CreateHardLink(), the volume reports FILE_SUPPORTS_HARD_LINKS).
+	//Through the mount the names of a file are one file: what is written through one is read through the others, and
+	//the file is there until its last name is removed.  IN THE STORE AND TO THE APPLICATION EACH NAME IS A FILE OF ITS
+	//OWN with the same bytes - swfs writes what is written to the file to every name of it - so the modified list, a
+	//freeze and a thaw have a file for each name, and a file with two names takes its room twice.  A name that a thaw
+	//gives a source is from then on a file by itself.  Up to 16 names for a file.  A store keeps its links when a later
+	//mount leaves this zero: the names are then separate files, and one that is written stops being a name of the
+	//other.  Needs a driver that knows EPICVFS_FEATURE_LINKS; an older one refuses to make a link as it always did.
+	swfs_u32					hard_links;
+
+	//optional, Windows: nonzero gives the volume symbolic links and junctions (CreateSymbolicLink(), mklink, mklink /J;
+	//the volume reports FILE_SUPPORTS_REPARSE_POINTS).  An open that goes through a link goes where the link points,
+	//on this volume or another, as on NTFS.  TO THE APPLICATION A LINK IS TWO THINGS: the file or directory "name",
+	//empty, with FILE_ATTRIBUTE_REPARSE_POINT (0x400) in its attributes, and beside it a file "name::$REPARSE" whose
+	//content is where the link points, as Windows keeps it (a REPARSE_DATA_BUFFER, see FSCTL_GET_REPARSE_POINT).  Both
+	//are in the modified and deleted lists, swfsFileInfo() and the read callback are asked for them, and a thaw
+	//that names both - the attribute on the one, the content of the other - makes a link.  No listing of the mount
+	//shows the second file and no application opens it.  So leave this zero unless such paths are something the
+	//application handles.  Only those two kinds of link: any other reparse tag is refused.  Making a symbolic link
+	//takes the privilege it takes on NTFS (an administrator, or developer mode).  A store keeps its links when a later
+	//mount leaves this zero: a link is then an empty file or directory, with "name::$REPARSE" listed beside it.
+	//Needs a driver that knows EPICVFS_FEATURE_REPARSE; an older one refuses to make a link as it always did.
+	swfs_u32					symbolic_links;
+
+	//optional, Windows: nonzero has notify_write called for a file that is written through a mapped view
+	//(MapViewOfFile()), once every this many milliseconds at most for one file, and once more after the last of what
+	//was written has come to swfs.  0: as it always was - notify_write is called for the first write of the file since
+	//the last thaw and not for the ones through the view that follow, and they do not move the file's write time.
+	//Windows writes a view's pages to the volume when it chooses to, about once a second, and the driver looks once a
+	//second: a value below 1000 is 1000, and the call comes a second or two after the write.  With it the file's write
+	//time moves when its pages are written.  Needs a driver that has epicvfs_attach_params::mapped_write_notify_ms
+	//(0.49.1.0); with an older one nothing changes, and swfs logs that
+	swfs_u32					mapped_write_notify_ms;
 } SWFSInit;
 
 //What the last swfsThaw() made of its list (swfsGetThawResult()).  Every entry is counted once: taken, or skipped.  A
@@ -488,10 +620,42 @@ typedef struct {
 typedef swfs_ubyte *SWFSDataCBFn(SWFSHandle swfs_handle, void *user_data, swfs_ubyte *start_buff, size_t num_bytes, size_t *out_num_buff_bytes);
 
 //API Functions
+//*out_swfs_handle is the mount's handle.  NULL, with the reason as the last error (Windows), where the machine and not
+//the caller is why there is no mount:
+//  ERROR_NO_SYSTEM_RESOURCES       the driver has no volume, or no memory, left for another mount.  The same call
+//                                  succeeds once the driver has room
+//  ERROR_SERVICE_DOES_NOT_EXIST    the EpicVFS driver is not installed (SetupEpicVFS.exe installs it)
+//  ERROR_ACCESS_DENIED             the driver is installed and not loaded, and this process is not allowed to start it
+//                                  (an elevated process is, or 'sc start epicvfs')
+//  anything else                   the driver is installed and did not start: the service manager's error for it
+//Nothing is mounted and the store is closed again; the mounts the process already has go on.  The log says which it
+//was.  Every other failure is a fatal error (error_callback).
 SWFS_API_FN	void		swfsInit				(SWFSInit *init, SWFSHandle *out_swfs_handle);
 //Writes the driver's cached data back into the store first (clients need not FlushFileBuffers() before an unmount);
 //a client still writing through the mount is given 10 s, then what it has not finished is lost
 SWFS_API_FN	void		swfsClose				(SWFSHandle swfs_handle);
+//HANDING A MOUNT OVER.  One process closes a store and another (a newer build of the same client) opens it,
+//and the drive stays mounted in between: files stay open, what the driver has listed and cached it goes on answering,
+//and whatever else applications ask waits in the driver for the second process (EPICVFS_FSCTL_PARK, epicvfs.h).
+//  first process:   swfsCloseForHandoff(handle)                 true: the drive is parked and the store is closed
+//  second process:  swfsInit() with SWFSInitFlag_Adopt, the same mount_path, write_dir and storage
+//swfsCloseForHandoff() is swfsClose() in everything else: the driver's cache is written back and the store closed, and
+//the handle is invalid after it.  false: the drive was not parked - a freeze or thaw is under way, the driver is one
+//without the code, or it still had work with this process after 10 s - and it has been unmounted, as swfsClose() does.
+//The driver gives the second process EPICVFS_PARK_TIMEOUT_MS (two minutes) to adopt the drive, then unmounts it.
+//The second process must run as the same user as the first, elevated if the first was, and open the store read-only
+//if the first did: the driver hands a parked drive to no other.  Its swfsInit() may be called as soon as the first
+//has called swfsCloseForHandoff(): it waits up to a minute for the drive to be left before it opens the store, which
+//the first process writes to until then. A busy timeout returns a null handle and ERROR_BUSY.
+//A first process that dies before swfsCloseForHandoff() returns leaves no
+//drive: it is unmounted, as by any crash.
+//The cache size, the drive's name and SWFSInit::source_dir_time are the first process's for as long as the drive
+//lives; the second's are not applied to what the driver already holds.
+//The client's side of the bargain: the second process must open THE SAME STORE and serve the same source - every node
+//the driver holds is named by the index it has in the store's log, and the log replayed gives each the same index.
+SWFS_API_FN bool		swfsCloseForHandoff		(SWFSHandle swfs_handle);
+//true if this handle's swfsInit() took over a parked drive (SWFSInitFlag_Adopt)
+SWFS_API_FN bool		swfsWasAdopted			(SWFSHandle swfs_handle);
 SWFS_API_FN bool		swfsIsBusy				(SWFSHandle swfs_handle);
 //swfsFreeze() and swfsThaw() queue the work and the work thread does it: wait_ms says whether the call waits for that.
 //  wait_ms < 0   no wait: true means queued, swfsIsFrozen() turns once the work is done
@@ -527,12 +691,14 @@ SWFS_API_FN	bool		swfsFreeze				(SWFSHandle swfs_handle, SWFSDataCBFn *cb_fn, vo
 //whose entry names that path - any entry: one that commits a new file made there, a deletion, SWFSThawFlag_InSource,
 //or SWFSThawFlag_SourceOnly where the client has nothing else to say of the path - says the source there is no longer
 //the moved file's.  So before the thaw is queued, with the applications already held, each such file is read whole
-//through read_file and keeps the bytes as its own, as its first write would have.
-//THE CLIENT'S PART: read_file and read_files answer from the source as the client last described it to swfs - by
-//the mount's listings and the last thaw that returned true - until swfsThaw() has returned true, and from what that
-//thaw described from then on.  Not from a state the client holds ready for a thaw that has not returned: the copies
-//above are read before the thaw is taken, and a thaw that returns false leaves the mount on the state it had.
-//fill_dir_begin answers from the state the thaw describes once swfsThaw() is called: the thaw relists from it.
+//through read_file (SWFSReadFlag_MovedSource: answered from the source as it was last described, which the client
+//therefore keeps until swfsThaw() has returned) and keeps the bytes as its own, as its first write would have.
+//THE CLIENT'S PART: the client answers read_file, read_files and fill_dir_begin from the state the thaw describes
+//from before it calls swfsThaw(), not once the call has returned: the thaw is applied on swfs's work thread, and a
+//file it refreshed can be read, on another thread than the caller's, before the call returns.  Only a read with
+//SWFSReadFlag_MovedSource is answered from the source as the client described it before - the copies above are such
+//reads, made before the thaw is taken - and the client keeps that state for them until swfsThaw() has returned.  If
+//swfsThaw() returns false the thaw did not happen, and the client goes back to answering from the state it had.
 //Its source_path is NULL from then on.  Not a file whose move this thaw commits (an entry names the file, or the moved
 //directory it is below, where it is now) and not one that is named itself: those take the source's state.  A
 //directory entry stands for no file in it here: a file's own source path has to be named.
@@ -546,6 +712,29 @@ SWFS_API_FN	bool		swfsThaw				(SWFSHandle swfs_handle, const SWFSFile *files, in
 //(swfsIsFrozen() false, or swfsThaw() back from a wait): until then the entries the thaw has yet to make count as
 //num_created.  false, and *out_result untouched, before the mount's first thaw
 SWFS_API_FN bool		swfsGetThawResult		(SWFSHandle swfs_handle, SWFSThawResult *out_result);
+//The source changed and nothing is committed: what swfsThaw() does for the paths it is given once its entries are
+//applied, with no freeze.  files: a linked list of the paths that changed in the source, as swfsThaw() takes them; only
+//path is read.  Each directory concerned is listed again from the source (fill_dir_begin) and the driver is told to
+//drop what it has cached of it:
+// - a path that names a file: the file takes the source's size and times and is read from the source again, or goes
+//   if the source no longer lists it.  The other names of its directory are left as they are
+// - a path that names a directory: the same for every file in it and in every directory below it that has been
+//   listed; names the source gained come, directories it lost go once nothing of the user's is left in them
+// - a path that names nothing in the tree: the directory it would be in - or the nearest one above that is there - is
+//   listed again, that directory alone, so the name comes if the source has it
+//Nothing of the user's is touched and the modified list is as it was: a file or directory with a change not committed
+//keeps it, a deletion not committed stays one, a file the user moved stays where it is.  A source file with no write
+//time of its own takes the time of this call where a path names it (SOURCE FILE TIMES).
+//The client's part is swfsThaw()'s (THE CLIENT'S PART, MOVED FILES AND THE THAW): fill_dir_begin, read_file and
+//read_files answer from the source as it is now from before this is called, and a read with SWFSReadFlag_MovedSource
+//from the source as it was until this has returned - a file the user moved that is still read at a path named here
+//is copied in first, by such reads.
+//wait_ms and the return value: as swfsThaw()'s.  true with a wait: done, and the driver caught up with it.  false: it
+//does not happen - frozen (name the paths in the thaw instead), a freeze, thaw or invalidate on its way or one the
+//driver has not caught up with yet, no source to list (fill_dir_begin), read only, no driver attached, a moved file
+//that could not be read.  swfsIsFrozen() is not true for it at any point.  One that the store's close or a crash
+//cuts short is not taken up again at the next mount: what did not return true is asked for again
+SWFS_API_FN bool		swfsInvalidate			(SWFSHandle swfs_handle, const SWFSFile *files, int wait_ms);
 SWFS_API_FN bool		swfsIsFrozen			(SWFSHandle swfs_handle);
 SWFS_API_FN swfs_u32	swfsGetFrozenFileList	(SWFSHandle swfs_handle, SWFSDataCBFn *cb_fn, void *cb_user_data);
 //num_bytes of a frozen file's snapshot from offset, both multiples of 2^SWFS_BUFF_ALIGN_LG2 (SWFSResult_RangeNotAligned
@@ -554,9 +743,44 @@ SWFS_API_FN swfs_u32	swfsGetFrozenFileList	(SWFSHandle swfs_handle, SWFSDataCBFn
 //hands back the bytes delivered at its start.  Returns that count: 0 at or past the end, or for a file not frozen or
 //frozen without bytes of its own (changed only in name or attributes: its bytes are the source's)
 SWFS_API_FN size_t		swfsReadFrozenFile		(SWFSHandle swfs_handle, const swfs_utf8 *path, swfs_u16 path_len, swfs_u64 offset, size_t num_bytes, SWFSDataCBFn *cb_fn);
+//The modified list: what exists and has changed since the thaw that last named it, and a Deleted entry for what was
+//deleted.  Deleted entries are of the source's files and directories only - ones a listing or a thaw gave, or a freeze
+//listed and is holding for the client to commit - under the path the source has them at.  A file or directory the user
+//made and deleted again with no commit between (a build's temporary files) was never the source's and leaves no entry,
+//wherever it was renamed or moved to in between; notify_create and notify_delete still say both
+//The list is made of what swfs holds, and swfs only learns of a write from the driver, which keeps what applications
+//write in its cache and writes it back when it sees fit, seconds later: a file written in place (appended to, written
+//over without being truncated or made again) is not in the list until then, nor has it the size and the time of that
+//write.  A file made, deleted, renamed or truncated is, the driver asks swfs for those.  A client that wants the list
+//as of now calls swfsWriteBack() first
 SWFS_API_FN swfs_u32	swfsGetModifiedFileList	(SWFSHandle swfs_handle, SWFSDataCBFn *cb_fn, void *cb_user_data);
+//Has the driver write back what applications have written through the mount until it owes nothing, as swfsFreeze() and
+//swfsThaw() do before they take anything: swfs then knows every write that was completed at the call, and
+//swfsGetModifiedFileList() lists it.  The applications' writes are held meanwhile and go on when it returns.  With
+//nothing to write back it costs one request to the driver.
+//Returns false if the driver request fails, outstanding work makes no new low for 10 s (even after partial progress),
+//or the work thread is stopped or is the caller.  True without a driver (read only), which owes nothing.
+//Any thread except swfs's callbacks, one at a time; callbacks must not wait for work they are needed to complete
+SWFS_API_FN bool		swfsWriteBack			(SWFSHandle swfs_handle);
+//The children of the directory at path as swfs holds them now, from its own tree: neither the driver nor the source is
+//asked, nothing is listed that was not, no time changes.  It is what a listing through the mount shows of a directory
+//that was listed (SWFSDirListFlag_Listed), and only what swfs happens to hold of one that was not: what the user made
+//there, and what a thaw or a lookup by name brought.  For a client that checks the mount against its source without
+//going through the file system.
+//cb_fn is called twice, as for swfsGetModifiedFileList(): to size the buffer, then with it filled, a linked list of
+//SWFSFile whose path is the child's name alone and whose mod_flags are SWFSDirListFlag_* (source_path is NULL).  It is
+//not called for a directory without children.  *out_dir_flags, when given, takes the directory's own flags.
+//Returns the number of children, or SWFS_DIR_LIST_NO_DIR: no directory is at path, or cb_fn gave no buffer.
+//Any thread, several at once; it waits for a freeze or a thaw that is being made
+static const swfs_u32 SWFSDirListFlag_Directory	= 1u << 0;
+static const swfs_u32 SWFSDirListFlag_Listed	= 1u << 1;	//a directory whose listing swfs holds: the source was asked for it, or the user made it
+static const swfs_u32 SWFSDirListFlag_Modified	= 1u << 2;	//it is in the modified list
+#define SWFS_DIR_LIST_NO_DIR	(~(swfs_u32)0)
+SWFS_API_FN swfs_u32	swfsGetDirList			(SWFSHandle swfs_handle, const swfs_utf8 *path, SWFSDataCBFn *cb_fn, void *cb_user_data, swfs_u32 *out_dir_flags);
 SWFS_API_FN bool		swfsResetCache			(SWFSHandle swfs_handle);
-SWFS_API_FN bool		swfsFillDirAddFiles		(SWFSHandle swfs_handle, const SWFSFile *first_file);		//must be called from fill_dir() callback
+//must be called from fill_dir() callback, any number of times for one directory.  True: the files are taken, all of
+//them.  False: none is (the call is not from a fill_dir() callback, or there is no memory)
+SWFS_API_FN bool		swfsFillDirAddFiles		(SWFSHandle swfs_handle, const SWFSFile *first_file);
 
 SWFS_API_END
 

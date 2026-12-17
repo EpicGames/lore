@@ -15,7 +15,6 @@ pub mod panic_guard;
 pub mod paths;
 pub mod prefetch;
 pub mod record_diff;
-pub mod renamed_at_risk;
 pub mod served_tree;
 pub mod state;
 pub mod view;

@@ -33,6 +33,7 @@ impl FakeFrozen {
             time_create: 5,
             time_write: 7,
             is_directory: false,
+            source_path: None,
         });
         self.content.insert(path.to_string(), content.to_vec());
         self
@@ -47,6 +48,7 @@ impl FakeFrozen {
             time_create: 5,
             time_write: 7,
             is_directory: true,
+            source_path: None,
         });
         self
     }
@@ -61,6 +63,7 @@ impl FakeFrozen {
             time_create: 5,
             time_write: 7,
             is_directory: false,
+            source_path: None,
         });
         self
     }
@@ -78,6 +81,7 @@ impl FakeFrozen {
             time_create: 5,
             time_write: 7,
             is_directory: false,
+            source_path: None,
         });
         self
     }
@@ -93,6 +97,35 @@ impl FakeFrozen {
             time_create: 5,
             time_write: 7,
             is_directory: false,
+            source_path: None,
+        });
+        self
+    }
+
+    /// The modified list names `path` as renamed and read at `source` in the source, with no
+    /// deletion at the origin, as SWFS lists a renamed file with no bytes of its own once another
+    /// node holds its origin's path.
+    pub fn with_renamed_from(mut self, path: &str, source: &str) -> Self {
+        self = self.with_renamed(path);
+        if let Some(renamed) = self.modified.last_mut() {
+            renamed.source_path = Some(source.to_string());
+        }
+        self
+    }
+
+    /// The modified list names the directory `path` as read at `source` in the source, with no
+    /// change of name.
+    pub fn with_directory_read_at(mut self, path: &str, source: &str) -> Self {
+        self.modified.push(FrozenFile {
+            path: path.to_string(),
+            // `SWFSNodeModFlag_ChangeTree`.
+            mod_flags: 0x4,
+            file_index: 300 + self.modified.len() as u32,
+            size: 0,
+            time_create: 5,
+            time_write: 7,
+            is_directory: true,
+            source_path: Some(source.to_string()),
         });
         self
     }
@@ -110,6 +143,7 @@ impl FakeFrozen {
                 time_create: 5,
                 time_write: 7,
                 is_directory: false,
+                source_path: None,
             });
         }
         self

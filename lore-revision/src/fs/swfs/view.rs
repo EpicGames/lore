@@ -10,7 +10,6 @@ use crate::fs::swfs::frozen_files::FrozenFile;
 use crate::fs::swfs::frozen_files::FrozenSnapshot;
 use crate::fs::swfs::modified_tree::Coverage;
 use crate::fs::swfs::modified_tree::ModifiedTree;
-use crate::fs::swfs::renamed_at_risk::RenamedAtRisk;
 use crate::fs::swfs::served_tree::ServedTree;
 use crate::state::StateError;
 use crate::util::path::RelativePath;
@@ -75,9 +74,6 @@ pub struct SwfsView {
     answered: AtomicU64,
     /// Whether the record was trusted as the operation began, when it is rebuilt where it is not.
     trusted: bool,
-    /// The moves the mount kept, which tell where a renamed file's bytes come from where SWFS
-    /// lists no origin for it.
-    kept_moves: Option<Arc<RenamedAtRisk>>,
     #[cfg(feature = "test-util")]
     forced: bool,
 }
@@ -109,17 +105,9 @@ impl SwfsView {
             #[cfg(feature = "test-util")]
             fallbacks: AtomicU64::new(0),
             answered: AtomicU64::new(0),
-            kept_moves: None,
             #[cfg(feature = "test-util")]
             forced: false,
         }
-    }
-
-    /// The view, reading where a renamed file came from in `kept_moves` where SWFS lists no
-    /// origin for it.
-    pub fn with_kept_moves(mut self, kept_moves: Arc<RenamedAtRisk>) -> Self {
-        self.kept_moves = Some(kept_moves);
-        self
     }
 
     /// Makes every read fall back, which is how a test holds the operation to what the mount
@@ -158,15 +146,13 @@ impl SwfsView {
     }
 
     /// Whether SWFS froze a file at `path` whose bytes are its own or the revision's at `path`: not
-    /// one the modified list names as renamed, itself or a directory above it, nor one a kept move
-    /// leads to. A thaw naming a moved file also names its origin.
+    /// one the modified list names as renamed, itself or a directory above it, nor one SWFS reads
+    /// at another path in the source. A thaw naming a moved file also names its origin.
     pub fn froze_unmoved_file_at(&self, path: &RelativePath) -> bool {
         self.froze_file_at(path)
             && !self.snapshot.renamed_at_or_above(path)
-            && self
-                .kept_moves
-                .as_ref()
-                .is_none_or(|kept| kept.origin_of(path.as_str()).is_none())
+            && self.snapshot.origin_of(path).is_none()
+            && self.snapshot.moved_from(path).is_none()
     }
 
     /// Whether SWFS froze a file, rather than a directory, at `path`: a file the user holds.

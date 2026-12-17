@@ -48,6 +48,11 @@ impl SwfsFileArray {
             .collect()
     }
 
+    /// Whether the array names nothing.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
     pub fn array_ptr(&self) -> *const SWFSFile {
         if self.files.is_empty() {
             std::ptr::null()
@@ -114,6 +119,12 @@ impl SwfsFile {
 
     pub fn file(&self) -> &SWFSFile {
         &self.file
+    }
+
+    /// The path the entry names, as it is handed to SWFS.
+    pub fn path(&self) -> &std::ffi::CStr {
+        // SAFETY: the entry owns its NUL-terminated path until it is dropped.
+        unsafe { std::ffi::CStr::from_ptr(self.file.path) }
     }
 
     /// Gives the entry the create and write times SWFS itself reported for the file, in its

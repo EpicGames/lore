@@ -59,7 +59,6 @@ use crate::fs::swfs::paths::SwfsPath;
 use crate::fs::swfs::paths::at_or_below;
 use crate::fs::swfs::paths::rest_below_exactly;
 use crate::fs::swfs::record_diff;
-use crate::fs::swfs::renamed_at_risk::give_renamed_files_at_risk_bytes_of_their_own;
 use crate::fs::swfs::served_tree::MountChange;
 use crate::fs::swfs::served_tree::Served;
 use crate::fs::swfs::served_tree::ServedCursor;
@@ -129,42 +128,21 @@ impl SwfsFilesystem {
         // Held until the operation has finalized, so no other command freezes the mount, or thaws
         // it, while this one reads it (ADR-00026).
         let operation = self.mount.lock_operation().await?;
-        // Before the freeze, so what it rewrites SWFS holds as its own by the time the operation
-        // reads it, and while this operation holds the mount, so no other moves the source the
-        // files are read from meanwhile.
-        give_renamed_files_at_risk_bytes_of_their_own(
-            self.mount.resources().renamed(),
-            self.mount.resources().mount_path(),
-            MountIo::global(),
-        )
-        .await;
         let callbacks_at_start = self.mount.resources().callbacks().mark();
-        let moves_kept_before = self.mount.resources().renamed().mark();
         let operation = self
             .mount
             .freeze(SwfsExecutionToken {}, operation)
             .await
             .forward_any::<FsError>("Freezing SWFS file system")?;
         match self.read_frozen().await {
-            Ok(snapshot) => {
-                // A move SWFS no longer lists as renamed, as after a thaw named its destination or
-                // a directory above it, is read from the source at the destination since, before
-                // the operation reads it. Moves kept since the freeze began are left to the next.
-                self.mount
-                    .resources()
-                    .renamed()
-                    .prune_unlisted(moves_kept_before, |destination| {
-                        snapshot.lists_renamed(destination)
-                    });
-                Ok(SwfsOperation::new(
-                    self.mount.clone(),
-                    snapshot,
-                    callbacks_at_start,
-                    Some(operation),
-                    OsFilesystem::begin_operation(&self.os),
-                    MountIo::global(),
-                ))
-            }
+            Ok(snapshot) => Ok(SwfsOperation::new(
+                self.mount.clone(),
+                snapshot,
+                callbacks_at_start,
+                Some(operation),
+                OsFilesystem::begin_operation(&self.os),
+                MountIo::global(),
+            )),
             // Thawed before the failure is returned, which otherwise leaves the mount frozen with
             // no operation to thaw it.
             Err(error) => {
@@ -845,8 +823,7 @@ impl SwfsOperation {
             snapshot,
             resources.served_tree(),
             trusted,
-        )
-        .with_kept_moves(resources.renamed().clone());
+        );
         let served_at_begin = resources.served_tree();
         Self {
             view,

@@ -3045,35 +3045,6 @@ def test_swfs_a_directory_moved_back_after_its_move_was_staged_stays_as_committe
         assert a.read() == "a"
 
 
-# What an operation logs for each renamed file it gives bytes of its own (`renamed_at_risk`).
-_REWRITTEN = "bytes of its own"
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
-@pytest.mark.swfs
-@pytest.mark.smoke
-def test_swfs_an_atomic_save_rewrites_nothing_through_the_mount(
-    new_lore_repo, background_lore_service
-):
-    """An editor saves by writing a temporary file and renaming it over the file it saves. The
-    saved file holds bytes of its own, so the next temporary file made where the first one was
-    puts nothing at risk, and no operation rewrites it."""
-    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
-    original_repo.write_commit_push("first", {"f0.txt": "original", "f1.txt": "other"})
-    swfs_repo = _swfs_clone(original_repo)
-    swfs_repo.status(scan=True)
-
-    swfs_repo.write_files({"f0.txt.tmp": "first save"}, flush_writes=True)
-    os.replace(os.path.join(swfs_repo.path, "f0.txt.tmp"), os.path.join(swfs_repo.path, "f0.txt"))
-    swfs_repo.write_files({"f0.txt.tmp": "second save"}, flush_writes=True)
-    scanned = swfs_repo.status(scan=True, level="debug")
-    after = swfs_repo.status(scan=True, level="debug")
-
-    assert _REWRITTEN not in str(scanned) and _REWRITTEN not in str(after), (scanned, after)
-    with swfs_repo.open_file("f0.txt", "r") as saved:
-        assert saved.read() == "first save"
-
-
 def _dependency_synced(new_lore_repo) -> tuple[Lore, Lore]:
     """A plain clone and an SWFS clone of a repository in which `src/main.rs` depends on
     `src/lib.rs`, behind a revision that changes all four files of the first, removes `src/old.rs`
@@ -3289,6 +3260,116 @@ def test_a_move_by_rename_mounts_an_swfs_instance_again_from_the_new_root(
         _repositories_match_files(original_repo, swfs_repo, file_contents)
     finally:
         stop_lore_service(original_repo.lore_executable_path, global_dir_name)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_renamed_file_keeps_its_content_when_its_origin_is_committed_after_a_restart(
+    new_lore_repo, lore_service_runner
+):
+    """SWFS says where it reads a renamed file from, and still does once the service has
+    restarted and mounted the instance again. Committing a new file made at that path has SWFS
+    copy the renamed file's bytes first, so the renamed file keeps what it held. Nothing is read
+    before the commit: SWFS's driver keeps what a read fetched for a while, which would hide the
+    source changing."""
+    lore_service_runner.start()
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push("first", {"a.txt": "the original contents of a"})
+    swfs_repo = _swfs_clone(original_repo)
+    swfs_repo.move("a.txt", "b.txt")
+    swfs_repo.write_files({"a.txt": "new"}, flush_writes=True)
+
+    lore_service_runner.terminate()
+    lore_service_runner.start()
+    swfs_repo.stage("a.txt")
+    swfs_repo.commit(message="add the new a.txt")
+
+    with swfs_repo.open_file("b.txt", "r") as renamed:
+        assert renamed.read() == "the original contents of a"
+    with swfs_repo.open_file("a.txt", "r") as new:
+        assert new.read() == "new"
+
+
+def _swfs_clone_with_a_renamed_file_behind(new_lore_repo, second) -> Lore:
+    """An SWFS instance at the first of two revisions, where the user renamed `a.txt`, which
+    nothing has read, to `b.txt`. `second` makes the second revision in the repository it is
+    given, which holds `a.txt`. Returns the instance."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push("first", {"a.txt": "the original contents of a"})
+    second(original_repo)
+    swfs_repo = _swfs_clone(original_repo)
+    swfs_repo.sync("main@1", force=True)
+    swfs_repo.move("a.txt", "b.txt")
+    return swfs_repo
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_renamed_file_keeps_its_content_when_a_sync_changes_its_origin(
+    new_lore_repo, background_lore_service
+):
+    """A sync to a revision that changes the file at the path a renamed file is still read at
+    has SWFS copy the renamed file's bytes first, so the renamed file keeps what it held."""
+    swfs_repo = _swfs_clone_with_a_renamed_file_behind(
+        new_lore_repo,
+        lambda repo: repo.write_commit_push("second", {"a.txt": "the second contents"}),
+    )
+
+    swfs_repo.sync()
+
+    with swfs_repo.open_file("b.txt", "r") as renamed:
+        assert renamed.read() == "the original contents of a"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_renamed_file_keeps_its_content_when_a_sync_removes_its_origin(
+    new_lore_repo, background_lore_service
+):
+    """A sync to a revision that removes the file at the path a renamed file is still read at
+    names that path to SWFS, though the mount holds nothing there, so SWFS copies the renamed
+    file's bytes first and the renamed file keeps what it held."""
+    swfs_repo = _swfs_clone_with_a_renamed_file_behind(
+        new_lore_repo, lambda repo: _remove_commit_push(repo, "second", ["a.txt"])
+    )
+
+    swfs_repo.sync()
+
+    with swfs_repo.open_file("b.txt", "r") as renamed:
+        assert renamed.read() == "the original contents of a"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_files_below_a_moved_directory_keep_their_content_when_a_sync_changes_their_origins(
+    new_lore_repo, background_lore_service
+):
+    """SWFS lists a directory the user moved and no file below it, and reads each file below it
+    at the path the directory had. A sync to a revision that changes one of those files and
+    removes another names both paths to SWFS, so SWFS copies the files' bytes first and the
+    files below the moved directory keep what they held."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    first = {
+        "dir/changed.txt": "the original contents of changed",
+        "dir/removed.txt": "the original contents of removed",
+        "dir/same.txt": "the original contents of same",
+    }
+    original_repo.write_commit_push("first", first)
+    original_repo.write_commit_push("second", {"dir/changed.txt": "the second contents"})
+    _remove_commit_push(original_repo, "third", ["dir/removed.txt"])
+    swfs_repo = _swfs_clone(original_repo)
+    swfs_repo.sync("main@1", force=True)
+    swfs_repo.move("dir", "moved")
+
+    swfs_repo.sync()
+
+    for path, contents in first.items():
+        with swfs_repo.open_file(path.replace("dir/", "moved/"), "r") as moved:
+            assert moved.read() == contents, path
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")

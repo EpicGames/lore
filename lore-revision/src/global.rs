@@ -146,8 +146,8 @@ impl SwfsConfig {
     }
 }
 
-/// The mounts the SWFS driver attaches, machine-wide. Past it the SWFS library parks the process
-/// that asks for one more.
+/// The mounts the SWFS driver attaches, machine-wide. Past it SWFS mounts nothing for the process
+/// that asks for one more, and the mount fails.
 const SWFS_MAX_MOUNT_LIMIT: i64 = 256;
 /// The most threads SWFS takes for a mount's callbacks, and the most directories it fetches ahead
 /// at once. Lore holds the pool for data writes, which SWFS gives no limit for, to it too.

@@ -243,17 +243,11 @@ impl SwfsView {
     }
 
     /// Where the bytes of a file SWFS froze at `path` with none of its own come from: the path
-    /// SWFS lists the move as leaving or, where it lists none, as while another node holds that
-    /// path, the one a move the mount kept names.
+    /// SWFS reads it at in the source ([`FrozenSnapshot::origin_of`]).
     pub fn frozen_origin(&self, path: &RelativePath) -> Option<RelativePath> {
-        match self.snapshot.origin_of(path) {
-            Some(origin) => RelativePath::new_from_initial_path(origin).ok(),
-            None => self
-                .kept_moves
-                .as_ref()
-                .and_then(|kept| kept.origin_of(path.as_str()))
-                .and_then(|origin| RelativePath::new_from_initial_path(origin).ok()),
-        }
+        self.snapshot
+            .origin_of(path)
+            .and_then(|origin| RelativePath::new_from_initial_path(origin).ok())
     }
 
     /// The content of a changed file, from the snapshot, which SWFS is read for a range at a time
@@ -274,9 +268,9 @@ impl SwfsView {
             return Ok(ContentAnswer::Source(source));
         }
         // SWFS freezes a file changed only in name or attributes without bytes of its own: they
-        // are the source's, for a renamed file at the path SWFS lists the move as leaving, and
-        // otherwise at the path, as for a file renamed to another spelling of it. SWFS lists no
-        // origin while another node holds its path, and the moves the mount kept tell it then.
+        // are the source's, for a renamed file at the path SWFS reads it at in the source, or
+        // lists the move as leaving, and otherwise at the path, as for a file renamed to another
+        // spelling of it.
         for source in [self.frozen_origin(path), Some(path.clone())]
             .into_iter()
             .flatten()

@@ -49,6 +49,11 @@ pub struct FrozenFile {
     pub time_create: swfs_u64,
     pub time_write: swfs_u64,
     pub is_directory: bool,
+    /// Where SWFS reads the file or directory from in the source, where that is not `path`: the
+    /// SWFS-side path it had before the user moved it, or the one a directory above it had
+    /// (`SWFSFile::source_path`). `None` for one read at its own path, one with bytes of its own,
+    /// and every entry of the frozen list, which carries none.
+    pub source_path: Option<String>,
 }
 
 /// 100ns ticks from 1601, where SWFS's file times start, to the Unix epoch.
@@ -91,8 +96,8 @@ impl FrozenListCollector {
     ///
     /// # Safety
     /// A non-null `start_buff` must be the head of a linked list of valid `SWFSFile`, each with a
-    /// valid NUL-terminated `path`, as SWFS passes it. A non-null `out_num_buff_bytes` must be
-    /// writable.
+    /// valid NUL-terminated `path` and a `source_path` that is null or a valid NUL-terminated
+    /// string, as SWFS passes it. A non-null `out_num_buff_bytes` must be writable.
     pub unsafe fn on_callback(
         &mut self,
         start_buff: *mut swfs_ubyte,
@@ -125,6 +130,11 @@ impl FrozenListCollector {
                 time_create: entry.finfo.time_create,
                 time_write: entry.finfo.time_write,
                 is_directory: entry.finfo.attrs & DIRECTORY_ATTRIBUTE != 0,
+                source_path: (!entry.source_path.is_null()).then(|| {
+                    unsafe { CStr::from_ptr(entry.source_path) }
+                        .to_string_lossy()
+                        .into_owned()
+                }),
             });
             file = entry.next;
         }
@@ -346,8 +356,9 @@ pub struct FrozenSnapshot {
     files: HashMap<String, FrozenFile>,
     /// The lowercase node paths of the files directly in each directory, by the directory's own.
     children: HashMap<String, Vec<String>>,
-    /// Where each moved file came from, by the lowercase node path it moved to, as the modified
-    /// list pairs them ([`moves_in`]).
+    /// Where each moved file or directory is read from in the source, by the lowercase node path
+    /// it moved to: the source path the modified list gives it, else the origin the list pairs
+    /// it with ([`moves_in`]), for a moved file with bytes of its own, which has no source path.
     origins: HashMap<String, String>,
     /// The lowercase node paths the modified list names as renamed (`UpdateName`), deletions left
     /// out. The frozen list carries no such flag.
@@ -397,10 +408,11 @@ impl FrozenSnapshot {
                 )
             })
             .collect();
-        let origins = moves_in(&modified)
+        let mut origins: HashMap<String, String> = moves_in(&modified)
             .into_iter()
             .map(|(from, to)| (to.to_lowercase(), from))
             .collect();
+        origins.extend(source_paths_in(&modified));
         Ok(Self {
             files,
             children,
@@ -430,8 +442,9 @@ impl FrozenSnapshot {
         self.captured
     }
 
-    /// Where the file at `path` was moved from, as the node path of the deletion SWFS lists for the
-    /// move.
+    /// Where the file at `path` was moved from: the path SWFS reads it at in the source, where
+    /// the list gives one ([`source_paths_in`]), else the node path of the deletion SWFS lists
+    /// for the move ([`moves_in`]).
     pub fn origin_of(&self, path: &RelativePath) -> Option<&str> {
         self.origins
             .get(path.as_lowercase_str())
@@ -547,6 +560,33 @@ impl FrozenSnapshot {
         };
         Ok(Some(ContentSource::ranged(Arc::new(range), file.size)))
     }
+}
+
+/// Where SWFS reads each file or directory a modified list names from, where that is not its own
+/// path, as (lowercase node path, source node path). SWFS lists it while another node holds the
+/// source path too, when the list has no deletion left to pair the move with ([`moves_in`]).
+pub fn source_paths_in(listed: &[FrozenFile]) -> impl Iterator<Item = (String, String)> {
+    moved_sources_in(listed).filter_map(|(file, source)| {
+        let path = SwfsPath(&file.path).node_path().ok()?;
+        Some((
+            path.0.as_lowercase_str().to_owned(),
+            source.as_str().to_owned(),
+        ))
+    })
+}
+
+/// Each file or directory a modified list names that SWFS reads at another path in the source
+/// than its own, with that path as a node path. A deletion has none.
+pub fn moved_sources_in(
+    listed: &[FrozenFile],
+) -> impl Iterator<Item = (&FrozenFile, RelativePath)> {
+    listed
+        .iter()
+        .filter(|file| file.mod_flags & SWFSNodeModFlag_Deleted == 0)
+        .filter_map(|file| {
+            let source = SwfsPath(file.source_path.as_deref()?).node_path().ok()?;
+            Some((file, source.0))
+        })
 }
 
 /// The moves a modified list names, as (origin, destination) node paths: a move lists the node under

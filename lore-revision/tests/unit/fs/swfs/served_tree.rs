@@ -818,6 +818,7 @@ async fn the_rebuild_judges_a_path_below_a_link_against_the_linked_state() {
             time_create: 0,
             time_write: 0,
             is_directory: false,
+            source_path: None,
         };
 
         record

@@ -117,6 +117,7 @@ fn the_list_collector_reads_the_packed_unaligned_entries() {
                 time_create: 5,
                 time_write: 7,
                 is_directory: false,
+                source_path: None,
             },
             FrozenFile {
                 path: r"\sub".to_string(),
@@ -126,6 +127,7 @@ fn the_list_collector_reads_the_packed_unaligned_entries() {
                 time_create: 5,
                 time_write: 7,
                 is_directory: true,
+                source_path: None,
             },
             FrozenFile {
                 path: r"\sub\n.txt".to_string(),
@@ -135,6 +137,7 @@ fn the_list_collector_reads_the_packed_unaligned_entries() {
                 time_create: 5,
                 time_write: 7,
                 is_directory: false,
+                source_path: None,
             },
         ]
     );
@@ -260,6 +263,7 @@ fn frozen(size: u64, time_write: u64, is_directory: bool) -> FrozenFile {
         time_create: 0,
         time_write,
         is_directory,
+        source_path: None,
     }
 }
 

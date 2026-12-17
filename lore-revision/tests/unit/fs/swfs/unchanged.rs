@@ -44,7 +44,8 @@ struct Fixture {
 /// `original`, renamed there without bytes of its own from an origin SWFS lists no longer. The
 /// mount kept a move to `kept.txt`, which SWFS froze holding what the revision holds there, and
 /// SWFS lists `moved` as renamed, below which it froze `moved/in.txt` holding what the revision
-/// holds there.
+/// holds there, and `relocated` as read at `was` in the source with no change of name, below
+/// which it froze `relocated/in.txt` holding what the revision holds there.
 async fn fixture() -> Fixture {
     let mount = TempDir::new("swfs-unchanged");
     let repository = writable_test_repository().await;
@@ -59,6 +60,7 @@ async fn fixture() -> Fixture {
             ("over.txt", Held::File(b"original")),
             ("kept.txt", Held::File(b"original")),
             ("moved/in.txt", Held::File(b"original")),
+            ("relocated/in.txt", Held::File(b"original")),
         ],
     )
     .await;
@@ -83,15 +85,14 @@ async fn fixture() -> Fixture {
         "over.txt",
         "kept.txt",
         "moved/in.txt",
+        "relocated/in.txt",
     ] {
         resources.modified().record(written(path)).await;
     }
-    resources
-        .renamed()
-        .moved("elsewhere.txt", "kept.txt", false, true);
     let frozen = FakeFrozen::default()
         .with_file("\\back.txt", b"original")
         .with_file("\\kept.txt", b"original")
+        .with_renamed_from("\\kept.txt", "\\elsewhere.txt")
         .with_file("\\edited.txt", b"edited")
         .with_file("\\staged.txt", b"staged")
         .with_file("\\renamed.txt", b"moved")
@@ -99,7 +100,9 @@ async fn fixture() -> Fixture {
         .with_unreadable_frozen_file("\\over.txt", 8)
         .with_renamed("\\over.txt")
         .with_file("\\moved\\in.txt", b"original")
-        .with_renamed("\\moved");
+        .with_renamed("\\moved")
+        .with_file("\\relocated\\in.txt", b"original")
+        .with_directory_read_at("\\relocated", "\\was");
     let snapshot = FrozenSnapshot::capture(Arc::new(frozen)).expect("listing the frozen files");
     Fixture {
         operation: SwfsOperation::for_test_frozen(
@@ -237,9 +240,22 @@ async fn a_file_below_a_renamed_directory_is_not_named() {
     .await;
 }
 
-/// A file a kept move leads to holds bytes from where it came from, however SWFS lists it.
+/// A file below a directory SWFS reads at another path in the source, which it does not list as
+/// renamed, holds bytes from below that path.
 #[tokio::test]
-async fn a_file_a_kept_move_leads_to_is_not_named() {
+async fn a_file_below_a_directory_read_at_another_source_path_is_not_named() {
+    in_context(Box::pin(async {
+        let fixture = fixture().await;
+        fixture.compare("relocated/in.txt", b"original").await;
+
+        assert_eq!(fixture.named(true).await, Vec::<String>::new());
+    }))
+    .await;
+}
+
+/// A file SWFS reads at another path in the source holds bytes from where it came from.
+#[tokio::test]
+async fn a_file_read_at_another_source_path_is_not_named() {
     in_context(Box::pin(async {
         let fixture = fixture().await;
         fixture.compare("kept.txt", b"original").await;

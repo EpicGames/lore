@@ -1,14 +1,19 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::path::Path;
 
 use dashmap::DashSet;
+use lore_base::types::Address;
 use lore_error_set::ForwardStrict;
 use lore_error_set::WrapInternal;
 
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::swfs::across_threads::sorted_across_threads;
+use crate::fs::swfs::api_interface::swfs_api::SWFSThawFlag_SourceOnly;
 use crate::fs::swfs::file::SwfsFile;
+use crate::fs::swfs::frozen_files::FrozenFile;
+use crate::fs::swfs::frozen_files::moved_sources_in;
 use crate::fs::swfs::mount_io::MountIo;
 use crate::fs::swfs::mount_resources::SwfsWorkError;
 use crate::fs::swfs::paths::RelativePathKey;
@@ -112,6 +117,199 @@ pub fn name_committed_removals(
 async fn mount_holds(path: &Path) -> bool {
     let _permit = MountIo::global().permit().await;
     lore_io::IoDriver::global().metadata(path).await.is_ok()
+}
+
+/// Names, for the thaw `files` describes, each path SWFS still reads a moved file at where the
+/// source changes with the thaw, as an entry that says only that (`SWFSThawFlag_SourceOnly`).
+/// SWFS copies the moved file's bytes before it takes a thaw that names its source path
+/// (`swfsThaw` in `swfs.h`), so the file keeps what it held. The source changes at a path where
+/// `served`, which the thaw describes from, holds another file there than `described`, which the
+/// mount last described, or none.
+///
+/// `listed` is SWFS's modified list, which gives a moved file its source path
+/// ([`source_paths_in`]). Such a path is named unless the thaw names it already (`named`, from
+/// [`written_files`]). A path the operation wrote is not always named: one it removed that the
+/// mount holds nothing at is left out, which is where a moved file's source path is once the
+/// user has made nothing new there.
+///
+/// A file below a moved directory has no entry of its own in the list: the list gives the
+/// directory's source path, and SWFS reads each file below it at that path and the rest of the
+/// file's own. So each of `written_paths`, which the operation wrote, at or below the source path
+/// of a moved directory is compared too. Until the move is committed SWFS takes an entry that
+/// describes such a path as describing the moved file, which would then take the source's new
+/// state. So where the mount, at `mount_path`, holds nothing at the path, the entry that
+/// describes it is taken out of `files` and `named`, and the path is named as source-only in its
+/// place. Where the mount holds something there, the user made it, and its entry stays.
+///
+/// Only those paths are compared, however many the operation changed.
+///
+/// [`source_paths_in`]: crate::fs::swfs::frozen_files::source_paths_in
+pub async fn source_only_files(
+    files: &mut Vec<SwfsFile>,
+    named: &mut Vec<RelativePath>,
+    listed: &[FrozenFile],
+    described: &ServedTree,
+    served: &ServedTree,
+    mount_path: &Path,
+    written_paths: &DashSet<RelativePathKey>,
+) -> Result<(), SwfsWorkError> {
+    let mut moved_files = Vec::new();
+    let mut moved_directories = HashSet::new();
+    for (file, source) in moved_sources_in(listed) {
+        if file.is_directory {
+            moved_directories.insert(source.as_lowercase_str().to_owned());
+        } else {
+            moved_files.push(source);
+        }
+    }
+    if moved_files.is_empty() && moved_directories.is_empty() {
+        return Ok(());
+    }
+    // Sorted, so each path is resolved from the directory it shares with the one before it
+    // rather than from the root, and the thaw names them in one order.
+    moved_files.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut change = SourceChange {
+        described: ServedCursor::new(described),
+        served: ServedCursor::new(served),
+    };
+    // The paths the thaw describes, and those it names as source-only, each named once.
+    let described_paths: HashSet<&str> = named.iter().map(RelativePath::as_lowercase_str).collect();
+    let mut source_only_paths = HashSet::new();
+    for source in moved_files {
+        let key = source.as_lowercase_str();
+        if described_paths.contains(key) || source_only_paths.contains(key) {
+            continue;
+        }
+        if change.at(&source).await? {
+            source_only_paths.insert(key.to_owned());
+            files.push(source_only(source_name(&source)?)?);
+        }
+    }
+    if moved_directories.is_empty() {
+        return Ok(());
+    }
+    let described_no_longer = source_only_below_moved_directories(
+        files,
+        written_below(written_paths, &moved_directories),
+        &described_paths,
+        &mut source_only_paths,
+        &mut change,
+        mount_path,
+    )
+    .await?;
+    if !described_no_longer.is_empty() {
+        named.retain(|path| !described_no_longer.contains(path.as_lowercase_str()));
+    }
+    Ok(())
+}
+
+/// The paths of `written_paths` at or below one of `moved_directories`, the lowercase source
+/// paths of the directories the user moved, sorted so each is resolved from the directory it
+/// shares with the one before it.
+fn written_below(
+    written_paths: &DashSet<RelativePathKey>,
+    moved_directories: &HashSet<String>,
+) -> Vec<RelativePath> {
+    let mut below: Vec<RelativePath> = written_paths
+        .iter()
+        .filter(|path| {
+            self_and_ancestors(path.0.as_lowercase_str()).any(|at| moved_directories.contains(at))
+        })
+        .map(|path| path.0.clone())
+        .collect();
+    below.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+    below
+}
+
+/// Names as source-only, in `files`, each of `below`, the paths the operation wrote at or below a
+/// moved directory's source path, where the source changes (`change`) and the mount, at
+/// `mount_path`, holds nothing. An entry of `files` that describes such a path
+/// (`described_paths`, in lowercase) is taken out, and the lowercase paths of those entries are
+/// returned. A path among `source_only_paths` is named already, as a moved file's source path
+/// or as another spelling of one of `below`, and each path named here joins them.
+async fn source_only_below_moved_directories(
+    files: &mut Vec<SwfsFile>,
+    below: Vec<RelativePath>,
+    described_paths: &HashSet<&str>,
+    source_only_paths: &mut HashSet<String>,
+    change: &mut SourceChange<'_>,
+    mount_path: &Path,
+) -> Result<HashSet<String>, SwfsWorkError> {
+    // The entries that describe a path named here, as `written_files` spells them, and the
+    // paths as the thaw's list of what it describes holds them.
+    let mut entries_no_longer = HashSet::new();
+    let mut described_no_longer = HashSet::new();
+    for source in below {
+        let key = source.as_lowercase_str();
+        if source_only_paths.contains(key)
+            || !change.at(&source).await?
+            || mount_holds(&mount_path.join(source.as_str())).await
+        {
+            continue;
+        }
+        let name = source_name(&source)?;
+        if described_paths.contains(key) {
+            entries_no_longer.insert(name.clone());
+            described_no_longer.insert(key.to_owned());
+        }
+        source_only_paths.insert(key.to_owned());
+        files.push(source_only(name)?);
+    }
+    if !entries_no_longer.is_empty() {
+        files.retain(|file| {
+            file.file().mod_flags & SWFSThawFlag_SourceOnly != 0
+                || !entries_no_longer.contains(file.path())
+        });
+    }
+    Ok(described_no_longer)
+}
+
+/// Whether the source changes at a path with a thaw: the tree the mount last described and the
+/// one the thaw describes from, each resolved from the directory a path shares with the one
+/// asked before it.
+struct SourceChange<'a> {
+    described: ServedCursor<'a>,
+    served: ServedCursor<'a>,
+}
+
+impl SourceChange<'_> {
+    /// Whether the described tree holds a file at `source` and the served one holds another
+    /// there, or none.
+    async fn at(&mut self, source: &RelativePath) -> Result<bool, SwfsWorkError> {
+        let was = file_content_at(&mut self.described, source).await?;
+        Ok(was.is_some() && was != file_content_at(&mut self.served, source).await?)
+    }
+}
+
+/// `source` as a thaw entry spells a path.
+fn source_name(source: &RelativePath) -> Result<CString, SwfsWorkError> {
+    SwfsPath::c_string_from_relative_path(source).forward::<SwfsWorkError>("Parsing path")
+}
+
+/// A thaw entry that says only that the source changes at `name`, or loses the path.
+fn source_only(name: CString) -> Result<SwfsFile, SwfsWorkError> {
+    SwfsFile::new(name, &FileInfo::NotExist, Some(SWFSThawFlag_SourceOnly))
+        .forward::<SwfsWorkError>("Creating SWFS file struct")
+}
+
+/// The content `tree` holds for a file at `path`, as its address and size, or `None` where it
+/// holds no file there.
+async fn file_content_at(
+    tree: &mut ServedCursor<'_>,
+    path: &RelativePath,
+) -> Result<Option<(Address, u64)>, SwfsWorkError> {
+    Ok(
+        match tree
+            .resolve(path)
+            .await
+            .forward::<SwfsWorkError>("Resolving a moved file's source path")?
+        {
+            Some(Served::Node { node, .. }) if !node.is_directory() => {
+                Some((node.address, node.size))
+            }
+            _ => None,
+        },
+    )
 }
 
 /// Builds the SWFS files describing `written_paths` and the directories leading to them, other

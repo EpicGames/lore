@@ -8,6 +8,7 @@ use futures::StreamExt;
 
 use super::SwfsInterface;
 use super::swfs_api::SWFSFile;
+use super::swfs_api::SWFSReadFlag_MovedSource;
 use super::swfs_api::SWFSReadRequest;
 use super::swfs_api::swfs_u64;
 use crate::fs::swfs::mount_resources::SwfsExecutionToken;
@@ -61,7 +62,14 @@ impl SwfsInterface {
 
     /// Reads `num_bytes_to_read` bytes at `read_offset` of `file` into `out_buffer`, sets the
     /// size and times of `file` to those of the file read, and answers how many bytes it read:
-    /// 0 for a read that failed, which is logged.
+    /// 0 for a read that failed, which is logged. The read is answered from what the mount
+    /// describes to SWFS ([`MountResources::read_file_as_described`]), which is what SWFS holds
+    /// the file as: for a file SWFS says the user moved (`SWFSReadFlag_MovedSource`), what the
+    /// mount described before the thaw being asked for
+    /// ([`MountResources::read_moved_file_as_described`]).
+    ///
+    /// [`MountResources::read_file_as_described`]: crate::fs::swfs::mount_resources::MountResources::read_file_as_described
+    /// [`MountResources::read_moved_file_as_described`]: crate::fs::swfs::mount_resources::MountResources::read_moved_file_as_described
     ///
     /// `file` is borrowed only between awaits, as two reads of one batch may name the same
     /// `SWFSFile`.
@@ -77,18 +85,21 @@ impl SwfsInterface {
         let file_name = unsafe { CStr::from_ptr((*file).path) }
             .to_string_lossy()
             .into_owned();
+        let moved = unsafe { (*file).mod_flags } & SWFSReadFlag_MovedSource != 0;
         let out_buffer = unsafe {
             &mut *slice_from_raw_parts_mut(out_buffer.cast::<u8>(), num_bytes_to_read as usize)
         };
-        let read = self
-            .resources
-            .read_file(
-                token,
-                SwfsPath(&file_name),
-                read_offset as usize..(read_offset + num_bytes_to_read) as usize,
-                out_buffer,
-            )
-            .await;
+        let range = read_offset as usize..(read_offset + num_bytes_to_read) as usize;
+        let path = SwfsPath(&file_name);
+        let read = if moved {
+            self.resources
+                .read_moved_file_as_described(token, path, range, out_buffer)
+                .await
+        } else {
+            self.resources
+                .read_file_as_described(token, path, range, out_buffer)
+                .await
+        };
         let (read_count, file_info) = match read {
             Ok(read) => read,
             Err(error) => {
