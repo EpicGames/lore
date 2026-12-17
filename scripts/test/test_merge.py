@@ -9,7 +9,7 @@ import string
 import sys
 
 import pytest
-from error_types import CommitFailed, LocalChanges
+from error_types import DIVERGENT, CommitFailed, LocalChanges, LoreException
 from lore_parsers import parse_status_json
 from test_utils import is_executable, status_revisions
 
@@ -1780,3 +1780,51 @@ def test_merge_of_a_branch_ahead_of_its_remote_takes_its_local_latest(new_lore_r
 
     assert repo.file_exists("pushed.txt")
     assert repo.file_exists("unpushed.txt")
+
+
+@pytest.mark.smoke
+def test_merge_of_a_branch_whose_remote_latest_merged_its_local_latest_takes_the_remote_latest(
+    new_lore_repo,
+):
+    """A merge of another branch whose remote latest holds its local latest only as the
+    other parent of a merge takes the remote latest."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base\n"})
+    repo.branch_create("source")
+    repo.write_commit_push("Pushed", {"pushed.txt": "pushed\n"})
+    other = repo.clone()
+    other.branch_switch("source")
+    other.write_commit_push("Pushed elsewhere", {"elsewhere.txt": "elsewhere\n"})
+    repo.write_commit_push("Unpushed", {"unpushed.txt": "unpushed\n"}, offline=True)
+    local_latest = repo.branch_info("source").local_latest
+    repo.sync()
+    repo.push()
+    repo.branch_reset(local_latest)
+
+    repo.branch_switch("main")
+    repo.branch_merge_start("source")
+
+    assert repo.file_exists("elsewhere.txt")
+    assert repo.file_exists("unpushed.txt")
+
+
+@pytest.mark.smoke
+def test_merge_of_a_branch_whose_local_and_remote_latest_hold_neither_the_other_fails(
+    new_lore_repo,
+):
+    """A merge of another branch fails where neither its local nor its remote latest
+    holds the other on its history, as neither latest is the one to take in."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base\n"})
+    repo.branch_create("source")
+    repo.write_commit_push("Pushed", {"pushed.txt": "pushed\n"})
+    other = repo.clone()
+    other.branch_switch("source")
+    other.write_commit_push("Pushed elsewhere", {"elsewhere.txt": "elsewhere\n"})
+    repo.write_commit_push("Unpushed", {"unpushed.txt": "unpushed\n"}, offline=True)
+
+    repo.branch_switch("main")
+    with pytest.raises(LoreException) as refused:
+        repo.branch_merge_start("source")
+
+    assert refused.value.returncode == DIVERGENT

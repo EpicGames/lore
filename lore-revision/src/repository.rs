@@ -5196,7 +5196,6 @@ async fn branch_switch_target(
             } else {
                 signature
             };
-            // Check if remote is ahead of local and local is not diverged
             lore_debug!(
                 "Check if remote revision {remote_head} is ahead of local revision {local_head}"
             );
@@ -5207,7 +5206,6 @@ async fn branch_switch_target(
                     state::State::deserialize(repository.clone(), local_head).await
                 {
                     if remote_state.revision_number() > local_state.revision_number() {
-                        // Check for divergence
                         lore_debug!(
                             "Remote revision {} is ahead of local revision {}, check for divergence",
                             remote_state.revision_number(),

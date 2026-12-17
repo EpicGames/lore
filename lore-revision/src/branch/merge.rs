@@ -549,6 +549,7 @@ impl PreparedMerge {
 }
 
 /// The revisions a merge of one repository runs between.
+#[lore_macro::test_pub]
 #[derive(Clone, Copy, PartialEq)]
 struct MergeSource {
     source_branch: BranchId,
@@ -607,6 +608,13 @@ async fn merge_repository(
 }
 
 /// The revision of `source_branch` a merge into `current_signature` on `current_branch` takes in.
+///
+/// Where neither the local nor the remote latest of `source_branch` holds the other on its history,
+/// a merge into `source_branch` itself takes the remote latest, as the merge joins the two; a merge
+/// from another branch fails with [`MergeError::Divergent`]: neither latest is the one to take in.
+/// Where the walk of the remote latest's history fails to read a revision, the remote latest may
+/// hold the local latest, and a merge from another branch fails with that read's error.
+#[lore_macro::test_pub]
 async fn resolve_merge_source(
     repository: &Arc<RepositoryContext>,
     source_branch: BranchId,
@@ -647,55 +655,37 @@ async fn resolve_merge_source(
             .await
             .forward::<MergeError>("deserializing remote latest state")?;
 
-        if matches!(
-            find::try_is_on_history(
-                repository.clone(),
-                state_remote.revision(),
-                state_merge.revision(),
-                state_merge.revision_number(),
-                None,
-            )
-            .await,
-            Ok(true)
-        ) {
+        let held_by_remote = find::try_is_on_history(
+            repository.clone(),
+            state_remote.revision(),
+            state_merge.revision(),
+            state_merge.revision_number(),
+            None,
+        )
+        .await;
+        if matches!(held_by_remote, Ok(true)) {
             revision = latest_remote;
-        } else {
-            // See if local latest revision is ahead of remote latest revision
-            find::find_revision(
-                repository.clone(),
-                current_branch,
-                state_merge.revision(),
-                state_remote.revision_number().saturating_sub(1),
-                false,
-                None,
-                |state, _metadata| {
-                    if state.revision() == state_remote.revision()
-                        || state.parent_other() == state_remote.revision()
-                    {
-                        // Local latest revision is ahead of remote latest revision and no divergence, use it (already set)
-                        lore_debug!("Remote LATEST found when iterating local branch revisions");
-                        find::FindMatchResult::Match
-                    } else if state.revision_number() < state_remote.revision_number() {
-                        // Divergence, the local branch history passed the point where remote latest revision should
-                        // have been found. If the branch is the current branch we continue, as the merge
-                        // is to join the divergence. Otherwise we error out as we do not know which revision
-                        // to use in the merge.
-                        lore_debug!(
-                            "Remote LATEST is not found when iterating local branch revisions"
-                        );
-                        if current_branch == source_branch {
-                            revision = latest_remote;
-                            find::FindMatchResult::Match
-                        } else {
-                            find::FindMatchResult::Abort
-                        }
-                    } else {
-                        find::FindMatchResult::Continue
-                    }
-                },
-            )
-            .await
-            .forward::<MergeError>("locating divergent source revision")?;
+        } else if !find::try_is_on_history(
+            repository.clone(),
+            state_merge.revision(),
+            state_remote.revision(),
+            state_remote.revision_number(),
+            None,
+        )
+        .await
+        .forward::<MergeError>("locating divergent source revision")?
+        {
+            if current_branch != source_branch {
+                held_by_remote.forward::<MergeError>(
+                    "checking whether the remote latest holds the local latest",
+                )?;
+                return Err(MergeError::from(Divergent)).forward_with::<MergeError, _>(|| {
+                    format!(
+                        "resolving the revision of branch {source_branch} to merge, where neither the local latest {revision} nor the remote latest {latest_remote} holds the other"
+                    )
+                });
+            }
+            revision = latest_remote;
         }
     }
 

@@ -55,6 +55,7 @@ use tokio::task::JoinSet;
 
 mod advance;
 mod carry;
+mod merge_source;
 mod push;
 mod races;
 mod repin;
@@ -391,7 +392,7 @@ pub(crate) async fn write_branch_revision(
 }
 
 /// Write a merge revision, carrying the revision merged in as its other parent.
-async fn write_merge_revision(
+pub(crate) async fn write_merge_revision(
     repository: &Arc<RepositoryContext>,
     parent_self: Hash,
     parent_other: Hash,

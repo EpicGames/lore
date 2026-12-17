@@ -3808,3 +3808,31 @@ mod find_walk {
         assert_eq!(walk_floor(u64::MAX, Some(5), 0), u64::MAX - 5);
     }
 }
+
+mod on_history {
+    use lore_base::types::Hash;
+    use lore_revision::find::try_is_on_history;
+
+    use crate::branch::write_branch_revision;
+    use crate::branch::write_line;
+    use crate::branch::write_merge_revision;
+    use crate::race_fixture::null_repository;
+    use crate::race_fixture::with_execution;
+
+    /// A merge holds the revision it merged in, its other parent, on its history, though the
+    /// merge's line of first parents passes that revision's number without reaching it.
+    #[tokio::test]
+    async fn a_merge_holds_its_other_parent_on_its_history() {
+        Box::pin(with_execution(async {
+            let repository = null_repository().await;
+            let line = write_line(&repository, Hash::default(), 1, 2).await;
+            let merged_in = write_branch_revision(&repository, line[0], 2, 1).await;
+            let merge = write_merge_revision(&repository, line[1], merged_in, 3).await;
+
+            let on_history = try_is_on_history(repository, merge, merged_in, 2, None).await;
+
+            assert_eq!(on_history.ok(), Some(true));
+        }))
+        .await;
+    }
+}
