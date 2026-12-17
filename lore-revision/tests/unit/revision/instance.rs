@@ -111,6 +111,11 @@ pub(super) fn write(instance: &Instance, path: &str, content: &str) {
     test_file_write(&absolute, content.as_bytes());
 }
 
+/// Removes the file at `path` from the working tree.
+pub(super) fn remove(instance: &Instance, path: &str) {
+    std::fs::remove_file(instance.path.join(path)).expect("Failed to remove the file");
+}
+
 /// `path` in the working tree, as a command names it.
 pub(super) fn named(instance: &Instance, path: &str) -> LoreArray<LoreString> {
     LoreArray::from_vec(vec![LoreString::from(instance.path.join(path).as_path())])

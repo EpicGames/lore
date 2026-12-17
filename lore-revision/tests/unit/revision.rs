@@ -47,6 +47,7 @@ mod merge_modes;
 mod merge_moves;
 mod mode_flags;
 mod moved_out;
+mod out_of_view;
 mod remote_comparison;
 mod replaced_mounts;
 mod resolve;

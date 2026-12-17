@@ -747,7 +747,7 @@ async fn prepare_merge(
     // Diff over the full tree. A view-scoped diff drops the other branch's
     // out-of-view changes and leaves this branch divergent from it.
     let diff = branch::diff3_collect_with_graft(
-        full_tree_context(&repository),
+        repository.to_full_tree_context(),
         source.source_branch,
         source.revision,
         source.current_branch,
@@ -5949,12 +5949,6 @@ impl MergeType {
     }
 }
 
-/// The same repository with no view filter, so tree operations reach every
-/// node.
-fn full_tree_context(repository: &Arc<RepositoryContext>) -> Arc<RepositoryContext> {
-    Arc::new(repository.to_filter_context(Arc::new(Filter::default())))
-}
-
 /// Node counts from reconciling one grafted subtree.
 #[derive(Default, Clone, Copy)]
 struct GraftCounts {
@@ -6661,7 +6655,7 @@ async fn apply_diff_grafts(
         return Ok(());
     }
 
-    let graft_repository = full_tree_context(repository);
+    let graft_repository = repository.to_full_tree_context();
     let mut graft_tasks = JoinSet::new();
     for graft in grafts.iter() {
         let graft_repository = graft_repository.clone();
@@ -11338,11 +11332,14 @@ pub async fn merge_into(
         .await?
     };
 
-    // Determine how to get from the branch latest state into our current state
+    // Determine how to get from the branch latest state into our current state.
+    // Diff over the full tree. A view-scoped diff drops the current branch's
+    // out-of-view changes from the target branch.
+    let full_tree = repository.to_full_tree_context();
     let mut changes = state::diff_collect(
-        repository.clone(),
+        full_tree.clone(),
         state_branch.clone(),
-        repository.clone(),
+        full_tree,
         state_current.clone(),
         None,
         FilterMode::View,

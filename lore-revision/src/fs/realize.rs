@@ -5060,6 +5060,56 @@ async fn rename_move_source(
     Ok(renamed)
 }
 
+/// Removes `from`, the source of `change`, a move to a path the view excludes, from where the
+/// directory moves realized before it carried it ([`RealizeMoves::moved_source`]), where
+/// `view_filter` holds the source ([`view_excludes_tree`]), and counts a removal in `stats`. The
+/// working tree then holds no end of the move the view excludes. A source already missing counts
+/// as removed. A directory or a link's mount goes only where it is empty; one holding entries stays
+/// as it is, and a failure to remove one holding none is warned of.
+async fn remove_source_moved_out_of_view(
+    operation: &InstanceOperationImpl,
+    change: &NodeChange,
+    moves: &RealizeMoves,
+    from: &RelativePath,
+    view_filter: &crate::filter::Filter,
+    stats: &SyncRealizeStats,
+) -> Result<(), SyncError> {
+    let is_directory_or_link = change.from.flags.is_directory_or_link();
+    if view_excludes_tree(view_filter, from, is_directory_or_link) {
+        return Ok(());
+    }
+    let moved = moves.moved_source(from);
+    let source = moved.as_ref().unwrap_or(from);
+    match operation.remove(source).await {
+        Ok(()) => {
+            stats
+                .complete
+                .file_delete_total
+                .fetch_add(1, Ordering::Relaxed);
+            stats.complete.file_delete.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(err) if err.is_file_not_found() => {}
+        Err(err) if !is_directory_or_link => {
+            return Err(err).forward::<SyncError>("removing the source of a move out of the view");
+        }
+        Err(err) if !holds_entries(operation, source).await => {
+            lore_warn!("Failed to remove {source}, which a move takes out of the view: {err}");
+        }
+        Err(_) => {}
+    }
+    state::file_modified_time_clear(change.from.mapping.repository.clone(), source).await;
+    Ok(())
+}
+
+/// Whether the directory at `path` holds an entry, of any kind. One that cannot be listed holds
+/// none.
+async fn holds_entries(operation: &InstanceOperationImpl, path: &RelativePath) -> bool {
+    match operation.read_directory(path).await {
+        Ok(mut listing) => listing.next_with_untracked().await.is_some(),
+        Err(_) => false,
+    }
+}
+
 /// Warns once for the renames left undone, `kept`, with how many and the first, which is all
 /// reported of them.
 pub(crate) fn report_kept_renames(kept: &KeptRenames) {
@@ -5073,11 +5123,56 @@ pub(crate) fn report_kept_renames(kept: &KeptRenames) {
     }
 }
 
+/// Whether `view` keeps `path`, one end of a move, off disk, where the node there is a directory or
+/// a link as `is_directory_or_link` says: one end and the other are read by this one rule.
+fn view_excludes_tree(view: &Filter, path: &RelativePath, is_directory_or_link: bool) -> bool {
+    view.excludes_tree(path, is_directory_or_link, FilterMode::View)
+}
+
+/// Realizes on disk the source of `change`, a move from `from` to `to`, and answers whether a
+/// rename carried it to `to`, by what `view_filter` holds at each end ([`view_excludes_tree`]):
+///
+/// - The view excludes `to`: the source is removed, as [`remove_source_moved_out_of_view`]
+///   describes.
+/// - The realize is a merge's and the view excludes `from`: nothing at the source is the tree's,
+///   since a merge's view is the one the tree was materialized under, so the source is left and
+///   the destination is written from the node.
+/// - Otherwise the source is renamed, as [`rename_move_source`] describes.
+async fn realize_move_source(
+    operation: &InstanceOperationImpl,
+    change: &NodeChange,
+    moves: &mut RealizeMoves,
+    from: &RelativePath,
+    to: &RelativePath,
+    view_filter: &Filter,
+    stats: &SyncRealizeStats,
+) -> Result<bool, SyncError> {
+    if view_excludes_tree(view_filter, to, change.to.flags.is_directory_or_link()) {
+        remove_source_moved_out_of_view(operation, change, moves, from, view_filter, stats).await?;
+        return Ok(false);
+    }
+    if moves.merge_current.is_some()
+        && view_excludes_tree(view_filter, from, change.from.flags.is_directory_or_link())
+    {
+        return Ok(false);
+    }
+    rename_move_source(
+        operation,
+        change,
+        moves,
+        from,
+        to,
+        view_filter,
+        &stats.kept_renames,
+    )
+    .await
+}
+
 /// Realizes on disk a node a change adds, modifies or moves, and stages it in `state_stage` when
 /// given.
 ///
-/// A move is renamed as [`rename_move_source`] describes, against what `moves` holds for the
-/// realize. The change is staged as [`stage_realized_change`] describes.
+/// A move's source is realized as [`realize_move_source`] describes, against what `moves` holds
+/// for the realize. The change is staged as [`stage_realized_change`] describes.
 ///
 /// Cloning an added link is boxed. Only a link reaches it, and inline it would make the future of
 /// every change realized as large as its own.
@@ -5106,10 +5201,9 @@ fn realize_change_modify_add<'a>(
 
         // Only on-disk work honours the view. This gates directory creation, link cloning and the
         // file write. A link's content is written only here, so a link is kept wherever the view
-        // could re-include something below it. The move rename below is not gated by the view,
-        // because it repositions a path an earlier in-view realize may have written. Nothing of a
-        // link is written to a provider holding its state, which serves the link from its node:
-        // the link is placed there, and taken away from where it moves from.
+        // could re-include something below it. A move's source is realized by the view at both
+        // ends of the move. Nothing of a link is written to a provider holding its state, which serves the link from
+        // its node: the link is placed there, and taken away from where it moves from.
         let held_link = node.is_link() && operation.holds_state();
         if held_link && !writes_nothing {
             if let Some(from_path) = change.move_source() {
@@ -5157,14 +5251,14 @@ fn realize_change_modify_add<'a>(
             && change.action == change::FileAction::Move
             && let Some(from_path) = change.move_source()
         {
-            rename_move_source(
+            realize_move_source(
                 &operation,
                 &change,
                 moves,
                 from_path,
                 &to_path,
                 &view_filter,
-                &stats.kept_renames,
+                &stats,
             )
             .await?
         } else {

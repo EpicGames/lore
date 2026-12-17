@@ -3185,3 +3185,28 @@ def test_link_merge_all_of_repositories_mounted_twice_works_out_each_diff_as_for
         pins = shape.pins(repo)
         assert all(len(pinned) == 1 for pinned in pins.values()), pins
         assert_mounted_twice_merged(repo)
+
+
+@pytest.mark.smoke
+def test_link_merge_all_takes_link_changes_out_of_view(new_lore_repo, scratch_dir):
+    """A merge under a view merges a link whose incoming changes are all at paths the view
+    excludes, rather than skipping it as holding no content divergence."""
+    link_path = "linked"
+    urc, _link_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"x.bat": "base\n", "keep.txt": "base\n"},
+        {"top.txt": "base\n"},
+    )
+    view_filter = scratch_dir("viewfilter", create=True) / "view_filter.txt"
+    view_filter.write_text("*.bat\n")
+    clone = urc.clone(view=str(view_filter))
+
+    diverge(urc, {f"{link_path}/x.bat": "feature\n"}, {"top.txt": "main\n"})
+    clone.revision_sync()
+    clone.branch_merge_start("feature-branch", message="Merge feature-branch")
+    clone.push()
+    assert not clone.path_exists(f"{link_path}/x.bat")
+
+    verify = urc.clone()
+    assert verify.read_files()[f"{link_path}/x.bat"] == "feature\n"

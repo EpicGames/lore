@@ -189,8 +189,10 @@ pub(crate) async fn revert(
 
     // Revert uses diff3(source, base, target) to apply the inverse (source->base)
     let include_same = true;
+    // Diff over the full tree. A view-scoped diff drops the reverted revision's
+    // out-of-view changes.
     let diff = revision::diff3_collect(
-        repository.clone(),
+        repository.to_full_tree_context(),
         source_revision,
         base_revision,
         target_revision,

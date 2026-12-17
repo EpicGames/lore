@@ -1714,6 +1714,11 @@ impl RepositoryContext {
         }
     }
 
+    /// This context with no view filter, so tree operations reach every node.
+    pub(crate) fn to_full_tree_context(&self) -> Arc<Self> {
+        Arc::new(self.to_filter_context(Arc::new(Filter::default())))
+    }
+
     pub fn disable_cache(&self) -> bool {
         self.settings.disable_cache.load(Ordering::Relaxed)
     }

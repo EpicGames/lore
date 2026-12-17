@@ -194,8 +194,10 @@ pub(crate) async fn cherry_pick(
     .send();
 
     let include_same = true;
+    // Diff over the full tree. A view-scoped diff drops the picked revision's
+    // out-of-view changes.
     let diff = revision::diff3_collect(
-        repository.clone(),
+        repository.to_full_tree_context(),
         base_revision,
         source_revision,
         target_revision,

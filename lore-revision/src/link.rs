@@ -6069,8 +6069,10 @@ pub async fn link_has_content_divergence(
     current_branch: BranchId,
     current_revision: Hash,
 ) -> bool {
+    // Diff over the full tree. A view-scoped diff finds no divergence where every incoming change
+    // is out of view.
     let diff = Box::pin(crate::branch::diff3_collect(
-        link_context.clone(),
+        link_context.to_full_tree_context(),
         source_branch,
         source_revision,
         current_branch,
