@@ -8,6 +8,7 @@ use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_proto::PathType;
 use lore_revision::diff;
+use lore_revision::filter::FilterMode;
 use lore_revision::link;
 use lore_revision::link::LinkFlags;
 use lore_revision::lore::BranchId;
@@ -137,7 +138,7 @@ async fn collect_diff(
         .await
         .expect("deserialize to state");
     let (_, changes) = collect_stream_with_summary(|tx| {
-        diff::diff_revision_paths(repository, state_from, state_to, None, tx)
+        diff::diff_revision_paths(repository, state_from, state_to, None, FilterMode::View, tx)
     })
     .await
     .expect("diff states");

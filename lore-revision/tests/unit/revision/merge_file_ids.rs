@@ -15,6 +15,7 @@ use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::diff::diff_revision_paths;
+use lore_revision::filter::FilterMode;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
@@ -70,10 +71,11 @@ async fn changed_paths(repository: &Arc<RepositoryContext>, from: Hash, to: Hash
             .expect("Failed to read the revision"),
     );
     let repository = repository.clone();
-    let (_, changes) =
-        collect_stream_with_summary(|tx| diff_revision_paths(repository, from, to, None, tx))
-            .await
-            .expect("Failed to diff the revisions");
+    let (_, changes) = collect_stream_with_summary(|tx| {
+        diff_revision_paths(repository, from, to, None, FilterMode::View, tx)
+    })
+    .await
+    .expect("Failed to diff the revisions");
     changes
         .iter()
         .map(|change| change.path().as_str().to_string())

@@ -13,6 +13,7 @@ use crate::event;
 use crate::file;
 use crate::file::diff::DiffOptions;
 use crate::file::diff::DiffSide;
+use crate::filter::FilterMode;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::link;
@@ -190,15 +191,17 @@ impl FollowChange for UnifiedPatch {
 }
 
 /// Calculate the difference between two revisions, as the set of changes that describe
-/// going from revision 'source' to revision 'target', optionally filtered by a set of paths
+/// going from revision 'source' to revision 'target', optionally filtered by a set of paths.
+/// `filter` decides which paths the walk leaves out; see [`diff::diff_revision_paths`].
 #[lore_macro::test_pub]
 pub(crate) fn diff(
     repository: Arc<RepositoryContext>,
     source: Hash,
     target: Hash,
     paths: Option<Vec<RelativePath>>,
+    filter: FilterMode,
 ) -> impl Future<Output = Result<(), DiffError>> {
-    diff_following(repository, source, target, paths, NoPatch)
+    diff_following(repository, source, target, paths, filter, NoPatch)
 }
 
 /// [`diff`], with each change's event followed by what `follow` sends for it.
@@ -207,6 +210,7 @@ async fn diff_following(
     source: Hash,
     target: Hash,
     paths: Option<Vec<RelativePath>>,
+    filter: FilterMode,
     follow: impl FollowChange,
 ) -> Result<(), DiffError> {
     let state_source = State::deserialize(repository.clone(), source)
@@ -222,6 +226,7 @@ async fn diff_following(
             state_source.clone(),
             state_target.clone(),
             paths.clone(),
+            filter,
             tx,
         )
     })
@@ -310,17 +315,24 @@ pub fn diff_boxed(
     source: Hash,
     target: Hash,
     paths: Option<Vec<RelativePath>>,
+    filter: FilterMode,
 ) -> crate::BoxFuture<'static, Result<(), DiffError>> {
-    Box::pin(diff(repository, source, target, paths))
+    Box::pin(diff(repository, source, target, paths, filter))
 }
 
 /// [`diff`], with each change's event followed by the `FileDiff` event of its file, where the file
 /// has a unified diff under `options`. Boxed for cross-crate use.
+///
+/// Each side of a patch is read from its revision, so a file outside the view that `filter` lets
+/// through gets its patch as any other file does. The instance may not hold its content, which a
+/// sync to the view does not fetch: the read then falls through to the remote, and where that
+/// read fails too, such as offline, the diff fails with its error.
 pub fn diff_with_patches_boxed(
     repository: Arc<RepositoryContext>,
     source: Hash,
     target: Hash,
     paths: Option<Vec<RelativePath>>,
+    filter: FilterMode,
     options: DiffOptions,
 ) -> crate::BoxFuture<'static, Result<(), DiffError>> {
     Box::pin(diff_following(
@@ -328,6 +340,7 @@ pub fn diff_with_patches_boxed(
         source,
         target,
         paths,
+        filter,
         UnifiedPatch(options),
     ))
 }

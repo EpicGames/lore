@@ -5,11 +5,13 @@ import os
 
 import pytest
 
+from error_types import AddressNotFound
 from error_types import ImproperArgumentsError
 from error_types import LoreException
 from lore import Lore
 from lore_parsers import parse_jsonl
 from lore_parsers import parse_status_json
+from test_utils import view_file
 from test_utils import without_lines
 
 logger = logging.getLogger(__name__)
@@ -2142,6 +2144,43 @@ def test_revision_diff_file_diff_prints_the_file_diff_patches(new_lore_repo):
         with pytest.raises(LoreException) as failure:
             repo.revision_diff(base, target=target, offline=True, **flag)
         assert failure.value.returncode == USAGE_EXIT, flag
+
+
+@pytest.mark.smoke
+def test_revision_diff_no_view_patches_a_file_the_view_excludes(
+    new_lore_repo, scratch_dir
+):
+    """`lore revision diff --no-view` lists a change to a file the clone's view
+    excludes, which the diff through the view leaves out. With `--file-diff` it
+    prints the file's patch, the one `lore file diff` prints in the repository that
+    wrote it. A sync to the view never fetched the file's content, so the clone
+    reads it from the remote: offline the patch fails the diff."""
+    repo: Lore = new_lore_repo()
+    lines = [f"Line {i:02d}\n" for i in range(1, 11)]
+    repo.write_commit_push("Base", {"excluded/kept.txt": lines, "seen.txt": "seen\n"})
+    base = repo.revision_info(offline=True).signature
+
+    clone: Lore = repo.clone(view=view_file(scratch_dir, "view", ["/excluded"]))
+    assert not os.path.exists(os.path.join(clone.path, "excluded"))
+
+    edited = list(lines)
+    edited[4] = "Line 05 (modified)\n"
+    repo.write_commit_push("Edit", {"excluded/kept.txt": edited})
+    target = repo.revision_info(offline=True).signature
+    clone.sync()
+
+    through_view = clone.revision_diff(base, target=target, offline=True)
+    assert "kept.txt" not in through_view, through_view
+    listed = clone.revision_diff(base, target=target, no_view=True, offline=True)
+    assert "kept.txt" in listed, listed
+
+    with pytest.raises(AddressNotFound):
+        clone.revision_diff(
+            base, target=target, no_view=True, file_diff=True, offline=True
+        )
+    patched = clone.revision_diff(base, target=target, no_view=True, file_diff=True)
+    patches = repo.file_diff(source=base, target=target)
+    assert without_lines(patched, listed) == patches.splitlines(), patched
 
 
 @pytest.mark.smoke
