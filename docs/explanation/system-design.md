@@ -1189,7 +1189,11 @@ without dereferencing the table at all. Keeping names out of the node lets node 
 small and uniform regardless of file-name length.
 
 A directory's hash covers each child's name exactly as stored, so a rename that changes only case
-changes it, while lookups match children by the name hash alone.
+changes it, while lookups match children by the name hash alone. A directory therefore holds at
+most one node of each lower-case name hash, not counting a node marked deleted. A push refuses a
+revision holding two in a directory it adds or changes, and in the root. A stage fails rather than
+settle an entry on disk against either node where the entry's directory, whatever the entry's
+spelling, holds two nodes of its name not marked deleted.
 
 Fixed-size everywhere is the design driver. A node block can be mmapped from disk straight into
 memory and used without parsing or copying; node-to-node navigation is a 32-bit index lookup;
@@ -1841,7 +1845,7 @@ refused unless forced.
 
 A file becomes marked dirty in one of three ways.
 
-The first is *notification*. A `file dirty` operation marks one or more paths as modified, classifying the action from the current filesystem state - modify if the file exists and is in the committed revision, add if it exists and is not, delete if it is missing but was in the revision. Move and copy variants record their actions without filesystem checks: the caller has already decided what happened. A move onto a path another node holds marks that node deleted, or stages its deletion where it holds a staged change, as a staged move does. Marking a path costs a flag update on the staged anchor and a short walk up to the root, and a directory moved or replaced marks what it holds as well.
+The first is *notification*. A `file dirty` operation marks one or more paths as modified, classifying the action from the current filesystem state - modify if the file exists and is in the committed revision, add if it exists and is not, delete if it is missing but was in the revision. Move and copy variants record their actions without filesystem checks: the caller has already decided what happened. A move onto a path another node holds marks that node deleted, or stages its deletion where it holds a staged change, as a staged move does. A copy onto a name the directory holds, in any spelling, fails, unless the node there is marked deleted. Marking a path costs a flag update on the staged anchor and a short walk up to the root, and a directory moved or replaced marks what it holds as well.
 
 The second is *scanning*. A status scan walks the working tree, compares each file
 against the committed revision, and updates the dirty set inline - marking modified

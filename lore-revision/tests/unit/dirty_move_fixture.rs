@@ -25,6 +25,7 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::Mark;
 use lore_revision::state::State;
+use lore_storage::hash::hash_string;
 
 use crate::helper::TestRepository;
 use crate::helper::test_commit_tree;
@@ -408,6 +409,31 @@ pub async fn staged_tree(instance: &TestRepository) -> Arc<State> {
         .await
         .expect("the states");
     staged.expect("a staged state")
+}
+
+/// The children of the root of `state` carrying the folded name of `name`, in the order of the
+/// root's chain, each with its name and record.
+pub async fn folded_children(
+    instance: &TestRepository,
+    state: &State,
+    name: &str,
+) -> Vec<(String, Node)> {
+    let name_hash = hash_string(name);
+    let mut held = Vec::new();
+    for (node_id, node) in state
+        .node_children_with_node(instance.repository.clone(), ROOT_NODE)
+        .await
+        .expect("the root's children")
+    {
+        if node.name_hash == name_hash {
+            let name = state
+                .node_name_clone(instance.repository.clone(), node_id)
+                .await
+                .expect("the child's name");
+            held.push((name, node));
+        }
+    }
+    held
 }
 
 /// How many children of the directory `parent` in `state` carry `name`.

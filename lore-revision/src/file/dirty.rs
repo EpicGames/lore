@@ -3781,9 +3781,9 @@ impl Replaced {
 }
 
 /// The live node a move of `node` to `to_path`, whose directory is `parent`, replaces: the one
-/// [`State::find_live_subnode_if_present`] answers there, other than `node` itself, as a rename of
-/// the case alone finds. `None` where no node holds the name or only a deleted one does. A link's
-/// mount is refused, as `lore stage move` refuses a move onto one.
+/// [`held_at`] answers there, other than `node` itself, as a rename of the case alone finds. `None`
+/// where no node holds the name or only a deleted one does. A link's mount is refused, as `lore
+/// stage move` refuses a move onto one.
 async fn replaced_by_move(
     repository: &Arc<RepositoryContext>,
     state: &State,
@@ -3792,18 +3792,9 @@ async fn replaced_by_move(
     node: NodeID,
 ) -> Result<Option<Replaced>, DirtyError> {
     let name_hash = crate::hash::hash_string(to_path.name());
-    let found = match state
-        .find_live_subnode_if_present(repository.clone(), parent, name_hash)
-        .await
-        .forward::<DirtyError>("Failed to look up a move's destination")?
-    {
-        Some((found, _)) if found != node => found,
-        _ => return Ok(None),
+    let Some((found, held)) = held_at(repository, state, (parent, name_hash), node).await? else {
+        return Ok(None);
     };
-    let held = state
-        .node(repository.clone(), found)
-        .await
-        .forward::<DirtyError>("Failed to read the node a move's destination holds")?;
     if held.is_link() {
         return Err(NotSupported {
             operation: format!("Moving a path onto a link's mount, at {to_path}"),
@@ -3811,6 +3802,31 @@ async fn replaced_by_move(
         .into());
     }
     Ok((!held.is_deleted()).then(|| Replaced::of(found, &held)))
+}
+
+/// The node `parent` of `state` holds under `name_hash`, with its record, where it is not `except`:
+/// the one [`State::find_live_subnode_if_present`] answers, which is not marked deleted wherever
+/// the directory holds such a node. The lookup tells a node staged for deletion only, so the record
+/// is read to tell any node marked deleted. `None` where the directory holds no node of the name.
+async fn held_at(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    (parent, name_hash): (NodeID, u64),
+    except: NodeID,
+) -> Result<Option<(NodeID, Node)>, DirtyError> {
+    let found = match state
+        .find_live_subnode_if_present(repository.clone(), parent, name_hash)
+        .await
+        .forward::<DirtyError>("Failed to look up a destination")?
+    {
+        Some((found, _)) if found != except => found,
+        _ => return Ok(None),
+    };
+    let held = state
+        .node(repository.clone(), found)
+        .await
+        .forward::<DirtyError>("Failed to read the node a destination holds")?;
+    Ok(Some((found, held)))
 }
 
 /// Marks `replaced`, the node the move to `to_path` replaces, deleted as a dirty mark of a path the
@@ -3929,6 +3945,24 @@ async fn destination_parent(
     match ensure_dirty_parent_dirs(repository, state, ROOT_NODE, parent_path).await? {
         ParentChain::Reached(parent) => Ok(parent),
         ParentChain::Through { .. } => Err(refused()),
+    }
+}
+
+/// Fails as [`InvalidArguments`] where `parent` of `state` holds a node of `name_hash`, the folded
+/// name of `to_path`, not marked deleted ([`held_at`]): a copy lands on no name the directory
+/// holds, in any spelling.
+async fn refuse_held_destination(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    to_path: &RelativePath,
+    (parent, name_hash): (NodeID, u64),
+) -> Result<(), DirtyError> {
+    match held_at(repository, state, (parent, name_hash), INVALID_NODE).await? {
+        Some((_, held)) if !held.is_deleted() => Err(InvalidArguments {
+            reason: format!("{to_path} is already tracked, in this or another spelling"),
+        }
+        .into()),
+        _ => Ok(()),
     }
 }
 
@@ -4371,7 +4405,9 @@ fn serialize_staged<'a>(
 }
 
 /// Mark a file as dirty-copied. Creates a new destination node with Dirty+Copy.
-/// Source node is unchanged. No filesystem checks — fully caller-trusted.
+/// Source node is unchanged. No filesystem checks — fully caller-trusted. Fails as
+/// [`InvalidArguments`] where the destination's directory holds its name, in any spelling, not
+/// marked deleted ([`refuse_held_destination`]).
 pub async fn dirty_copy(
     repository: Arc<RepositoryContext>,
     from_path: String,
@@ -4399,11 +4435,13 @@ pub async fn dirty_copy(
         .await
         .forward_with::<DirtyError, _>(|| format!("looking up the parent of {to_path}"))?;
     let to_parent_id = destination_parent(&repository, &state, &to_path, to_parent_id).await?;
+    let name_hash = crate::hash::hash_string(to_name);
+    refuse_held_destination(&repository, &state, &to_path, (to_parent_id, name_hash)).await?;
 
     // Create destination node with Dirty+Copy
     let node = Node {
         flags: (NodeFlags::File | NodeFlags::DirtyCopy).bits(),
-        name_hash: crate::hash::hash_string(to_name),
+        name_hash,
         ..Default::default()
     };
 

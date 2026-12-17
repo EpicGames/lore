@@ -412,12 +412,13 @@ async fn precreate_shared_ancestors<'a>(
 /// ([`RespelledDirectories`]) that the working tree holds under each spelling apart, as a
 /// case-sensitive file system can.
 ///
-/// Under `Error` such a directory fails the stage, naming both spellings. Under `Keep` and
-/// `Rename` each target below such a directory is resolved from the instance root one component
-/// at a time, through `checked`, the stage's record, which the walks then read, a dry run's
-/// included ([`stage::resolve_spelled_apart`]), and is taken at the path it resolves to on disk,
-/// as a walk listing the spellings takes them: a directory the tree holds, held on disk under two
-/// or more spellings, takes the tree's spelling under `Keep` and under `Rename` the last in byte
+/// Under `Error` such a directory fails the stage, naming both spellings, and as invalid arguments
+/// where the tree holds two nodes of its name on the way ([`stage::refuse_folded_pair_on`]). Under
+/// `Keep` and `Rename` each target below such a directory is resolved from the instance root one
+/// component at a time, through `checked`, the stage's record, which the walks then read, a dry
+/// run's included ([`stage::resolve_spelled_apart`]), and is taken at the path it resolves to on
+/// disk, as a walk listing the spellings takes them: a directory the tree holds, held on disk under
+/// two or more spellings, takes the tree's spelling under `Keep` and under `Rename` the last in byte
 /// order of those that differ from the tree's; one the tree holds no spelling of takes the last
 /// in byte order; every other spelling is merged into it. The record lists each directory once and
 /// settles it once, however many targets lie below it. A target its own spelling resolves to
@@ -435,22 +436,23 @@ async fn settle_targets_spelled_apart(
     case_change: stage::StageCaseChange,
     checked: &crate::util::fs::ResolvedPrefixes,
 ) -> Result<Vec<RelativePath>, StageError> {
-    for (kept, other) in &noted.0 {
-        if matches!(case_change, stage::StageCaseChange::Error)
-            && held_apart(operation, kept, other).await?
-        {
-            lore_error!(
-                "The paths to stage spell one name as {kept} and as {other}, which differ only in case - use case keep to merge them into the repository's spelling, or case rename to take the other"
-            );
-            return Err(StageError::internal("A name case mismatch was detected"));
-        }
-    }
     let base = NodeMapping {
         repository: repository.clone(),
         state: state.clone(),
         path: RelativePath::new(),
         node: ROOT_NODE,
     };
+    for (kept, other) in &noted.0 {
+        if matches!(case_change, stage::StageCaseChange::Error)
+            && held_apart(operation, kept, other).await?
+        {
+            stage::refuse_folded_pair_on(&base, kept).await?;
+            lore_error!(
+                "The paths to stage spell one name as {kept} and as {other}, which differ only in case - use case keep to merge them into the repository's spelling, or case rename to take the other"
+            );
+            return Err(StageError::internal("A name case mismatch was detected"));
+        }
+    }
     let mut settled = Vec::with_capacity(antichain.len());
     for target in antichain {
         if !noted.0.iter().any(|(kept, _)| kept.covers(&target)) {

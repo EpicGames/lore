@@ -138,8 +138,9 @@ async fn parent_block(
 /// of any depth, whose parents form a cycle, or holding a name of any length, names a path of at
 /// most [`MAX_REFUSED_PATH_BYTES`] bytes and the marks.
 ///
-/// A cold path, boxed by its caller: only a refused name reaches it.
-async fn refused_name(
+/// A cold path, boxed by its callers or reached through a boxed caller: only a refused node reaches
+/// it.
+pub(crate) async fn refused_name(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     node: NodeID,

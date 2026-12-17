@@ -124,6 +124,7 @@ use crate::change;
 use crate::change::FileAction;
 use crate::change::NodeChange;
 use crate::change::NodeChangeState;
+use crate::errors::InvalidArguments;
 use crate::errors::LinkNotFound;
 use crate::errors::LinkPinsDiverge;
 use crate::errors::NodeNotFound;
@@ -12909,6 +12910,9 @@ pub fn collect_new_fragments(
 /// `tracker` counts store reads made by the per-address tasks that the collection spawns to look up
 /// each candidate fragment. It also counts reads of metadata blobs named by changed file metadata
 /// blocks.
+///
+/// Fails as [`InvalidArguments`] where a directory `state_to` adds or changes against
+/// `state_from`, or the root, holds two children of one name hash ([`folded_pair`]).
 pub async fn collect_fragments(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
@@ -13418,6 +13422,9 @@ pub async fn collect_fragments(
 ///
 /// Both child lists are sorted by name hash, so each child of `node_to` is paired with the child of
 /// `node_from` carrying its name in one pass over the two, the pairing [`diff()`] makes.
+///
+/// Fails as [`InvalidArguments`] where a directory it visits in `state_to` holds two children of
+/// one name hash ([`folded_pair`]).
 async fn collect_new_file_fragments(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
@@ -13445,6 +13452,9 @@ async fn collect_new_file_fragments(
     let mut to = to?;
     named_node_sort(&mut from.children);
     named_node_sort(&mut to.children);
+    if folded_pair(&to.children) {
+        return Err(Box::pin(folded_pair_refused(&to.repository, &to.state, node_to)).await);
+    }
 
     let mut tasks = JoinSet::new();
     let mut failure = None;
@@ -13532,6 +13542,34 @@ async fn collect_new_file_fragments(
     check_cancelled()?;
 
     Ok(new_addresses)
+}
+
+/// Whether `children`, sorted by name hash ([`named_node_sort`]), hold two nodes of one name
+/// hash: a name matches case-insensitively, so a directory holds at most one node of each folded
+/// name. One pass over the sorted list.
+fn folded_pair(children: &[StateNamedNode]) -> bool {
+    children.windows(2).any(|pair| pair[0].name == pair[1].name)
+}
+
+/// The [`InvalidArguments`] that refuses `directory` of `state`, which holds two nodes of one
+/// folded name ([`folded_pair`]), naming its path as a pushed tree of any shape allows
+/// ([`introduced_names::refused_name`]).
+///
+/// A cold path, boxed by its caller: only a refused directory reaches it.
+async fn folded_pair_refused(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    directory: NodeID,
+) -> StateError {
+    let path = match introduced_names::refused_name(repository, state, directory).await {
+        Ok(refused) if refused.path.is_empty() => "the repository root".to_string(),
+        Ok(refused) => format!("the directory '{}'", refused.path),
+        Err(error) => return error,
+    };
+    InvalidArguments {
+        reason: format!("{path} holds two entries whose names differ only in case"),
+    }
+    .into()
 }
 
 fn collect_new_file_fragments_recurse(

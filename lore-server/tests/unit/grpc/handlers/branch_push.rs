@@ -3147,6 +3147,178 @@ mod refused_names {
         .await;
     }
 
+    /// A revision on `parent`, merging `other` where it is not zero, adding the file `name` to
+    /// `directory`, the root where empty, which takes a new address, as a client built from other
+    /// code can store it: no commit checks it.
+    async fn forged_adding(
+        repository: &Arc<RepositoryContext>,
+        (parent, other): (Hash, Hash),
+        directory: &str,
+        name: &str,
+    ) -> Hash {
+        let state = State::deserialize(repository.clone(), parent)
+            .await
+            .expect("load the parent");
+        state.set_parent_self(parent);
+        if !other.is_zero() {
+            state.set_parent_other(other);
+        }
+        state.set_revision_number(state.revision_number() + 1);
+        let directory = if directory.is_empty() {
+            ROOT_NODE
+        } else {
+            let node = node_at(repository, &state, directory).await;
+            let block = state
+                .block(
+                    repository.clone(),
+                    lore_revision::node::NodeBlock::index(node),
+                )
+                .await
+                .expect("the directory's block");
+            state.node_edit_for_tests(&block, node, |held| held.address.hash = parent);
+            node
+        };
+        state
+            .node_add(
+                repository.clone(),
+                directory,
+                Node {
+                    flags: NodeFlags::File.bits(),
+                    name_hash: lore_storage::hash::hash_string(name),
+                    ..Default::default()
+                },
+                name,
+            )
+            .await
+            .expect("add the file");
+        state
+            .serialize(repository.clone(), &get_write_token())
+            .await
+            .expect("serialize the revision")
+    }
+
+    /// A push of a revision adding a file whose name differs only in case from one the latest
+    /// holds in the same directory, at the root or below it, fails as an invalid argument and
+    /// leaves the latest where it was.
+    #[tokio::test]
+    async fn a_push_adding_a_name_differing_only_in_case_fails() {
+        for (held, directory, added) in [("a.txt", "", "A.TXT"), ("d/a.txt", "d", "A.txt")] {
+            with_branch(|repository, branch| async move {
+                let base =
+                    commit_files(&repository, branch, Hash::default(), &[Change::Add(held)]).await;
+                let next =
+                    forged_adding(&repository, (base, Hash::default()), directory, added).await;
+                let status = push_refused(&repository, branch, next).await;
+                assert_eq!(status.code(), Code::InvalidArgument, "{added}");
+                assert_eq!(latest(&repository, branch).await, base, "{added}");
+            })
+            .await;
+        }
+    }
+
+    /// The latest holds `d/a.txt` and `d/A.TXT`, stored before the check: a push leaving `d` as it
+    /// is succeeds, one adding a file to `d` fails as an invalid argument, and one deleting one of
+    /// the two succeeds.
+    #[tokio::test]
+    async fn a_pair_differing_only_in_case_blocks_only_a_push_changing_its_directory() {
+        with_branch(|repository, branch| async move {
+            let base = commit_files(
+                &repository,
+                branch,
+                Hash::default(),
+                &[Change::Add("d/a.txt")],
+            )
+            .await;
+            let pair = forged_adding(&repository, (base, Hash::default()), "d", "A.TXT").await;
+            try_store_latest(repository.clone(), branch, base, pair)
+                .await
+                .expect("store the latest");
+            let beside = commit_unpushed(&repository, branch, pair, &[Change::Add("c.txt")]).await;
+            let beside = push_revision(&repository, branch, beside)
+                .await
+                .expect("a push leaving the directory succeeds")
+                .revision;
+            let into =
+                commit_unpushed(&repository, branch, beside, &[Change::Add("d/b.txt")]).await;
+            let status = push_refused(&repository, branch, into).await;
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(latest(&repository, branch).await, beside);
+            let resolved =
+                commit_unpushed(&repository, branch, beside, &[Change::Delete("d/A.TXT")]).await;
+            push_revision(&repository, branch, resolved)
+                .await
+                .expect("a push leaving one of the two succeeds");
+        })
+        .await;
+    }
+
+    /// A merge is checked against both its parents. With the latest holding `d/a.txt`, a merge
+    /// whose other line brings `d/A.TXT` fails as an invalid argument. With the latest holding
+    /// both, stored before the check, a merge adding `e.txt` at the root, which leaves `d` as the
+    /// latest holds it but not as the other line does, fails so too, while a revision of the same
+    /// tree on the latest alone succeeds, and so does that merge on a latest holding no pair.
+    #[tokio::test]
+    async fn a_merge_bringing_a_pair_differing_only_in_case_fails_against_either_parent() {
+        with_branch(|repository, branch| async move {
+            let base = commit_files(
+                &repository,
+                branch,
+                Hash::default(),
+                &[Change::Add("d/a.txt")],
+            )
+            .await;
+            let line = commit_unpushed(&repository, branch, base, &[Change::Add("b.txt")]).await;
+            let other = forged_adding(&repository, (base, Hash::default()), "d", "A.TXT").await;
+            let merge = forged_adding(&repository, (line, other), "d", "A.TXT").await;
+            try_store_latest(repository.clone(), branch, base, line)
+                .await
+                .expect("store the latest");
+            let status = push_refused(&repository, branch, merge).await;
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(latest(&repository, branch).await, line);
+        })
+        .await;
+        with_branch(|repository, branch| async move {
+            let base = commit_files(
+                &repository,
+                branch,
+                Hash::default(),
+                &[Change::Add("d/a.txt")],
+            )
+            .await;
+            let other = commit_unpushed(&repository, branch, base, &[Change::Add("c.txt")]).await;
+            let pair = forged_adding(&repository, (base, Hash::default()), "d", "A.TXT").await;
+            try_store_latest(repository.clone(), branch, base, pair)
+                .await
+                .expect("store the latest");
+            let merge = revision(&repository, branch, pair, other, &["e.txt"], &[]).await;
+            let status = push_refused(&repository, branch, merge).await;
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(latest(&repository, branch).await, pair);
+            let linear =
+                revision(&repository, branch, pair, Hash::default(), &["e.txt"], &[]).await;
+            push_revision(&repository, branch, linear)
+                .await
+                .expect("a push leaving the directory succeeds");
+        })
+        .await;
+        with_branch(|repository, branch| async move {
+            let base = commit_files(
+                &repository,
+                branch,
+                Hash::default(),
+                &[Change::Add("d/a.txt")],
+            )
+            .await;
+            let other = commit_unpushed(&repository, branch, base, &[Change::Add("c.txt")]).await;
+            let merge = revision(&repository, branch, base, other, &["e.txt"], &[]).await;
+            push_revision(&repository, branch, merge)
+                .await
+                .expect("a merge on a latest holding no pair succeeds");
+        })
+        .await;
+    }
+
     /// A merge on the latest and another line that introduces a refused name fails, as any push
     /// does.
     #[tokio::test]

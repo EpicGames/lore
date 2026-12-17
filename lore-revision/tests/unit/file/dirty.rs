@@ -29,6 +29,7 @@ use crate::dirty_move_fixture::children_named;
 use crate::dirty_move_fixture::committed;
 use crate::dirty_move_fixture::dirtied;
 use crate::dirty_move_fixture::dirty_moved;
+use crate::dirty_move_fixture::folded_children;
 use crate::dirty_move_fixture::holds as fixture_holds;
 use crate::dirty_move_fixture::linked_node;
 use crate::dirty_move_fixture::made_directory;
@@ -51,6 +52,7 @@ use crate::helper::TestRepository;
 use crate::helper::default_repository_creation_args;
 use crate::helper::mount_intermediate_at;
 use crate::helper::next_tree;
+use crate::helper::store_as_staged;
 use crate::helper::test_commit;
 use crate::helper::test_file_write;
 
@@ -2169,4 +2171,107 @@ async fn a_check_clearing_the_last_mark_below_a_link_carrying_a_merge_keeps_its_
         })
         .await;
     }
+}
+
+/// A copy marked dirty onto a name the directory holds, in its own spelling or another, fails as
+/// invalid arguments and adds no node; onto a name the directory holds as deleted, it is added
+/// under the copy's spelling, marked copied, beside the deleted node.
+#[tokio::test]
+async fn a_dirty_copy_onto_a_held_name_in_any_spelling_fails() {
+    for destination in ["readme", "README", "Readme"] {
+        with_instance(|instance| async move {
+            committed(&instance, &["a.txt", "readme"]).await;
+            let copied = dirty_copy(
+                instance.repository.clone(),
+                instance.path.join("a.txt").to_string_lossy().into_owned(),
+                instance
+                    .path
+                    .join(destination)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .await;
+            match copied {
+                Err(error) => assert!(error.is_invalid_arguments(), "{destination}: {error}"),
+                Ok(_) => panic!("{destination}: the copy succeeded"),
+            }
+            let tree = next_tree(&instance.repository).await;
+            let held = folded_children(&instance, &tree, "readme").await;
+            assert_eq!(held.len(), 1, "{destination}");
+        })
+        .await;
+    }
+    with_instance(|instance| async move {
+        committed(&instance, &["a.txt", "readme"]).await;
+        removed(&instance, "readme");
+        dirtied(&instance, "readme").await;
+        dirty_copy(
+            instance.repository.clone(),
+            instance.path.join("a.txt").to_string_lossy().into_owned(),
+            instance.path.join("README").to_string_lossy().into_owned(),
+        )
+        .await
+        .expect("a copy onto a deleted name");
+        let held =
+            folded_children(&instance, &*next_tree(&instance.repository).await, "readme").await;
+        assert_eq!(held.len(), 2, "{held:?}");
+        assert!(
+            held.iter()
+                .any(|(name, node)| name == "readme" && node.is_deleted()),
+            "{held:?}"
+        );
+        assert!(
+            held.iter()
+                .any(|(name, node)| name == "README" && !node.is_deleted() && node.is_dirty_copy()),
+            "{held:?}"
+        );
+        written(&instance, &["README"]);
+        stage_path(&instance, "").await;
+    })
+    .await;
+}
+
+/// A copy marked dirty onto a name the directory holds live, behind a node of the name marked
+/// deleted that comes first in the directory's chain, fails as invalid arguments and adds no node.
+#[tokio::test]
+async fn a_dirty_copy_onto_a_name_held_live_behind_a_deleted_node_fails() {
+    with_instance(|instance| async move {
+        committed(&instance, &["a.txt", "README"]).await;
+        let tree = next_tree(&instance.repository).await;
+        tree.node_add(
+            instance.repository.clone(),
+            ROOT_NODE,
+            Node {
+                flags: (NodeFlags::File | NodeFlags::DirtyDelete).bits(),
+                name_hash: hash_string("readme"),
+                ..Default::default()
+            },
+            "readme",
+        )
+        .await
+        .expect("adding the deleted node");
+        store_as_staged(&instance.repository, &tree).await;
+        let held =
+            folded_children(&instance, &*next_tree(&instance.repository).await, "readme").await;
+        assert!(held[0].1.is_deleted(), "{held:?}");
+        assert!(!held[1].1.is_deleted(), "{held:?}");
+
+        let copied = dirty_copy(
+            instance.repository.clone(),
+            instance.path.join("a.txt").to_string_lossy().into_owned(),
+            instance.path.join("Readme").to_string_lossy().into_owned(),
+        )
+        .await;
+        match copied {
+            Err(error) => assert!(error.is_invalid_arguments(), "{error}"),
+            Ok(_) => panic!("the copy succeeded"),
+        }
+        assert_eq!(
+            folded_children(&instance, &*next_tree(&instance.repository).await, "readme")
+                .await
+                .len(),
+            2
+        );
+    })
+    .await;
 }

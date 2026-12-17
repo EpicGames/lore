@@ -15,6 +15,7 @@ mod content_tests;
 mod deletion_tests;
 mod directory_children_tests;
 mod dirty_move_tests;
+mod folded_pair_tests;
 mod link_tests;
 mod move_tests;
 mod parent_restore_tests;

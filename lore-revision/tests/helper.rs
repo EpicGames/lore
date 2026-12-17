@@ -1420,9 +1420,6 @@ pub async fn mount_at(
     source: lore_revision::node::NodeID,
     staged: bool,
 ) {
-    let token = repository
-        .try_write_token()
-        .expect("The repository was opened for writing");
     let tree = next_tree(repository).await;
     let (directory, name) = mount.rsplit_once('/').unwrap_or(("", mount));
     let directory = tree
@@ -1458,6 +1455,19 @@ pub async fn mount_at(
     )
     .await
     .expect("Registering the link failed");
+    store_as_staged(repository, &tree).await;
+}
+
+/// Stores `tree` as the staged tree of `repository`, opened for writing, on the revision the
+/// instance is on.
+#[allow(dead_code)]
+pub async fn store_as_staged(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    tree: &std::sync::Arc<lore_revision::state::State>,
+) {
+    let token = repository
+        .try_write_token()
+        .expect("The repository was opened for writing");
     let (current, _branch) = lore_revision::instance::load_current_anchor_boxed(repository)
         .await
         .expect("Failed to load current anchor");

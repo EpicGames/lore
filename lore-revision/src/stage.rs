@@ -572,7 +572,8 @@ async fn is_uncommitted_child(
 /// `known` answers which child of `base`'s node the first component of `remainder_path` names,
 /// where the caller established it ([`KnownChild`]). The walk takes it as given, and searches from
 /// it for the rest of the path, but for a path the filter leaves out, whose replaced node it
-/// searches for from `base`.
+/// searches for from `base`. Where that node's directory holds another node of its folded name not
+/// marked deleted, the stage fails in place of the delete ([`stage_replaced_node`]).
 ///
 /// Nothing at or below a link is staged where the provider holds its state: it serves a link from
 /// its node, so what the working tree shows there is no change.
@@ -745,11 +746,19 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
                         else {
                             return Ok(());
                         };
+                        let held = state
+                            .node(repository.clone(), node)
+                            .await
+                            .forward::<StageError>("Failed to resolve the replaced node")?;
+                        let pair =
+                            held_pair(&repository, &state, held.parent, (node, held.name_hash))
+                                .await?;
                         stage_replaced_node(
                             repository.clone(),
                             state.clone(),
                             full_relative_path.clone(),
                             KnownChild::Resolved(Some(node)),
+                            pair,
                             base.node,
                             !info.is_dir(),
                             replaced_states,
@@ -1167,7 +1176,7 @@ pub(crate) async fn resolve_spelled_apart(
     let mut names = remainder.as_str().split('/').peekable();
     while let Some(name) = names.next() {
         let tracked = match parent {
-            Some(node) => tree_child(base, node, name).await?,
+            Some(node) => tree_child(base, node, &held, name).await?,
             None => None,
         };
         let directories = names.peek().is_some()
@@ -1431,22 +1440,54 @@ async fn settle_spellings(
     }
 }
 
+/// Fails where a directory on `path`, below `base`, holds another node of the folded name of the
+/// component below it ([`tree_child`]): each component looked up in turn, up to the first the
+/// tree holds no node at or a link. A cold path: only targets that spell a directory in two cases
+/// reach it.
+pub(crate) async fn refuse_folded_pair_on(
+    base: &NodeMapping,
+    path: &RelativePath,
+) -> Result<(), StageError> {
+    let mut node = base.node;
+    let mut held = base.path.clone();
+    for name in path.as_str().split('/') {
+        let Some((Some(child), _)) = tree_child(base, node, &held, name).await? else {
+            return Ok(());
+        };
+        node = child;
+        held = held.join(name);
+    }
+    Ok(())
+}
+
 /// The child of `node` in `base`'s state named as `name` folds, with the name the tree spells it
 /// in, where it holds one: the child itself, `None` for a link, below which `base`'s state holds
-/// nothing of the path.
+/// nothing of the path. `held` is where the file system holds `node`. A directory holding another
+/// node of the name fails ([`refuse_folded_pair`]).
 async fn tree_child(
     base: &NodeMapping,
     node: NodeID,
+    held: &RelativePath,
     name: &str,
 ) -> Result<Option<(Option<NodeID>, String)>, StageError> {
+    let name_hash = hash::hash_string(name);
     let Some((child, _)) = base
         .state
-        .find_live_subnode_if_present(base.repository.clone(), node, hash::hash_string(name))
+        .find_live_subnode_if_present(base.repository.clone(), node, name_hash)
         .await
         .forward::<StageError>("finding the child a path names")?
     else {
         return Ok(None);
     };
+    Box::pin(refuse_folded_pair(
+        &base.repository,
+        &base.state,
+        node,
+        held.as_str(),
+        child,
+        name_hash,
+    ))
+    .await?;
     let link = base
         .state
         .node(base.repository.clone(), child)
@@ -2423,6 +2464,7 @@ impl StageDescent {
                     self.state.clone(),
                     self.relative_path.clone().freeze(),
                     KnownChild::Resolved(Some(replaced)),
+                    None,
                     parent.0,
                     replaced_directory,
                     replaced_states,
@@ -3128,7 +3170,8 @@ async fn held_under_own_spelling(
 /// slot, and [`stage_absent_delete`] leaves out one only marked added. `known_child` is the node as
 /// the caller established it, and `base_node` the directory a node it left unresolved is looked up
 /// in. Nothing is staged where the tree holds no node there or one of the kind the working tree
-/// holds.
+/// holds. Where `pair` holds the node and another node of its folded name, the stage fails in place
+/// of the delete ([`folded_pair_error`]).
 ///
 /// A cold path, which its caller boxes: a stage meets it only where the filter tells a file from a
 /// directory at a path, as a directory-only rule does.
@@ -3138,6 +3181,7 @@ async fn stage_replaced_node(
     state: Arc<State>,
     path: RelativePath,
     known_child: KnownChild,
+    pair: Option<(NodeID, NodeID)>,
     base_node: NodeID,
     replaced_directory: bool,
     states: FilterStates,
@@ -3167,6 +3211,15 @@ async fn stage_replaced_node(
         .forward::<StageError>("Failed to resolve the replaced node")?;
     if node.is_file() == replaced_directory {
         return Ok(());
+    }
+    if let Some(pair) = pair {
+        return Err(folded_pair_error(
+            &repository,
+            &state,
+            path.parent().unwrap_or_default(),
+            pair,
+        )
+        .await);
     }
     let links_registered = state.registers_link();
     stage_absent_delete(
@@ -3479,7 +3532,8 @@ fn stage_absent_delete_recurse(
 /// A group of files is unified as one of directories is, each file into the winner: one holding
 /// the content the winner holds is dropped, and one holding other content fails the stage, as it
 /// does for a path given in another spelling ([`unify_case`]). A file and a directory of one
-/// folded name fail the stage: neither can be merged into the other.
+/// folded name fail the stage: neither can be merged into the other. So does a group whose name the
+/// tree holds as two nodes ([`refuse_folded_pair`]).
 ///
 /// Only the entries the stage takes take part in a group ([`merged_entries`]): an entry the
 /// ignore file or the view excludes is not the stage's to merge, and stays where it is listed.
@@ -3538,6 +3592,17 @@ async fn resolve_case_variant_collisions(
         .await?;
         if members.len() <= 1 {
             continue;
+        }
+        if let Some(tracked) = tracked {
+            Box::pin(refuse_folded_pair(
+                &repository,
+                &state,
+                directory_node,
+                relative_path.as_str(),
+                tracked,
+                hash,
+            ))
+            .await?;
         }
         for index in &mut members {
             *index += group_start;
@@ -4088,18 +4153,21 @@ pub(crate) async fn claim_child(
 /// `claimed`, the child of `children`'s directory an entry carrying `name_hash` claimed, or,
 /// where it is marked deleted, the other child carrying the name hash that
 /// [`State::live_among`] prefers, claimed now too, so the pass over what nothing claimed leaves
-/// both.
+/// both. Answered with the pair it forms with another child carrying `name_hash` not marked
+/// deleted, where the listing holds one ([`listed_pair`]), which the stage refuses once the filter
+/// takes the entry ([`stage_walked_node_from_metadata`]).
 async fn claim_live(
     repository: &Arc<RepositoryContext>,
     state: &State,
     children: &mut DirectoryChildren,
     name_hash: u64,
     claimed: Option<Claimed>,
-) -> Result<Option<NodeID>, StageError> {
+) -> Result<(Option<NodeID>, Option<(NodeID, NodeID)>), StageError> {
     let Some(Claimed { node: found, start }) = claimed else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let start = start.unwrap_or_else(|| children.start_of(name_hash));
+    let shared = children.carrying_from(start, name_hash).nth(1).is_some();
     let live = state
         .live_among(repository, children.carrying_from(start, name_hash), found)
         .await
@@ -4107,7 +4175,12 @@ async fn claim_live(
     if live != found {
         children.claim_node(live);
     }
-    Ok(Some(live))
+    let pair = if shared {
+        Box::pin(listed_pair(repository, state, children, live, name_hash)).await?
+    } else {
+        None
+    };
+    Ok((Some(live), pair))
 }
 
 static DIRECTORY_TASK_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -4306,7 +4379,7 @@ pub(crate) async fn stage_directory(
                         }
                     },
                 };
-            let claimed = match claim_live(
+            let (claimed, pair) = match claim_live(
                 &repository,
                 &state,
                 &mut children,
@@ -4365,6 +4438,7 @@ pub(crate) async fn stage_directory(
                 stats.clone(),
                 link_tracker.clone(),
                 KnownChild::Resolved(claimed),
+                pair,
                 states,
             )
             .await
@@ -4474,7 +4548,7 @@ pub(crate) async fn stage_directory(
                     }
                 },
             };
-            let claimed =
+            let (claimed, pair) =
                 match claim_live(&repository, &state, &mut children, file.name_hash, claimed).await
                 {
                     Ok(claimed) => claimed,
@@ -4507,6 +4581,7 @@ pub(crate) async fn stage_directory(
                 stats.clone(),
                 link_tracker.clone(),
                 KnownChild::Resolved(claimed),
+                pair,
                 states,
             )
             .await;
@@ -4985,6 +5060,103 @@ fn case_variants_refused(names: &str) -> StageError {
     StageError::internal("A name case mismatch was detected")
 }
 
+/// Fails the stage where `directory` of `state`, at `path`, holds beside `found`, the child a
+/// lookup of `name_hash` answers, another node of that folded name not marked deleted. The tree
+/// then holds two nodes of one folded name, a link among them or not, and an entry on disk of that
+/// name may be either: no case option can tell which, and settling it against `found` would stage
+/// what the other holds, the files of a link mount among them, as the content of `found`. One scan
+/// of the directory's children.
+///
+/// A cold path: reached where the file system or the tree spells the name in more than one way,
+/// and for each directory on a path a stage resolves one component at a time
+/// ([`resolve_spelled_apart`]).
+async fn refuse_folded_pair(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    directory: NodeID,
+    path: &str,
+    found: NodeID,
+    name_hash: u64,
+) -> Result<(), StageError> {
+    let Some(pair) = held_pair(repository, state, directory, (found, name_hash)).await? else {
+        return Ok(());
+    };
+    Err(folded_pair_error(repository, state, path, pair).await)
+}
+
+/// `found`, a child of `directory` carrying `name_hash`, and another child of `directory` carrying
+/// it not marked deleted, where `directory` holds one: one scan of the directory's children.
+async fn held_pair(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    directory: NodeID,
+    (found, name_hash): (NodeID, u64),
+) -> Result<Option<(NodeID, NodeID)>, StageError> {
+    Ok(state
+        .find_subnode_beside(repository.clone(), directory, (found, name_hash), |held| {
+            !held.is_deleted()
+        })
+        .await
+        .forward::<StageError>("finding another node of the folded name")?
+        .map(|(other, _)| (found, other)))
+}
+
+/// `claimed`, the child an entry claimed, and another child carrying `name_hash` not marked
+/// deleted, where `children`, a walk's listing of a directory, holds one beside it, whatever the
+/// entry's spelling, since which child an entry claims follows the order the file system lists the
+/// entries in. The listing answers the other children, so no chain is scanned.
+///
+/// A cold path, boxed by its caller: only a directory holding two children of one name hash
+/// reaches it.
+async fn listed_pair(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    children: &DirectoryChildren,
+    claimed: NodeID,
+    name_hash: u64,
+) -> Result<Option<(NodeID, NodeID)>, StageError> {
+    for other in children.carrying(name_hash) {
+        if other != claimed
+            && !state
+                .node(repository.clone(), other)
+                .await
+                .forward::<StageError>("reading a node of the folded name")?
+                .is_deleted()
+        {
+            return Ok(Some((claimed, other)));
+        }
+    }
+    Ok(None)
+}
+
+/// The failure of a stage that finds `found` and `other`, two nodes of one folded name in the
+/// directory at `path`, naming both.
+async fn folded_pair_error(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    path: &str,
+    (found, other): (NodeID, NodeID),
+) -> StageError {
+    let name = async |node| {
+        state
+            .node_name_clone(repository.clone(), node)
+            .await
+            .forward::<StageError>("reading the name of a node of the folded name")
+    };
+    let (found, other) = match (name(found).await, name(other).await) {
+        (Ok(found), Ok(other)) => (found, other),
+        (Err(error), _) | (_, Err(error)) => return error,
+    };
+    InvalidArguments {
+        reason: format!(
+            "The repository tree holds {} and {}, two entries whose names differ only in case, which no case option resolves - remove or rename one of them, and commit",
+            RelativePath::new_from_clean_parts(path, &found),
+            RelativePath::new_from_clean_parts(path, &other)
+        ),
+    }
+    .into()
+}
+
 /// Logs that the entries `names`, which differ only in case, cannot be merged into another, with
 /// what resolves it.
 fn log_case_variants_refused(names: &str) {
@@ -5136,9 +5308,10 @@ async fn leaves_out_listed_merge_copy(
 /// which the caller stages as the directory's whole move once its walks are done
 /// ([`crate::file::stage::stage_promoted_moves`]).
 ///
-/// A kind change reads the directory for every spelling of `name` and settles them
-/// ([`settle_retyped_spelling`]); a walk, which has settled them already, stages through
-/// [`stage_walked_node_from_metadata`].
+/// A node found under another spelling than `name`, in a directory holding another node of the
+/// name, fails the stage under every case option ([`refuse_folded_pair`]). A kind change reads the
+/// directory for every spelling of `name` and settles them ([`settle_retyped_spelling`]); a walk,
+/// which has settled them already, stages through [`stage_walked_node_from_metadata`].
 #[allow(clippy::too_many_arguments)]
 #[lore_macro::test_pub]
 pub(crate) fn stage_node_from_metadata(
@@ -5161,13 +5334,17 @@ pub(crate) fn stage_node_from_metadata(
         stats,
         link_tracker,
         known_child,
+        None,
         parent_states,
     )
 }
 
 /// [`stage_node_from_metadata`] of an entry a walk listed, whose spellings of `name` the walk has
 /// settled ([`resolve_case_variant_collisions`]), so `name` is the only one: a kind change reads
-/// no listing.
+/// no listing. `pair` is the child `known_child` resolves to and another child of its folded name
+/// not marked deleted, where the listing holds one ([`claim_live`]): an entry the filter takes, or
+/// one whose exclusion stages the delete of the child, then fails the stage before anything is
+/// staged for it ([`folded_pair_error`]). An entry the filter excludes is otherwise left alone.
 #[allow(clippy::too_many_arguments)]
 fn stage_walked_node_from_metadata(
     operation: &Arc<InstanceOperationImpl>,
@@ -5178,6 +5355,7 @@ fn stage_walked_node_from_metadata(
     stats: Arc<StageStats>,
     link_tracker: Option<Arc<crate::link::LinkTracker>>,
     known_child: KnownChild,
+    pair: Option<(NodeID, NodeID)>,
     parent_states: FilterStates,
 ) -> impl Future<Output = Result<StagedChild, StageError>> + '_ {
     stage_node_from_metadata_as::<true>(
@@ -5189,12 +5367,13 @@ fn stage_walked_node_from_metadata(
         stats,
         link_tracker,
         known_child,
+        pair,
         parent_states,
     )
 }
 
 /// [`stage_node_from_metadata`], where `WALKED` says `name` is the only spelling the directory
-/// holds of it ([`stage_walked_node_from_metadata`]).
+/// holds of it, and `pair` the pair the walk found ([`stage_walked_node_from_metadata`]).
 #[allow(clippy::too_many_arguments, unused_assignments)]
 async fn stage_node_from_metadata_as<const WALKED: bool>(
     operation: &Arc<InstanceOperationImpl>,
@@ -5205,6 +5384,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
     stats: Arc<StageStats>,
     link_tracker: Option<Arc<crate::link::LinkTracker>>,
     known_child: KnownChild,
+    pair: Option<(NodeID, NodeID)>,
     parent_states: FilterStates,
 ) -> Result<StagedChild, StageError> {
     let NodeMapping {
@@ -5321,6 +5501,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                         state,
                         filter_path,
                         known_child,
+                        pair,
                         base_node,
                         !info.is_dir(),
                         replaced_states,
@@ -5335,11 +5516,21 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         }
         return Ok(StagedChild::invalid());
     }
+    if let Some(pair) = pair {
+        return Err(Box::pin(folded_pair_error(
+            &repository,
+            &state,
+            base_relative_path.as_str(),
+            pair,
+        ))
+        .await);
+    }
 
     lore_trace!("Stage node {}", base_relative_path.join(name.as_str()));
 
     let relative_path = base_relative_path;
 
+    let mut mismatched = false;
     let node_link = match found_child {
         Ok(Some(found_node_id)) => {
             // Verify that the found node matches the type in the filesystem
@@ -5350,17 +5541,33 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                 .await
                 .forward::<StageError>("Failed deserializing state node block")?;
 
-            let node = block.node(node_index);
-
-            lore_trace!("Found node {} with flags 0x{:x}", found_node_id, node.flags);
-
             // A link mounts as a directory: a file replaces it, and so does a directory once the
-            // link is staged for delete.
-            let retype = if node.is_link() {
-                node.is_staged_delete() || !info.is_dir()
-            } else {
-                node.is_file() == info.is_dir()
+            // link is staged for delete. The record is held in this block only, so that it takes
+            // no room in the states that await below.
+            let retype = {
+                let node = block.node(node_index);
+                lore_trace!("Found node {} with flags 0x{:x}", found_node_id, node.flags);
+                if node.is_link() {
+                    node.is_staged_delete() || !info.is_dir()
+                } else {
+                    node.is_file() == info.is_dir()
+                }
             };
+            mismatched = *name
+                != *block
+                    .node_name_ref(found_node_id)
+                    .forward::<StageError>("Failed to resolve node name")?;
+            if mismatched && !WALKED {
+                Box::pin(refuse_folded_pair(
+                    &repository,
+                    &state,
+                    base_node,
+                    relative_path.as_str(),
+                    found_node_id,
+                    name_hash,
+                ))
+                .await?;
+            }
             if retype {
                 Box::pin(stage_retyped::<WALKED>(
                     operation,
@@ -5522,18 +5729,17 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         event_action = Some(LoreFileAction::Add);
     }
 
-    // Check for case mismatch and get the repository name before dropping the read lock.
-    // The read lock held by node_name must be released before any block.write() call to
-    // avoid deadlocking on the RwLock.
-    let case_mismatch = {
-        let node_name = block
-            .node_name_ref(node_link.node)
-            .forward::<StageError>("Failed to resolve node name")?;
-        if *name != *node_name {
-            Some(node_name.to_string())
-        } else {
-            None
-        }
+    // The read lock the name holds is released before any block.write() call, which would
+    // otherwise deadlock on the RwLock.
+    let case_mismatch = if mismatched {
+        Some(
+            block
+                .node_name_ref(node_link.node)
+                .forward::<StageError>("Failed to resolve node name")?
+                .to_string(),
+        )
+    } else {
+        None
     };
 
     let mut unified = false;

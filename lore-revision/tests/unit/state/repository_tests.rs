@@ -18,11 +18,13 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::Collection;
 use lore_revision::state::Content;
 use lore_revision::state::Rewrite;
 use lore_revision::state::State;
 use lore_revision::state::StateData;
 use lore_revision::state::StateError;
+use lore_revision::state::collect_fragments;
 use lore_revision::state::collect_new_fragments;
 use lore_revision::util::request_tracker::CollectStep;
 use lore_revision::util::request_tracker::StoreRequestTracker;
@@ -840,6 +842,117 @@ mod collect_new_fragments {
                 }))
                 .await
                 .expect("Test task failed");
+    }
+
+    /// The collection a push makes of a revision against its parent, of [`Collection::New`],
+    /// fails as invalid arguments where the revision holds two nodes of one folded name in a
+    /// directory it adds or changes, at the root or below it, the directory taking a new address as
+    /// a commit gives it, and collects where it leaves a directory holding such a pair as the
+    /// parent holds it.
+    #[tokio::test]
+    async fn fails_for_a_pair_of_names_differing_only_in_case_in_a_changed_directory() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let fixture =
+                    test_repository_create(immutable_store, mutable_store, repository_id).await;
+                let repository = fixture.repository.clone();
+                let write_token = &fixture.write_token;
+                let stored = async |state: Arc<State>| {
+                    let signature = state
+                        .serialize(repository.clone(), write_token)
+                        .await
+                        .expect("Failed to serialize a state");
+                    State::deserialize(repository.clone(), signature)
+                        .await
+                        .expect("Failed to deserialize a state")
+                };
+                let adding = async |parent: &Arc<State>, directory: &str, name: &str| {
+                    let state = stored(parent.clone()).await;
+                    let directory = if directory.is_empty() {
+                        ROOT_NODE
+                    } else {
+                        let node = state
+                            .find_node_link(repository.clone(), directory)
+                            .await
+                            .expect("Failed to find the directory")
+                            .node;
+                        let block = state
+                            .block(repository.clone(), NodeBlock::index(node))
+                            .await
+                            .expect("Failed to read the directory's block");
+                        state.node_edit_for_tests(&block, node, |held| {
+                            held.address.hash = Hash::from_u64(hash_string(name));
+                        });
+                        node
+                    };
+                    state
+                        .node_add(
+                            repository.clone(),
+                            directory,
+                            file_node(name, file_content(hash_string(name))),
+                            name,
+                        )
+                        .await
+                        .expect("Failed to add a file");
+                    stored(state).await
+                };
+                let collected = async |from: &Arc<State>, to: &Arc<State>| {
+                    collect_fragments(
+                        repository.clone(),
+                        from.clone(),
+                        to.clone(),
+                        Collection::New,
+                        Arc::new(StoreRequestTracker::default()),
+                    )
+                    .await
+                };
+
+                let parent = State::new();
+                let directory = parent
+                    .node_add(
+                        repository.clone(),
+                        ROOT_NODE,
+                        Node {
+                            name_hash: hash_string("d"),
+                            ..Default::default()
+                        },
+                        "d",
+                    )
+                    .await
+                    .expect("Failed to add a directory");
+                parent
+                    .node_add(
+                        repository.clone(),
+                        directory,
+                        file_node("a.txt", file_content(1)),
+                        "a.txt",
+                    )
+                    .await
+                    .expect("Failed to add a file");
+                let parent = stored(parent).await;
+
+                for (directory, name) in [("", "D"), ("d", "A.TXT")] {
+                    let pair = adding(&parent, directory, name).await;
+                    match collected(&parent, &pair).await {
+                        Err(error) => assert!(error.is_invalid_arguments(), "{name}: {error}"),
+                        Ok(_) => panic!("{name}: the collection succeeded"),
+                    }
+                }
+
+                let pair = adding(&parent, "d", "A.TXT").await;
+                let beside = adding(&pair, "", "e.txt").await;
+                let fragments = collected(&pair, &beside)
+                    .await
+                    .expect("Failed to collect beside the pair");
+                assert!(fragments.contains(&file_content(hash_string("e.txt"))));
+            }))
+            .await
+            .expect("Test task failed");
     }
 
     /// Every content fragment a collection looks up in the store is counted as a lookup by the
