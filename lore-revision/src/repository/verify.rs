@@ -171,7 +171,7 @@ pub async fn verify_state_for_commit(
     verify_staged_directory(repository, state, ROOT_NODE, &CancellationCheck::current()).await
 }
 
-/// A live child of a directory the walk is validating.
+/// A live child of a directory the walk reads, or a staged directory left to visit.
 struct ChildName {
     node_id: NodeID,
     name_hash: u64,
@@ -179,11 +179,15 @@ struct ChildName {
     directory: bool,
 }
 
-/// Validate the staged children of one directory, then recurse into the staged
-/// directories among them. It checks `cancellation` before it reads the directory.
+/// Validate the staged children of `node_id` and of each staged directory below it.
+/// It visits the directories depth first, each before the directories below it and
+/// siblings in name-hash order, so the first invalid directory in that order is the
+/// one reported. It checks `cancellation` before it reads each directory.
 ///
-/// Sequential, like the freeze walk it precedes: the work is now proportional to
-/// what changed rather than to the tree, so there is nothing to fan out.
+/// Sequential, like the freeze walk it precedes: the work is proportional to what
+/// changed rather than to the tree, so there is nothing to fan out. One vector holds
+/// both the directories left to visit and the children of the directory being read,
+/// which follow them, so a directory costs no allocation of its own.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -194,90 +198,118 @@ fn verify_staged_directory(
     cancellation: &CancellationCheck,
 ) -> impl Future<Output = Result<(), RepositoryError>> + Send + '_ {
     async move {
-        cancellation.check()?;
-        let mut children =
-            StateNodeChildrenIterator::new(state.clone(), repository.clone(), node_id)
-                .await
-                .forward::<RepositoryError>("Failed to deserialize repository state")?;
-
-        let mut names: Vec<ChildName> = Vec::new();
-        let mut any_staged = false;
-
-        while let Some((child_node_id, child_node)) = children
-            .next()
-            .await
-            .forward::<RepositoryError>("Invalid node hierarchy in revision state")?
-        {
-            if child_node.is_staged_delete() || child_node.is_discarded() {
-                continue;
+        let mut names = vec![ChildName {
+            node_id,
+            name_hash: 0,
+            staged: true,
+            directory: true,
+        }];
+        loop {
+            let Some(ChildName {
+                node_id: directory, ..
+            }) = names.pop()
+            else {
+                return Ok(());
+            };
+            cancellation.check()?;
+            let start = names.len();
+            let mut any_staged = false;
+            {
+                let mut children =
+                    StateNodeChildrenIterator::new(state.clone(), repository.clone(), directory)
+                        .await
+                        .forward::<RepositoryError>("Failed to deserialize repository state")?;
+                loop {
+                    let Some((child_node_id, child_node)) = children
+                        .next()
+                        .await
+                        .forward::<RepositoryError>("Invalid node hierarchy in revision state")?
+                    else {
+                        break;
+                    };
+                    if child_node.is_staged_delete() || child_node.is_discarded() {
+                        continue;
+                    }
+                    let staged = child_node.is_staged();
+                    if staged {
+                        any_staged = true;
+                        verify_node_name_hash(
+                            repository.clone(),
+                            state.clone(),
+                            child_node_id,
+                            child_node.name_hash,
+                        )
+                        .await?;
+                    }
+                    names.push(ChildName {
+                        node_id: child_node_id,
+                        name_hash: child_node.name_hash,
+                        staged,
+                        directory: child_node.is_directory(),
+                    });
+                }
             }
-            let staged = child_node.is_staged();
-            if staged {
-                any_staged = true;
-                verify_node_name_hash(
-                    repository.clone(),
-                    state.clone(),
-                    child_node_id,
-                    child_node.name_hash,
-                )
-                .await?;
+
+            if any_staged
+                && let Some((first, second)) = sibling_claiming_a_staged_name(&mut names[start..])
+            {
+                return Err(
+                    sibling_claim_error(repository.clone(), state.clone(), first, second).await,
+                );
             }
-            names.push(ChildName {
-                node_id: child_node_id,
-                name_hash: child_node.name_hash,
-                staged,
-                directory: child_node.is_directory(),
-            });
-        }
 
-        if any_staged {
-            verify_no_sibling_claims_a_staged_name(repository.clone(), state.clone(), &mut names)
-                .await?;
+            keep_staged_directories_to_visit(&mut names, start);
         }
-
-        for child in names.iter().filter(|child| child.staged && child.directory) {
-            verify_staged_directory_recurse(
-                repository.clone(),
-                state.clone(),
-                child.node_id,
-                cancellation,
-            )
-            .await?;
-        }
-
-        Ok(())
     }
 }
 
-/// Reject a live sibling holding a name this commit publishes.
+/// Cut `names[start..]`, a directory's children, sorted by name hash where any of them
+/// is staged, down to its staged directories in reverse order, so that popping from the
+/// end visits them in order.
+fn keep_staged_directories_to_visit(names: &mut Vec<ChildName>, start: usize) {
+    let mut kept = start;
+    for index in start..names.len() {
+        if names[index].staged && names[index].directory {
+            names.swap(kept, index);
+            kept += 1;
+        }
+    }
+    names.truncate(kept);
+    names[start..].reverse();
+}
+
+/// Sorts `names` by name hash in place and returns the first pair of live siblings that share a
+/// name, one of them staged, which this commit must not publish.
 ///
-/// Sorting the chain's live children by name hash puts every namesake next to its
-/// twin, so one comparison per neighbouring pair settles the directory — against a
-/// scan of the staged names for every sibling, which is the product of the two.
+/// The sort puts every namesake next to its twin, so one comparison per neighbouring pair
+/// settles the directory — against a scan of the staged names for every sibling, which is the
+/// product of the two.
 ///
 /// A pair of *settled* namesakes is left alone: it came from a revision that was
 /// validated when it was published, and this commit does not republish it.
-async fn verify_no_sibling_claims_a_staged_name(
+fn sibling_claiming_a_staged_name(names: &mut [ChildName]) -> Option<(NodeID, NodeID)> {
+    names.sort_unstable_by_key(|child| child.name_hash);
+    names.windows(2).find_map(|pair| {
+        let [first, second] = pair else { return None };
+        (first.name_hash == second.name_hash && (first.staged || second.staged))
+            .then_some((first.node_id, second.node_id))
+    })
+}
+
+/// The rejection of `second`, which shares a name with its sibling `first`.
+async fn sibling_claim_error(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
-    names: &mut [ChildName],
-) -> Result<(), RepositoryError> {
-    names.sort_unstable_by_key(|child| child.name_hash);
-    for pair in names.windows(2) {
-        let [first, second] = pair else { continue };
-        if first.name_hash != second.name_hash || !(first.staged || second.staged) {
-            continue;
-        }
-        let node_path = state
-            .node_path(repository.clone(), second.node_id)
-            .await
-            .unwrap_or_default();
-        return Err(RepositoryError::internal(format!(
-            "Repository verification failed: Node {} shares a name with node {}: {node_path}",
-            second.node_id, first.node_id
-        )));
-    }
-    Ok(())
+    first: NodeID,
+    second: NodeID,
+) -> RepositoryError {
+    let node_path = state
+        .node_path(repository, second)
+        .await
+        .unwrap_or_default();
+    RepositoryError::internal(format!(
+        "Repository verification failed: Node {second} shares a name with node {first}: {node_path}"
+    ))
 }
 
 /// Reject a node whose stored name the read path refuses, which no commit may publish, or whose
@@ -307,20 +339,6 @@ async fn verify_node_name_hash(
         )));
     }
     Ok(())
-}
-
-fn verify_staged_directory_recurse(
-    repository: Arc<RepositoryContext>,
-    state: Arc<State>,
-    node_id: NodeID,
-    cancellation: &CancellationCheck,
-) -> Pin<Box<dyn Future<Output = Result<(), RepositoryError>> + Send + '_>> {
-    Box::pin(verify_staged_directory(
-        repository,
-        state,
-        node_id,
-        cancellation,
-    ))
 }
 
 pub(crate) async fn verify(

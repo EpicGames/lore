@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use lore_base::cancellation::test_util;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
 use lore_base::types::Address;
@@ -11,7 +12,9 @@ use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::RepositoryError;
 use lore_revision::repository::verify::verify_state_for_commit;
+use lore_revision::runtime::Cancellation;
 use lore_revision::state::Mark;
 use lore_revision::state::State;
 use lore_storage::hash::hash_string;
@@ -487,6 +490,174 @@ async fn verify_state_for_commit_does_not_read_a_settled_subtree() {
             verify_state_for_commit(repository, state)
                 .await
                 .expect("a settled subtree must not be walked, duplicate or not");
+        }))
+        .await
+        .expect("Task failed");
+}
+
+/// Point a node's parent link at `parent`, which is not the directory whose chain holds it, so
+/// a walk of that chain fails with `InvalidNodeHierarchy`.
+async fn misparent(
+    state: &State,
+    repository: Arc<RepositoryContext>,
+    node_id: NodeID,
+    parent: NodeID,
+) {
+    let block_index = NodeBlock::index(node_id);
+    let block = state
+        .block(repository, block_index)
+        .await
+        .expect("the block must read back");
+    {
+        let mut writer = block.write_for_tests();
+        writer.node(Node::index(node_id)).parent = parent;
+        writer.mark_dirty();
+    }
+    state.block_modified_for_tests(block, block_index);
+}
+
+/// The walk visits the staged directories depth first, each before the directories below it and
+/// siblings in name-hash order, and reports the first invalid one in that order. Of three sibling
+/// directories, added in an order that is neither their name-hash order nor its reverse, the
+/// first in name-hash order holds a broken parent link two levels down, and the other two each
+/// hold a duplicate name one level down, so a walk breadth first, in reverse name-hash order or in
+/// the order of the directory's chain reports a duplicate, a different variant. A staged file and a
+/// settled directory before the three in name-hash order are left out of the walk, which still
+/// reaches the first.
+#[tokio::test]
+async fn verify_state_for_commit_reports_the_first_invalid_directory_depth_first_in_name_hash_order()
+ {
+    let (_immutable, mutable, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let tempdir = generate_tempdir();
+            let repository = test_repository(tempdir.path(), mutable).await;
+            let state = State::new();
+
+            let mut siblings = ["alpha", "beta", "gamma", "delta", "epsilon"];
+            siblings.sort_unstable_by_key(|name| hash_string(name));
+            let [staged_file, settled, first, middle, last] = siblings;
+
+            add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                file(staged_file),
+                staged_file,
+            )
+            .await;
+            let settled_dir = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                directory(settled),
+                settled,
+            )
+            .await;
+            settle(&state, repository.clone(), settled_dir).await;
+            let middle_dir = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                directory(middle),
+                middle,
+            )
+            .await;
+            let first_dir = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                directory(first),
+                first,
+            )
+            .await;
+            let last_dir = add(&state, repository.clone(), ROOT_NODE, directory(last), last).await;
+            for dir in [middle_dir, last_dir] {
+                add(&state, repository.clone(), dir, file("dup"), "dup").await;
+                add(&state, repository.clone(), dir, file("dup"), "dup").await;
+            }
+            let nested = add(
+                &state,
+                repository.clone(),
+                first_dir,
+                directory("nested"),
+                "nested",
+            )
+            .await;
+            let misparented = add(&state, repository.clone(), nested, file("a.bin"), "a.bin").await;
+            misparent(&state, repository.clone(), misparented, first_dir).await;
+
+            let error = verify_state_for_commit(repository, state)
+                .await
+                .expect_err("an invalid directory must not reach a revision");
+            assert!(
+                matches!(error, RepositoryError::InvalidNodeHierarchy(_)),
+                "Expected the broken parent link below {first} first, got {error:?}"
+            );
+        }))
+        .await
+        .expect("Task failed");
+}
+
+/// The walk checks for a cancel once before it reads each directory it visits, at any depth, and
+/// a cancel at the check of the deepest one stops it with `Cancelled`.
+#[tokio::test]
+async fn verify_state_for_commit_checks_for_a_cancel_before_each_directory() {
+    const DEPTH: usize = 200;
+    let (_immutable, mutable, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let tempdir = generate_tempdir();
+            let repository = test_repository(tempdir.path(), mutable).await;
+            let state = State::new();
+
+            let mut parent = ROOT_NODE;
+            for _ in 0..DEPTH {
+                parent = add(&state, repository.clone(), parent, directory("dir"), "dir").await;
+            }
+            add(&state, repository.clone(), parent, file("a.bin"), "a.bin").await;
+
+            let in_the_walk = |site: &&'static std::panic::Location<'static>| {
+                std::path::Path::new(site.file())
+                    .ends_with(std::path::Path::new("repository").join("verify.rs"))
+            };
+
+            let call = Cancellation::new();
+            let counting = test_util::start_sweep(&call, 0);
+            let verified = LORE_CONTEXT
+                .scope(
+                    cancellable_test_execution(call.clone()),
+                    verify_state_for_commit(repository.clone(), state.clone()),
+                )
+                .await;
+            test_util::end_sweep(&counting);
+            assert!(verified.is_ok(), "{verified:?}");
+            let sites = counting.sites();
+            assert_eq!(
+                sites.iter().filter(|site| in_the_walk(site)).count(),
+                DEPTH + 1,
+                "{sites:?}"
+            );
+            let deepest = sites
+                .iter()
+                .rposition(in_the_walk)
+                .expect("the walk checks");
+
+            let call = Cancellation::new();
+            let stopping = test_util::start_sweep(&call, deepest + 1);
+            let verified = LORE_CONTEXT
+                .scope(
+                    cancellable_test_execution(call.clone()),
+                    verify_state_for_commit(repository, state),
+                )
+                .await;
+            test_util::end_sweep(&stopping);
+            assert!(
+                matches!(verified, Err(RepositoryError::Cancelled(_))),
+                "{verified:?}"
+            );
         }))
         .await
         .expect("Task failed");

@@ -2039,8 +2039,8 @@ pub enum AddedSince {
     /// head the mark saw, or, where that head was detached, none in the chain.
     Absent,
     /// What lies ahead of the head seen cannot be told: a reattach may have put a node in front
-    /// of children prepended since, a sweep freed a slot since the mark (C15), the marked node is
-    /// no longer a directory, or the mark is not of this State's directory.
+    /// of children prepended since, a sweep freed a slot since the mark, the marked node is no
+    /// longer a directory, or the mark is not of this State's directory.
     Stale,
 }
 
@@ -2048,11 +2048,11 @@ pub enum AddedSince {
 /// ([`State::node_children_with_name_hash_marked`]), for [`State::find_subnode_added_since`]; or
 /// as a checked attach or reattach read it before its lookup that missed
 /// (`State::find_subnode_since`). The mark holds the directory's block, which keeps it in
-/// memory: a count restarts only where its block is loaded again (H9). Its head is compared by id,
-/// so no published slot may be freed while a mark lives, as C3 has it for a served State and
-/// under a shared claim, and as the stage holds by deferring its discards to its end; a sweep or
-/// pending drain freeing slots moves the State's reclaim count, which makes every older mark stale
-/// (C15).
+/// memory: a count restarts only where its block is loaded again. Its head is compared by id, so
+/// no published slot may be freed while a mark lives: a served State frees one only in a sweep run
+/// once its provider's requests have finished, nothing frees one under a shared claim, and the
+/// stage defers its discards to its end; a sweep or pending drain freeing slots moves the State's
+/// reclaim count, which makes every older mark stale.
 #[derive(Clone)]
 pub struct ChainMark {
     parent: NodeID,
