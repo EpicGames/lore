@@ -20,15 +20,15 @@ from link_helpers import (
 )
 from lore_parsers import parse_jsonl
 from test_utils import (
+    has_staged_anchor,
     link_entries,
     pins_by_link_path,
-    registered_links,
     read_text,
+    registered_links,
     status_by_path,
     unstaged_entries,
     working_tree_files,
 )
-
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -462,3 +462,47 @@ def test_mapped_link_merged_in_reports_branches_where_the_working_tree_holds_the
         "hh/xb/x.txt",
         "release.txt",
     ]
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("undo", ["reset", "forced-unstage"])
+def test_mapped_link_undo_of_one_mount_keeps_one_pin_for_both(new_lore_repo, undo):
+    """`reset` of one mount of a repository linked twice, over a file marked dirty below each,
+    restores the file below it and drops its marker, keeping the other mount's, and a forced
+    `unstage` of a file staged below it and taken back to its committed content unstages it,
+    keeping the other mount's file staged; both mounts keep one pin, and undoing the other mount
+    too returns both to the committed pin, leaving no staged state."""
+    parent, _ = make_mapped_parent(new_lore_repo)
+    committed = pins_by_link_path(parent)
+    files = parent.read_files()
+    foo, bar = f"{MAPPED_FOO}/f1.txt", f"{MAPPED_BAR}/b1.txt"
+    parent.write_files({foo: "foo edit\n", bar: "bar edit\n"})
+    if undo == "reset":
+        parent.dirty([foo, bar])
+        kept = {bar: "bar edit\n"}
+    else:
+        parent.stage([foo, bar])
+        parent.write_files({foo: files[foo], bar: files[bar]})
+        kept = {}
+
+    def take_back(mount: str, file: str):
+        if undo == "reset":
+            parent.reset(mount)
+        else:
+            parent.unstage(file, force=True)
+
+    take_back(MAPPED_FOO, foo)
+
+    assert parent.read_files() == {**files, **kept}
+    status = status_by_path(parent)
+    assert status.keys() == {bar}
+    assert status[bar]["flagStaged"] == (undo == "forced-unstage")
+    pins = pins_by_link_path(parent)
+    assert pins[MAPPED_FOO] == pins[MAPPED_BAR]
+
+    take_back(MAPPED_BAR, bar)
+
+    assert parent.read_files() == files
+    assert status_by_path(parent) == {}
+    assert pins_by_link_path(parent) == committed
+    assert not has_staged_anchor(parent)

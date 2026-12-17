@@ -157,7 +157,8 @@ async fn drop_staged_link(
 /// at the mount, refusing to replace a file standing there or a local change to a file the link
 /// holds unless `overwrite_local` says to discard it. A provider holding its state serves the link
 /// from its node, which goes back at the mount, so nothing of its content is written
-/// ([`InstanceOperationImpl::place_link`]).
+/// ([`InstanceOperationImpl::place_link`]). A linked repository the caller cannot read gets its
+/// registry entry back alone, its content left unrealized.
 ///
 /// Realizes through `operation`, the caller's: a filesystem holds one operation at a time and
 /// unstaging opens one for the whole walk.
@@ -168,7 +169,19 @@ pub(crate) async fn reset_staged_remove_link(
     current_link_node: Node,
     overwrite_local: bool,
 ) -> Result<(), LinkError> {
-    let restorable = restorable_link(&at, &state_current, &current_link_node).await?;
+    let link_id = current_link_node.linked_node().repository;
+    let Some(restorable) = link::skip_denied(
+        (link_id, &at.path),
+        restorable_link(&at, &state_current, &current_link_node),
+    )
+    .await?
+    else {
+        let current_link_ref = state_current
+            .link_find(at.repository.clone(), link_id, at.node)
+            .await
+            .forward::<LinkError>("Failed to find link registry entry")?;
+        return add_row(&at.state, at.repository, current_link_ref).await;
+    };
     restore_link(
         operation,
         at,
@@ -255,9 +268,15 @@ async fn restore_link(
             mount_source: link::LinkMountSource::Node(current_link_node.child),
         };
         // Boxed, as is the realize below: a link restore is a cold path.
-        let pin = Box::pin(link::ResolvedLinkPin::resolve(&linked_repository, target))
-            .await
-            .forward_with::<LinkError, _>(|| format!("Failed to fetch the link at {link_path}"))?;
+        let Some(pin) = link::skip_denied(
+            (linked_repository.id, &link_path),
+            Box::pin(link::ResolvedLinkPin::resolve(&linked_repository, target)),
+        )
+        .await
+        .forward_with::<LinkError, _>(|| format!("Failed to fetch the link at {link_path}"))?
+        else {
+            return add_row(&state_staged, repository, current_link_ref).await;
+        };
         Some(pin)
     };
 
@@ -293,17 +312,7 @@ async fn restore_link(
         }
     }
 
-    state_staged
-        .link_add(
-            repository,
-            current_link_ref.repository,
-            current_link_ref.branch,
-            current_link_ref.signature,
-            current_link_ref.local_node,
-            LinkFlags::from_bits_truncate(current_link_ref.flags),
-        )
-        .await
-        .forward::<LinkError>("Failed to restore link registry entry")?;
+    add_row(&state_staged, repository, current_link_ref).await?;
 
     // A provider holding its state serves the link from its node, which goes back at the mount.
     if holds_state {
@@ -313,6 +322,25 @@ async fn restore_link(
             .forward::<LinkError>("Failed to serve the restored link");
     }
     Ok(())
+}
+
+/// Puts `row`, the current revision's registry row of a link, back in `state_staged`.
+async fn add_row(
+    state_staged: &State,
+    repository: Arc<RepositoryContext>,
+    row: LinkReference,
+) -> Result<(), LinkError> {
+    state_staged
+        .link_add(
+            repository,
+            row.repository,
+            row.branch,
+            row.signature,
+            row.local_node,
+            LinkFlags::from_bits_truncate(row.flags),
+        )
+        .await
+        .forward::<LinkError>("Failed to restore link registry entry")
 }
 
 /// Puts a link whose pin, mount or registry row change was staged back to the pin, mount and row

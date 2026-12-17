@@ -208,10 +208,10 @@ def test_nested_link_stage_unstage_reset(new_lore_repo):
 
     # --- unstage the addition, keep the modification ----------------------
     repo_a.unstage(new_inner_file)
-    status_after_unstage = repo_a.status()
+    status_after_unstage = repo_a.status(scan=True)
 
     # The unstaged addition must drop out of the staged section (it becomes an
-    # untracked file), while the modification stays staged.
+    # untracked file, which a scan finds), while the modification stays staged.
     staged_section = status_after_unstage.split("Untracked files:")[0]
     assert "A " + new_inner_file not in staged_section, (
         "Unstaged addition should no longer be in the staged section"
@@ -452,12 +452,11 @@ def test_nested_link_unstage_deep_outer_shallow_inner(new_lore_repo):
 
     # Unstage everything; both changes must leave the staged section.
     repo_a.unstage(".")
-    after = repo_a.status()
-    staged_section = after.split("Untracked files:")[0]
-    assert "M " + inner_file not in staged_section, (
-        "Deep modification should be unstaged (not folded via a stale pin)"
-    )
-    assert "A " + added_file not in staged_section, "Deep addition should be unstaged"
+    after = status_by_path(repo_a)
+    assert after[inner_file].get("flagDirty") and not after[inner_file].get(
+        "flagStaged"
+    ), "Deep modification should be unstaged and left modified (not folded via a stale pin)"
+    assert not after.get(added_file, {}).get("flagStaged"), "Deep addition should be unstaged"
 
     # Now re-stage and commit a real deep change; a fresh clone must reproduce
     # it, proving the intermediate B pin was folded correctly (not stale).

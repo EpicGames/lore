@@ -29,6 +29,7 @@ from mock_oidc_provider import (
 )
 from oidc_exchange import (
     GRANTED,
+    assert_names_none_of,
     client_with_own_token_store,
     clone_with_own_token_store,
     commit_a_file,
@@ -39,7 +40,7 @@ from oidc_exchange import (
     repository_maker,
     seed_commit_and_push,
 )
-from test_utils import link_entries, view_file
+from test_utils import link_entries, pins_by_link_path, view_file
 
 from lore import Lore
 
@@ -805,6 +806,72 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
     clone.reset(".")
 
     assert clone.read_files()["lib/seed.txt"] == "seed\n"
+
+
+@pytest.mark.smoke
+@pytest.mark.runs_in_process(REMEMBERS_REFUSALS)
+@pytest.mark.parametrize(
+    ("command", "path"),
+    [
+        ("reset", "."),
+        ("reset-dry-run", "."),
+        ("unstage", "."),
+        ("reset", "lib"),
+        ("reset", "lib/x.txt"),
+    ],
+)
+def test_a_reset_or_unstage_without_access_takes_back_a_carried_pin_naming_nothing_of_the_link(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, command, path
+):
+    """A reset or an unstage of the root or of the mount, in an instance that never had access to a
+    linked repository, of the pin a merge carried into its link puts the committed pin back,
+    asking for the repository at most once, and names neither the repository nor what the mount
+    holds, nor counts the link; a dry run, and a reset of a file inside the mount, which it keeps,
+    keep the carried pin."""
+    pins = {}
+
+    def repin_on_feature(linked: Lore, parent: Lore) -> None:
+        parent.branch_create("feature")
+        parent.push()
+        repin(linked, parent, "first")
+        pins["carried"] = pins_by_link_path(parent)["lib"]
+        parent.branch_switch("main")
+        pins["committed"] = pins_by_link_path(parent)["lib"]
+
+    denied, linked_id, _, _ = denied_clone_of_a_link(
+        exchange_env, make_repo, new_lore_repo, scratch_dir, repin_on_feature
+    )
+    denied.branch_merge_start("feature", no_commit=True)
+    files = denied.read_files()
+    inside = path.startswith("lib/")
+    if inside:
+        Path(denied.path, "lib").mkdir(exist_ok=True)
+        denied.write_files({path: "x\n"})
+        files = {**files, path: "x\n"}
+    exchange_env.provider.reset_requests()
+
+    if command == "unstage":
+        output = denied.unstage(path, json=True, level="trace")
+    else:
+        output = denied.reset(
+            path, dry_run=command == "reset-dry-run", json=True, level="trace"
+        )
+
+    assert asked_for(exchange_env, linked_id) <= 1
+    hidden = (linked_id, "lib/seed.txt", "lib/first.txt")
+    assert_names_none_of(output, hidden + (("lib",) if path == "." else ()))
+    if command != "unstage":
+        [end] = parse_jsonl(output, "fileResetEnd")
+        assert sum(end["count"].values()) == 0, end
+    assert denied.read_files() == files
+    staged = [entry["path"] for entry in parse_status_json(denied.status(json=True))]
+    exchange_env.provider.grants[linked_id] = GRANTED
+    if command == "reset-dry-run" or inside:
+        assert staged == ["lib"]
+        assert pins_by_link_path(denied)["lib"] == pins["carried"]
+    else:
+        assert staged == []
+        assert pins_by_link_path(denied)["lib"] == pins["committed"]
 
 
 @pytest.mark.smoke

@@ -1908,6 +1908,7 @@ async fn add_change_for_paired_nodes(
                         .await?
                         .map(|linked_state| (linked_repository, linked_state))
                     };
+                    let read = linked.is_some();
                     // A staged link holding neither staged nor dirty children is a link update
                     let recurse_link = match linked {
                         None => false,
@@ -1940,13 +1941,10 @@ async fn add_change_for_paired_nodes(
                     if !recurse_link {
                         if flags.contains(DiffFlags::ReportsLinkNodes) {
                             lore_debug!("Diff node {subpath} reported on its link node");
-                        } else if can_read_link {
+                        } else if read {
                             lore_debug!("Diff node {subpath} has no linked changes");
                         } else {
-                            lore_debug!(
-                                "Diff node {subpath} not descended: caller not authorized \
-                                 for linked repository {link_repository_id}"
-                            );
+                            lore_debug!("Diff node not descended: the caller cannot read its link");
                         }
                         if !node_reported {
                             emit_change(

@@ -23,7 +23,9 @@ from test_create_offline import UNREACHABLE_REMOTE_URL
 from test_repository_info import get_instance_id
 from test_utils import (
     assert_shared_store_list_reports_a_mounted_instance,
+    link_entries,
     shared_stores_listed_outside_the_service,
+    status_by_path,
     store_listing,
     unstaged_entries,
 )
@@ -2456,6 +2458,77 @@ def test_swfs_link_update_and_its_unstage_serve_each_pin(
     swfs_repo.unstage("vendor/lib")
     assert linked_content() == "pin one\n"
     assert _frozen_files(swfs_repo.status(scan=True, level="debug")) == [0]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_reset_inside_a_link_serves_the_committed_pin_at_once(
+    new_lore_repo, background_lore_service
+):
+    """`reset` of a file marked dirty inside a link puts the link back at its committed pin, which
+    the mount serves at once, with no other operation in between and no linked file a local change
+    in SWFS."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    linked_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push("parent", {"README.txt": "parent\n"})
+    linked_repo.write_commit_push("linked", {"linked.txt": "linked content\n"})
+    original_repo.link_add("vendor/lib", linked_repo.get_id(), "/")
+    original_repo.commit(message="add the link")
+    original_repo.push()
+    swfs_repo = _swfs_clone(original_repo)
+    committed = link_entries(swfs_repo)
+    swfs_repo.write_files({"vendor/lib/linked.txt": "edited\n"})
+    swfs_repo.dirty("vendor/lib/linked.txt")
+
+    swfs_repo.reset("vendor/lib/linked.txt")
+
+    with swfs_repo.open_file("vendor/lib/linked.txt") as linked_file:
+        assert linked_file.read() == "linked content\n"
+    assert link_entries(swfs_repo) == committed
+    assert _frozen_files(swfs_repo.status(scan=True, level="debug")) == [0]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_unstage_inside_a_link_of_a_layer_serves_the_layer_pin_at_once(
+    new_lore_repo, background_lore_service
+):
+    """`unstage` of the only add staged inside a link the layer's repository holds puts the link
+    back at the pin the layer holds, which the mount serves at once, with no other operation in
+    between: the linked file reads as the layer pins it, the add stays on disk untracked, and
+    nothing is staged."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    layer_repo = new_lore_repo(
+        original_repo.name + "_layer",
+        environment_vars=LORE_SERVICE_ENVIRONMENT.copy(),
+    )
+    linked_repo = new_lore_repo(
+        original_repo.name + "_linked",
+        environment_vars=LORE_SERVICE_ENVIRONMENT.copy(),
+    )
+    original_repo.write_commit_push("main", {"main.txt": "main\n"})
+    linked_repo.write_commit_push("linked", {"linked.txt": "linked content\n"})
+    layer_repo.write_commit_push("layer", {"lay/layer.txt": "layer\n"})
+    layer_repo.link_add("lay/lib", linked_repo.get_id(), "/")
+    layer_repo.commit(message="add the link")
+    layer_repo.push()
+    swfs_repo = _swfs_clone(original_repo)
+    swfs_repo.layer_add("lay", layer_repo, "lay/")
+    layers = swfs_repo.run(["layer", "list"])
+    swfs_repo.write_files({"lay/lib/added.txt": "added\n"})
+    swfs_repo.stage("lay/lib/added.txt")
+
+    swfs_repo.unstage("lay/lib/added.txt")
+
+    with swfs_repo.open_file("lay/lib/linked.txt") as linked_file:
+        assert linked_file.read() == "linked content\n"
+    with swfs_repo.open_file("lay/lib/added.txt") as added_file:
+        assert added_file.read() == "added\n"
+    assert swfs_repo.run(["layer", "list"]) == layers
+    entries = status_by_path(swfs_repo, scan=True)
+    assert not any(entry.get("flagStaged") for entry in entries.values()), entries
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")

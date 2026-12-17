@@ -20,6 +20,7 @@ use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::diff3_collect;
+use lore_revision::state::Clear;
 use lore_revision::state::LinkPin;
 use lore_revision::state::LinkReference;
 use lore_revision::state::MAX_LINK_COUNT;
@@ -2794,6 +2795,317 @@ async fn the_remotes_refusal_is_returned() {
     .await;
 
     assert!(answer.expect_err("the remote refuses").is_not_authorized());
+}
+
+/// A parent staged on a committed revision linking each of `links` at its root at its name,
+/// pinning its first revision in that revision and its second in the staged state, the link nodes
+/// marked staged, with the nodes.
+async fn staged_links_at(
+    repository: &Arc<RepositoryContext>,
+    links: &[(&str, &Arc<RepositoryContext>, Hash, Hash)],
+) -> (Arc<State>, Vec<NodeID>) {
+    let base = State::new();
+    let mut nodes = Vec::new();
+    for &(name, linked, pin, _) in links {
+        let node = add(
+            &base,
+            repository.clone(),
+            ROOT_NODE,
+            link_node(name, linked.id, pin),
+            name,
+        )
+        .await;
+        base.link_add(
+            repository.clone(),
+            linked.id,
+            BranchId::default(),
+            pin,
+            node,
+            LinkFlags::NoFlags,
+        )
+        .await
+        .expect("registering the link");
+        nodes.push(node);
+    }
+    let committed = in_memory::commit(repository, &base, Hash::default(), branch_id()).await;
+    let state = in_memory::revision_state(repository, committed).await;
+    state.reparent_onto(committed);
+    for (&(_, linked, _, staged), &node) in links.iter().zip(&nodes) {
+        state
+            .link_update(
+                repository.clone(),
+                linked.id,
+                BranchId::default(),
+                staged,
+                node,
+            )
+            .await
+            .expect("pinning the staged revision");
+        state
+            .node_set_link_target(repository, node, LinkPin::Revision(staged))
+            .await
+            .expect("pinning the link node");
+        state
+            .node_mark(repository, node, Mark::staged(NodeFlags::Staged, true))
+            .await
+            .expect("marking the link staged");
+    }
+    (state, nodes)
+}
+
+/// [`staged_links_at`] of `linked` alone, at `a`.
+async fn staged_link_at(
+    repository: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    pin: Hash,
+    staged: Hash,
+) -> (Arc<State>, NodeID) {
+    let (state, nodes) = staged_links_at(repository, &[("a", linked, pin, staged)]).await;
+    (state, nodes[0])
+}
+
+/// What [`staged_content_below`] finds below the root of `state`, from `depth` links down.
+async fn staged_content(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    depth: usize,
+) -> Option<StagedContent> {
+    staged_content_below(
+        &LinkTracker::new(),
+        (repository, state),
+        (ROOT_NODE, &RelativePath::new()),
+        depth,
+    )
+    .await
+    .expect("finding the staged content")
+}
+
+/// A new repository linked from `repository`, with a committed revision holding `foo`.
+async fn linked_with_foo(repository: &Arc<RepositoryContext>) -> (Arc<RepositoryContext>, Hash) {
+    let linked = repository
+        .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+        .await;
+    let pin = revision_with_directories(&linked, &["foo"]).await;
+    (linked, pin)
+}
+
+/// A revision of `linked` staged on `pin` with a merge in progress.
+async fn merging_on(linked: &Arc<RepositoryContext>, pin: Hash) -> Hash {
+    let merging = in_memory::revision_state(linked, pin).await;
+    merging.reparent_onto(pin);
+    merging.set_merge();
+    merging
+        .serialize(linked.clone(), &in_memory::token())
+        .await
+        .expect("serializing the merge in progress")
+}
+
+/// A revision of `linked` staged on its committed revision, linking `inner` at `a` at `staged`.
+async fn staged_linking(
+    linked: &Arc<RepositoryContext>,
+    inner: &Arc<RepositoryContext>,
+    pin: Hash,
+    staged: Hash,
+) -> (Hash, Hash) {
+    let (state, _) = staged_link_at(linked, inner, pin, staged).await;
+    let built_on = state.committed_revision();
+    let staged = state
+        .serialize(linked.clone(), &in_memory::token())
+        .await
+        .expect("serializing the staged revision");
+    (built_on, staged)
+}
+
+fn path(path: &str) -> RelativePath {
+    RelativePath::from_str(path).expect("a path")
+}
+
+/// A link staged for its pin alone holds no staged content.
+#[tokio::test]
+async fn a_link_staged_for_its_pin_alone_holds_no_staged_content() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (linked, pin) = linked_with_foo(&repository).await;
+            let moved = revision_with_directories(&linked, &["foo", "bar"]).await;
+
+            let (repinned, _) = staged_link_at(&repository, &linked, pin, moved).await;
+
+            assert_eq!(staged_content(&repository, &repinned, 0).await, None);
+        })
+        .await;
+}
+
+/// A node added and staged inside a link is named by its path through the mount, up to the depth
+/// limit, past which no link is read.
+#[tokio::test]
+async fn a_node_staged_inside_a_link_is_named_through_the_mount() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (linked, pin) = linked_with_foo(&repository).await;
+            let staged = staged_on(&linked, pin, "baz").await;
+
+            let (edited, _) = staged_link_at(&repository, &linked, pin, staged).await;
+
+            let last = lore_revision::state::MAX_LINK_DEPTH - 1;
+            let baz = Some(StagedContent::Node(path("a/baz")));
+            assert_eq!(staged_content(&repository, &edited, 0).await, baz);
+            assert_eq!(staged_content(&repository, &edited, last).await, baz);
+            assert_eq!(staged_content(&repository, &edited, last + 1).await, None);
+        })
+        .await;
+}
+
+/// A node staged inside a link inside a link is named by its path through both mounts.
+#[tokio::test]
+async fn a_node_staged_two_links_down_is_named_through_both_mounts() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (outer, _) = linked_with_foo(&repository).await;
+            let (inner, inner_pin) = linked_with_foo(&repository).await;
+            let inner_staged = staged_on(&inner, inner_pin, "baz").await;
+            let (built_on, outer_staged) =
+                staged_linking(&outer, &inner, inner_pin, inner_staged).await;
+
+            let (state, _) = staged_link_at(&repository, &outer, built_on, outer_staged).await;
+
+            assert_eq!(
+                staged_content(&repository, &state, 0).await,
+                Some(StagedContent::Node(path("a/a/baz")))
+            );
+        })
+        .await;
+}
+
+/// Of two links holding staged content, the one whose mount comes first by path is named.
+#[tokio::test]
+async fn of_two_links_holding_staged_content_the_first_by_mount_path_is_named() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (first, first_pin) = linked_with_foo(&repository).await;
+            let (second, second_pin) = linked_with_foo(&repository).await;
+            let first_staged = staged_on(&first, first_pin, "baz").await;
+            let second_staged = staged_on(&second, second_pin, "qux").await;
+
+            let (state, _) = staged_links_at(
+                &repository,
+                &[
+                    ("b", &second, second_pin, second_staged),
+                    ("a", &first, first_pin, first_staged),
+                ],
+            )
+            .await;
+
+            assert_eq!(
+                staged_content(&repository, &state, 0).await,
+                Some(StagedContent::Node(path("a/baz")))
+            );
+        })
+        .await;
+}
+
+/// A merge in progress inside a link, or inside a link within it, names the mount it is in.
+#[tokio::test]
+async fn a_merge_in_progress_inside_a_link_names_its_mount() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (outer, _) = linked_with_foo(&repository).await;
+            let (inner, inner_pin) = linked_with_foo(&repository).await;
+            let inner_merging = merging_on(&inner, inner_pin).await;
+
+            let (merged, _) = staged_link_at(&repository, &inner, inner_pin, inner_merging).await;
+            let (built_on, outer_staged) =
+                staged_linking(&outer, &inner, inner_pin, inner_merging).await;
+            let (nested, _) = staged_link_at(&repository, &outer, built_on, outer_staged).await;
+
+            assert_eq!(
+                staged_content(&repository, &merged, 0).await,
+                Some(StagedContent::Merge(path("a")))
+            );
+            assert_eq!(
+                staged_content(&repository, &nested, 0).await,
+                Some(StagedContent::Merge(path("a/a")))
+            );
+        })
+        .await;
+}
+
+/// Unstaging what a link's staged revision held, settled by the drain, puts the link back at the
+/// committed pin and unstages it; a link whose pin change is staged keeps that pin, and stays
+/// staged.
+#[tokio::test]
+async fn a_drained_link_left_holding_nothing_takes_the_revision_it_is_built_on() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let pin = revision_with_directories(&linked, &["foo"]).await;
+            let moved = revision_with_directories(&linked, &["foo", "bar"]).await;
+
+            for (built_on, unstaged) in [(pin, true), (moved, false)] {
+                let staged = staged_on(&linked, built_on, "baz").await;
+                let (state, node) = staged_link_at(&repository, &linked, pin, staged).await;
+                let tracker = LinkTracker::new();
+                let shared = tracker
+                    .track((&repository, &state), node, linked.id, staged)
+                    .await
+                    .expect("tracking the link");
+                let baz = shared
+                    .find_subnode(linked.clone(), ROOT_NODE, hash_string("baz"))
+                    .await
+                    .expect("finding the staged directory");
+                for clear in [Clear::Staged, Clear::Dirty] {
+                    shared
+                        .node_clear(&linked, baz, clear)
+                        .await
+                        .expect("unstaging the directory");
+                }
+                tracker.on_node_changed(&linked);
+
+                let current =
+                    in_memory::revision_state(&repository, state.committed_revision()).await;
+                drain_link_tracker_unstaging(
+                    repository.clone(),
+                    &in_memory::token(),
+                    state.clone(),
+                    &tracker,
+                    &current,
+                )
+                .await
+                .expect("settling the link");
+
+                let row = state
+                    .link_find(repository.clone(), linked.id, node)
+                    .await
+                    .expect("reading the row");
+                let link = state
+                    .node(repository.clone(), node)
+                    .await
+                    .expect("reading the link");
+                assert_eq!(row.signature(), built_on);
+                assert_eq!(link.address.hash, built_on);
+                assert_eq!(link.is_staged(), !unstaged);
+            }
+        })
+        .await;
 }
 
 /// The name of the link whose node [`instance_with_a_discarded_link`] discards, long enough that a

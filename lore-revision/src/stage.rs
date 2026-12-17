@@ -339,7 +339,7 @@ pub(crate) async fn process_link_updates(
     state: Arc<State>,
     link_tracker: Arc<link::LinkTracker>,
 ) -> Result<(), StageError> {
-    link::drain_link_tracker(repository, token, state, &link_tracker, true)
+    link::drain_link_tracker(repository, token, state, &link_tracker)
         .await
         .forward::<StageError>("Failed to update link")
 }

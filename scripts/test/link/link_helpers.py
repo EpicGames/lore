@@ -295,6 +295,11 @@ def error_line(failure: pytest.ExceptionInfo) -> str:
     return line
 
 
+def names_path(output: str, path: str) -> bool:
+    """Whether `output` names `path` whole, not as part of a longer path."""
+    return re.search(rf"(?<![\w/.]){re.escape(path)}(?![\w/])", output) is not None
+
+
 def remote_branch_names(repo: Lore) -> list[str]:
     """The sorted names of a repository's remote branches."""
     return sorted(remote_branches_by_name(repo))

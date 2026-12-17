@@ -5698,6 +5698,59 @@ impl State {
         Ok(false)
     }
 
+    /// Each node below the directory `directory` staged in its own right, added to `found`, as
+    /// [`Self::holds_staged_content`] finds one, but for a staged link, which it adds to `links`
+    /// and walks past, and a directory staged with a change of its own, `directory` included,
+    /// which counts only where nothing below it is staged: unstaging what it holds unstages the
+    /// directory too, as for the directories a link add stages.
+    #[lore_macro::test_pub]
+    pub(crate) async fn staged_content_or_links(
+        &self,
+        repository: Arc<RepositoryContext>,
+        directory: NodeID,
+        links: &mut Vec<NodeID>,
+        found: &mut Vec<NodeID>,
+    ) -> Result<(), StateError> {
+        let mut pending = vec![(directory, None)];
+        while let Some((parent, own_change)) = pending.pop() {
+            let block = self
+                .block(repository.clone(), NodeBlock::index(parent))
+                .await?;
+            let (node, changes) = block.node_with_chain_head(parent);
+            if !node.is_directory() {
+                continue;
+            }
+            let own_change = own_change
+                .unwrap_or_else(|| node.is_staged() && !is_staged_for_descendants_only(&node));
+            let mut holds_staged = false;
+            self.walk_children(
+                repository.clone(),
+                node.child(),
+                ChainWalk::new(parent, block, changes),
+                None,
+                |child_id, child| -> Option<()> {
+                    if !child.is_staged() {
+                        return None;
+                    }
+                    holds_staged = true;
+                    if child.is_link() {
+                        links.push(child_id);
+                    } else if child.is_directory() {
+                        pending.push((child_id, Some(!is_staged_for_descendants_only(child))));
+                    } else if !is_staged_for_descendants_only(child) {
+                        found.push(child_id);
+                    }
+                    None
+                },
+            )
+            .await?;
+            if own_change && !holds_staged {
+                found.push(parent);
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a child of the directory `parent_node` carries the Dirty flag, as
     /// [`Self::holds_child`] reads it.
     pub fn node_has_dirty_children(
@@ -7434,6 +7487,20 @@ impl State {
             Err(LinkNotFound.into())
         })
         .await
+    }
+
+    /// [`Self::link_find`] for a link the registry may not hold.
+    pub(crate) async fn link_find_if_present(
+        &self,
+        repository: Arc<RepositoryContext>,
+        link_id: RepositoryId,
+        local_node: NodeID,
+    ) -> Result<Option<LinkReference>, StateError> {
+        match self.link_find(repository, link_id, local_node).await {
+            Ok(reference) => Ok(Some(reference)),
+            Err(err) if err.is_link_not_found() => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Takes every row `remove` selects out of the link registry, in one pass under one hold of

@@ -7,16 +7,26 @@ from error_types import NotSupportedError
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_PARENT_FILE,
+    LINKS_TO_ONE_REPOSITORY,
     MAX_LINK_DEPTH,
     build_link_chain,
     build_nested_link_repos_at,
     committed_link_pin,
     link_pin,
+    links_to_one_repository,
     make_parent_with_link,
     push_revision,
     update_link,
 )
-from test_utils import read_text, status_by_path
+from test_utils import (
+    has_staged_anchor,
+    link_entries,
+    pins_by_link_path,
+    read_text,
+    status_by_path,
+)
+
+from lore import Lore
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -321,3 +331,143 @@ def test_link_switch_drops_the_dirty_marker_of_a_linked_file_it_restores(
     assert status_by_path(parent_repo) == {}, (
         "the restored linked file must stay unmarked"
     )
+
+
+def files_inside_links(new_lore_repo, layout: str) -> tuple[Lore, list[str], str]:
+    """A parent linking a repository, a link inside it where `layout` is "nested", or one
+    repository at two mounts nested in two others where it is "one-repository". Returns the
+    parent, a committed file inside each innermost link, or two inside the one link, and a
+    committed file of the parent."""
+    if layout == "nested":
+        repo, _, _, outer, inner = build_nested_link_repos_at(
+            new_lore_repo, "dir/outer", "inner"
+        )
+        return repo, [f"{inner}/c-data/inner.txt", f"{outer}/b-root.txt"], "a-root.txt"
+    if layout == "one-repository":
+        repo, _, _ = links_to_one_repository(new_lore_repo, "nested")
+        return (
+            repo,
+            [f"{mount}/d.txt" for mount in LINKS_TO_ONE_REPOSITORY["nested"]],
+            "a.txt",
+        )
+    repo, _ = make_parent_with_link(
+        new_lore_repo, "dir/linked", {"file1.txt": "one\n", "file2.txt": "two\n"}
+    )
+    return repo, ["dir/linked/file1.txt", "dir/linked/file2.txt"], DEFAULT_PARENT_FILE
+
+
+def mark_edited(repo: Lore, paths: list[str]) -> dict[str, str]:
+    """Edits each of `paths` and marks it dirty, and returns the edits."""
+    edits = {path: f"{path} edit\n" for path in paths}
+    repo.write_files(edits)
+    repo.dirty(paths)
+    return edits
+
+
+def covers(path: str, file: str) -> bool:
+    return path == "." or file.startswith(f"{path}/")
+
+
+def assert_links_settled(repo: Lore, committed: dict[str, str], kept: set[str]):
+    """Every link holding none of the files `kept` marked pins its committed revision."""
+    pins = pins_by_link_path(repo)
+    settled = {
+        link
+        for link in committed
+        if not any(file.startswith(f"{link}/") for file in kept)
+    }
+    assert {link: pins[link] for link in settled} == {
+        link: committed[link] for link in settled
+    }
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("layout", ["nested", "one-repository"])
+def test_link_reset_clears_the_dirty_marker_of_a_file_inside_a_link(
+    new_lore_repo, layout
+):
+    """`reset` of a file marked dirty inside a link restores it and drops its marker, keeping the
+    marker of the other file, in a link inside a link and in another mount exposing the same
+    folder of the repository, and `reset` of the root then restores that one too, returning every
+    link to its committed pin and leaving no staged state."""
+    repo, (first, second), _ = files_inside_links(new_lore_repo, layout)
+    committed = pins_by_link_path(repo)
+    files = repo.read_files()
+    edits = mark_edited(repo, [first, second])
+
+    repo.reset(first)
+
+    assert repo.read_files() == {**files, second: edits[second]}
+    status = status_by_path(repo)
+    assert status.keys() == {second}
+    assert status[second]["flagDirty"] and not status[second]["flagStaged"]
+    assert_links_settled(repo, committed, {second})
+
+    repo.reset(".")
+
+    assert repo.read_files() == files
+    assert status_by_path(repo) == {}
+    assert pins_by_link_path(repo) == committed
+    assert not has_staged_anchor(repo)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("layout", "path"),
+    [
+        ("link", "dir"),
+        ("nested", "dir/outer"),
+        ("one-repository", "vendor"),
+    ],
+)
+def test_link_reset_of_a_directory_clears_the_dirty_markers_inside_links(
+    new_lore_repo, layout, path
+):
+    """A dry run of `reset` of a mount or of a directory above it changes no file, marker or pin;
+    the reset restores the files marked dirty below it inside links and drops their markers,
+    returning each link left with none to its committed pin, and keeps the markers outside it, in
+    the parent too."""
+    repo, inside, parent_file = files_inside_links(new_lore_repo, layout)
+    committed = pins_by_link_path(repo)
+    files = repo.read_files()
+    edits = mark_edited(repo, [*inside, parent_file])
+    marked = (repo.read_files(), status_by_path(repo), link_entries(repo))
+
+    repo.reset(path, dry_run=True)
+
+    assert (repo.read_files(), status_by_path(repo), link_entries(repo)) == marked
+
+    repo.reset(path)
+
+    kept = {file for file in edits if not covers(path, file)}
+    assert repo.read_files() == {**files, **{file: edits[file] for file in kept}}
+    assert status_by_path(repo).keys() == kept
+    assert_links_settled(repo, committed, kept)
+    assert has_staged_anchor(repo) == bool(kept)
+
+
+@pytest.mark.smoke
+def test_link_reset_last_merged_clears_the_dirty_markers_inside_a_link(new_lore_repo):
+    """`reset --last-merged-from` of a directory holding a mount restores the files marked dirty
+    inside the link and returns the link to its pin, keeping a marker outside the path."""
+    repo, _ = make_parent_with_link(
+        new_lore_repo,
+        "dir/linked",
+        {"file1.txt": "one\n"},
+        {"parent.txt": "parent\n", "other.txt": "other\n"},
+    )
+    repo.branch_create("feature")
+    repo.write_commit_push("Edit on feature", {"parent.txt": "feature\n"})
+    repo.branch_switch("main")
+    repo.write_commit_push("Edit on main", {"other.txt": "main\n"})
+    repo.branch_switch("feature")
+    repo.branch_merge("main")
+    committed = pins_by_link_path(repo)
+    files = repo.read_files()
+    mark_edited(repo, ["dir/linked/file1.txt", "parent.txt"])
+
+    repo.reset("dir", last_merged_from="main")
+
+    assert repo.read_files() == {**files, "parent.txt": "parent.txt edit\n"}
+    assert status_by_path(repo).keys() == {"parent.txt"}
+    assert pins_by_link_path(repo) == committed

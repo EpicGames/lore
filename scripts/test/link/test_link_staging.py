@@ -6,7 +6,7 @@ import re
 import sys
 
 import pytest
-from error_types import CaseMismatch, NotSupportedError
+from error_types import CaseMismatch, LocalChanges, NotSupportedError
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_LINKED_CONTENT,
@@ -15,6 +15,7 @@ from link_helpers import (
     assert_crr_clean,
     assert_mount_exposes,
     assert_nothing_staged,
+    build_nested_link_repos_at,
     make_parent_with_link,
     make_repo,
     remount,
@@ -33,6 +34,7 @@ from test_utils import (
     get_unstage_counts,
     has_staged_anchor,
     link_entries,
+    pins_by_link_path,
     read_text,
     registered_links,
     status_by_path,
@@ -675,9 +677,11 @@ def test_link_unstage(new_lore_repo):
     repo.unstage(link_path)
 
     # Verify all link files are now unstaged
-    final_staged_output = repo.status(json=True)
-    final_staged_entries = parse_status_json(final_staged_output)
-    final_staged_files = [entry["path"] for entry in final_staged_entries]
+    final_staged_files = [
+        entry["path"]
+        for entry in parse_status_json(repo.status(json=True))
+        if entry["flagStaged"]
+    ]
 
     final_unstaged_output = repo.status(json=True, unstaged=True)
     final_unstaged_entries = parse_status_json(final_unstaged_output)
@@ -731,6 +735,88 @@ def test_link_remount_unstaged_restores_the_committed_mount(new_lore_repo):
         expected_files_absent=[f"{link_path}/b.txt"],
         expected_links={link_path: source_repo.get_id()},
     )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "change", ["inner-link-removed", "inner-link-added-back", "file-beside"]
+)
+def test_link_unstage_keeps_the_committed_pins(new_lore_repo, change):
+    """An unstage that leaves nothing staged in a link unstages the link and every link around
+    it, at its committed pin: an inner link removed, or removed and added back, then unstaged, and
+    a link a forced unstage walks while a file outside it stays staged."""
+    if change.startswith("inner-link"):
+        parent, _, inner_repo, _, unstaged = build_nested_link_repos_at(
+            new_lore_repo, "linked", "inner"
+        )
+    else:
+        unstaged = "linked/repo"
+        parent, _ = make_parent_with_link(new_lore_repo, unstaged)
+    committed = link_entries(parent)
+    expected_status = {}
+    if change == "inner-link-removed":
+        parent.link_remove(unstaged)
+    elif change == "inner-link-added-back":
+        remount(parent, unstaged, inner_repo.get_id(), "/", None)
+    else:
+        parent.write_files({"other.txt": "other\n"})
+        parent.stage("other.txt", scan=True)
+        expected_status = {"other.txt": True}
+
+    parent.unstage(unstaged, force=change == "file-beside")
+
+    statuses = {path: e["flagStaged"] for path, e in status_by_path(parent).items()}
+    assert statuses == expected_status
+    assert link_entries(parent) == committed
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("edited", "force"),
+    [(False, False), (False, True), (True, False)],
+    ids=["taken-back-plain", "taken-back-forced", "edited"],
+)
+def test_link_unstage_of_the_only_file_staged_inside_a_link_unstages_the_link(
+    new_lore_repo, edited, force
+):
+    """Unstaging the only file staged inside a link unstages the link too. Where the file holds
+    the committed content again, the link goes back to its committed pin and `link update` then
+    moves it; where it keeps its edit, the edit stays marked dirty on a staged revision of the
+    link, which `link update` refuses to overwrite, and `reset` of the file then restores it and
+    the committed pin, leaving no staged state."""
+    repo, link_repo = make_parent_with_link(new_lore_repo, link_files={"a.txt": "a\n"})
+    committed = pins_by_link_path(repo)
+    files = repo.read_files()
+    staged = f"{DEFAULT_LINK_MOUNT}/a.txt"
+    repo.write_files({staged: "edit\n"})
+    repo.stage(staged)
+    if not edited:
+        repo.write_files({staged: "a\n"})
+    link_repo.write_commit_push("Move the linked repository on", {"a.txt": "a2\n"})
+
+    repo.unstage(staged, force=force)
+
+    status = status_by_path(repo)
+    assert not any(entry["flagStaged"] for entry in status.values()), status
+    if edited:
+        assert status.keys() == {staged} and status[staged]["flagDirty"], status
+        pins = pins_by_link_path(repo)
+        with pytest.raises(LocalChanges):
+            repo.link_update(DEFAULT_LINK_MOUNT)
+        assert read_text(repo, staged) == "edit\n"
+        assert pins_by_link_path(repo) == pins
+
+        repo.reset(staged)
+
+        assert repo.read_files() == files
+        assert status_by_path(repo) == {}
+        assert pins_by_link_path(repo) == committed
+        assert not has_staged_anchor(repo)
+    else:
+        assert status == {}
+        assert pins_by_link_path(repo) == committed
+        repo.link_update(DEFAULT_LINK_MOUNT)
+        assert read_text(repo, staged) == "a2\n"
 
 
 @pytest.mark.smoke

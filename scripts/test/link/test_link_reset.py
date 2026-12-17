@@ -5,6 +5,7 @@ import os
 
 import pytest
 from error_types import (
+    INVALID_ARGUMENTS,
     ImproperArgumentsError,
     LocalChanges,
     NothingStagedError,
@@ -12,6 +13,8 @@ from error_types import (
 )
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
+    MAPPED_BAR,
+    MAPPED_FOO,
     REPLACED_LINK_FILES,
     add_a_link,
     assert_crr_clean,
@@ -19,12 +22,15 @@ from link_helpers import (
     build_nested_link_repos_at,
     diverge,
     dumped_id,
+    error_line,
     link_entry,
+    make_mapped_parent,
     make_parent_with_link,
     make_parent_with_links,
     make_repo,
     make_repo_renumbering_folder,
     mount_listing,
+    names_path,
     remount,
     replace_mount_with_a_file,
 )
@@ -34,6 +40,7 @@ from test_utils import (
     link_entries,
     read_text,
     registered_links,
+    staged_revision,
     status_by_path,
 )
 
@@ -231,21 +238,47 @@ def test_link_reset(new_lore_repo):
     )
 
 
+def repository_snapshot(repo: Lore) -> tuple:
+    """What a refused reset leaves as it found it: the files, the status, the links and the
+    staged state."""
+    return (
+        repo.read_files(),
+        status_by_path(repo),
+        link_entries(repo),
+        staged_revision(repo),
+    )
+
+
+def assert_reset_refused(repo: Lore, path: str | list[str], named: str, **kwargs):
+    """`reset` of `path` is refused as invalid arguments, naming `named` as the staged node it
+    would discard, and changes nothing."""
+    before = repository_snapshot(repo)
+    with pytest.raises(ImproperArgumentsError) as refused:
+        repo.reset(path, **kwargs)
+    assert refused.value.returncode == INVALID_ARGUMENTS, refused.value
+    line = error_line(refused)
+    assert names_path(line, named), line
+    assert repository_snapshot(repo) == before
+
+
 @pytest.mark.smoke
-@pytest.mark.parametrize("layout", ["link", "nested", "repinned"])
+@pytest.mark.parametrize("layout", ["link", "nested", "repinned", "mapped"])
 def test_link_reset_refuses_a_staged_file_inside_a_link(new_lore_repo, layout):
-    """`reset` refuses a staged file inside a link, and a directory holding one, as it
-    does outside a link, and keeps the staged edit. An unstaged edit beside it still
-    resets. That holds in a link inside a link, and in a link re-pinned and not yet
-    committed to a revision that numbers the file's nodes differently.
+    """`reset` of a staged file inside a link, of a directory holding it, of each mount around it,
+    of a directory above them or of the root refuses, as it does outside a link, naming the staged
+    file, and changes no file, mark, pin or staged state, in a dry run too. An unstaged edit
+    beside it still resets. That holds beside an add staged in the parent, in a link inside a
+    link, in a link re-pinned and not yet committed to a revision that numbers the file's nodes
+    differently, and in one of two mounts of a repository.
     """
     if layout == "nested":
         repo, _, _, outer_mount, inner_mount = build_nested_link_repos_at(
-            new_lore_repo, "linked", "inner"
+            new_lore_repo, "vendor/outer", "inner"
         )
         staged_directory = f"{inner_mount}/c-data"
         staged_file = f"{staged_directory}/inner.txt"
         edited_file = f"{outer_mount}/b-root.txt"
+        above = [inner_mount, outer_mount, "vendor", "."]
     elif layout == "repinned":
         link_repo, first_pin, second_pin = make_repo_renumbering_folder(new_lore_repo)
         repo = make_repo(new_lore_repo, {"parent.txt": "parent\n"})
@@ -254,35 +287,62 @@ def test_link_reset_refuses_a_staged_file_inside_a_link(new_lore_repo, layout):
         staged_directory = "linked/sub"
         staged_file = f"{staged_directory}/a.txt"
         edited_file = "parent.txt"
+        above = ["linked", "."]
+    elif layout == "mapped":
+        repo, _ = make_mapped_parent(new_lore_repo)
+        staged_directory = MAPPED_FOO
+        staged_file = f"{MAPPED_FOO}/f1.txt"
+        edited_file = f"{MAPPED_BAR}/b1.txt"
+        above = ["a", "."]
     else:
         repo, _link_repo = make_parent_with_link(
             new_lore_repo,
-            "linked",
+            DEFAULT_LINK_MOUNT,
             {"dir/staged.txt": "original\n", "edited.txt": "original\n"},
         )
-        staged_directory = "linked/dir"
+        staged_directory = f"{DEFAULT_LINK_MOUNT}/dir"
         staged_file = f"{staged_directory}/staged.txt"
-        edited_file = "linked/edited.txt"
+        edited_file = f"{DEFAULT_LINK_MOUNT}/edited.txt"
+        above = [DEFAULT_LINK_MOUNT, "vendor"]
+        repo.write_files({"parent.txt": "parent\n"})
+        repo.stage("parent.txt")
     files = repo.read_files()
 
     repo.write_files({staged_file: "staged edit\n", edited_file: "unstaged edit\n"})
     repo.stage(staged_file)
     repo.reset(edited_file)
-    status = status_by_path(repo)
 
-    for path in (staged_file, staged_directory):
-        with pytest.raises(ImproperArgumentsError):
-            repo.reset(path)
+    for path in (staged_file, staged_directory, *above):
+        for dry_run in (True, False):
+            assert_reset_refused(repo, path, staged_file, dry_run=dry_run)
 
     assert repo.read_files() == {**files, staged_file: "staged edit\n"}
-    assert status_by_path(repo) == status
-    assert any(entry["flagStaged"] for entry in status.values())
+    assert status_by_path(repo)[staged_file]["flagStaged"]
 
 
 @pytest.mark.smoke
-def test_link_reset_refuses_a_file_added_inside_a_link(new_lore_repo):
-    """`reset` refuses a file added inside a link, staged or marked dirty, and leaves the
-    working tree and the status as they were. An untracked file there still resets.
+def test_link_reset_refuses_to_discard_a_merge_in_progress_inside_a_link(new_lore_repo):
+    """`reset` of the root refuses where a merge is in progress inside a link, naming the mount,
+    and changes nothing."""
+    repo, _ = make_parent_with_link(new_lore_repo)
+    repo.branch_create("feature")
+    repo.write_commit_push(
+        "Add through the link", {f"{DEFAULT_LINK_MOUNT}/feature.txt": "feature\n"}
+    )
+    repo.branch_switch("main")
+    repo.branch_merge_start("feature", link=DEFAULT_LINK_MOUNT, no_commit=True)
+
+    assert_reset_refused(repo, ".", DEFAULT_LINK_MOUNT)
+
+    assert repo.read_files()[f"{DEFAULT_LINK_MOUNT}/feature.txt"] == "feature\n"
+
+
+@pytest.mark.smoke
+def test_link_reset_of_a_file_added_inside_a_link_keeps_a_dirty_add_and_refuses_a_staged_one(
+    new_lore_repo,
+):
+    """`reset` of a file marked dirty as added inside a link drops its mark and keeps the file,
+    which `--purge` deletes, as outside a link; a staged add there is refused and stays staged.
 
     The parent holds more nodes than the linked repository, so the added file's node id
     also numbers a committed file in the parent.
@@ -294,25 +354,24 @@ def test_link_reset_refuses_a_file_added_inside_a_link(new_lore_repo):
     )
     staged_file = "linked/staged.txt"
     dirty_file = "linked/dirty.txt"
-    untracked_file = "linked/untracked.txt"
-    repo.write_files({staged_file: "staged\n", dirty_file: "dirty\n"})
+    purged_file = "linked/purged.txt"
+    repo.write_files(
+        {staged_file: "staged\n", dirty_file: "dirty\n", purged_file: "purged\n"}
+    )
     repo.stage(staged_file)
-    repo.dirty(dirty_file)
-    files = repo.read_files()
+    repo.dirty([dirty_file, purged_file])
     status = status_by_path(repo)
-    repo.write_files({untracked_file: "untracked\n"})
 
-    for path in (staged_file, dirty_file):
-        with pytest.raises(NotSupportedError):
-            repo.reset(path)
-    repo.reset(untracked_file, purge=True)
+    assert_reset_refused(repo, staged_file, staged_file)
+    repo.reset(dirty_file)
+    repo.reset(purged_file, purge=True)
 
-    assert repo.read_files() == files
-    assert files[staged_file] == "staged\n"
-    assert files[dirty_file] == "dirty\n"
-    assert status_by_path(repo) == status
-    assert status[staged_file]["flagStaged"]
-    assert status[dirty_file]["flagDirty"]
+    files = repo.read_files()
+    assert (files[staged_file], files[dirty_file]) == ("staged\n", "dirty\n")
+    assert purged_file not in files
+    after = status_by_path(repo)
+    assert after.keys() == status.keys() - {dirty_file, purged_file}
+    assert after[staged_file] == status[staged_file]
 
 
 @pytest.mark.smoke
@@ -352,6 +411,30 @@ def test_link_reset_last_merged_refuses_a_file_inside_a_link(new_lore_repo):
         repo.reset("linked/linked.txt", last_merged_from="main")
     assert repo.read_files() == files
     assert files["linked/linked.txt"] == "feature\n"
+
+
+@pytest.mark.smoke
+def test_link_reset_last_merged_refuses_an_edit_staged_inside_a_link(new_lore_repo):
+    """`reset --last-merged-from` of a directory holding a mount refuses an edit staged inside the
+    link, naming it, and changes nothing, as a reset to a named revision does."""
+    repo, _ = make_parent_with_link(
+        new_lore_repo,
+        "dir/linked",
+        {"file1.txt": "one\n"},
+        {"parent.txt": "parent\n", "other.txt": "other\n"},
+    )
+    repo.branch_create("feature")
+    repo.write_commit_push("Edit on feature", {"parent.txt": "feature\n"})
+    repo.branch_switch("main")
+    repo.write_commit_push("Edit on main", {"other.txt": "main\n"})
+    repo.branch_switch("feature")
+    repo.branch_merge("main")
+    repo.write_files({"dir/linked/file1.txt": "staged\n"})
+    repo.stage("dir/linked/file1.txt")
+
+    assert_reset_refused(
+        repo, "dir", "dir/linked/file1.txt", last_merged_from="main"
+    )
 
 
 @pytest.mark.smoke
@@ -625,14 +708,11 @@ def test_link_reset_staged_remove(new_lore_repo):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("source_path", ["/", "sub"], ids=["root", "folder"])
-@pytest.mark.parametrize("staged", [True, False], ids=["staged", "unstaged"])
-def test_link_reset_puts_back_a_link_a_file_replaced(
-    new_lore_repo, staged, source_path
-):
-    """`reset` of a link whose mount a file replaced puts the link back, in the registry and
-    on disk, exposing what the link mounts, whether the file was staged or not."""
+def test_link_reset_puts_back_a_link_a_file_replaced(new_lore_repo, source_path):
+    """`reset` of a link whose mount a file not staged replaced puts the link back, in the
+    registry and on disk, exposing what the link mounts."""
     parent, link_repo = replace_mount_with_a_file(
-        new_lore_repo, REPLACED_LINK_FILES, source_path, staged
+        new_lore_repo, REPLACED_LINK_FILES, source_path, False
     )
 
     parent.reset("shared")
@@ -645,12 +725,14 @@ def test_link_reset_puts_back_a_link_a_file_replaced(
 def test_link_forced_unstage_puts_back_a_link_a_staged_file_replaced(
     new_lore_repo, source_path
 ):
-    """A forced `unstage` of a link whose mount a staged file replaced puts the link back, in the
-    registry and on disk, and discards the file's add."""
+    """`reset` of a link whose mount a staged file replaced refuses, naming the file, and changes
+    nothing; a forced `unstage` of it puts the link back, in the registry and on disk, and
+    discards the file's add."""
     parent, link_repo = replace_mount_with_a_file(
         new_lore_repo, REPLACED_LINK_FILES, source_path, True
     )
 
+    assert_reset_refused(parent, "shared", "shared")
     parent.unstage("shared", force=True)
 
     assert_link_put_back(parent, link_repo, source_path)
@@ -719,31 +801,20 @@ def test_link_unstage_keeps_local_work_at_the_mount(new_lore_repo, change, refus
 
 @pytest.mark.smoke
 def test_link_reset_staged_update(new_lore_repo):
-    """`lore file reset` of a staged pin change restores the previous pin in
-    the registry and re-realizes content from the previous pin."""
+    """`reset` of a mount whose pin change is staged, with a file edited and marked dirty inside
+    the link since, restores the committed pin, the registry and the file, re-realizes the content
+    of the committed pin, and leaves nothing staged or dirty."""
     main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
-
-    source_repo = make_repo(
-        new_lore_repo,
-        {
-            "v1.txt": "v1\n",
-        },
-    )
-
+    source_repo = make_repo(new_lore_repo, {"v1.txt": "v1\n"})
     source_repo.branch_create("feature")
     source_repo.write_commit_push("v2", {"v2.txt": "v2\n"})
-
     link_path = "linked"
     add_a_link(main_repo, source_repo, link_path=link_path, pin="main@LATEST")
-
-    pre_link_list = link_entries(main_repo)
-    assert main_repo.file_exists(f"{link_path}/v1.txt")
-    assert not main_repo.file_exists(f"{link_path}/v2.txt")
-
+    committed = link_entries(main_repo)
     main_repo.link_update(link_path, pin="feature@LATEST")
-    assert main_repo.file_exists(f"{link_path}/v2.txt"), (
-        "Pre-reset: link_update should have realized v2.txt"
-    )
+    assert main_repo.file_exists(f"{link_path}/v2.txt")
+    main_repo.write_files({f"{link_path}/v1.txt": "edit\n"})
+    main_repo.dirty(f"{link_path}/v1.txt")
 
     main_repo.reset(link_path)
 
@@ -753,9 +824,9 @@ def test_link_reset_staged_update(new_lore_repo):
         expected_files_absent=[f"{link_path}/v2.txt"],
         expected_links={link_path: source_repo.get_id()},
     )
-    assert link_entries(main_repo) == pre_link_list, (
-        "Registry must match pre-update exactly (branch + signature)"
-    )
+    assert read_text(main_repo, f"{link_path}/v1.txt") == "v1\n"
+    assert link_entries(main_repo) == committed
+    assert not has_staged_anchor(main_repo)
 
 
 @pytest.mark.smoke
@@ -794,8 +865,9 @@ def test_link_undo_puts_back_a_link_replaced_by_another_repository(
     new_lore_repo, change, undo
 ):
     """`unstage` and `reset` of a link replaced by one to another repository put the original
-    link back, in the registry and on disk: over a change staged inside the replacement that
-    `reset` or a forced `unstage` discards, and after the replacement is removed again."""
+    link back at its committed pin, in the registry and on disk: over a change staged inside the
+    replacement that a forced `unstage` discards, or that `reset` refuses to discard until it is
+    unstaged, and after the replacement is removed again."""
     link_path = "linked/repo"
     parent, _ = make_parent_with_link(new_lore_repo, link_path)
     committed = link_entry(parent, link_path)
@@ -810,11 +882,11 @@ def test_link_undo_puts_back_a_link_replaced_by_another_repository(
         parent.link_remove(link_path)
 
     if undo == "reset":
+        assert_reset_refused(parent, link_path, inside)
+        parent.unstage(inside)
         parent.reset(link_path)
     elif undo == "forced-unstage-of-both":
         parent.unstage([inside, link_path], force=True)
-        # A forced unstage repins every link it walks to its staged state.
-        committed["revision"] = link_entry(parent, link_path)["revision"]
     else:
         parent.unstage(link_path)
 
@@ -933,3 +1005,96 @@ def test_link_reset_of_a_linked_path_leaves_a_parent_move_beside_a_deleted_node(
     assert ("README.txt", "move", "b.txt") in {
         (entry["path"], entry["action"], entry["fromPath"]) for entry in status
     }
+
+
+@pytest.mark.smoke
+def test_link_reset_refuses_a_staged_directory_move_before_putting_back_a_staged_link(
+    new_lore_repo,
+):
+    """`reset` of a directory staged as moved and of a link staged as added refuses the move and
+    changes nothing: the link stays staged, and its files stay on disk."""
+    repo, _ = make_parent_with_link(new_lore_repo, parent_files={"old-dir/a.txt": "a\n"})
+    other = new_lore_repo(repo.name + "_other")
+    other.write_commit_push(None, {"other.txt": "other\n"})
+    repo.move("old-dir", "new-dir")
+    repo.file_stage_move("old-dir", "new-dir")
+    repo.link_add("added", other.get_id(), "/")
+
+    assert_reset_refused(repo, ["new-dir", "added"], "new-dir/a.txt")
+
+
+@pytest.mark.smoke
+def test_link_reset_inside_a_link_of_a_layer_puts_back_the_file_and_the_layer_pin(new_lore_repo):
+    """`reset` of a file edited inside a link the layer's repository holds puts back the file, and
+    leaves nothing to stage, nor a layer pin moved."""
+    repo = new_lore_repo()
+    repo.write_commit_push(None, {"main.txt": "main\n"})
+    linked = new_lore_repo(repo.name + "_linked")
+    linked.write_commit_push(None, {"linked.txt": "linked\n"})
+    layer = new_lore_repo(repo.name + "_layer")
+    layer.write_commit_push(None, {"lay/layer.txt": "layer\n"})
+    add_a_link(layer, linked, link_path="lay/lib")
+    repo.layer_add("lay", layer, "lay/")
+    layers = repo.run(["layer", "list"])
+    repo.write_files({"lay/lib/linked.txt": "edited\n"})
+    assert status_by_path(repo, scan=True)["lay/lib/linked.txt"]["flagDirty"]
+
+    repo.reset("lay/lib/linked.txt")
+
+    assert read_text(repo, "lay/lib/linked.txt") == "linked\n"
+    assert status_by_path(repo, scan=True) == {}
+    assert repo.run(["layer", "list"]) == layers
+
+
+@pytest.mark.smoke
+def test_link_reset_through_one_mount_of_a_folder_mounted_twice_keeps_the_other_copy_marked(
+    new_lore_repo,
+):
+    """`reset` of a file through one of two mounts of one folder, which a merge of two branches
+    each linking it brings together, restores that copy, and the other copy keeps its edit and
+    its dirty marker."""
+    parent = make_repo(new_lore_repo, {"root.txt": "root\n"})
+    source = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    parent.branch_create("feature")
+    add_a_link(parent, source, link_path="right")
+    parent.branch_switch("main")
+    add_a_link(parent, source, link_path="left")
+    parent.branch_merge_start("feature", message="Merge the second mount")
+    parent.write_files({"left/a.txt": "left edit\n", "right/a.txt": "right edit\n"})
+    parent.dirty(["left/a.txt", "right/a.txt"])
+
+    parent.reset("left/a.txt")
+
+    assert read_text(parent, "left/a.txt") == "a\n"
+    assert read_text(parent, "right/a.txt") == "right edit\n"
+    assert status_by_path(parent)["right/a.txt"]["flagDirty"]
+
+
+def write_view(scratch_dir, lines: str) -> str:
+    """A view file holding `lines`, beside the test's repositories."""
+    view = os.path.join(scratch_dir("view", create=True), "view.txt")
+    with open(view, "w") as view_file:
+        view_file.write(lines)
+    return view
+
+
+@pytest.mark.smoke
+def test_link_reset_skips_a_staged_file_the_view_excludes_unless_forced(
+    new_lore_repo, scratch_dir
+):
+    """`reset .` under a view restores an edit the view keeps and leaves staged a file the view
+    excludes, which the walk skips; a forced reset, which walks past the view, refuses it."""
+    repo = make_repo(new_lore_repo, {"In/a.txt": "a\n", "Out/b.txt": "b\n"})
+    clone = repo.clone(view=write_view(scratch_dir, "/Out/\n"))
+    clone.write_files({"Out/b.txt": "staged\n"})
+    clone.stage("Out/b.txt", force=True)
+    clone.write_files({"In/a.txt": "edited\n"})
+    clone.dirty("In/a.txt")
+
+    clone.reset(".")
+
+    assert read_text(clone, "In/a.txt") == "a\n"
+    status = status_by_path(clone, force=True)
+    assert "In/a.txt" not in status, status
+    assert status["Out/b.txt"]["flagStaged"], status
+    assert_reset_refused(clone, ".", "Out/b.txt", force=True)

@@ -20,10 +20,12 @@ from pathlib import Path
 
 import pytest
 from error_types import (
+    INVALID_ARGUMENTS,
     NOT_AUTHENTICATED,
     NOT_AUTHORIZED,
     BranchAlreadyExistsError,
     BranchDivergedError,
+    ImproperArgumentsError,
     LoreException,
 )
 from link_helpers import (
@@ -41,6 +43,7 @@ from link_helpers import (
     link_entry,
     link_pin_at,
     link_tracks,
+    names_path,
     push_revision,
     remote_branch_ids,
     remote_branches_by_name,
@@ -49,9 +52,10 @@ from link_helpers import (
     repositories_mounted_twice,
     update_link,
 )
-from lore_parsers import parse_complete_json, parse_jsonl
+from lore_parsers import parse_complete_json, parse_jsonl, parse_status_json
 from oidc_exchange import (
     GRANTED,
+    assert_names_none_of,
     client_with_own_token_store,
     clone_with_own_token_store,
     commit_a_file,
@@ -1468,3 +1472,85 @@ def test_a_merge_of_a_link_both_branches_changed_is_refused_where_the_caller_can
     else:
         merge(check=False)
         assert denied.unresolved_paths() == {LIB}
+
+
+# Reset
+
+
+@pytest.mark.smoke
+def test_a_reset_by_a_caller_refused_a_link_settles_the_readable_one_naming_nothing_it_cannot(
+    exchange_env, make_repo
+):
+    """A reset of the root by a caller refused one of two linked repositories, over an edit staged
+    in the readable link and a pin a merge carried into the refused one, refuses the edit, naming
+    it alone, and once it is unstaged restores it and puts the committed pins back, counting the
+    file, the root and the readable link, and naming neither the refused mount nor its
+    repository."""
+    caller, _, restricted = links_by_a_caller_refused(exchange_env, make_repo)
+    parent = caller.instance
+    links = link_entries(parent)
+    owner = parent.clone()
+    owner.branch_create("feature")
+    commit_through_mount(owner, {"feature.txt": "feature\n"}, RESTRICTED)
+    owner.push()
+    carried = link_pin_at(owner, RESTRICTED)
+    owner.branch_switch("main")
+    caller.run(parent.branch_merge_start, "feature", no_commit=True)
+    assert link_pin_at(parent, RESTRICTED) == carried
+    files = parent.read_files()
+    edited = f"{READABLE}/seed.txt"
+    parent.write_files({edited: "edit\n"})
+    caller.run(parent.stage, edited)
+    hidden = (RESTRICTED, restricted.get_id())
+
+    with pytest.raises(ImproperArgumentsError) as refused:
+        caller.run(parent.reset, ".", level="debug")
+    assert refused.value.returncode == INVALID_ARGUMENTS
+    assert names_path(str(refused.value), edited), refused.value
+    assert_names_none_of(str(refused.value), hidden)
+    caller.run(parent.unstage, edited)
+    output = caller.run(parent.reset, ".", json=True, level="debug")
+
+    assert_names_none_of(output, hidden)
+    assert parent.read_files() == files
+    assert parse_status_json(caller.run(parent.status, json=True)) == []
+    assert link_entries(parent) == links
+    [end] = parse_jsonl(output, "fileResetEnd")
+    assert end["count"] == {
+        "directoryResetCount": 2,
+        "fileResetCount": 1,
+        "directoryDeleteCount": 0,
+        "fileDeleteCount": 0,
+    }
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("refuse", ["outer", "inner"])
+def test_a_reset_by_a_caller_refused_a_nested_repository_clears_what_it_reads(
+    exchange_env, make_repo, refuse
+):
+    """A reset of the root by a caller refused the inner of two nested linked repositories
+    restores and unmarks an edit in the outer one and in the parent, and one refused the outer
+    repository leaves both links alone, keeping every pin and naming neither the refused mount
+    nor its repository."""
+    caller, outer, inner, _ = nested_branch_made_without_access(
+        exchange_env, make_repo, refuse
+    )
+    parent = caller.instance
+    files = parent.read_files()
+    links = link_entries(parent)
+    marked = ["seed.txt"] + (["vendor/outer/seed.txt"] if refuse == "inner" else [])
+    parent.write_files({path: "edit\n" for path in marked})
+    caller.run(parent.dirty, marked)
+
+    output = caller.run(parent.reset, ".", json=True, level="debug")
+
+    hidden = (
+        (NESTED, inner.get_id())
+        if refuse == "inner"
+        else ("vendor/outer", outer.get_id(), inner.get_id())
+    )
+    assert_names_none_of(output, hidden)
+    assert parent.read_files() == files
+    assert parse_status_json(caller.run(parent.status, json=True)) == []
+    assert link_entries(parent) == links

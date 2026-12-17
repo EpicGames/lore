@@ -196,7 +196,16 @@ pub async fn unstage(
     options: UnstageOptions,
 ) -> Result<(), UnstageError> {
     let relative_paths = resolve_user_paths(&repository, &paths).await?;
+    unstage_paths(repository, token, relative_paths, options).await
+}
 
+/// [`unstage`] of `relative_paths`, paths of the working tree.
+pub(crate) async fn unstage_paths(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    relative_paths: Vec<RelativePath>,
+    options: UnstageOptions,
+) -> Result<(), UnstageError> {
     let layers = layer::list(repository.clone())
         .await
         .forward::<UnstageError>("Failed to list layers")?;
@@ -314,6 +323,20 @@ async fn unstage_parent(
         })
         .await?;
 
+        // After the discards, which change the linked states, and before the check, which a link
+        // settled at its committed pin leaves clear. Without one, a cleared anchor discards all.
+        let links_changed = link_tracker.has_modifications();
+        if links_changed {
+            discard_nodes(&discard).await?;
+            process_link_unstage_updates(
+                repository.clone(),
+                token,
+                (&state_current, state_staged.clone()),
+                link_tracker.clone(),
+            )
+            .await?;
+        }
+
         let mut clear = !is_merge_or_cherry_pick_or_revert
             && !state_staged
                 .node_has_staged_or_dirty_children(repository.clone(), ROOT_NODE)
@@ -329,18 +352,9 @@ async fn unstage_parent(
                 clear = false;
             }
         }
-
-        if !clear {
+        if !clear && !links_changed {
             discard_nodes(&discard).await?;
         }
-
-        process_link_unstage_updates(
-            repository.clone(),
-            token,
-            state_staged.clone(),
-            link_tracker.clone(),
-        )
-        .await?;
 
         let total_count = stats.directory_unstaged_count.load(Ordering::Relaxed)
             + stats.directory_discarded_count.load(Ordering::Relaxed)
@@ -421,7 +435,9 @@ async fn unstage_from_layer(
     let discard = Arc::new(Discards::default());
     let link_tracker = LinkTracker::new();
 
-    with_operation(repository.file_system(), async |operation| {
+    // One operation covers the unstaging and storing the layer's staged state, as in
+    // [`unstage_parent`]: an SWFS instance serves links from what is stored when it finalizes.
+    let signature = with_operation(repository.file_system(), async |operation| {
         for remain in remains {
             Box::pin(unstage_path(
                 operation.clone(),
@@ -436,36 +452,41 @@ async fn unstage_from_layer(
             ))
             .await?;
         }
-        Ok::<_, UnstageError>(())
+
+        discard_nodes(&discard).await?;
+
+        process_link_unstage_updates(
+            layer_state.repository.clone(),
+            token,
+            (&layer_state.state_current, layer_state.state_staged.clone()),
+            link_tracker.clone(),
+        )
+        .await?;
+
+        if execution_context().globals().dry_run() {
+            return Ok(None);
+        }
+        if layer_state.state_staged.holds_promoted_moves() {
+            Box::pin(crate::file::stage::stage_promoted_moves_of_call(
+                &layer_state.repository,
+                &layer_state.state_staged,
+                None,
+            ))
+            .await
+            .forward::<UnstageError>(
+                "Failed to stage the move of a directory holding a staged link",
+            )?;
+        }
+
+        layer::store_staged_or_clear(repository.clone(), token, layer, &layer_state)
+            .await
+            .forward::<UnstageError>("Failed to store layer staged state")
+            .map(Some)
     })
     .await?;
-
-    discard_nodes(&discard).await?;
-
-    process_link_unstage_updates(
-        layer_state.repository.clone(),
-        token,
-        layer_state.state_staged.clone(),
-        link_tracker,
-    )
-    .await?;
-
-    if execution_context().globals().dry_run() {
+    let Some(signature) = signature else {
         return Ok(());
-    }
-    if layer_state.state_staged.holds_promoted_moves() {
-        Box::pin(crate::file::stage::stage_promoted_moves_of_call(
-            &layer_state.repository,
-            &layer_state.state_staged,
-            None,
-        ))
-        .await
-        .forward::<UnstageError>("Failed to stage the move of a directory holding a staged link")?;
-    }
-
-    let signature = layer::store_staged_or_clear(repository, token, layer, &layer_state)
-        .await
-        .forward::<UnstageError>("Failed to store layer staged state")?;
+    };
 
     event::LoreEvent::FileUnstageRevision(LoreFileUnstageRevisionEventData {
         repository: layer_state.repository.id,
@@ -566,12 +587,6 @@ async fn unstage_path(
     stats: Arc<UnstageStats>,
     link_tracker: Arc<LinkTracker>,
 ) -> Result<(), UnstageError> {
-    lore_debug!(
-        "Unstaging path: {}/{}",
-        repository.path_for_display(),
-        relative_path.as_str(),
-    );
-
     let relative_path = if relative_path.is_empty() {
         relative_path
     } else {
@@ -1131,11 +1146,7 @@ async fn unstage_node(
         return Ok(());
     }
 
-    lore_trace!(
-        "Unstage node '{name}' at path '{}' in repository {}",
-        node_path.as_str(),
-        repository.id
-    );
+    lore_trace!("Unstage node {node_id} in repository {}", repository.id);
 
     lore_debug!("Found node {node_id}");
 
@@ -1205,6 +1216,16 @@ async fn unstage_node(
         if !kept_below {
             state_staged.node_clear_own(&block, node_id, OwnFlags::Staged);
             node.clear_staged_flags();
+        }
+        // A pin holds what its linked state holds, so an add kept there would read as tracked, and
+        // a link update would delete it: it stays on disk untracked, as a reset leaves it.
+        if repository.is_link() && !kept_below {
+            state_staged
+                .node_clear(&repository, node_id, Clear::Dirty)
+                .await
+                .forward::<UnstageError>("Failed to clear the dirty parents")?;
+            node.clear_dirty_flags();
+            queue_discard(&discard, &repository, &state_staged, node_id);
         }
         link_tracker.on_node_changed(&repository);
 
@@ -1277,6 +1298,10 @@ async fn unstage_node(
 
             let moved_to = node.address.hash;
             take_back_link_pin(&state_staged, &block, node_id, &mut node, &current_node)?;
+            state_staged
+                .node_clear(&repository, node_id, Clear::Dirty)
+                .await
+                .forward::<UnstageError>("Failed to clear the dirty parents")?;
             stats
                 .directory_unstaged_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -1384,9 +1409,8 @@ async fn unstage_node(
     }
 
     if node.is_link() {
-        lore_debug!(
-            "Processing link node {node_id} at path '{}' in repository {}",
-            node_path.as_str(),
+        lore_trace!(
+            "Processing link node {node_id} in repository {}",
             repository.id
         );
 
@@ -1394,17 +1418,17 @@ async fn unstage_node(
 
         let linked_repository = repository.to_link_context(link_metadata.repository).await;
 
-        let linked_state = link_tracker
-            .track(
+        let tracked = link::skip_denied(
+            (link_metadata.repository, &node_path),
+            link_tracker.track(
                 (&repository, &state_staged),
                 node_id,
                 link_metadata.repository,
                 link_metadata.revision,
-            )
-            .await
-            .forward_with::<UnstageError, _>(|| {
-                format!("Failed to fetch the link at {node_path}")
-            })?;
+            ),
+        )
+        .await
+        .forward_with::<UnstageError, _>(|| format!("Failed to fetch the link at {node_path}"))?;
 
         if was_staged_delete
             && !link_registered(
@@ -1442,6 +1466,9 @@ async fn unstage_node(
                 .fetch_add(1, Ordering::Relaxed);
         }
 
+        let Some(linked_state) = tracked else {
+            return Ok(());
+        };
         if options.single_node {
             lore_debug!("Single node option set, skipping link directory processing");
             return Ok(());
@@ -1450,10 +1477,15 @@ async fn unstage_node(
         if current_node.is_link() {
             let current_link_metadata = current_node.linked_node();
 
-            let linked_state_current =
-                State::deserialize(linked_repository.clone(), current_link_metadata.revision)
-                    .await
-                    .forward::<UnstageError>("Failed to unstage link nodes")?;
+            let Some(linked_state_current) = link::skip_denied(
+                (current_link_metadata.repository, &node_path),
+                State::deserialize(linked_repository.clone(), current_link_metadata.revision),
+            )
+            .await
+            .forward::<UnstageError>("Failed to unstage link nodes")?
+            else {
+                return Ok(());
+            };
 
             unstage_directory(
                 operation.clone(),
@@ -1702,12 +1734,18 @@ async fn unstage_replacement(
 async fn process_link_unstage_updates(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
-    state_staged: Arc<State>,
+    (state_current, state_staged): (&Arc<State>, Arc<State>),
     link_tracker: Arc<LinkTracker>,
 ) -> Result<(), UnstageError> {
-    link::drain_link_tracker(repository, token, state_staged, &link_tracker, false)
-        .await
-        .forward::<UnstageError>("Failed to unstage link nodes")
+    link::drain_link_tracker_unstaging(
+        repository,
+        token,
+        state_staged,
+        &link_tracker,
+        state_current,
+    )
+    .await
+    .forward::<UnstageError>("Failed to unstage link nodes")
 }
 
 /// Puts the pin and the mounted node of `current`, the current revision's link, back on `node`, the

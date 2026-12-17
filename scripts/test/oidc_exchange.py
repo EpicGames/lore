@@ -11,6 +11,7 @@ and the exchange grant, minting a `resources` claim for the partitions a test
 grants in `provider.grants`.
 """
 
+import re
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,6 +30,14 @@ from lore import Lore
 RESOURCE_TEMPLATE = "https://lore.test.invalid/partitions/{id}"
 SCOPE_TEMPLATE = "partition:{id}"
 GRANTED = ["admin", "write", "read"]
+#: The auth exchange's own debug lines, which name the repository a token is asked for.
+EXCHANGE_DIAGNOSTICS = (
+    "OIDC token exchange at ",
+    "Auth exchange failed for repository ",
+    "Authorization for repository ",
+    "Using the supplied access token for ",
+    "Selected identity ",
+)
 
 OIDC_CONFIG = """
 
@@ -197,3 +206,12 @@ def exchanges_naming(exchange_env, repo_id: str) -> int:
         request.form.get(exchange_env.carrier) == named
         for request in exchanges(exchange_env.provider)
     )
+
+
+def assert_names_none_of(output: str, names: tuple[str, ...]):
+    """No line of `output` names one of `names`, but the auth exchange's diagnostics."""
+    for line in output.splitlines():
+        if any(diagnostic in line for diagnostic in EXCHANGE_DIAGNOSTICS):
+            continue
+        for name in names:
+            assert not re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", line), line

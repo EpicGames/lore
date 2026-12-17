@@ -207,19 +207,13 @@ def test_link(new_lore_repo):
     previous_link_hash = match.group(1)
 
     # Unstage link files
-    output = clone.unstage("link/insert", debug=True, offline=True)
-
-    expected_output = f"old_hash={previous_link_hash}"
-    assert expected_output in output, (
-        f"link unstage revision not found: {expected_output} got instead"
-    )
-
-    clone.repository_dump()
-
-    # Check status of link repository after unstage
-    output = clone.status()
-
-    assert "link/insert" not in output, "Some link changes still staged"
+    clone.unstage("link/insert", offline=True)
+    staged = [
+        entry["path"]
+        for entry in parse_status_json(clone.status(json=True))
+        if entry["flagStaged"]
+    ]
+    assert staged == [some_file], f"Expected only {some_file} staged, got {staged}"
 
     output = clone.status(unstaged=True)
 
