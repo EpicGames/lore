@@ -167,6 +167,15 @@ pub(crate) fn release(handle: LoreRevisionTree, store_handle_id: u64) {
     });
 }
 
+/// How many revision trees are loaded on the storage handle `store`.
+pub(crate) fn trees_on(store: LoreStore) -> usize {
+    let store = storage_handle::lookup(store).expect("the storage handle resolves");
+    rt_handle::REGISTRY
+        .iter()
+        .filter(|entry| Arc::ptr_eq(&entry.store_internal, &store))
+        .count()
+}
+
 /// The state and repository context behind the revision tree `handle`.
 pub(crate) fn handle_state(handle: LoreRevisionTree) -> (Arc<State>, Arc<RepositoryContext>) {
     let entry = rt_handle::REGISTRY

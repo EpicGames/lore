@@ -15,6 +15,13 @@
 //! branch from the remote, each time committing nothing; cancelled once it starts to free and
 //! write, it commits. An add waiting behind a commit that holds the handle stops at a cancel.
 //!
+//! The reads, a path resolution, a node path, a node record, a revision record, a metadata get
+//! falling back to the revision and a listing through a link, are swept and cancelled while they
+//! wait for their handle, each time reporting the cancel and answering as before when made again.
+//! A load is swept and cancelled while it waits for its connection, each time registering no
+//! handle. A resolution of the empty path, a revision record without metadata and a load of the
+//! zero revision answer from memory and make no check and no cancellable wait.
+//!
 //! Stopped at a check, the add or the modify reports each entry once, with its own result where it
 //! started and as cancelled where it did not, then the batch terminal, `COMPLETE` with the
 //! cancelled status and `END`. The tree then holds exactly the entries reported applied, an add
@@ -41,9 +48,18 @@ use lore::revision_tree::delete::LoreRevisionTreeDeleteEntry;
 use lore::revision_tree::delete::delete;
 use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
+use lore::revision_tree::info::LoreRevisionTreeInfoArgs;
+use lore::revision_tree::info::info;
+use lore::revision_tree::list_children::LoreRevisionTreeListChildrenArgs;
+use lore::revision_tree::list_children::list_children;
+use lore::revision_tree::load::LoreRevisionTreeLoadArgs;
+use lore::revision_tree::load::load;
 use lore::revision_tree::metadata_clear::LoreRevisionTreeMetadataClearArgs;
 use lore::revision_tree::metadata_clear::LoreRevisionTreeMetadataClearEntry;
 use lore::revision_tree::metadata_clear::metadata_clear;
+use lore::revision_tree::metadata_get::LoreRevisionTreeMetadataGetArgs;
+use lore::revision_tree::metadata_get::LoreRevisionTreeMetadataGetEntry;
+use lore::revision_tree::metadata_get::metadata_get;
 use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetArgs;
 use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetEntry;
 use lore::revision_tree::metadata_set::metadata_set;
@@ -53,6 +69,13 @@ use lore::revision_tree::modify::modify;
 use lore::revision_tree::move_node::LoreRevisionTreeMoveArgs;
 use lore::revision_tree::move_node::LoreRevisionTreeMoveEntry;
 use lore::revision_tree::move_node::move_node;
+use lore::revision_tree::node_info::LoreRevisionTreeNodeInfoArgs;
+use lore::revision_tree::node_info::node_info;
+use lore::revision_tree::node_path::LoreRevisionTreeNodePathArgs;
+use lore::revision_tree::node_path::node_path;
+use lore::revision_tree::resolve_path::LoreRevisionTreeResolvePathArgs;
+use lore::revision_tree::resolve_path::resolve_path;
+use lore::storage::handle::LoreStore;
 use lore_base::cancellation::test_util::Sweep;
 use lore_base::cancellation::test_util::end_sweep;
 use lore_base::cancellation::test_util::start_sweep;
@@ -101,10 +124,13 @@ use crate::revision_tree::support::handle_state;
 use crate::revision_tree::support::listed_children;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::load_tree;
+use crate::revision_tree::support::load_tree_at;
+use crate::revision_tree::support::loaded_handle_id;
 use crate::revision_tree::support::release;
 use crate::revision_tree::support::run_commit;
 use crate::revision_tree::support::set_branch;
 use crate::revision_tree::support::settle;
+use crate::revision_tree::support::trees_on;
 
 /// The repository every tree of these tests is loaded for.
 const REPOSITORY: [u8; 16] = [0x7c; 16];
@@ -2495,4 +2521,908 @@ async fn a_commit_cancelled_while_it_reads_the_branch_it_starts_reports_the_canc
     run_commit(handle, 2).await;
     lore::cancel::destroy(token);
     release(handle, store_handle_id);
+}
+
+/// The name of the link [`read_tree`] adds under the root.
+const LINK: &str = "lnk";
+
+/// A tree as [`seeded_tree`] makes it, with a link [`LINK`] under the root to the revision the tree
+/// is on, whose root holds `base` and [`DELETED`]. Answers the handle, the store's handle id, the
+/// node of `base`, the node of `base`'s child `x`, and the node of the link.
+async fn read_tree(label: &str) -> (LoreRevisionTree, u64, NodeID, NodeID, NodeID) {
+    let (handle, store_handle_id, base) = seeded_tree(label).await;
+    let revision = handle_state(handle).0.revision();
+    let link = added(
+        handle,
+        vec![LoreRevisionTreeAddEntry {
+            address: Address {
+                hash: revision,
+                context: Context::from(Partition::from(REPOSITORY)),
+            },
+            ..entry(1, (ROOT_NODE, 0), LINK, LoreNodeType::Link)
+        }],
+    )
+    .await[0];
+    let x = listed_children(handle, base)
+        .await
+        .iter()
+        .find(|child| child.name.as_str() == BASE_CHILDREN[0])
+        .expect("base holds x")
+        .node_id;
+    (handle, store_handle_id, base, x, link)
+}
+
+/// The globals of a call carrying `token`.
+fn with_token(token: u32) -> LoreGlobalArgs {
+    LoreGlobalArgs {
+        cancel_token: token,
+        ..LoreGlobalArgs::default()
+    }
+}
+
+/// The events a read answers with: every event but log lines, `COMPLETE` and `END`. Takes the
+/// events.
+fn answer_of(events: &Recorded) -> Vec<LoreEvent> {
+    take_recorded(events)
+        .iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                LoreEvent::Log(_) | LoreEvent::Complete(_) | LoreEvent::End(_)
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+/// What `read` answers made with no token, which succeeds.
+async fn answered<Call, Fut>(read: &Call) -> Vec<LoreEvent>
+where
+    Call: Fn(u32, LoreEventCallback) -> Fut,
+    Fut: Future<Output = i32>,
+{
+    let (events, callback) = recording_callback();
+    assert_eq!(read(0, callback).await, 0, "the call with no token");
+    answer_of(&events)
+}
+
+/// Sweeps `read`, a call on a tree that changes nothing, made as `read(token, callback)`: it makes
+/// `checks` checks, all in `file`, and stopped at each it completes once with the cancelled status
+/// and events of which `stopped` asserts what holds at that check, counted from one. The same call
+/// with no token then answers what it answers with no cancel.
+async fn sweep_read<Call, Fut>(
+    read: Call,
+    file: &str,
+    checks: usize,
+    stopped: impl Fn(&Recorded, usize),
+) where
+    Call: Fn(u32, LoreEventCallback) -> Fut,
+    Fut: Future<Output = i32>,
+{
+    let answer = answered(&read).await;
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = read(token, callback).await;
+    end_sweep(&counting);
+    assert_eq!(status, 0, "the call run to its end");
+    assert_completed_once(&events, 0);
+    assert!(
+        answer_of(&events) == answer,
+        "a call not stopped answers as with no token"
+    );
+    assert_eq!(
+        by_file(&counting.sites()),
+        BTreeMap::from([(file.to_string(), checks)]),
+        "the call checks where it is documented to"
+    );
+
+    for stop in 1..=checks {
+        let sweep = start_sweep(&within, stop);
+        let (events, callback) = recording_callback();
+        let status = read(token, callback).await;
+        end_sweep(&sweep);
+        assert!(sweep.stopped_at().is_some(), "stopped at check {stop}");
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at check {stop}");
+        assert_completed_once(&events, status);
+        stopped(&events, stop);
+        assert!(
+            answered(&read).await == answer,
+            "the call after a stop at check {stop} answers as before"
+        );
+    }
+    lore::cancel::destroy(token);
+}
+
+/// Makes `call`, as `call(token, callback)`, under a sweep that only counts, and asserts that it
+/// makes no check and no cancellable wait and completes once with status `0`. Answers its events.
+async fn made_without_a_check<Call, Fut>(call: Call) -> Vec<LoreEvent>
+where
+    Call: FnOnce(u32, LoreEventCallback) -> Fut,
+    Fut: Future<Output = i32>,
+{
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = call(token, callback).await;
+    end_sweep(&counting);
+    lore::cancel::destroy(token);
+    assert_eq!(status, 0, "the call succeeds");
+    assert_completed_once(&events, 0);
+    assert!(
+        counting.sites().is_empty(),
+        "the call makes no check and no cancellable wait"
+    );
+    take_recorded(&events).to_vec()
+}
+
+/// The code of every terminal of `events` that `terminal` reads, in order. Takes the events.
+fn terminal_codes(
+    events: &Recorded,
+    terminal: fn(&LoreEvent) -> Option<LoreErrorCode>,
+) -> Vec<LoreErrorCode> {
+    take_recorded(events).iter().filter_map(terminal).collect()
+}
+
+/// Asserts that `events` hold one terminal that `terminal` reads, reporting the cancel. Takes the
+/// events.
+fn assert_cancelled_terminal(events: &Recorded, terminal: fn(&LoreEvent) -> Option<LoreErrorCode>) {
+    assert_eq!(
+        terminal_codes(events, terminal),
+        [LoreErrorCode::Cancelled],
+        "the terminal reports the cancel"
+    );
+}
+
+/// The site of the one wait for the handle in `file`, whose source is `source`.
+fn handle_wait(file: &str, source: &str) -> (String, u32) {
+    wait_site(file, source, "unless_cancelled(internal.access_shared())")
+}
+
+/// Holds `handle` alone, as a commit does, while `read`, a call on it that changes nothing made as
+/// `read(token, callback)`, waits for it at the one wait for the handle in `file`, whose source is
+/// `source`, and cancels the call there. The call completes once with the cancelled status and
+/// events of which `stopped` asserts what holds, and once the hold ends the same call with no token
+/// answers what it answered before.
+async fn a_read_cancelled_while_its_handle_is_held<Call, Fut>(
+    handle: LoreRevisionTree,
+    read: Call,
+    (file, source): (&str, &str),
+    stopped: impl Fn(&Recorded),
+) where
+    Call: Fn(u32, LoreEventCallback) -> Fut,
+    Fut: Future<Output = i32> + Send + 'static,
+{
+    let answer = answered(&read).await;
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    let exclusive = internal.access_exclusive().await;
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(read(token, callback));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel_at(),
+        handle_wait(file, source),
+        "the call waits for the handle"
+    );
+    let status = within_ten_seconds(call).await;
+    drop(exclusive);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    stopped(&events);
+    assert!(
+        answered(&read).await == answer,
+        "the call made again answers as before"
+    );
+    lore::cancel::destroy(token);
+}
+
+/// The file the path resolution checks and waits in.
+const RESOLVE_PATH_FILE: &str = "lore/src/revision_tree/resolve_path.rs";
+
+/// The resolution of `moved/x` on `handle`, carrying `token`.
+fn resolve_with(
+    handle: LoreRevisionTree,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> + use<> {
+    resolve_path(
+        with_token(token),
+        LoreRevisionTreeResolvePathArgs {
+            id: 3,
+            handle,
+            path: LoreString::from_str("moved/x"),
+        },
+        callback,
+    )
+}
+
+/// The code `LORE_EVENT_REVISION_TREE_RESOLVE_PATH_COMPLETE` reports.
+fn resolve_code(event: &LoreEvent) -> Option<LoreErrorCode> {
+    match event {
+        LoreEvent::RevisionTreeResolvePathComplete(data) => Some(data.error_code),
+        _ => None,
+    }
+}
+
+/// The path resolution checks once, right before it walks the path, and stopped there reports the
+/// cancel on its terminal and `COMPLETE`, and resolves the same node made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_resolution_stopped_at_its_check_resolves_the_same_node_made_again() {
+    let (handle, store_handle_id, _, _, _) = read_tree("check-sweep-resolve-path").await;
+    sweep_read(
+        |token, callback| resolve_with(handle, token, callback),
+        RESOLVE_PATH_FILE,
+        1,
+        |events, _| assert_cancelled_terminal(events, resolve_code),
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// A path resolution waiting for its handle, held alone as a commit holds it, stops at a cancel and
+/// reports it on its terminal, and resolves the same node made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_resolution_cancelled_while_its_handle_is_held_exclusively_reports_the_cancel() {
+    let (handle, store_handle_id, _, _, _) = read_tree("check-sweep-resolve-path-held").await;
+    a_read_cancelled_while_its_handle_is_held(
+        handle,
+        |token, callback| resolve_with(handle, token, callback),
+        (
+            RESOLVE_PATH_FILE,
+            include_str!("../../../src/revision_tree/resolve_path.rs"),
+        ),
+        |events| assert_cancelled_terminal(events, resolve_code),
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// The resolution of the empty path answers the root from memory: it makes no check and no
+/// cancellable wait, and resolves the root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resolution_of_the_empty_path_makes_no_check() {
+    let (handle, store_handle_id) =
+        load_handle("check-sweep-resolve-empty", Partition::from(REPOSITORY)).await;
+    let events = made_without_a_check(|token, callback| {
+        resolve_path(
+            with_token(token),
+            LoreRevisionTreeResolvePathArgs {
+                id: 3,
+                handle,
+                path: LoreString::from_str(""),
+            },
+            callback,
+        )
+    })
+    .await;
+    let resolved: Vec<(NodeID, LoreErrorCode)> = events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::RevisionTreeResolvePathComplete(data) => {
+                Some((data.node_id, data.error_code))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resolved, [(ROOT_NODE, LoreErrorCode::None)], "the root");
+    release(handle, store_handle_id);
+}
+
+/// The file the node path checks and waits in.
+const NODE_PATH_FILE: &str = "lore/src/revision_tree/node_path.rs";
+
+/// The path of `node_id` on `handle`, carrying `token`.
+fn node_path_with(
+    handle: LoreRevisionTree,
+    node_id: NodeID,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> + use<> {
+    node_path(
+        with_token(token),
+        LoreRevisionTreeNodePathArgs {
+            id: 4,
+            handle,
+            node_id,
+        },
+        callback,
+    )
+}
+
+/// The code `LORE_EVENT_REVISION_TREE_NODE_PATH` reports.
+fn node_path_code(event: &LoreEvent) -> Option<LoreErrorCode> {
+    match event {
+        LoreEvent::RevisionTreeNodePath(data) => Some(data.error_code),
+        _ => None,
+    }
+}
+
+/// The node path checks once, right before it walks the node's parents, and stopped there reports
+/// the cancel on its terminal and `COMPLETE`, and reports the same path made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_path_stopped_at_its_check_reports_the_same_path_made_again() {
+    let (handle, store_handle_id, _, x, _) = read_tree("check-sweep-node-path").await;
+    sweep_read(
+        |token, callback| node_path_with(handle, x, token, callback),
+        NODE_PATH_FILE,
+        1,
+        |events, _| assert_cancelled_terminal(events, node_path_code),
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// A node path waiting for its handle, held alone as a commit holds it, stops at a cancel and
+/// reports it on its terminal, and reports the same path made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_path_cancelled_while_its_handle_is_held_exclusively_reports_the_cancel() {
+    let (handle, store_handle_id, _, x, _) = read_tree("check-sweep-node-path-held").await;
+    a_read_cancelled_while_its_handle_is_held(
+        handle,
+        |token, callback| node_path_with(handle, x, token, callback),
+        (
+            NODE_PATH_FILE,
+            include_str!("../../../src/revision_tree/node_path.rs"),
+        ),
+        |events| assert_cancelled_terminal(events, node_path_code),
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// The file the node record checks and waits in.
+const NODE_INFO_FILE: &str = "lore/src/revision_tree/node_info.rs";
+
+/// The record of `node_id` on `handle`, carrying `token`.
+fn node_info_with(
+    handle: LoreRevisionTree,
+    node_id: NodeID,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> + use<> {
+    node_info(
+        with_token(token),
+        LoreRevisionTreeNodeInfoArgs {
+            id: 5,
+            handle,
+            node_id,
+        },
+        callback,
+    )
+}
+
+/// The code `LORE_EVENT_REVISION_TREE_NODE_INFO` reports.
+fn node_info_code(event: &LoreEvent) -> Option<LoreErrorCode> {
+    match event {
+        LoreEvent::RevisionTreeNodeInfo(data) => Some(data.error_code),
+        _ => None,
+    }
+}
+
+/// The node record checks once, right before it reads the node, and stopped there reports the
+/// cancel on its terminal and `COMPLETE`, and reports the same record made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_record_stopped_at_its_check_reports_the_same_record_made_again() {
+    let (handle, store_handle_id, _, x, _) = read_tree("check-sweep-node-info").await;
+    sweep_read(
+        |token, callback| node_info_with(handle, x, token, callback),
+        NODE_INFO_FILE,
+        1,
+        |events, _| assert_cancelled_terminal(events, node_info_code),
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// A node record waiting for its handle, held alone as a commit holds it, stops at a cancel and
+/// reports it on its terminal, and reports the same record made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_record_cancelled_while_its_handle_is_held_exclusively_reports_the_cancel() {
+    let (handle, store_handle_id, _, x, _) = read_tree("check-sweep-node-info-held").await;
+    a_read_cancelled_while_its_handle_is_held(
+        handle,
+        |token, callback| node_info_with(handle, x, token, callback),
+        (
+            NODE_INFO_FILE,
+            include_str!("../../../src/revision_tree/node_info.rs"),
+        ),
+        |events| assert_cancelled_terminal(events, node_info_code),
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// The file the revision record checks and waits in.
+const INFO_FILE: &str = "lore/src/revision_tree/info.rs";
+
+/// The record of the revision `handle` is on, carrying `token`.
+fn info_with(
+    handle: LoreRevisionTree,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> + use<> {
+    info(
+        with_token(token),
+        LoreRevisionTreeInfoArgs { id: 6, handle },
+        callback,
+    )
+}
+
+/// The code `LORE_EVENT_REVISION_TREE_INFO` reports.
+fn info_code(event: &LoreEvent) -> Option<LoreErrorCode> {
+    match event {
+        LoreEvent::RevisionTreeInfo(data) => Some(data.error_code),
+        _ => None,
+    }
+}
+
+/// The revision record of a revision with metadata checks once, right before it reads the
+/// metadata, and stopped there reports the cancel on its terminal and `COMPLETE`, and reports the
+/// same record made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revision_record_stopped_at_its_check_reports_the_same_record_made_again() {
+    let (handle, store_handle_id, _, _, _) = read_tree("check-sweep-info").await;
+    sweep_read(
+        |token, callback| info_with(handle, token, callback),
+        INFO_FILE,
+        1,
+        |events, _| assert_cancelled_terminal(events, info_code),
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// A revision record waiting for its handle, held alone as a commit holds it, stops at a cancel and
+/// reports it on its terminal, and reports the same record made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revision_record_cancelled_while_its_handle_is_held_exclusively_reports_the_cancel() {
+    let (handle, store_handle_id, _, _, _) = read_tree("check-sweep-info-held").await;
+    a_read_cancelled_while_its_handle_is_held(
+        handle,
+        |token, callback| info_with(handle, token, callback),
+        (
+            INFO_FILE,
+            include_str!("../../../src/revision_tree/info.rs"),
+        ),
+        |events| assert_cancelled_terminal(events, info_code),
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// The revision record of a revision without metadata makes no check and no cancellable wait, and
+/// reports no metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revision_record_without_metadata_makes_no_check() {
+    let (handle, store_handle_id) =
+        load_handle("check-sweep-info-no-metadata", Partition::from(REPOSITORY)).await;
+    assert!(
+        handle_state(handle).0.metadata_hash().is_zero(),
+        "the revision has no metadata"
+    );
+    let events = made_without_a_check(|token, callback| info_with(handle, token, callback)).await;
+    let records: Vec<(i64, String, u32, LoreErrorCode)> = events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::RevisionTreeInfo(data) => Some((
+                data.creation_timestamp,
+                data.author_identity.as_str().to_string(),
+                data.metadata_key_count,
+                data.error_code,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        records,
+        [(0, String::new(), 0, LoreErrorCode::None)],
+        "the record carries no metadata"
+    );
+    release(handle, store_handle_id);
+}
+
+/// The file the metadata get checks and waits in.
+const METADATA_GET_FILE: &str = "lore/src/revision_tree/metadata_get.rs";
+
+/// The metadata get on `handle` of the branch the revision the tree is on was committed to, which
+/// only that revision holds, and of a key no revision holds, falling back to that revision,
+/// carrying `token`.
+fn get_with(
+    handle: LoreRevisionTree,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> + use<> {
+    metadata_get(
+        with_token(token),
+        LoreRevisionTreeMetadataGetArgs {
+            batch_id: BATCH_ID,
+            handle,
+            include_revision: 1,
+            entries: LoreArray::from_vec(vec![
+                LoreRevisionTreeMetadataGetEntry {
+                    entry_id: 1,
+                    key: LoreString::from_str(lore_revision::metadata::BRANCH),
+                },
+                LoreRevisionTreeMetadataGetEntry {
+                    entry_id: 2,
+                    key: LoreString::from_str("absent"),
+                },
+            ]),
+        },
+        callback,
+    )
+}
+
+/// Asserts that every entry of a metadata get of [`get_with`] reported the cancel once, then the
+/// batch terminal reporting the cancel, then `COMPLETE`. Takes the events.
+fn assert_every_get_cancelled(events: &Recorded) {
+    assert_eq!(
+        codes_of(events, 2, LoreErrorCode::Cancelled, |event| match event {
+            LoreEvent::RevisionTreeMetadataGetComplete(data) => {
+                Some((data.entry_id, data.error_code))
+            }
+            _ => None,
+        }),
+        [LoreErrorCode::Cancelled, LoreErrorCode::Cancelled],
+        "every entry is reported cancelled"
+    );
+}
+
+/// A metadata get falling back to the revision the tree is on checks once, right before it reads
+/// the revision's metadata, and stopped there reports every entry cancelled, then the batch
+/// terminal and `COMPLETE` with the cancelled status, and reads the same value made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_metadata_get_stopped_at_its_check_reads_the_same_values_made_again() {
+    let (handle, store_handle_id, _, _, _) = read_tree("check-sweep-metadata-get").await;
+    let (events, callback) = recording_callback();
+    assert_eq!(get_with(handle, 0, callback).await, 0, "the get");
+    assert!(
+        take_recorded(&events).iter().any(|event| matches!(
+            event,
+            LoreEvent::RevisionTreeMetadataGetComplete(data)
+                if data.entry_id == 1 && data.error_code == LoreErrorCode::None
+        )),
+        "the get reads the branch from the revision"
+    );
+    sweep_read(
+        |token, callback| get_with(handle, token, callback),
+        METADATA_GET_FILE,
+        1,
+        |events, _| assert_every_get_cancelled(events),
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// A metadata get falling back to the revision the tree is on, waiting for its handle, held alone
+/// as a commit holds it, stops at a cancel and reports every entry cancelled, and reads the same
+/// values made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_metadata_get_cancelled_while_its_handle_is_held_exclusively_reports_every_entry_cancelled()
+ {
+    let (handle, store_handle_id, _, _, _) = read_tree("check-sweep-metadata-get-held").await;
+    a_read_cancelled_while_its_handle_is_held(
+        handle,
+        |token, callback| get_with(handle, token, callback),
+        (
+            METADATA_GET_FILE,
+            include_str!("../../../src/revision_tree/metadata_get.rs"),
+        ),
+        assert_every_get_cancelled,
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// The metadata get on `handle` of [`KEY`] and of the branch the revision the tree is on was
+/// committed to, without `include_revision`, carrying `token`.
+fn get_pending_with(
+    handle: LoreRevisionTree,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> + use<> {
+    metadata_get(
+        with_token(token),
+        LoreRevisionTreeMetadataGetArgs {
+            batch_id: BATCH_ID,
+            handle,
+            include_revision: 0,
+            entries: LoreArray::from_vec(vec![
+                LoreRevisionTreeMetadataGetEntry {
+                    entry_id: 1,
+                    key: LoreString::from_str(KEY),
+                },
+                LoreRevisionTreeMetadataGetEntry {
+                    entry_id: 2,
+                    key: LoreString::from_str(lore_revision::metadata::BRANCH),
+                },
+            ]),
+        },
+        callback,
+    )
+}
+
+/// A metadata get without `include_revision` makes no check and no cancellable wait: counted, and
+/// swept to stop at its first check, it completes with status `0` and reads [`KEY`] as set on the
+/// handle, and not the branch, which only the revision holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_metadata_get_without_the_revision_makes_no_check_and_reads_the_handles_values() {
+    let (handle, store_handle_id, _, _, _) = read_tree("check-sweep-metadata-get-pending").await;
+    assert_eq!(set_key(handle, 0, None).await, 0, "the set");
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    for stop in [0, 1] {
+        let sweep = start_sweep(&within, stop);
+        let (events, callback) = recording_callback();
+        let status = get_pending_with(handle, token, callback).await;
+        end_sweep(&sweep);
+        assert_eq!(status, 0, "the get swept to stop at check {stop}");
+        assert_completed_once(&events, 0);
+        assert!(sweep.sites().is_empty(), "the get checks nowhere");
+        assert!(sweep.stopped_at().is_none(), "the get is not stopped");
+        let values: Vec<(u64, LoreMetadata, LoreErrorCode)> = take_recorded(&events)
+            .iter()
+            .filter_map(|event| match event {
+                LoreEvent::RevisionTreeMetadataGetComplete(data) => {
+                    Some((data.entry_id, data.value.clone(), data.error_code))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            values,
+            [(1, LoreMetadata::Numeric(1), LoreErrorCode::None)],
+            "the get reads the handle's value alone"
+        );
+    }
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// The file the listing checks and waits in.
+const LIST_CHILDREN_FILE: &str = "lore/src/revision_tree/list_children.rs";
+
+/// The listing of the children of `parent` on `handle`, carrying `token`.
+fn list_with(
+    handle: LoreRevisionTree,
+    parent: NodeID,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> + use<> {
+    list_children(
+        with_token(token),
+        LoreRevisionTreeListChildrenArgs {
+            id: 8,
+            handle,
+            parent_node_id: parent,
+        },
+        callback,
+    )
+}
+
+/// The code `LORE_EVENT_REVISION_TREE_LIST_CHILDREN_BEGIN` reports.
+fn begin_code(event: &LoreEvent) -> Option<LoreErrorCode> {
+    match event {
+        LoreEvent::RevisionTreeListChildrenBegin(data) => Some(data.error_code),
+        _ => None,
+    }
+}
+
+/// The children of the root of the revision [`LINK`] points to: `base` and [`DELETED`].
+const LINKED_CHILDREN: usize = 2;
+
+/// The checks of the listing through [`LINK`] before its header: before it reads the link's node,
+/// before it reads the linked revision, before it reads that revision's root node, and before it
+/// starts the listing.
+const LIST_CHECKS_BEFORE_HEADER: usize = 4;
+
+/// The checks of the listing through [`LINK`]: those before its header, and before each child and
+/// once it finds none left.
+const LIST_CHECKS: usize = LIST_CHECKS_BEFORE_HEADER + LINKED_CHILDREN + 1;
+
+/// The listing through a link checks before it reads the link's node, the linked revision and that
+/// revision's root node, before it starts the listing and before each next child. Stopped before
+/// the header, it reports the cancel on it and lists nothing; stopped after it, it reports the
+/// children before the stop and no more, with the cancelled status on `COMPLETE`. The same listing
+/// made again lists the same children.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listing_stopped_at_each_check_lists_the_same_children_made_again() {
+    let (handle, store_handle_id, _, _, link) = read_tree("check-sweep-list-children").await;
+    sweep_read(
+        |token, callback| list_with(handle, link, token, callback),
+        LIST_CHILDREN_FILE,
+        LIST_CHECKS,
+        |events, stop| {
+            let events = take_recorded(events);
+            let begins: Vec<LoreErrorCode> = events.iter().filter_map(begin_code).collect();
+            let children = events
+                .iter()
+                .filter(|event| matches!(event, LoreEvent::RevisionTreeChild(_)))
+                .count();
+            if stop <= LIST_CHECKS_BEFORE_HEADER {
+                assert_eq!(
+                    begins,
+                    [LoreErrorCode::Cancelled],
+                    "stopped at check {stop}"
+                );
+                assert_eq!(children, 0, "stopped at check {stop}");
+            } else {
+                assert_eq!(begins, [LoreErrorCode::None], "stopped at check {stop}");
+                assert_eq!(
+                    children,
+                    stop - LIST_CHECKS_BEFORE_HEADER - 1,
+                    "stopped at check {stop}"
+                );
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        listed_children(handle, link).await.len(),
+        LINKED_CHILDREN,
+        "the listing lists the linked revision's root"
+    );
+    release(handle, store_handle_id);
+}
+
+/// A listing waiting for its handle, held alone as a commit holds it, stops at a cancel and reports
+/// it on its header, and lists the same children made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listing_cancelled_while_its_handle_is_held_exclusively_reports_the_cancel() {
+    let (handle, store_handle_id, base, _, _) = read_tree("check-sweep-list-children-held").await;
+    a_read_cancelled_while_its_handle_is_held(
+        handle,
+        |token, callback| list_with(handle, base, token, callback),
+        (
+            LIST_CHILDREN_FILE,
+            include_str!("../../../src/revision_tree/list_children.rs"),
+        ),
+        |events| {
+            let events = take_recorded(events);
+            assert_eq!(
+                events.iter().filter_map(begin_code).collect::<Vec<_>>(),
+                [LoreErrorCode::Cancelled]
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, LoreEvent::RevisionTreeChild(_))),
+                "the listing lists nothing"
+            );
+        },
+    )
+    .await;
+    release(handle, store_handle_id);
+}
+
+/// The load of `revision` on `store`, carrying `token`.
+fn load_with(
+    store: LoreStore,
+    revision: Hash,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> + use<> {
+    load(
+        with_token(token),
+        LoreRevisionTreeLoadArgs {
+            store,
+            repository: Partition::from(REPOSITORY),
+            revision_hash: revision,
+        },
+        callback,
+    )
+}
+
+/// The load of a revision checks once, right before it loads it, and stopped there completes with
+/// the cancelled status, reports no handle and registers none, and the same load made again loads
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_stopped_at_its_check_registers_no_handle() {
+    let (handle, store_handle_id, _) = seeded_tree("check-sweep-load").await;
+    let store = LoreStore {
+        handle_id: store_handle_id,
+    };
+    let revision = handle_state(handle).0.revision();
+    assert!(!revision.is_zero(), "the tree is on a revision");
+    let trees = trees_on(store);
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = load_with(store, revision, token, callback).await;
+    end_sweep(&counting);
+    assert_eq!(status, 0, "the load run to its end");
+    assert_completed_once(&events, 0);
+    assert_eq!(
+        by_file(&counting.sites()),
+        BTreeMap::from([("lore/src/revision_tree/load.rs".to_string(), 1)]),
+        "the load checks where it is documented to"
+    );
+    let loaded = loaded_handle_id(&take_recorded(&events)).expect("the load reports its handle");
+    rt_handle::unregister(LoreRevisionTree { handle_id: loaded });
+
+    let sweep = start_sweep(&within, 1);
+    let (events, callback) = recording_callback();
+    let status = load_with(store, revision, token, callback).await;
+    end_sweep(&sweep);
+    assert!(sweep.stopped_at().is_some(), "stopped at the check");
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert!(
+        loaded_handle_id(&take_recorded(&events)).is_none(),
+        "the stopped load reports no handle"
+    );
+    assert_eq!(
+        trees_on(store),
+        trees,
+        "the stopped load registers no handle"
+    );
+
+    let again = load_tree_at(store, Partition::from(REPOSITORY), revision).await;
+    assert_eq!(trees_on(store), trees + 1, "the load made again registers");
+    rt_handle::unregister(again);
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// The load of the zero revision makes no check and no cancellable wait on a storage handle without
+/// a remote, and loads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_of_the_zero_revision_makes_no_check() {
+    let (handle, store_handle_id) =
+        load_handle("check-sweep-load-zero", Partition::from(REPOSITORY)).await;
+    let store = LoreStore {
+        handle_id: store_handle_id,
+    };
+    let events =
+        made_without_a_check(|token, callback| load_with(store, Hash::default(), token, callback))
+            .await;
+    let loaded = loaded_handle_id(&events).expect("the load reports its handle");
+    assert_eq!(trees_on(store), 2, "the load registers its handle");
+    rt_handle::unregister(LoreRevisionTree { handle_id: loaded });
+    release(handle, store_handle_id);
+}
+
+/// A load waiting for the connection to the remote of its storage handle stops at a cancel,
+/// reports no handle and registers none, and the same load made again once the remote answers
+/// loads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_cancelled_while_it_waits_for_its_connection_registers_no_handle() {
+    let root = lore_base::test_util::TempDir::new("lore-check-sweep-load-connect-");
+    crate::call::new_local_repository(root.path()).await;
+    let protocol = Arc::new(HeldProtocol::holding_environment());
+    let scheme = register_scheme(protocol.clone());
+    let store =
+        super::storage::open_handle_on_remote(root.path(), &format!("{scheme}://remote.invalid"))
+            .await;
+
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(load_with(store, Hash::default(), token, callback));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel(),
+        "lore/src/revision_tree/handle.rs",
+        "the load waits for its connection"
+    );
+    let status = within_ten_seconds(call).await;
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert!(
+        loaded_handle_id(&take_recorded(&events)).is_none(),
+        "the cancelled load reports no handle"
+    );
+    assert_eq!(trees_on(store), 0, "the cancelled load registers no handle");
+
+    protocol.release();
+    let loaded = load_tree(store, Partition::from(REPOSITORY)).await;
+    assert_eq!(trees_on(store), 1, "the load made again registers");
+    lore::cancel::destroy(token);
+    release(loaded, store.handle_id);
 }

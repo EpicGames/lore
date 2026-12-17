@@ -5,6 +5,9 @@
 
 use std::sync::Arc;
 
+use lore_base::cancellation::CancellationCheck;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::SlowDown;
 use lore_base::types::Hash;
@@ -26,6 +29,7 @@ use lore_revision::state::MAX_LINK_DEPTH;
 use lore_revision::state::State;
 use lore_revision::state::StateNodeChildrenWithNameIterator;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -60,6 +64,7 @@ pub struct LoreRevisionTreeListChildrenArgs {
 enum ListChildrenError {
     InvalidArguments,
     SlowDown,
+    Cancelled,
 }
 
 /// Emit one child entry. `kind` is derived from the node's flags.
@@ -106,20 +111,34 @@ fn invalid(reason: &str) -> ListChildrenError {
     })
 }
 
+/// Report the call `id` stopped by a cancel, on its header, and make its error.
+fn cancelled(id: u64) -> ListChildrenError {
+    emit_begin(
+        id,
+        RepositoryId::default(),
+        Hash::default(),
+        LoreErrorCode::Cancelled,
+    );
+    ListChildrenError::from(Cancelled)
+}
+
 /// Resolve `parent_id` to the directory whose children should be listed,
 /// following links to their target revision, answering
 /// `Some((state, repository, None))` for a discarded node, which lists as empty.
 /// Returns `Ok(None)` when the id is unknown, resolves to a non-directory (leaf)
 /// node, or points through a link to a node that no longer exists. Following is
 /// bounded by `MAX_LINK_DEPTH`: a chain longer than that, or a cycle, fails with
-/// `InvalidArguments` rather than looping forever.
+/// `InvalidArguments` rather than looping forever. Fails with `Cancelled` once `cancellation` is
+/// cancelled, checked before each node is read and before the revision of each link is read.
 async fn resolve_listing_target(
     mut state: Arc<State>,
     mut repository: Arc<RepositoryContext>,
     mut node_id: NodeID,
+    cancellation: &CancellationCheck,
 ) -> Result<Option<(Arc<State>, Arc<RepositoryContext>, Option<NodeID>)>, ListChildrenError> {
     let mut link_depth = 0usize;
     loop {
+        cancellation.check()?;
         let Ok(node) = state.node(repository.clone(), node_id).await else {
             return Ok(None);
         };
@@ -139,6 +158,7 @@ async fn resolve_listing_target(
         link_depth += 1;
         let link = node.linked_node();
         repository = repository.to_link_context(link.repository).await;
+        cancellation.check()?;
         state = State::deserialize(repository.clone(), link.revision)
             .await
             .map_err(|error| {
@@ -180,6 +200,14 @@ async fn resolve_listing_target(
 /// failure is therefore not attributable to this call on a multiplexed
 /// transport; callers treat a non-zero `Complete` after a successful header as
 /// "the listing was truncated".
+///
+/// A cancel stops the call while it waits for the handle, as a commit holds the handle alone,
+/// right before it reads the parent node and each node a link points to, right before it reads
+/// the revision a link points to, right before it starts the listing, and before it reads each
+/// next child, the end of the listing included. Stopped before the header, it reports `CANCELLED`
+/// on the header; after it, it reports no more children, a truncated listing, even when it had
+/// reported every child. Either way it fails with `Cancelled`. A read in flight runs to its end,
+/// so the reads in flight bound how long a cancel takes to stop it.
 pub fn list_children(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeListChildrenArgs,
@@ -194,7 +222,7 @@ async fn list_children_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -222,11 +250,15 @@ async fn list_children_impl(
                 return Err(invalid("parent node id is invalid"));
             }
 
-            let access = internal.access_shared().await;
+            let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+                return Err(cancelled(id));
+            };
+            let cancellation = CancellationCheck::current();
             let (list_state, list_repository, list_node) = match resolve_listing_target(
                 access.state(),
                 internal.repository_context.clone(),
                 parent_id,
+                &cancellation,
             )
             .await
             {
@@ -258,6 +290,9 @@ async fn list_children_impl(
                 return Ok(());
             };
 
+            if cancellation.check().is_err() {
+                return Err(cancelled(id));
+            }
             let mut children = match StateNodeChildrenWithNameIterator::new(
                 list_state,
                 list_repository,
@@ -283,6 +318,7 @@ async fn list_children_impl(
             emit_begin(id, begin_repository, begin_revision, LoreErrorCode::None);
 
             loop {
+                cancellation.check()?;
                 match children.next().await {
                     Ok(Some((child_id, child_node, name))) => {
                         emit_child(id, child_id, &name, list_node, &child_node);
@@ -298,6 +334,6 @@ async fn list_children_impl(
             }
             Ok(())
         },
-    )
+    ))
     .await
 }

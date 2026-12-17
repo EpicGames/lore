@@ -7,6 +7,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lore_base::cancellation::check_cancelled;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
@@ -24,9 +27,11 @@ use lore_revision::metadata::MetadataError;
 use lore_revision::metadata::MetadataType;
 use lore_revision::state::State;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
+use crate::revision_tree::call::cancel_entries;
 use crate::revision_tree::call::revision_tree_call;
 use crate::revision_tree::handle::LoreRevisionTree;
 use crate::revision_tree::handle::RevisionTreeInternal;
@@ -78,6 +83,7 @@ pub struct LoreRevisionTreeMetadataGetArgs {
 #[error_set]
 enum MetadataGetError {
     InvalidArguments,
+    Cancelled,
 }
 
 impl MetadataGetError {
@@ -131,6 +137,16 @@ fn emit_batch_complete(batch_id: u64, error_code: LoreErrorCode) {
 fn reject(entry_id: u64, entry_index: usize, key: &str, reason: &str) -> MetadataGetError {
     emit_get_complete(entry_id, key, no_value(), LoreErrorCode::InvalidArguments);
     MetadataGetError::invalid(format!("entry {entry_index}: {reason}"))
+}
+
+/// Report every one of `entries` cancelled, carrying [`no_value`], and make the call's error,
+/// `Cancelled`.
+fn cancel_gets(entries: &[LoreRevisionTreeMetadataGetEntry]) -> MetadataGetError {
+    cancel_entries(
+        entries,
+        |entry, code| emit_get_complete(entry.entry_id, entry.key.as_str(), no_value(), code),
+        "metadata gets",
+    )
 }
 
 /// Check every entry against the rest of the batch. Reads nothing; the first
@@ -205,7 +221,8 @@ fn resolve_from_pending(
 /// a value the parent carries is not one this revision will have unless it is
 /// set here too. The fragment is deserialized once for the whole batch — that,
 /// rather than any fan-out, is what batching buys here. A revision carrying no
-/// metadata fragment answers nothing, which is not a failure.
+/// metadata fragment answers nothing, which is not a failure. A cancel right
+/// before the fragment is read reports every entry cancelled.
 async fn resolve_from_revision(
     internal: &Arc<RevisionTreeInternal>,
     state: &State,
@@ -218,6 +235,9 @@ async fn resolve_from_revision(
     let metadata_hash = state.metadata_hash();
     if metadata_hash.is_zero() {
         return Ok(());
+    }
+    if check_cancelled().is_err() {
+        return Err(cancel_gets(entries));
     }
     let frozen = Metadata::deserialize(internal.repository_context.clone(), metadata_hash)
         .await
@@ -309,6 +329,12 @@ fn emit_resolved(entries: &[LoreRevisionTreeMetadataGetEntry], resolved: &[Resol
 /// deserialized once for the whole batch — that, rather than any fan-out, is
 /// what batching buys here; the work per key is a buffer lookup. A fragment that
 /// cannot be read fails the call. Keys are reported in entry order.
+///
+/// With `include_revision` set, a cancel stops the call while it waits for the handle, as a commit
+/// holds the handle alone, and right before it reads the loaded revision's fragment. Stopped
+/// there, it reports every entry `CANCELLED` and fails with `Cancelled`. Once that read has
+/// started, the call runs to its end and reports its own status. Without the flag, a cancel does
+/// not stop it.
 pub fn metadata_get(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeMetadataGetArgs,
@@ -331,7 +357,9 @@ async fn metadata_get_batch(
 
     let mut resolved = resolve_from_pending(&internal, entries);
     if args.include_revision != 0 {
-        let access = internal.access_shared().await;
+        let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+            return Err(cancel_gets(entries));
+        };
         resolve_from_revision(&internal, &access.state(), entries, &mut resolved).await?;
     }
     emit_resolved(entries, &resolved);
@@ -344,7 +372,7 @@ async fn metadata_get_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -359,6 +387,6 @@ async fn metadata_get_impl(
             emit_batch_complete(batch_id, LoreErrorCode::of(&result));
             result
         },
-    )
+    ))
     .await
 }

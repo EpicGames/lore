@@ -4,6 +4,9 @@
 //! `NodeID` against the loaded revision tree. An empty path resolves to the
 //! root node id. The verb does not touch disk.
 
+use lore_base::cancellation::check_cancelled;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::types::Hash;
 use lore_base::types::RepositoryId;
@@ -18,6 +21,7 @@ use lore_revision::node::INVALID_NODE;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -49,6 +53,7 @@ pub struct LoreRevisionTreeResolvePathArgs {
 #[error_set]
 enum ResolvePathError {
     InvalidArguments,
+    Cancelled,
 }
 
 fn emit_resolve_complete(
@@ -68,6 +73,18 @@ fn emit_resolve_complete(
     .send();
 }
 
+/// Report the call `id` stopped by a cancel, on its terminal, and make its error.
+fn cancelled(id: u64) -> ResolvePathError {
+    emit_resolve_complete(
+        id,
+        INVALID_NODE,
+        RepositoryId::default(),
+        Hash::default(),
+        LoreErrorCode::Cancelled,
+    );
+    ResolvePathError::from(Cancelled)
+}
+
 /// Resolve a UTF-8 path against the loaded revision tree to a `NodeID`.
 ///
 /// On success the caller receives `LORE_EVENT_REVISION_TREE_RESOLVE_PATH_COMPLETE`
@@ -78,6 +95,11 @@ fn emit_resolve_complete(
 /// `error_code = INVALID_ARGUMENTS`. A path that is not valid UTF-8 never
 /// reaches the verb — the entry point rejects the call before dispatching it, so
 /// no `RESOLVE_PATH_COMPLETE` fires. The verb materializes no bytes to disk.
+///
+/// A cancel stops the call while it waits for the handle, as a commit holds the handle alone, and
+/// right before it walks a non-empty path. Stopped there, it reports `CANCELLED` on
+/// `RESOLVE_PATH_COMPLETE` and fails with `Cancelled`. Once the walk has started, it reads the tree
+/// for every component of the path and reports its own status.
 pub fn resolve_path(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeResolvePathArgs,
@@ -92,7 +114,7 @@ async fn resolve_path_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -110,7 +132,9 @@ async fn resolve_path_impl(
         async move |internal, args: LoreRevisionTreeResolvePathArgs| {
             let id = args.id;
             let path = args.path.as_str();
-            let access = internal.access_shared().await;
+            let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+                return Err(cancelled(id));
+            };
             let state = access.state();
 
             if path.is_empty() {
@@ -124,6 +148,9 @@ async fn resolve_path_impl(
                 return Ok(());
             }
 
+            if check_cancelled().is_err() {
+                return Err(cancelled(id));
+            }
             match state
                 .locate_node(internal.repository_context.clone(), path)
                 .await
@@ -175,6 +202,6 @@ async fn resolve_path_impl(
                 }
             }
         },
-    )
+    ))
     .await
 }

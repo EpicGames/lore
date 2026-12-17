@@ -24,6 +24,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use dashmap::DashMap;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::NoRemote;
 use lore_base::types::Partition;
 use lore_revision::metadata::Metadata;
@@ -351,20 +353,24 @@ pub(crate) fn unregister(handle: LoreRevisionTree) -> Option<Arc<RevisionTreeInt
 /// remote state on success; a connection failure propagates as `Failed`.
 /// Absent a remote endpoint the context resolves directly to the `Offline`
 /// terminal state.
+///
+/// The wait for the connection gives way at a cancel of the current call, with
+/// `Cancelled`. The connect runs to its end as the library's work, and a later
+/// call takes the connection it establishes.
 #[lore_macro::test_pub]
 pub(crate) async fn synth_repository_context(
     store: &StoreInternal,
     repository: Partition,
-) -> Arc<RepositoryContext> {
+) -> Result<Arc<RepositoryContext>, Cancelled> {
     let remote_result = match store.remote.as_ref() {
-        Some(endpoint) => endpoint.connection(repository).await,
+        Some(endpoint) => unless_cancelled(endpoint.connection(repository)).await?,
         None => Err(ProtocolError::from(NoRemote)),
     };
-    Arc::new(
+    Ok(Arc::new(
         store
             .repository_context(repository, remote_result)
             .with_write_token(StoreInternal::in_memory_write_token()),
-    )
+    ))
 }
 
 /// RAII guard protecting an in-flight op. Obtained via

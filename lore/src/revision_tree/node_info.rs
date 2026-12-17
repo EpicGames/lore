@@ -4,6 +4,9 @@
 //! `NodeID`. The record is uniform across every node, including the root;
 //! revision-level metadata is served separately by `lore_revision_tree_info`.
 
+use lore_base::cancellation::check_cancelled;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::types::Address;
 use lore_error_set::prelude::*;
@@ -20,6 +23,7 @@ use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
 use lore_revision::node::ROOT_NODE;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -52,6 +56,7 @@ pub struct LoreRevisionTreeNodeInfoArgs {
 #[error_set]
 enum NodeInfoError {
     InvalidArguments,
+    Cancelled,
 }
 
 fn invalid(reason: &str) -> NodeInfoError {
@@ -73,6 +78,12 @@ fn emit_node_info_error(id: u64, error_code: LoreErrorCode) {
     .send();
 }
 
+/// Report the call `id` stopped by a cancel, on its terminal, and make its error.
+fn cancelled(id: u64) -> NodeInfoError {
+    emit_node_info_error(id, LoreErrorCode::Cancelled);
+    NodeInfoError::from(Cancelled)
+}
+
 /// Fetch the per-node record for a single node id.
 ///
 /// On success the caller receives `LORE_EVENT_REVISION_TREE_NODE_INFO` carrying
@@ -92,6 +103,10 @@ fn emit_node_info_error(id: u64, error_code: LoreErrorCode) {
 /// as a zeroed record with an empty name; since every non-root node has a
 /// non-empty name, such an id is rejected with `INVALID_ARGUMENTS` rather than
 /// reported as a bogus record (consistent with `node_path`).
+///
+/// A cancel stops the call while it waits for the handle, as a commit holds the handle alone, and
+/// right before it reads the node. Stopped there, it reports `CANCELLED` on its terminal and fails
+/// with `Cancelled`. Once it reads the node, the call runs to its end and reports its own status.
 pub fn node_info(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeNodeInfoArgs,
@@ -106,7 +121,7 @@ async fn node_info_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -124,9 +139,14 @@ async fn node_info_impl(
                 return Err(invalid("node id is invalid"));
             }
 
-            let access = internal.access_shared().await;
+            let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+                return Err(cancelled(id));
+            };
             let state = access.state();
 
+            if check_cancelled().is_err() {
+                return Err(cancelled(id));
+            }
             let Ok(node) = state
                 .node(internal.repository_context.clone(), node_id)
                 .await
@@ -195,6 +215,6 @@ async fn node_info_impl(
             .send();
             Ok(())
         },
-    )
+    ))
     .await
 }

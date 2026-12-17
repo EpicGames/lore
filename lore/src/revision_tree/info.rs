@@ -5,6 +5,9 @@
 //! identity, and metadata key count from the revision's Metadata fragment.
 //! Revision-scoped; it takes no node id.
 
+use lore_base::cancellation::check_cancelled;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
@@ -15,6 +18,7 @@ use lore_revision::interface::LoreString;
 use lore_revision::metadata::CREATED_BY;
 use lore_revision::metadata::Metadata;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -45,6 +49,7 @@ pub struct LoreRevisionTreeInfoArgs {
 #[error_set]
 enum InfoError {
     InvalidArguments,
+    Cancelled,
 }
 
 /// Emit the id-carrying terminal for a failed `info`: zeroed fields plus the
@@ -58,6 +63,12 @@ fn emit_info_error(id: u64, error_code: LoreErrorCode) {
     .send();
 }
 
+/// Report the call `id` stopped by a cancel, on its terminal, and make its error.
+fn cancelled(id: u64) -> InfoError {
+    emit_info_error(id, LoreErrorCode::Cancelled);
+    InfoError::from(Cancelled)
+}
+
 /// Fetch the loaded revision's record-level metadata.
 ///
 /// On success the caller receives `LORE_EVENT_REVISION_TREE_INFO` carrying the
@@ -68,6 +79,11 @@ fn emit_info_error(id: u64, error_code: LoreErrorCode) {
 /// Metadata fragment reports zeroed metadata fields (not an error); a
 /// present-but-unreadable fragment reports the read's own `error_code` and
 /// completes with `INTERNAL`. The verb materializes no bytes to disk.
+///
+/// A cancel stops the call while it waits for the handle, as a commit holds the handle alone, and
+/// right before it reads the revision's Metadata fragment. Stopped there, it reports `CANCELLED` on
+/// its terminal and fails with `Cancelled`. Once that read has started, the call runs to its end
+/// and reports its own status.
 pub fn info(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeInfoArgs,
@@ -82,7 +98,7 @@ async fn info_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -94,13 +110,18 @@ async fn info_impl(
         async move |internal, args: LoreRevisionTreeInfoArgs| {
             let id = args.id;
 
-            let access = internal.access_shared().await;
+            let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+                return Err(cancelled(id));
+            };
             let state = access.state();
 
             let metadata_hash = state.metadata_hash();
             let metadata = if metadata_hash.is_zero() {
                 Metadata::default()
             } else {
+                if check_cancelled().is_err() {
+                    return Err(cancelled(id));
+                }
                 match Metadata::deserialize(internal.repository_context.clone(), metadata_hash)
                     .await
                 {
@@ -135,6 +156,6 @@ async fn info_impl(
             .send();
             Ok(())
         },
-    )
+    ))
     .await
 }

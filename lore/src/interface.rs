@@ -10164,7 +10164,14 @@ pub type LoreRevisionTreeLoadArgs = crate::revision_tree::load::LoreRevisionTree
 /// `(store, repository, revision_hash)` tuple. `revision_hash == 0` opens an
 /// empty tree suitable for committing an initial revision.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for the connection to the remote of the storage handle to
+/// be established, and right before it loads a revision other than `0`. Stopped there, the call
+/// registers no handle, sends no `LORE_EVENT_REVISION_TREE_LOADED`, and completes with
+/// `LORE_ERROR_CODE_CANCELLED`. A connect the call waited for runs to its end without it, and a
+/// later call takes the connection it established. Once the load of the revision has started, the
+/// call takes no cancel: it completes as it does with no cancel and reports its own status. That
+/// load, which can fetch from the remote, bounds the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// Apart from that connection, a cancel changes nothing a later call can observe.
 ///
 /// The tree keeps the storage handle's claim on its stores for as long as it is
 /// open, past `lore_storage_close` on that handle.
@@ -10183,7 +10190,14 @@ pub extern "C" fn lore_revision_tree_load(
 
 /// Open a memory-based revision tree handle (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for the connection to the remote of the storage handle to
+/// be established, and right before it loads a revision other than `0`. Stopped there, the call
+/// registers no handle, sends no `LORE_EVENT_REVISION_TREE_LOADED`, and completes with
+/// `LORE_ERROR_CODE_CANCELLED`. A connect the call waited for runs to its end without it, and a
+/// later call takes the connection it established. Once the load of the revision has started, the
+/// call takes no cancel: it completes as it does with no cancel and reports its own status. That
+/// load, which can fetch from the remote, bounds the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// Apart from that connection, a cancel changes nothing a later call can observe.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_load_async(
     globals: &LoreGlobalArgs,
@@ -10241,7 +10255,13 @@ pub type LoreRevisionTreeResolvePathArgs =
 /// Resolve a UTF-8 path against a loaded revision tree to a node id. An empty
 /// path resolves to the root node.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// and right before it walks a non-empty path. Stopped there, the call reports
+/// `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_RESOLVE_PATH_COMPLETE` and on
+/// `LORE_EVENT_COMPLETE`. Once the walk has started, the call runs to its end and reports its own
+/// status. The walk's reads of the tree for each component of the path, which can fetch from the
+/// remote and run to their end, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The handle
+/// stays usable, and a cancel changes nothing a later call can observe.
 ///
 /// | Terminal event                                       | Payload                                             | Notes                                                       |
 /// |------------------------------------------------------|-----------------------------------------------------|-------------------------------------------------------------|
@@ -10257,7 +10277,13 @@ pub extern "C" fn lore_revision_tree_resolve_path(
 
 /// Resolve a UTF-8 path against a loaded revision tree (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// and right before it walks a non-empty path. Stopped there, the call reports
+/// `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_RESOLVE_PATH_COMPLETE` and on
+/// `LORE_EVENT_COMPLETE`. Once the walk has started, the call runs to its end and reports its own
+/// status. The walk's reads of the tree for each component of the path, which can fetch from the
+/// remote and run to their end, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The handle
+/// stays usable, and a cancel changes nothing a later call can observe.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_resolve_path_async(
     globals: &LoreGlobalArgs,
@@ -10272,7 +10298,16 @@ pub type LoreRevisionTreeListChildrenArgs =
 
 /// Stream the children of a directory node in a loaded revision tree.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// right before it reads the parent node and each node a link points to, right before it reads the
+/// revision a link points to, right before it starts the listing, and before it reads each next
+/// child, the end of the listing included. Stopped before
+/// `LORE_EVENT_REVISION_TREE_LIST_CHILDREN_BEGIN`, the call reports `LORE_ERROR_CODE_CANCELLED`
+/// there and on `LORE_EVENT_COMPLETE`. Stopped after it, the call reports no more children and
+/// completes with `LORE_ERROR_CODE_CANCELLED`, a truncated listing, even when it had reported
+/// every child. The reads in flight, which can fetch from the remote, run to their end and bound
+/// the time from the cancel to `LORE_EVENT_COMPLETE`. The handle stays usable, and a cancel changes
+/// nothing a later call can observe.
 ///
 /// Moves and deletions on the same handle may run beside the listing: a child
 /// moved away meanwhile may be left out, and a child may be reported twice. A
@@ -10294,7 +10329,16 @@ pub extern "C" fn lore_revision_tree_list_children(
 
 /// Stream the children of a directory node (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// right before it reads the parent node and each node a link points to, right before it reads the
+/// revision a link points to, right before it starts the listing, and before it reads each next
+/// child, the end of the listing included. Stopped before
+/// `LORE_EVENT_REVISION_TREE_LIST_CHILDREN_BEGIN`, the call reports `LORE_ERROR_CODE_CANCELLED`
+/// there and on `LORE_EVENT_COMPLETE`. Stopped after it, the call reports no more children and
+/// completes with `LORE_ERROR_CODE_CANCELLED`, a truncated listing, even when it had reported
+/// every child. The reads in flight, which can fetch from the remote, run to their end and bound
+/// the time from the cancel to `LORE_EVENT_COMPLETE`. The handle stays usable, and a cancel changes
+/// nothing a later call can observe.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_list_children_async(
     globals: &LoreGlobalArgs,
@@ -10355,7 +10399,12 @@ pub type LoreRevisionTreeNodeInfoArgs =
 
 /// Fetch the per-node record for a single node id in a loaded revision tree.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// and right before it reads the node. Stopped there, the call reports `LORE_ERROR_CODE_CANCELLED`
+/// on its `LORE_EVENT_REVISION_TREE_NODE_INFO` and on `LORE_EVENT_COMPLETE`. Once it reads the
+/// node, the call runs to its end and reports its own status. Its reads of the node and its name,
+/// which can fetch from the remote, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The
+/// handle stays usable, and a cancel changes nothing a later call can observe.
 ///
 /// | Terminal event                          | Payload                                     | Notes                                                          |
 /// |-----------------------------------------|---------------------------------------------|----------------------------------------------------------------|
@@ -10371,7 +10420,12 @@ pub extern "C" fn lore_revision_tree_node_info(
 
 /// Fetch the per-node record for a single node id (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// and right before it reads the node. Stopped there, the call reports `LORE_ERROR_CODE_CANCELLED`
+/// on its `LORE_EVENT_REVISION_TREE_NODE_INFO` and on `LORE_EVENT_COMPLETE`. Once it reads the
+/// node, the call runs to its end and reports its own status. Its reads of the node and its name,
+/// which can fetch from the remote, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The
+/// handle stays usable, and a cancel changes nothing a later call can observe.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_node_info_async(
     globals: &LoreGlobalArgs,
@@ -10386,7 +10440,12 @@ pub type LoreRevisionTreeInfoArgs = crate::revision_tree::info::LoreRevisionTree
 /// Fetch the loaded revision's record-level metadata (parents, creation
 /// timestamp, author identity, metadata key count). Revision-scoped — no node id.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// and right before it reads the revision's metadata. Stopped there, the call reports
+/// `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_INFO` and on `LORE_EVENT_COMPLETE`.
+/// Once that read has started, the call runs to its end and reports its own status. The read, which
+/// can fetch from the remote, bounds the time from the cancel to `LORE_EVENT_COMPLETE`. The handle
+/// stays usable, and a cancel changes nothing a later call can observe.
 ///
 /// | Terminal event                     | Payload                                | Notes                                                   |
 /// |------------------------------------|----------------------------------------|---------------------------------------------------------|
@@ -10402,7 +10461,12 @@ pub extern "C" fn lore_revision_tree_info(
 
 /// Fetch the loaded revision's record-level metadata (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// and right before it reads the revision's metadata. Stopped there, the call reports
+/// `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_INFO` and on `LORE_EVENT_COMPLETE`.
+/// Once that read has started, the call runs to its end and reports its own status. The read, which
+/// can fetch from the remote, bounds the time from the cancel to `LORE_EVENT_COMPLETE`. The handle
+/// stays usable, and a cancel changes nothing a later call can observe.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_info_async(
     globals: &LoreGlobalArgs,
@@ -10418,7 +10482,13 @@ pub type LoreRevisionTreeNodePathArgs =
 /// Reconstruct the full UTF-8 path for a node id by walking parent pointers,
 /// relative to the handle's own tree root.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// and right before it walks the node's parents. Stopped there, the call reports
+/// `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_NODE_PATH` and on
+/// `LORE_EVENT_COMPLETE`. Once the walk has started, the call runs to its end and reports its own
+/// status. The walk's reads of the tree for each level of the node's depth, which can fetch from
+/// the remote and run to their end, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The
+/// handle stays usable, and a cancel changes nothing a later call can observe.
 ///
 /// | Terminal event                       | Payload                                     | Notes                                                  |
 /// |--------------------------------------|---------------------------------------------|--------------------------------------------------------|
@@ -10434,7 +10504,13 @@ pub extern "C" fn lore_revision_tree_node_path(
 
 /// Reconstruct the full UTF-8 path for a node id (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// and right before it walks the node's parents. Stopped there, the call reports
+/// `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_NODE_PATH` and on
+/// `LORE_EVENT_COMPLETE`. Once the walk has started, the call runs to its end and reports its own
+/// status. The walk's reads of the tree for each level of the node's depth, which can fetch from
+/// the remote and run to their end, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The
+/// handle stays usable, and a cancel changes nothing a later call can observe.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_node_path_async(
     globals: &LoreGlobalArgs,
@@ -10911,7 +10987,15 @@ pub type LoreRevisionTreeMetadataGetArgs =
 
 /// Read a batch of metadata values from a loaded revision tree.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, with `include_revision` set, while it waits for a
+/// `lore_revision_tree_commit` on the handle to end, and right before it reads the loaded
+/// revision's metadata. Stopped there, the call reports each entry with `LORE_ERROR_CODE_CANCELLED`
+/// on its `LORE_EVENT_REVISION_TREE_METADATA_GET_COMPLETE`, and reports `LORE_ERROR_CODE_CANCELLED`
+/// on `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE` and `LORE_EVENT_COMPLETE`. Once that read has
+/// started, the call runs to its end and reports its own status. The read, which can fetch from the
+/// remote, bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Without `include_revision`,
+/// the call reads only the handle, and a cancel does not stop it. The handle stays usable, and a
+/// cancel changes nothing a later call can observe.
 ///
 /// By default this reads only the **revision being built** — what
 /// `lore_revision_tree_metadata_set` recorded on this handle, which is exactly
@@ -10954,7 +11038,15 @@ pub extern "C" fn lore_revision_tree_metadata_get(
 
 /// Read a batch of metadata values from a loaded revision tree (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, with `include_revision` set, while it waits for a
+/// `lore_revision_tree_commit` on the handle to end, and right before it reads the loaded
+/// revision's metadata. Stopped there, the call reports each entry with `LORE_ERROR_CODE_CANCELLED`
+/// on its `LORE_EVENT_REVISION_TREE_METADATA_GET_COMPLETE`, and reports `LORE_ERROR_CODE_CANCELLED`
+/// on `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE` and `LORE_EVENT_COMPLETE`. Once that read has
+/// started, the call runs to its end and reports its own status. The read, which can fetch from the
+/// remote, bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Without `include_revision`,
+/// the call reads only the handle, and a cancel does not stop it. The handle stays usable, and a
+/// cancel changes nothing a later call can observe.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_metadata_get_async(
     globals: &LoreGlobalArgs,

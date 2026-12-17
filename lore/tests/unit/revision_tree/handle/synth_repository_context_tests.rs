@@ -40,7 +40,9 @@ async fn synth_repository_context_round_trips_empty_state_via_zero_hash_deserial
     let store = in_memory_for_tests("synth-context-test").await;
     let partition = Partition::from([0x77u8; 16]);
 
-    let repo_context = synth_repository_context(&store, partition).await;
+    let repo_context = synth_repository_context(&store, partition)
+        .await
+        .expect("nothing cancels the call");
 
     State::deserialize(repo_context.clone(), Hash::default())
         .await
@@ -70,7 +72,9 @@ async fn synth_repository_contexts_leave_no_session_pool_pinned_on_the_connectio
 
     under_globals(LoreGlobalArgs::default(), async {
         for started in 1..=2 {
-            let context = synth_repository_context(&store, partition).await;
+            let context = synth_repository_context(&store, partition)
+                .await
+                .expect("nothing cancels the call");
             context.session_pool("tree").await.expect("starts a pool");
             drop(context);
             assert_eq!(connection.storage_session_starts(), started);
@@ -95,7 +99,9 @@ async fn synth_repository_context_trusts_the_remote_as_the_handle_does() {
         };
 
         let options = under_globals(globals, async {
-            let context = synth_repository_context(&store, partition).await;
+            let context = synth_repository_context(&store, partition)
+                .await
+                .expect("nothing cancels the call");
             read_options_from_repository(&context)
         })
         .await;
