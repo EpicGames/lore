@@ -1028,3 +1028,130 @@ async fn metadata_larger_than_a_fragment_is_uploaded_whole() {
     })
     .await;
 }
+
+/// A value of each type, with its key, as a metadata buffer stores it.
+fn one_value_of_each_type() -> [(&'static str, Vec<u8>, MetadataType); 7] {
+    let address = Address {
+        hash: Hash::from([3; 32]),
+        context: Context::from([4; 16]),
+    };
+    [
+        (
+            "address",
+            zerocopy::IntoBytes::as_bytes(&address).to_vec(),
+            MetadataType::Address,
+        ),
+        ("flag", vec![1], MetadataType::Boolean),
+        ("context", vec![5; 16], MetadataType::Context),
+        ("hash", vec![6; 32], MetadataType::Hash),
+        ("count", 25u64.to_le_bytes().to_vec(), MetadataType::Numeric),
+        ("text", b"25".to_vec(), MetadataType::String),
+        ("blob", vec![0xde, 0xad], MetadataType::Binary),
+    ]
+}
+
+/// Metadata holding each of `values`.
+fn metadata_holding(values: &[(&str, Vec<u8>, MetadataType)]) -> Metadata {
+    let mut metadata = Metadata::new();
+    for (key, value, value_type) in values {
+        metadata.set_typed(key, value, *value_type).unwrap();
+    }
+    metadata
+}
+
+/// Metadata holds a key whatever the type of its value, a type this build doesn't know included,
+/// and no key it doesn't store.
+#[test]
+fn holds_key_answers_for_a_value_of_any_type() {
+    let values = one_value_of_each_type();
+    let metadata = metadata_holding(&values);
+
+    for (key, _, value_type) in &values {
+        assert!(
+            metadata.holds_key(key),
+            "{key} holds a {value_type:?} value"
+        );
+    }
+    assert!(!metadata.holds_key("absent"));
+    assert!(!Metadata::new().holds_key("text"));
+
+    let entries = [("first", "a"), ("key", "value")];
+    let mut unknown = metadata_of(&entries);
+    plant_unknown_tag(&mut unknown, &entries, 1);
+    assert!(unknown.holds_key("key"), "a type this build doesn't know");
+    assert!(unknown.holds_key("first"));
+    assert!(!unknown.holds_key("absent"));
+}
+
+/// Metadata holds a value where the stored type and bytes both equal the value's, for each type:
+/// text `25` is not the number 25, a value of another type with the same bytes is not the value,
+/// and neither is another value of the same type, or the value under another key.
+#[test]
+fn holds_value_matches_the_type_and_the_value() {
+    let values = one_value_of_each_type();
+    let metadata = metadata_holding(&values);
+
+    for (key, value, value_type) in &values {
+        assert!(
+            metadata.holds_value(key, value, *value_type),
+            "{key} holds its {value_type:?} value"
+        );
+        if *value_type != MetadataType::Boolean {
+            let mut other = value.clone();
+            other[0] ^= 0x80;
+            assert!(
+                !metadata.holds_value(key, &other, *value_type),
+                "{key} holds another {value_type:?} value"
+            );
+        }
+        if *value_type != MetadataType::Binary {
+            assert!(
+                !metadata.holds_value(key, value, MetadataType::Binary),
+                "{key} holds its bytes as a binary value"
+            );
+        }
+        assert!(!metadata.holds_value("absent", value, *value_type));
+    }
+    assert!(!metadata.holds_value("text", &25u64.to_le_bytes(), MetadataType::Numeric));
+    assert!(!metadata.holds_value("count", b"25", MetadataType::String));
+    assert!(!metadata.holds_value("count", &25u64.to_le_bytes(), MetadataType::Binary));
+}
+
+/// A Boolean value is true where its stored byte is not zero: any two true values are equal, and
+/// a false value equals only a false one.
+#[test]
+fn holds_value_reads_any_non_zero_boolean_byte_as_true() {
+    let metadata = metadata_holding(&[
+        ("two", vec![2], MetadataType::Boolean),
+        ("off", vec![0], MetadataType::Boolean),
+    ]);
+
+    for truth in [[1u8], [2], [0xff]] {
+        assert!(
+            metadata.holds_value("two", &truth, MetadataType::Boolean),
+            "{truth:?}"
+        );
+        assert!(
+            !metadata.holds_value("off", &truth, MetadataType::Boolean),
+            "{truth:?}"
+        );
+    }
+    assert!(metadata.holds_value("off", &[0], MetadataType::Boolean));
+    assert!(!metadata.holds_value("two", &[0], MetadataType::Boolean));
+    assert!(!metadata.holds_value("two", &[2], MetadataType::Numeric));
+}
+
+/// A key stored under a type this build doesn't know holds no value, whatever the value's bytes.
+#[test]
+fn holds_value_refuses_a_type_this_build_does_not_know() {
+    let entries = [("key", "value")];
+    let mut metadata = metadata_of(&entries);
+    plant_unknown_tag(&mut metadata, &entries, 0);
+
+    for value_type in [MetadataType::String, MetadataType::Binary] {
+        assert!(
+            !metadata.holds_value("key", b"value", value_type),
+            "{value_type:?}"
+        );
+    }
+}

@@ -206,6 +206,12 @@ pub enum LoreCommand {
     ScopePurge(crate::scope::LoreScopePurgeArgs),
     RepositoryPrefetch(crate::repository::LoreRepositoryPrefetchArgs),
     RevisionTreeLinkList(crate::revision_tree::link_list::LoreRevisionTreeLinkListArgs),
+    RevisionGraphRevisionFindKey(
+        crate::revision_graph::revision_find::LoreRevisionGraphRevisionFindKeyArgs,
+    ),
+    RevisionGraphRevisionFindValue(
+        crate::revision_graph::revision_find::LoreRevisionGraphRevisionFindValueArgs,
+    ),
 }
 
 impl LoreCommand {

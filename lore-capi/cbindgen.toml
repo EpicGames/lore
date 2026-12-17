@@ -150,6 +150,8 @@ include = [
     "LoreRevisionGraphBranchSyncArgs",
     "LoreRevisionGraphBranchPushOptions",
     "LoreRevisionGraphBranchPushArgs",
+    "LoreRevisionGraphRevisionFindKeyArgs",
+    "LoreRevisionGraphRevisionFindValueArgs",
 ]
 
 [export.rename]
@@ -701,6 +703,8 @@ include = [
 "LoreRevisionGraphBranchSyncArgs" = "lore_revision_graph_branch_sync_args_t"
 "LoreRevisionGraphBranchPushOptions" = "lore_revision_graph_branch_push_options_t"
 "LoreRevisionGraphBranchPushArgs" = "lore_revision_graph_branch_push_args_t"
+"LoreRevisionGraphRevisionFindKeyArgs" = "lore_revision_graph_revision_find_key_args_t"
+"LoreRevisionGraphRevisionFindValueArgs" = "lore_revision_graph_revision_find_value_args_t"
 "LoreString" = "lore_string_t"
 "LoreArray_instance_id" = "lore_instance_id_array_t"
 "LoreStringArray" = "lore_string_array_t"

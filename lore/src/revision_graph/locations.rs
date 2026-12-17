@@ -5,13 +5,16 @@
 //! Each builder makes a context over the storage handle's stores, which the call drops when it
 //! returns: [`local_read_context`] and [`local_write_context`] for the local store,
 //! [`remote_read_context`] for the remote, with its revision service in
-//! [`remote_revision_service`], and [`full_context`] for both.
+//! [`remote_revision_service`], [`remote_cached_context`] for the remote read through the local
+//! store, and [`full_context`] for both.
 //! The local store's context is offline, so work through it never reaches the remote. The remote's
 //! context reads immutable data from the remote alone and stores none of it in the local store, in
 //! each read that takes its options from the context
 //! ([`read_options_from_repository`](lore_revision::immutable::read_options_from_repository)). Its
 //! mutable store is the local one: work at the remote reaches the remote's mutable state through
-//! RPCs, and a mutable read through it reads the local store.
+//! RPCs, and a mutable read through it reads the local store. The remote's caching context reads
+//! immutable data from the local store where it holds it, and otherwise from the remote, and stores
+//! there what it fetches.
 //! A mutable store write needs a write token, which only a context for writing carries; an
 //! immutable write needs none. Every context trusts the remote as the storage handle does, and
 //! holds its session pools itself or takes them from the storage handle's endpoint, so none stays
@@ -283,6 +286,30 @@ pub fn remote_read_context<'a>(
 ) -> impl Future<Output = Result<Arc<RepositoryContext>, RevisionGraphError>> + 'a {
     connected_context(store, repository, remote)
         .map(|connected| connected.map(|context| Arc::new(context.reading_remote_only())))
+}
+
+/// A context over the remote that reads through the local store: connected over `remote`, the
+/// storage handle's endpoint, which holds its session pools; reading immutable data from the local
+/// store where it holds it, and otherwise from the remote; storing what it fetches from the remote
+/// in the local store; and without a write token.
+///
+/// Returns the connect's future with the context mapped onto its output, without a future of its
+/// own.
+///
+/// # Errors
+///
+/// The connect's error.
+pub fn remote_cached_context<'a>(
+    store: &'a StoreInternal,
+    repository: Partition,
+    remote: &'a Arc<RemoteEndpoint>,
+) -> impl Future<Output = Result<Arc<RepositoryContext>, RevisionGraphError>> + 'a {
+    connected_context(store, repository, remote).map(|connected| {
+        connected.map(|context| {
+            context.set_disable_cache(false);
+            Arc::new(context)
+        })
+    })
 }
 
 /// A [`remote_read_context`] over `remote` and the remote's revision service for `repository`,

@@ -779,6 +779,25 @@ impl Metadata {
         Ok(None)
     }
 
+    /// Whether the metadata holds `key`, whatever the type and the value it holds for it.
+    pub fn holds_key(&self, key: &str) -> bool {
+        !matches!(self.find_typed(key), Ok(None))
+    }
+
+    /// Whether the metadata holds `key` with a value of type `value_type` equal to `value`, the
+    /// bytes a metadata buffer stores for a value of that type. Two Boolean values are equal where
+    /// both are zero or both are not.
+    pub fn holds_value(&self, key: &str, value: &[u8], value_type: MetadataType) -> bool {
+        let is_set = |bytes: &[u8]| bytes.iter().any(|byte| *byte != 0);
+        match self.find_typed(key) {
+            Ok(Some((held, held_type))) if held_type == value_type => match value_type {
+                MetadataType::Boolean => is_set(held) == is_set(value),
+                _ => held == value,
+            },
+            _ => false,
+        }
+    }
+
     pub fn to_string(value: &[u8]) -> Result<&str, MetadataError> {
         Ok(std::str::from_utf8(value).internal("metadata type mismatch")?)
     }

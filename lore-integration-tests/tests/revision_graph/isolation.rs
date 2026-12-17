@@ -3,10 +3,11 @@
 //! What each verb reads and writes in the local store, by the location it consults, and how a
 //! failed local read ends that location: work at the remote touches no local store, except the
 //! query and the entries of a branch metadata set's write through the immutable data pipeline,
-//! a branch metadata set in the local store writes nothing at the remote, a read verb writes
-//! nothing to the local store, a block only the remote holds is absent from the local store's
-//! answer, a failed local read fails the local location alone, the remote's error is the call's
-//! where both locations fail, and invalid arguments end a call before it reaches any store.
+//! and the immutable blobs a revision resolve or find reads and stores, a branch metadata set in
+//! the local store writes nothing at the remote, a read verb in the local store writes nothing
+//! there, a block only the remote holds is absent from the local store's answer, a failed local
+//! read fails the local location alone, the remote's error is the call's where both locations
+//! fail, and invalid arguments end a call before it reaches any store.
 
 use std::sync::atomic::Ordering;
 
@@ -37,23 +38,20 @@ fn assert_answered_at(location: LoreBranchLocation, (status, events): &(i32, Vec
     );
 }
 
-/// Every read verb with the `remote` flag makes no call on the local stores: it loads, lists and
-/// reads nothing there, and stores, swaps and puts nothing, while it reads the remote's blobs of a
-/// branch the local store doesn't hold.
+/// Every branch read verb with the `remote` flag makes no call on the local stores: it loads,
+/// lists and reads nothing there, and stores, swaps and puts nothing, while it reads the remote's
+/// blobs of a branch the local store doesn't hold.
 #[tokio::test]
 async fn work_at_the_remote_reads_no_local_key_and_writes_nothing() {
     let f = fixture().await;
     let seeded = seed_main(&f).await;
     let remote_only = create_remote_branch(&f, "remote-only", f.default_branch, CREATOR).await;
-    let published = publish_from_another_handle(&f, remote_only, seeded).await;
+    publish_from_another_handle(&f, remote_only, seeded).await;
     let (counted, mutable, immutable) = open_counted_handle(&f, None, None);
     let gets = f.server_gets.load(Ordering::SeqCst);
 
     let remote = || graph_globals_at(LoreBranchLocation::Remote);
     let calls = [
-        resolve_revision(&f, counted, remote(), latest(remote_only)).await,
-        resolve_revision(&f, counted, remote(), numbered(remote_only, 2)).await,
-        resolve_revision(&f, counted, remote(), by_hash(published)).await,
         resolve_branch(&f, counted, remote(), "remote-only").await,
         list_branches(&f, counted, remote(), true, "").await,
         get_branch_metadata(&f, counted, remote(), remote_only, "").await,
@@ -65,6 +63,49 @@ async fn work_at_the_remote_reads_no_local_key_and_writes_nothing() {
     }
     assert!(f.server_gets.load(Ordering::SeqCst) > gets);
     assert_eq!((mutable.total(), immutable.total()), (0, 0));
+    f.close().await;
+}
+
+/// A `revision_resolve` of each form of identifier and a find with the `remote` flag make no call
+/// on the local mutable store, and store in the local immutable store the state of the revision
+/// they read from the remote, of a branch the local store doesn't hold.
+#[tokio::test]
+async fn a_revision_read_at_the_remote_stores_only_immutable_blobs() {
+    let f = fixture().await;
+    let seeded = seed_main(&f).await;
+    let remote_only = create_remote_branch(&f, "remote-only", f.default_branch, CREATOR).await;
+    let published = publish_from_another_handle(&f, remote_only, seeded).await;
+    let (counted, mutable, immutable) = open_counted_handle(&f, None, None);
+    let held = || async {
+        in_client(query_one(
+            &handle_state(&f).immutable,
+            f.repository,
+            Address::zero_context_hash(published),
+        ))
+        .await
+        .expect("the local store answers the query")
+        .stored_local
+    };
+    let before = held().await;
+
+    let remote = || graph_globals_at(LoreBranchLocation::Remote);
+    let calls = [
+        resolve_revision(&f, counted, remote(), latest(remote_only)).await,
+        resolve_revision(&f, counted, remote(), numbered(remote_only, 2)).await,
+        resolve_revision(&f, counted, remote(), by_hash(published)).await,
+        find_key(&f, counted, remote(), latest(remote_only), "branch", 0).await,
+    ];
+    close_handle(counted).await;
+
+    for answered in &calls {
+        assert_answered_at(LoreBranchLocation::Remote, answered);
+    }
+    assert_eq!(mutable.total(), 0);
+    assert!(immutable.count(ImmutableCall::Put) > 0);
+    assert!(
+        !before && held().await,
+        "the revision's state is stored locally"
+    );
     f.close().await;
 }
 
@@ -87,6 +128,7 @@ async fn a_read_verb_writes_nothing_locally() {
         resolve_revision(&f, counted, in_local_store(), latest(local)).await,
         resolve_revision(&f, counted, in_local_store(), numbered(local, 1)).await,
         resolve_revision(&f, counted, in_local_store(), by_hash(seeded)).await,
+        find_key(&f, counted, in_local_store(), latest(local), "branch", 0).await,
         resolve_branch(&f, counted, in_local_store(), "local").await,
         list_branches(&f, counted, in_local_store(), true, "").await,
         get_branch_metadata(&f, counted, in_local_store(), local, "").await,

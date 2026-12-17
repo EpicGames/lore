@@ -7793,6 +7793,43 @@ typedef struct lore_revision_graph_branch_push_args_t {
   struct lore_revision_graph_branch_push_options_t options;
 } lore_revision_graph_branch_push_args_t;
 
+// Arguments for `lore_revision_graph_revision_find_key`.
+typedef struct lore_revision_graph_revision_find_key_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the revision is found in
+  struct lore_partition_t repository;
+  // The revision the walk starts at
+  struct lore_revision_identifier_t from;
+  // Metadata key a revision must hold. Not empty.
+  struct lore_string_t key;
+  // Most revisions the walk reads, the one it starts at included; 0 reads the whole line
+  uint32_t depth;
+} lore_revision_graph_revision_find_key_args_t;
+
+// Arguments for `lore_revision_graph_revision_find_value`.
+typedef struct lore_revision_graph_revision_find_value_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the revision is found in
+  struct lore_partition_t repository;
+  // The revision the walk starts at
+  struct lore_revision_identifier_t from;
+  // Metadata key a revision must hold. Not empty.
+  struct lore_string_t key;
+  // Value a revision must hold for `key`, with the type its tag names, which must be a
+  // `LORE_METADATA_TYPE_*` tag
+  struct lore_metadata_t value;
+  // Most revisions the walk reads, the one it starts at included; 0 reads the whole line
+  uint32_t depth;
+} lore_revision_graph_revision_find_value_args_t;
+
 // Return the tag identifying the type of an event.
 uint32_t lore_event_type(const struct lore_event_t *event);
 
@@ -16733,10 +16770,14 @@ void lore_revision_tree_commit_async(const struct lore_global_args_t *globals,
 //
 // The call consults the remote of `args->store`, if it has one, then the local store: the local
 // store alone where `local` or `offline` is set in `globals` or was set when `args->store` was
-// opened, and the remote alone where `remote` is. Its work at one location never reads or writes
-// the other, it writes nothing to the local store, and a block the local store doesn't hold
-// counts as absent there. It ignores `globals.force` and `globals.dry_run`, and
-// `lore_storage_close` waits for it.
+// opened, and the remote alone where `remote` is. A block the local store doesn't hold counts as
+// absent there. At the remote, the call stores the revision state and metadata it reads in the
+// local store, and for a revision number, every revision state on the page of the remote's
+// revision list that holds it. It reads the latest revision's state and the metadata from the
+// local store where it holds them, and the state a hash names from the remote alone, so a hash
+// the local store holds and the remote lacks is absent at the remote. The local store, consulted
+// after the remote, then holds the state of a hash the remote resolved. It ignores `globals.force`
+// and `globals.dry_run`, and `lore_storage_close` waits for it.
 //
 // The call sends a `LORE_EVENT_REVISION_GRAPH_REVISION` for each location that holds the revision.
 // A revision number can name a different revision at each location, where the local latest holds
@@ -17434,6 +17475,100 @@ int32_t lore_revision_graph_branch_push(const struct lore_global_args_t *globals
 void lore_revision_graph_branch_push_async(const struct lore_global_args_t *globals,
                                            const struct lore_revision_graph_branch_push_args_t *args,
                                            struct lore_event_callback_config_t callback);
+
+// Find the newest revision on the line from `args->from` whose metadata holds the key
+// `args->key`, whatever the type and the value it holds for it.
+//
+// This call does not take a cancel yet.
+//
+// The call walks one location: the local store where `local` or `offline` is set in `globals` or
+// was set when `args->store` was opened, or where `args->store` has no remote, and otherwise the
+// remote. It resolves `args->from` there as `lore_revision_graph_revision_resolve` does, then
+// walks back from that revision through first parents, newest first, and reads at most
+// `args->depth` revisions, the one it starts at included, or the whole line where `args->depth`
+// is 0. At the remote, the call reads the states and the metadata the local store holds from it,
+// and fetches the rest from the remote a page of revisions at a time, each page with the metadata
+// of the revisions it lists, and no further down the line than `args->depth` lets it read. It
+// stores what it fetches in the local store, as `lore_revision_graph_revision_resolve` stores what
+// it reads there. In the local store, a revision whose state or metadata the store doesn't hold
+// ends the walk without a match. The call ignores `globals.force` and `globals.dry_run`, and
+// `lore_storage_close` waits for it.
+//
+// The call sends one `LORE_EVENT_REVISION_GRAPH_REVISION` for the revision it finds, with the
+// revision's hash, its number and the branch its metadata names, then the location's
+// `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`, which carries no records and no error where the
+// walk finds no revision.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_GRAPH_REVISION` | `lore_revision_graph_revision_event_data_t` | The revision found |
+// | `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` | `lore_revision_graph_location_complete_event_data_t` | The location's outcome, after its record, if any |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for an empty `args->key` or one that is not UTF-8, a
+//   malformed `args->from`, an unknown or closed `args->store`, and location flags that contradict
+//   each other or those `args->store` was opened with;
+// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
+// - error code 88 (revision not found) where the location doesn't hold the revision `args->from`
+//   names, and where the walk reaches the first revision of the line or reads `args->depth`
+//   revisions without a match, and error code 87 (branch not found) where the location doesn't hold
+//   `args->from.branch`;
+// - error code 118 (oversized) where the location holds a revision metadata blob over 1 MiB;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error codes 17 (not authorized), 28 (disconnected), 29 (not connected), 30 (maintenance) and
+//   31 (slow down) where the remote refuses the call or can't be reached;
+// - error code -1 (internal) for any other failure, such as a corrupt block, or a revision on the
+//   line whose state or metadata neither the local store nor the remote holds.
+//
+// An event's strings, arrays and error detail are valid only during the callback invocation that
+// delivers it. This call and `lore_revision_graph_revision_find_key_async` copy `args` before
+// they return, so an `_async` caller can free `args` and its strings once the call returns. A
+// caller that passes the same `globals.correlation_id` on every call over one storage handle
+// reuses one storage session per connection, as with the `lore_storage_*` calls. `args->id`,
+// which every `LORE_EVENT_REVISION_GRAPH_*` event echoes, is separate from it.
+int32_t lore_revision_graph_revision_find_key(const struct lore_global_args_t *globals,
+                                              const struct lore_revision_graph_revision_find_key_args_t *args,
+                                              struct lore_event_callback_config_t callback);
+
+// Find the newest revision on a line whose metadata holds a key (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_revision_find_key_async(const struct lore_global_args_t *globals,
+                                                 const struct lore_revision_graph_revision_find_key_args_t *args,
+                                                 struct lore_event_callback_config_t callback);
+
+// Find the newest revision on the line from `args->from` whose metadata holds the key
+// `args->key` with the value `args->value`.
+//
+// This call does not take a cancel yet.
+//
+// A revision matches where its metadata holds the key with the type `args->value` names and an
+// equal value: text `25` doesn't match the number 25. A Boolean value is true where its byte is
+// not zero, so any two true values are equal. `args->value.tag` must be a `LORE_METADATA_TYPE_*`
+// value; any other is undefined behavior, which no error code reports. A
+// `LORE_METADATA_TYPE_STRING` value that is not UTF-8 fails the call with error code 3.
+//
+// Otherwise the call behaves as `lore_revision_graph_revision_find_key` describes: the location
+// it walks, the walk, the events it sends, the error codes it fails with, and the lifetime of
+// `args` and of the strings, arrays and error detail of its events, with
+// `lore_revision_graph_revision_find_value_async` in place of the key's async variant.
+int32_t lore_revision_graph_revision_find_value(const struct lore_global_args_t *globals,
+                                                const struct lore_revision_graph_revision_find_value_args_t *args,
+                                                struct lore_event_callback_config_t callback);
+
+// Find the newest revision on a line whose metadata holds a key with a value (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_revision_find_value_async(const struct lore_global_args_t *globals,
+                                                   const struct lore_revision_graph_revision_find_value_args_t *args,
+                                                   struct lore_event_callback_config_t callback);
 
 // Select how payloads are compressed before they are stored, over
 // `lore_storage::COMPRESSION_MODE`.

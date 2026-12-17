@@ -296,9 +296,13 @@ fn list_line(
                 .forward::<RevisionHistoryError>("deserializing state")?;
 
             let metadata_hash = state.metadata_hash();
-            let metadata =
-                revision::reported_metadata(metadata_hash, pager.read_metadata(&state, bound))
-                    .await;
+            let read = pager.read_metadata(
+                state.revision(),
+                state.revision_number(),
+                metadata_hash,
+                bound,
+            );
+            let metadata = revision::reported_metadata(metadata_hash, read).await;
 
             if options.date != 0
                 && let Some(metadata) = &metadata

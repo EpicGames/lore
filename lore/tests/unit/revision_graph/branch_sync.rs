@@ -47,6 +47,7 @@ use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_without_log_lines;
 use crate::revision_graph::support::NamingRevision;
 use crate::revision_graph::support::QueryAnswer;
+use crate::revision_graph::support::by_hash;
 use crate::revision_graph::support::close_handle;
 use crate::revision_graph::support::counting_reads;
 use crate::revision_graph::support::create;
@@ -313,14 +314,6 @@ async fn sync(
         LoreRevisionGraphBranchSyncOptions::default(),
     )
     .await
-}
-
-/// The identifier of the revision with `hash`.
-fn by_hash(hash: Hash) -> LoreRevisionIdentifier {
-    LoreRevisionIdentifier {
-        hash,
-        ..Default::default()
-    }
 }
 
 /// The options of a forced sync.

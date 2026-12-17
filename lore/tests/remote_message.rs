@@ -1327,8 +1327,11 @@ fn revision_graph_commands_follow_the_last_existing_command() {
     use lore::revision_graph::branch_list::LoreRevisionGraphBranchListArgs;
     use lore::revision_graph::branch_metadata_get::LoreRevisionGraphBranchMetadataGetArgs;
     use lore::revision_graph::branch_resolve::LoreRevisionGraphBranchResolveArgs;
+    use lore::revision_graph::revision_find::LoreRevisionGraphRevisionFindKeyArgs;
+    use lore::revision_graph::revision_find::LoreRevisionGraphRevisionFindValueArgs;
     use lore::revision_graph::revision_resolve::LoreRevisionGraphRevisionResolveArgs;
     use lore::storage::handle::LoreStore;
+    use lore_revision::interface::LoreMetadata;
 
     const LAST_EXISTING_COMMAND: [u8; 10] = [161, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     assert_eq!(
@@ -1369,6 +1372,22 @@ fn revision_graph_commands_follow_the_last_existing_command() {
         ),
         (8, LoreCommand::RevisionGraphBranchSync(Default::default())),
         (11, LoreCommand::RevisionGraphBranchPush(Default::default())),
+        (
+            22,
+            LoreCommand::RevisionGraphRevisionFindKey(Default::default()),
+        ),
+        (
+            23,
+            LoreCommand::RevisionGraphRevisionFindValue(LoreRevisionGraphRevisionFindValueArgs {
+                id: 0,
+                store: LoreStore::default(),
+                repository: Partition::default(),
+                from: LoreRevisionIdentifier::default(),
+                key: LoreString::default(),
+                value: LoreMetadata::Numeric(0),
+                depth: 0,
+            }),
+        ),
     ] {
         assert_eq!(
             bitcode::encode(&command)[0],
@@ -1445,6 +1464,50 @@ fn revision_graph_commands_follow_the_last_existing_command() {
             );
         }
         other => panic!("Unexpected command: {other:?}"),
+    }
+
+    let from = LoreRevisionIdentifier {
+        hash: Hash::default(),
+        branch: Context::from([0x42u8; 16]),
+        revision_number: 25,
+    };
+    let find_key = LoreRevisionGraphRevisionFindKeyArgs {
+        id: 16,
+        store: LoreStore { handle_id: 4 },
+        repository: Partition::from([0x21u8; 16]),
+        from,
+        key: LoreString::from_str("build"),
+        depth: 300,
+    };
+    match relayed(LoreCommand::RevisionGraphRevisionFindKey(find_key.clone())) {
+        LoreCommand::RevisionGraphRevisionFindKey(read_back) => {
+            assert_eq!(read_back, find_key, "must carry every field unchanged");
+        }
+        other => panic!("Unexpected command: {other:?}"),
+    }
+
+    for value in [
+        LoreMetadata::String(LoreString::from_str("25")),
+        LoreMetadata::Numeric(25),
+        LoreMetadata::Boolean(2),
+    ] {
+        let find_value = LoreRevisionGraphRevisionFindValueArgs {
+            id: 17,
+            store: LoreStore { handle_id: 4 },
+            repository: Partition::from([0x21u8; 16]),
+            from,
+            key: LoreString::from_str("build"),
+            value,
+            depth: 300,
+        };
+        match relayed(LoreCommand::RevisionGraphRevisionFindValue(
+            find_value.clone(),
+        )) {
+            LoreCommand::RevisionGraphRevisionFindValue(read_back) => {
+                assert_eq!(read_back, find_value, "must carry every field unchanged");
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
     }
 }
 

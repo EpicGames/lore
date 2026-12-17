@@ -9,6 +9,7 @@
 use std::sync::Mutex;
 
 use lore_base::error::BranchNotFound;
+use lore_base::error::RevisionNotFound;
 use lore_base::test_util::TempDir;
 use lore_base::types::BranchId;
 use lore_base::types::Context;
@@ -366,7 +367,10 @@ async fn branch_list_lists_registered_instances_once() {
 
 /// A `revision_resolve` of a number loads the branch's latest once and reads one state per revision
 /// it walks, from the latest down to the number, which on a line of three revisions is exactly the
-/// latest's number less the number plus one, then the found revision's metadata.
+/// latest's number less the number plus one, then the found revision's metadata. The remote,
+/// whose latest is the first revision, resolves number 1 alone: it reads that revision's metadata
+/// from the local store too, and queries the store for the states of the revision list page it
+/// stores, which the store holds.
 #[tokio::test]
 async fn revision_resolve_number_walks_one_state_per_step() {
     let f = fixture().await;
@@ -398,6 +402,7 @@ async fn revision_resolve_number_walks_one_state_per_step() {
             .collect();
         assert_eq!(local, [(revision, number)]);
         let walked = line.len() - index;
+        let at_remote = number == 1;
         assert_eq!(
             calls,
             LocalCalls {
@@ -405,7 +410,8 @@ async fn revision_resolve_number_walks_one_state_per_step() {
                     branch_latest_pointer: 1,
                     ..Default::default()
                 },
-                gets: walked + 1,
+                gets: walked + 1 + usize::from(at_remote),
+                queries: usize::from(at_remote),
                 ..Default::default()
             },
             "number {number}"
@@ -414,10 +420,12 @@ async fn revision_resolve_number_walks_one_state_per_step() {
     f.close().await;
 }
 
-/// A `revision_resolve` of a branch's latest loads the latest and reads its state and metadata;
-/// where the store holds no latest of the branch, it also loads the branch's metadata key, which
-/// tells a branch without a latest from one the store doesn't hold, and reads nothing; and of a
-/// hash it reads the state and metadata alone.
+/// A `revision_resolve` of a branch's latest loads the latest and reads its state and metadata,
+/// at each location, the remote's reading them from the local store, which holds them; where the
+/// store holds no latest of the branch, it also loads the branch's metadata key, which tells a
+/// branch without a latest from one the store doesn't hold, and reads nothing; and of a hash it
+/// reads the state and metadata alone, the remote's location reading the metadata from the local
+/// store and storing the state it reads from the remote with one put.
 #[tokio::test]
 async fn revision_resolve_latest_and_hash_read_a_state_and_its_metadata() {
     let f = fixture().await;
@@ -457,7 +465,7 @@ async fn revision_resolve_latest_and_hash_read_a_state_and_its_metadata() {
                 branch_latest_pointer: 1,
                 ..Default::default()
             },
-            gets: 2,
+            gets: 4,
             ..Default::default()
         }
     );
@@ -474,6 +482,44 @@ async fn revision_resolve_latest_and_hash_read_a_state_and_its_metadata() {
     );
     assert_eq!(
         hash_calls,
+        LocalCalls {
+            gets: 3,
+            puts: 1,
+            ..Default::default()
+        }
+    );
+    f.close().await;
+}
+
+/// A `revision_find_key` at the remote from a branch's latest, one revision deep, through a local
+/// store that holds the latest's state and metadata, loads nothing from the local store, reads the
+/// latest's state once, for the resolve the walk starts from, and its metadata once, for the walk's
+/// test, and queries the store for nothing, as the walk reads a page of the line only where the
+/// store lacks what it reads.
+#[tokio::test]
+async fn revision_find_at_the_remote_reads_the_start_once() {
+    let f = fixture().await;
+    seed_main(&f).await;
+
+    let (status, events, calls) = counted(&f, |store| {
+        find_key(
+            &f,
+            store,
+            graph_globals_at(LoreBranchLocation::Remote),
+            latest(f.default_branch),
+            "absent",
+            1,
+        )
+    })
+    .await;
+
+    assert_eq!(status, RevisionNotFound::FFI_CODE);
+    assert_eq!(
+        location_outcomes(&events),
+        [(LoreBranchLocation::Remote, 0, 0)]
+    );
+    assert_eq!(
+        calls,
         LocalCalls {
             gets: 2,
             ..Default::default()

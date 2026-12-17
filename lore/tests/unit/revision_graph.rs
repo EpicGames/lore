@@ -12,5 +12,6 @@ mod call;
 mod identifier;
 mod locations;
 mod record;
+mod revision_find;
 mod revision_resolve;
 pub(crate) mod support;

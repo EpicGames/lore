@@ -47,6 +47,10 @@ use lore::revision_graph::branch_sync::branch_sync;
 use lore::revision_graph::locations::full_context;
 use lore::revision_graph::locations::local_write_context;
 use lore::revision_graph::locations::remote_read_context;
+use lore::revision_graph::revision_find::LoreRevisionGraphRevisionFindKeyArgs;
+use lore::revision_graph::revision_find::LoreRevisionGraphRevisionFindValueArgs;
+use lore::revision_graph::revision_find::revision_find_key;
+use lore::revision_graph::revision_find::revision_find_value;
 use lore::revision_graph::revision_resolve::LoreRevisionGraphRevisionResolveArgs;
 use lore::revision_graph::revision_resolve::revision_resolve;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
@@ -604,6 +608,63 @@ pub(crate) async fn resolve_revision(
     .await
 }
 
+/// The status and events of a `revision_find_key` call in `f`'s repository, on `store` under
+/// `globals`, of `key` from `from`, reading at most `depth` revisions, as [`status_and_events_of`]
+/// reports them.
+pub(crate) async fn find_key(
+    f: &Fixture,
+    store: LoreStore,
+    globals: LoreGlobalArgs,
+    from: LoreRevisionIdentifier,
+    key: &str,
+    depth: u32,
+) -> (i32, Vec<LoreEvent>) {
+    status_and_events_of(|callback| {
+        revision_find_key(
+            globals,
+            LoreRevisionGraphRevisionFindKeyArgs {
+                id: 1,
+                store,
+                repository: f.repository,
+                from,
+                key: LoreString::from(key),
+                depth,
+            },
+            callback,
+        )
+    })
+    .await
+}
+
+/// The status and events of a `revision_find_value` call in `f`'s repository, on `store` under
+/// `globals`, of `key` with `value` from `from`, reading at most `depth` revisions, as
+/// [`status_and_events_of`] reports them.
+pub(crate) async fn find_value(
+    f: &Fixture,
+    store: LoreStore,
+    globals: LoreGlobalArgs,
+    from: LoreRevisionIdentifier,
+    (key, value): (&str, LoreMetadata),
+    depth: u32,
+) -> (i32, Vec<LoreEvent>) {
+    status_and_events_of(|callback| {
+        revision_find_value(
+            globals,
+            LoreRevisionGraphRevisionFindValueArgs {
+                id: 1,
+                store,
+                repository: f.repository,
+                from,
+                key: LoreString::from(key),
+                value,
+                depth,
+            },
+            callback,
+        )
+    })
+    .await
+}
+
 /// The status and events of a `branch_resolve` call of `name` in `f`'s repository, on `store`
 /// under `globals`, as [`status_and_events_of`] reports them.
 pub(crate) async fn resolve_branch(
@@ -851,6 +912,39 @@ pub(crate) async fn commit_on(
     parent: Hash,
 ) -> Hash {
     commit_file_on(store, repository, branch, parent).await.0
+}
+
+/// Commits as [`commit_on`] does, with `key` holding `value` in the revision's metadata, and
+/// returns the revision's hash.
+pub(crate) async fn commit_tagged_on(
+    store: LoreStore,
+    repository: Partition,
+    branch: BranchId,
+    parent: Hash,
+    (key, value): (&str, LoreMetadata),
+) -> Hash {
+    let (handle, _) = tree_with_new_file(store, repository, branch, parent, None).await;
+    events_of("tagging the revision", |callback| {
+        metadata_set(
+            LoreGlobalArgs::default(),
+            LoreRevisionTreeMetadataSetArgs {
+                batch_id: 1,
+                handle,
+                entries: LoreArray::from_vec(vec![LoreRevisionTreeMetadataSetEntry {
+                    entry_id: 1,
+                    key: LoreString::from(key),
+                    value,
+                }]),
+            },
+            callback,
+        )
+    })
+    .await;
+    let (status, committed) = commit_tree(handle).await;
+    assert_eq!(status, 0, "committing must succeed");
+    let revision = committed_revision(&committed).expect("the commit reports its revision");
+    close_tree(handle).await;
+    revision
 }
 
 /// Commits as [`commit_on`] does, with the new file named `name`, and returns the revision's hash.

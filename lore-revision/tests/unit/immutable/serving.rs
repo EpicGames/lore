@@ -39,8 +39,9 @@ use super::session_tests::under_execution_context;
 /// notification; the content it serves alone, where set, answering every get of any other
 /// `NotFound`; the refusal of the credentials it answers every get, verify and mutable load
 /// with; the switch that, while on, has it answer every get with an error, as a remote that
-/// stopped or fails; the delay it answers each get after, counted as in flight; and the permits
-/// each get takes one of before it is answered, counted as in flight while it waits.
+/// stopped or fails; the error it answers the first get of each content with; the delay it
+/// answers each get after, counted as in flight; and the permits each get takes one of before it
+/// is answered, counted as in flight while it waits.
 #[derive(Default)]
 pub(crate) struct Serving {
     pub(super) tampered: Option<Address>,
@@ -55,6 +56,7 @@ pub(crate) struct Serving {
     pub(super) refusal: Option<ProtocolError>,
     pub(super) stopped: Option<(Arc<AtomicBool>, ProtocolError)>,
     pub(super) alone: Option<Hash>,
+    pub(super) fails_first: Option<ProtocolError>,
     pub(super) delay: Option<std::time::Duration>,
     pub(super) permits: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -64,6 +66,14 @@ impl Serving {
     pub(crate) fn delaying(delay: std::time::Duration) -> Self {
         Self {
             delay: Some(delay),
+            ..Self::default()
+        }
+    }
+
+    /// Answering every get, verify and mutable load with `refusal`.
+    pub(crate) fn refusing(refusal: ProtocolError) -> Self {
+        Self {
+            refusal: Some(refusal),
             ..Self::default()
         }
     }
@@ -80,6 +90,14 @@ impl Serving {
     pub(crate) fn stopping(stopped: Arc<AtomicBool>, error: ProtocolError) -> Self {
         Self {
             stopped: Some((stopped, error)),
+            ..Self::default()
+        }
+    }
+
+    /// Answering the first get of each content with `error`, and serving each get after it.
+    pub(crate) fn failing_first_gets(error: ProtocolError) -> Self {
+        Self {
+            fails_first: Some(error),
             ..Self::default()
         }
     }
@@ -110,12 +128,13 @@ pub(crate) async fn until(condition: impl Fn() -> bool) {
 }
 
 /// A remote serving what `source` stores as `serving` says, recording each address asked of it, the
-/// sessions started on it, numbered from 1, the sessions stopped, the verifies asked of it and the
-/// most gets it held at once.
+/// payload bytes of each get it served, the sessions started on it, numbered from 1, the sessions
+/// stopped, the verifies asked of it and the most gets it held at once.
 pub(crate) struct ServingStorage {
     source: Arc<RepositoryContext>,
     serving: Serving,
     asked: std::sync::Mutex<Vec<Address>>,
+    served: std::sync::Mutex<Vec<(Address, usize)>>,
     starts: AtomicU32,
     stops: AtomicU32,
     verifies: AtomicUsize,
@@ -167,6 +186,9 @@ impl lore_transport::Storage for ServingStorage {
                 .count()
                 == 1
         };
+        if first && let Some(error) = &self.serving.fails_first {
+            return Err(error.clone());
+        }
         if first
             && let Some((hash, hold)) = &self.serving.hold
             && *hash == address.hash
@@ -204,6 +226,12 @@ impl lore_transport::Storage for ServingStorage {
                 .forget();
         }
         let served = self.serve(*address).await;
+        if let Ok((_, payload)) = &served {
+            self.served
+                .lock()
+                .expect("served")
+                .push((*address, payload.len()));
+        }
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         served
     }
@@ -325,6 +353,27 @@ impl ServingStorage {
         self.asked.lock().expect("asked").len()
     }
 
+    /// The payload bytes of every get the remote served.
+    pub(crate) fn bytes(&self) -> usize {
+        self.served
+            .lock()
+            .expect("served")
+            .iter()
+            .map(|(_, bytes)| bytes)
+            .sum()
+    }
+
+    /// The payload bytes of every get of `address` the remote served.
+    pub(crate) fn bytes_of(&self, address: Address) -> usize {
+        self.served
+            .lock()
+            .expect("served")
+            .iter()
+            .filter(|(served, _)| *served == address)
+            .map(|(_, bytes)| bytes)
+            .sum()
+    }
+
     /// How many sessions were started on the remote.
     pub(super) fn starts(&self) -> u32 {
         self.starts.load(Ordering::SeqCst)
@@ -341,7 +390,7 @@ impl ServingStorage {
     }
 
     /// How many gets the remote was asked for `address`.
-    pub(super) fn gets_of(&self, address: Address) -> usize {
+    pub(crate) fn gets_of(&self, address: Address) -> usize {
         self.asked
             .lock()
             .expect("asked")
@@ -360,6 +409,7 @@ pub(crate) fn serving_remote(
         source: source.clone(),
         serving,
         asked: std::sync::Mutex::default(),
+        served: std::sync::Mutex::default(),
         starts: AtomicU32::new(0),
         stops: AtomicU32::new(0),
         verifies: AtomicUsize::new(0),

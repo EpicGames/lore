@@ -540,6 +540,7 @@ mod listed_revision {
     use bytes::Bytes;
     use lore_base::runtime::LORE_CONTEXT;
     use lore_base::types::Hash;
+    use lore_revision::find::LineRevision;
     use lore_revision::find::listed_revision;
     use lore_transport::RevisionItem;
 
@@ -577,7 +578,12 @@ mod listed_revision {
                 ];
                 assert_eq!(
                     listed_revision(&page, 2).expect("the page holds number 2"),
-                    Some((second.signature, metadata))
+                    Some(LineRevision {
+                        revision: second.signature,
+                        number: 2,
+                        parent: first.signature,
+                        metadata,
+                    })
                 );
                 assert_eq!(
                     listed_revision(&page, 4).expect("no item is labelled 4"),
@@ -2373,6 +2379,776 @@ mod line_pager {
 
                 assert!(!pager.paging());
                 assert_eq!(counting.take_reads().payloads, 0);
+            })
+            .await;
+    }
+}
+
+mod revision_by_metadata {
+    use std::sync::Arc;
+
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_base::types::BranchId;
+    use lore_base::types::Hash;
+    use lore_revision::find::LineRevision;
+    use lore_revision::find::MetadataWalk;
+    use lore_revision::find::revision_by_metadata_local;
+    use lore_revision::find::revision_by_metadata_paged;
+    use lore_revision::find::revision_by_metadata_paged_from;
+    use lore_revision::metadata::Metadata;
+    use lore_revision::repository::RemoteState;
+    use lore_revision::repository::RepositoryContext;
+    use lore_revision::test_util::context_with_state;
+    use lore_revision::test_util::write_state_revision;
+
+    use crate::helper::setup_test_execution;
+    use crate::immutable::serving::Serving;
+    use crate::immutable::serving::serving_remote;
+    use crate::paged_remote::Anchor;
+    use crate::paged_remote::MARK;
+    use crate::paged_remote::PagedRemote;
+    use crate::paged_remote::RemoteRevision;
+    use crate::paged_remote::ServedLine;
+    use crate::paged_remote::anchors;
+    use crate::paged_remote::client_on;
+    use crate::paged_remote::client_on_storage;
+    use crate::paged_remote::client_stores;
+    use crate::paged_remote::paging_remote;
+    use crate::paged_remote::remote_revision_in;
+    use crate::paged_remote::served_remote;
+    use crate::paged_remote::signature_of;
+    use crate::paged_remote::stored_locally;
+    use crate::paged_remote::thousand_pages;
+
+    /// The key a marked revision's metadata holds.
+    const MARKER: &str = "marker";
+
+    /// The branch every revision's metadata names.
+    fn branch() -> BranchId {
+        BranchId::from([7; 16])
+    }
+
+    /// Metadata naming [`branch`], and holding [`MARKER`] with `marker` where given.
+    fn metadata(marker: Option<&str>) -> Metadata {
+        let mut metadata = Metadata::new();
+        metadata.set_branch(branch()).expect("sets the branch");
+        if let Some(marker) = marker {
+            metadata
+                .set_string(MARKER, marker)
+                .expect("sets the marker");
+        }
+        metadata
+    }
+
+    /// Writes `metadata` to the local store of `write`, and returns its hash.
+    async fn stored(write: &Arc<RepositoryContext>, metadata: &Metadata) -> Hash {
+        metadata
+            .serialize_local(write.clone())
+            .await
+            .expect("writes the metadata")
+    }
+
+    /// Writes through `write` a blob twice as large as revision metadata may be, of bytes generated
+    /// from `seed` that do not compress, and answers its hash. The store splits a blob by its
+    /// content, so the seed decides how many fragments the blob has.
+    async fn stored_oversized(write: &Arc<RepositoryContext>, seed: u32) -> Hash {
+        let mut bytes = vec![0u8; 2 * lore_revision::metadata::METADATA_MAX_SIZE];
+        let mut seed = seed;
+        for byte in &mut bytes {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        lore_revision::immutable::write(
+            write.clone(),
+            Default::default(),
+            bytes::Bytes::from(bytes),
+            lore_storage::WriteOptions::default(),
+        )
+        .await
+        .expect("writes the blob")
+        .hash
+    }
+
+    /// Writes through `write` a line above `parent`, numbered from `first`, with the metadata hash
+    /// of each revision in turn, and returns it oldest first.
+    async fn write_line_of(
+        write: &Arc<RepositoryContext>,
+        mut parent: Hash,
+        first: u64,
+        metadata: &[Hash],
+    ) -> Vec<Hash> {
+        let mut line = Vec::with_capacity(metadata.len());
+        for (offset, &metadata) in metadata.iter().enumerate() {
+            parent = write_state_revision(write, parent, first + offset as u64, metadata).await;
+            line.push(parent);
+        }
+        line
+    }
+
+    /// Whether metadata holds [`MARKER`].
+    fn marked(metadata: &Metadata) -> bool {
+        metadata.holds_key(MARKER)
+    }
+
+    /// The answer of a walk that finds `revision`, numbered `number`.
+    fn found(revision: Hash, number: u64) -> MetadataWalk {
+        MetadataWalk::Found {
+            revision,
+            number,
+            branch: branch(),
+        }
+    }
+
+    /// A local line of `count` revisions numbered from 1, marked at each of `marks`, and a context
+    /// that reads it strictly. Returns the line oldest first.
+    async fn local_line(count: u64, marks: &[u64]) -> (Arc<RepositoryContext>, Vec<Hash>) {
+        let stores = client_stores().await;
+        let plain = stored(&stores.writer, &metadata(None)).await;
+        let mark = stored(&stores.writer, &metadata(Some("yes"))).await;
+        let hashes: Vec<Hash> = (1..=count)
+            .map(|number| if marks.contains(&number) { mark } else { plain })
+            .collect();
+        let line = write_line_of(&stores.writer, Hash::default(), 1, &hashes).await;
+        (stores.strict_reader(), line)
+    }
+
+    /// A walk answers the newest revision whose metadata passes the test, the start included,
+    /// whatever lies below it.
+    #[tokio::test]
+    async fn a_walk_answers_the_newest_revision_that_passes() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (reader, line) = local_line(5, &[2, 4]).await;
+
+                for (start, expected) in [(4, 4), (3, 2), (5, 4), (2, 2)] {
+                    let walk = revision_by_metadata_local(&reader, line[start - 1], 0, &marked)
+                        .await
+                        .expect("the store holds the line");
+
+                    assert_eq!(
+                        walk,
+                        found(line[expected - 1], expected as u64),
+                        "from {start}"
+                    );
+                }
+            })
+            .await;
+    }
+
+    /// A walk reads at most its depth of revisions, the start included: a match at the last
+    /// revision the depth allows is found, and one a revision further is not.
+    #[tokio::test]
+    async fn a_walk_reads_at_most_its_depth() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (reader, line) = local_line(250, &[2, 100]).await;
+
+                for (depth, expected) in [
+                    (1, MetadataWalk::Absent),
+                    (150, MetadataWalk::Absent),
+                    (151, found(line[99], 100)),
+                    (249, found(line[99], 100)),
+                ] {
+                    let walk = revision_by_metadata_local(&reader, line[249], depth, &marked)
+                        .await
+                        .expect("the store holds the line");
+
+                    assert_eq!(walk, expected, "depth {depth}");
+                }
+                let (reader, line) = local_line(5, &[2]).await;
+                for (depth, expected) in [(3, MetadataWalk::Absent), (4, found(line[1], 2))] {
+                    let walk = revision_by_metadata_local(&reader, line[4], depth, &marked)
+                        .await
+                        .expect("the store holds the line");
+
+                    assert_eq!(walk, expected, "depth {depth}");
+                }
+            })
+            .await;
+    }
+
+    /// A walk that reaches the end of the line without a match is absent, whatever its depth.
+    #[tokio::test]
+    async fn a_walk_to_the_end_of_the_line_is_absent() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (reader, line) = local_line(3, &[]).await;
+
+                for depth in [0, 3, 4, u32::MAX] {
+                    let walk = revision_by_metadata_local(&reader, line[2], depth, &marked)
+                        .await
+                        .expect("the store holds the line");
+
+                    assert_eq!(walk, MetadataWalk::Absent, "depth {depth}");
+                }
+            })
+            .await;
+    }
+
+    /// A revision whose state names no metadata passes no test, and the walk reads on below it.
+    #[tokio::test]
+    async fn a_revision_without_metadata_passes_no_test() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let mark = stored(&stores.writer, &metadata(Some("yes"))).await;
+                let line =
+                    write_line_of(&stores.writer, Hash::default(), 1, &[mark, Hash::default()])
+                        .await;
+
+                let walk =
+                    revision_by_metadata_local(&stores.strict_reader(), line[1], 0, &|_| true)
+                        .await
+                        .expect("the store holds the line");
+
+                assert_eq!(walk, found(line[0], 1));
+            })
+            .await;
+    }
+
+    /// A parent link that names a blob larger than a revision state fails the walk as internal,
+    /// as a blob that is not a revision state does, rather than as an oversized metadata blob.
+    #[tokio::test]
+    async fn a_parent_naming_a_larger_blob_fails_internal() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let large = stored(&stores.writer, &metadata(Some(&"x".repeat(1024)))).await;
+                let plain = stored(&stores.writer, &metadata(None)).await;
+                let start = write_state_revision(&stores.writer, large, 2, plain).await;
+
+                let walk =
+                    revision_by_metadata_local(&stores.strict_reader(), start, 0, &marked).await;
+
+                assert!(
+                    walk.as_ref().is_err_and(|err| err.is_internal()),
+                    "{walk:?}"
+                );
+            })
+            .await;
+    }
+
+    /// A state the local store lacks ends the walk as missing, naming the revision, where no
+    /// revision above it passes; one above it that passes is found.
+    #[tokio::test]
+    async fn a_state_the_store_lacks_is_missing() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let plain = stored(&stores.writer, &metadata(None)).await;
+                let mark = stored(&stores.writer, &metadata(Some("yes"))).await;
+                let lacking = Hash::from([9; 32]);
+                let line = write_line_of(&stores.writer, lacking, 2, &[mark, plain]).await;
+                let reader = stores.strict_reader();
+
+                let below = revision_by_metadata_local(&reader, line[0], 0, &|_| false).await;
+                let above = revision_by_metadata_local(&reader, line[1], 0, &marked).await;
+
+                assert_eq!(below.expect("reads"), MetadataWalk::Missing(lacking));
+                assert_eq!(above.expect("reads"), found(line[0], 2));
+            })
+            .await;
+    }
+
+    /// Metadata the local store lacks ends the walk as missing, naming the revision whose metadata
+    /// it is.
+    #[tokio::test]
+    async fn metadata_the_store_lacks_is_missing() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let mark = stored(&stores.writer, &metadata(Some("yes"))).await;
+                let line = write_line_of(
+                    &stores.writer,
+                    Hash::default(),
+                    1,
+                    &[mark, Hash::from([8; 32])],
+                )
+                .await;
+
+                let walk = revision_by_metadata_local(&stores.strict_reader(), line[1], 0, &marked)
+                    .await
+                    .expect("reads");
+
+                assert_eq!(walk, MetadataWalk::Missing(line[1]));
+            })
+            .await;
+    }
+
+    /// A line of a thousand revisions only the remote holds, each with the metadata hash `plain`
+    /// but the one numbered `marked_at`, whose metadata hash is `mark`.
+    async fn remote_line_marked(plain: Hash, mark: Hash, marked_at: u64) -> Vec<RemoteRevision> {
+        let scratch = crate::branch::null_repository().await;
+        let mut line: Vec<RemoteRevision> = Vec::new();
+        for number in 1..=1000 {
+            let parent = line.last().map_or(Hash::default(), |below| below.signature);
+            let metadata = if number == marked_at { mark } else { plain };
+            line.push(remote_revision_in(&scratch, number, parent, metadata).await);
+        }
+        line
+    }
+
+    /// A walk through the remote pages its line in, and every page it requested has ended when it
+    /// returns, whether it found a revision or read its depth. A walk with a depth requests no page
+    /// below the last revision its depth lets it read.
+    #[tokio::test]
+    async fn a_paged_walk_ends_its_pages_on_return() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                for (depth, marked_at, expected, ahead) in [
+                    (0, 750, Some(750), vec![800, 700, 600, 500]),
+                    (250, 1, None, vec![800]),
+                ] {
+                    let stores = client_stores().await;
+                    let plain = stored(&stores.writer, &metadata(None)).await;
+                    let mark = stored(&stores.writer, &metadata(Some("yes"))).await;
+                    let line = remote_line_marked(plain, mark, marked_at).await;
+                    let mut remote = paging_remote(branch(), &line);
+                    for number in [600, 500] {
+                        remote = remote.stalling(Anchor::Number(number));
+                    }
+                    let remote = Arc::new(remote);
+                    let client = client_on(&stores, remote.clone());
+
+                    let walk =
+                        revision_by_metadata_paged(&client, line[999].signature, depth, &marked)
+                            .await
+                            .expect("the remote lists the line");
+
+                    let expected = expected.map_or(MetadataWalk::Absent, |number| {
+                        found(line[number as usize - 1].signature, number)
+                    });
+                    assert_eq!(walk, expected, "depth {depth}");
+                    assert_eq!(remote.lists_unanswered(), 0, "depth {depth}");
+                    assert_eq!(anchors(&remote).1, ahead, "depth {depth}");
+                }
+            })
+            .await;
+    }
+
+    /// A walk through the remote whose start the local store holds, as a resolve at the remote
+    /// leaves it, tests the start before it asks the remote for anything.
+    #[tokio::test]
+    async fn a_match_at_the_start_asks_the_remote_nothing() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let plain = stored(&stores.writer, &metadata(None)).await;
+                let mark = stored(&stores.writer, &metadata(Some("yes"))).await;
+                let line = remote_line_marked(plain, mark, 1000).await;
+                let start =
+                    write_state_revision(&stores.writer, line[998].signature, 1000, mark).await;
+                assert_eq!(start, line[999].signature);
+                let remote = Arc::new(paging_remote(branch(), &line));
+                let client = client_on(&stores, remote.clone());
+
+                let walk = revision_by_metadata_paged(&client, start, 0, &marked)
+                    .await
+                    .expect("the store holds the start");
+
+                assert_eq!(walk, found(start, 1000));
+                assert_eq!(remote.lists(), 0);
+            })
+            .await;
+    }
+
+    /// A walk through the remote with a depth, on a line whose revision numbers skip four numbers
+    /// between revisions, reads several revisions with each page, and stores no state below the
+    /// last revision its depth lets it read: its pages are bounded as if the line skipped no
+    /// number, so the floor falls at each page.
+    #[tokio::test]
+    async fn a_depth_on_a_line_that_skips_numbers_pages_in_several_revisions_at_a_time() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let plain = stored(&stores.writer, &metadata(None)).await;
+                let scratch = crate::branch::null_repository().await;
+                let mut line: Vec<RemoteRevision> = Vec::new();
+                for step in 1..=300 {
+                    let parent = line.last().map_or(Hash::default(), |below| below.signature);
+                    line.push(remote_revision_in(&scratch, step * 5, parent, plain).await);
+                }
+                let mut remote = PagedRemote::new(branch(), line[299].signature).holding(&line);
+                for index in 0..line.len() {
+                    let items = (index.saturating_sub(99)..=index)
+                        .rev()
+                        .map(|below| ((below as u64 + 1) * 5, line[below].signature))
+                        .collect();
+                    remote = remote.page(
+                        Anchor::Signature(line[index].signature),
+                        items,
+                        Hash::default(),
+                    );
+                }
+                let remote = Arc::new(remote);
+                let client = client_on(&stores, remote.clone());
+                let start =
+                    write_state_revision(&stores.writer, line[298].signature, 1500, plain).await;
+
+                let walk = revision_by_metadata_paged(&client, start, 100, &marked)
+                    .await
+                    .expect("the remote lists the line");
+
+                assert_eq!(walk, MetadataWalk::Absent);
+                assert_eq!(remote.lists(), 17);
+                assert_eq!(
+                    stored_locally(&client, &[line[200].signature, line[199].signature]).await,
+                    [true, false]
+                );
+            })
+            .await;
+    }
+
+    /// A context whose remote storage is `storage`, over a local store that holds the state of a
+    /// revision with `metadata`. Returns the context and the revision.
+    async fn start_over_remote_metadata(
+        metadata: Hash,
+        storage: Arc<crate::immutable::serving::ServingStorage>,
+    ) -> (Arc<RepositoryContext>, Hash) {
+        let stores = client_stores().await;
+        let start = write_state_revision(&stores.writer, Hash::default(), 1, metadata).await;
+        let remote = Arc::new(PagedRemote::new(branch(), start));
+        (client_on_storage(&stores, remote, vec![storage]), start)
+    }
+
+    /// A walk through the remote that reaches metadata larger than revision metadata may be fails
+    /// with `Oversized`.
+    #[tokio::test]
+    async fn oversized_metadata_at_the_remote_fails_oversized() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let source = context_with_state(RemoteState::Offline).await;
+                let oversized = stored_oversized(&source, 0x9e37_79b9).await;
+                let storage = serving_remote(&source, Serving::default());
+                let (client, start) = start_over_remote_metadata(oversized, storage).await;
+
+                let walk = revision_by_metadata_paged(&client, start, 0, &|_| true).await;
+
+                assert!(
+                    walk.as_ref().is_err_and(|err| err.is_oversized()),
+                    "{walk:?}"
+                );
+            })
+            .await;
+    }
+
+    /// A remote that refuses the read of a revision's metadata fails the walk with its refusal.
+    #[tokio::test]
+    async fn a_refused_metadata_read_keeps_its_code() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let source = context_with_state(RemoteState::Offline).await;
+                let metadata = stored(&source, &metadata(Some("yes"))).await;
+                let storage = serving_remote(
+                    &source,
+                    Serving::refusing(lore_transport::ProtocolError::from(
+                        lore_base::error::NotAuthorized,
+                    )),
+                );
+                let (client, start) = start_over_remote_metadata(metadata, storage).await;
+
+                let walk = revision_by_metadata_paged(&client, start, 0, &marked).await;
+
+                assert!(
+                    walk.as_ref().is_err_and(|err| err.is_not_authorized()),
+                    "{walk:?}"
+                );
+            })
+            .await;
+    }
+
+    /// Whether metadata holds the mark of a [`ServedLine`].
+    fn holds_mark(metadata: &Metadata) -> bool {
+        metadata.holds_key(MARK)
+    }
+
+    /// A walk through the remote down a long line only the remote holds reads each revision's
+    /// metadata with the page that lists it: a request a page, each metadata blob fetched once by
+    /// its page's cache, the pages' fetches at once, and no state on its own. A second walk asks
+    /// the remote's revision list and storage nothing.
+    #[tokio::test]
+    async fn a_paged_walk_reads_the_metadata_with_its_pages() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 1000, 1).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&thousand_pages(line, false)));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+
+                let walk =
+                    revision_by_metadata_paged(&client, line[999].signature, 0, &holds_mark).await;
+
+                assert_eq!(
+                    walk.expect("the remote lists the line"),
+                    found(line[0].signature, 1)
+                );
+                assert_eq!(
+                    anchors(&remote),
+                    (
+                        vec![signature_of(line, 1000), signature_of(line, 900)],
+                        vec![800, 700, 600, 500, 400, 300, 200, 100]
+                    )
+                );
+                assert_eq!(remote.lists(), 10);
+                assert_eq!(served.states_asked(), 0);
+                assert_eq!(served.metadata_asked(), 1000);
+                assert_eq!(served.storage.gets(), 1000);
+                assert!(served.storage.peak() > 1, "{}", served.storage.peak());
+                assert_eq!(served.stored_in(&client).await, (true, true));
+
+                let again =
+                    revision_by_metadata_paged(&client, line[999].signature, 0, &holds_mark).await;
+
+                assert_eq!(
+                    again.expect("the store holds the line"),
+                    found(line[0].signature, 1)
+                );
+                assert_eq!(remote.lists(), 10);
+                assert_eq!(served.storage.gets(), 1000);
+            })
+            .await;
+    }
+
+    /// A walk through the remote with a depth reads its pages, and the metadata they cache, no
+    /// further down the line than the last revision its depth lets it read, and requests no page
+    /// ahead below it.
+    #[tokio::test]
+    async fn a_depth_bounds_the_pages_a_paged_walk_requests() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 1000, 0).await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&thousand_pages(line, false)));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+
+                let walk =
+                    revision_by_metadata_paged(&client, line[999].signature, 250, &holds_mark)
+                        .await;
+
+                assert_eq!(
+                    walk.expect("the remote lists the line"),
+                    MetadataWalk::Absent
+                );
+                assert_eq!(
+                    anchors(&remote),
+                    (
+                        vec![signature_of(line, 1000), signature_of(line, 900)],
+                        vec![800]
+                    )
+                );
+                assert_eq!(served.states_asked(), 0);
+                assert_eq!(served.metadata_asked(), 250);
+                assert_eq!(
+                    stored_locally(&client, &[line[750].signature, line[749].signature]).await,
+                    [true, false]
+                );
+                assert_eq!(
+                    stored_locally(&client, &served.metadata[749..=750]).await,
+                    [false, true]
+                );
+            })
+            .await;
+    }
+
+    /// A walk through the remote from a start whose state the caller read reads no state of the
+    /// start, tests the start's metadata first, goes on from its parent, and counts the start
+    /// against its depth.
+    #[tokio::test]
+    async fn a_paged_walk_from_a_read_start_reads_no_state_of_it() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let plain = stored(&stores.writer, &metadata(None)).await;
+                let mark = stored(&stores.writer, &metadata(Some("yes"))).await;
+                let line = write_line_of(&stores.writer, Hash::default(), 1, &[mark]).await;
+                let remote = Arc::new(PagedRemote::new(branch(), line[0]));
+                let client = client_on(&stores, remote.clone());
+                let start = LineRevision {
+                    revision: Hash::from([9; 32]),
+                    number: 2,
+                    parent: line[0],
+                    metadata: plain,
+                };
+
+                let walk = revision_by_metadata_paged_from(&client, start, 0, &marked)
+                    .await
+                    .expect("the store holds the parent");
+                let shallow = revision_by_metadata_paged_from(&client, start, 1, &marked)
+                    .await
+                    .expect("the walk reads the start alone");
+                let marked_start = LineRevision {
+                    metadata: mark,
+                    ..start
+                };
+                let at_start = revision_by_metadata_paged_from(&client, marked_start, 1, &marked)
+                    .await
+                    .expect("the walk reads the start alone");
+
+                assert_eq!(walk, found(line[0], 1));
+                assert_eq!(shallow, MetadataWalk::Absent);
+                assert_eq!(at_start, found(start.revision, 2));
+                assert_eq!(remote.lists(), 0);
+            })
+            .await;
+    }
+
+    /// A walk through the remote from a start whose state the caller read, and whose metadata only
+    /// the remote holds, reads the start's page no further down the line than its depth lets it
+    /// read.
+    #[tokio::test]
+    async fn a_depth_bounds_the_page_of_a_read_start() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                for depth in [1, 3] {
+                    let served = ServedLine::new(branch(), 1000, 0).await;
+                    let line = &served.line;
+                    let remote = Arc::new(served.remote(&thousand_pages(line, false)));
+                    let stores = client_stores().await;
+                    let client = served.client(&stores, remote.clone());
+                    let start = LineRevision {
+                        revision: line[999].signature,
+                        number: 1000,
+                        parent: line[998].signature,
+                        metadata: served.metadata[999],
+                    };
+
+                    let walk = revision_by_metadata_paged_from(&client, start, depth, &holds_mark)
+                        .await
+                        .expect("the remote lists the line");
+
+                    assert_eq!(walk, MetadataWalk::Absent, "depth {depth}");
+                    assert_eq!(remote.lists(), 1, "depth {depth}");
+                    assert_eq!(served.metadata_asked(), depth as usize, "depth {depth}");
+                    assert_eq!(served.states_asked(), 0, "depth {depth}");
+                }
+            })
+            .await;
+    }
+
+    /// A walk through the remote whose read of a state fails answers the match it read above that
+    /// state, and fails with the read's error where nothing above it matches.
+    #[tokio::test]
+    async fn a_failed_state_read_below_a_match_answers_the_match() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let plain = stored(&stores.writer, &metadata(None)).await;
+                let mark = stored(&stores.writer, &metadata(Some("yes"))).await;
+                let source = client_stores().await.writer;
+                let remote_only = write_line_of(&source, Hash::default(), 1, &[plain, plain]).await;
+                let line = write_line_of(&stores.writer, remote_only[1], 3, &[mark, plain]).await;
+                let storage = serving_remote(
+                    &source,
+                    Serving::refusing(lore_transport::ProtocolError::from(
+                        lore_base::error::NotAuthorized,
+                    )),
+                );
+                let remote = Arc::new(PagedRemote::new(branch(), line[1]));
+                let client = client_on_storage(&stores, remote, vec![storage]);
+
+                let walk = revision_by_metadata_paged(&client, line[1], 0, &marked).await;
+                let unmatched = revision_by_metadata_paged(&client, line[1], 0, &|_| false).await;
+
+                assert_eq!(walk.expect("the match is read"), found(line[0], 3));
+                assert!(
+                    unmatched.as_ref().is_err_and(|err| err.is_not_authorized()),
+                    "{unmatched:?}"
+                );
+            })
+            .await;
+    }
+
+    /// A walk through the remote whose page fails to cache the metadata of the revisions it lists
+    /// reads each metadata blob on its own, and answers the revision it would have answered.
+    #[tokio::test]
+    async fn a_failed_metadata_cache_of_a_page_answers_the_right_revision() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::serving(branch(), 3, 1, |_| {
+                    Serving::failing_first_gets(lore_transport::ProtocolError::internal(
+                        "the first get of each content fails",
+                    ))
+                })
+                .await;
+                let line = &served.line;
+                let remote = Arc::new(served.remote(&[(signature_of(line, 3), 3, 1)]));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+
+                let walk =
+                    revision_by_metadata_paged(&client, line[2].signature, 0, &holds_mark).await;
+
+                assert_eq!(
+                    walk.expect("each read fetches its metadata"),
+                    found(line[0].signature, 1)
+                );
+                assert_eq!(remote.lists(), 1);
+                assert_eq!(served.states_asked(), 0);
+                for metadata in &served.metadata {
+                    assert_eq!(
+                        served
+                            .storage
+                            .gets_of(lore_base::types::Address::zero_context_hash(*metadata)),
+                        2,
+                        "the failed cache and the read each ask once"
+                    );
+                }
+                assert_eq!(served.storage.gets(), 6);
+            })
+            .await;
+    }
+
+    /// A walk through the remote whose page lists a revision with metadata larger than revision
+    /// metadata may be fetches every fragment of that blob with the page's metadata, then fails
+    /// with `Oversized` where it reads it.
+    #[tokio::test]
+    async fn an_oversized_metadata_blob_a_page_lists_is_fetched_whole_before_its_read_refuses_it() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let source = client_stores().await;
+                let oversized = stored_oversized(&source.writer, 0x2545_f491).await;
+                let plain = stored(&source.writer, &metadata(None)).await;
+                let scratch_metadata = [plain, oversized, plain];
+                let mut line: Vec<RemoteRevision> = Vec::new();
+                for (number, &metadata) in (1..).zip(&scratch_metadata) {
+                    let parent = line.last().map_or(Hash::default(), |below| below.signature);
+                    line.push(remote_revision_in(&source.writer, number, parent, metadata).await);
+                }
+                let storage = serving_remote(&source.writer, Serving::default());
+                let remote = Arc::new(served_remote(
+                    branch(),
+                    &line,
+                    &scratch_metadata,
+                    &[(signature_of(&line, 3), 3, 1)],
+                ));
+                let stores = client_stores().await;
+                let client = client_on_storage(&stores, remote.clone(), vec![storage.clone()]);
+
+                let walk = revision_by_metadata_paged(&client, line[2].signature, 0, &marked).await;
+
+                let root = lore_base::types::Address::zero_context_hash(oversized);
+                let plain = lore_base::types::Address::zero_context_hash(plain);
+                assert!(
+                    walk.as_ref().is_err_and(|err| err.is_oversized()),
+                    "{walk:?}"
+                );
+                assert_eq!(storage.gets_of(root), 1);
+                assert_eq!(storage.gets_of(plain), 1);
+                assert_eq!(
+                    storage.gets(),
+                    31,
+                    "the root, 29 leaves and the plain metadata"
+                );
+                assert_eq!(
+                    storage.bytes() - storage.bytes_of(root) - storage.bytes_of(plain),
+                    2 * lore_revision::metadata::METADATA_MAX_SIZE,
+                    "the leaves carry the whole blob"
+                );
+                assert_eq!(remote.lists(), 1);
             })
             .await;
     }

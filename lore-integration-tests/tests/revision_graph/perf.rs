@@ -176,11 +176,13 @@ async fn local_only_calls_start_no_session() {
 
 /// `revision_resolve` of the latest of a branch the remote lacks, with the `remote` flag and a
 /// fresh correlation id, reads no blob at the remote and starts no session. The same call for the
-/// default branch reads its latest's state and metadata there, and starts one.
+/// default branch, whose latest the local store lacks, reads its latest's state and metadata there,
+/// and starts one.
 #[tokio::test]
 async fn a_remote_call_that_reads_no_blob_starts_no_session() {
     let f = fixture().await;
-    seed_main(&f).await;
+    let seeded = seed_main(&f).await;
+    publish_from_another_handle(&f, f.default_branch, seeded).await;
     let connection = connection_for(&f.url, f.repository).await;
     let before = connection.storage_session_starts();
     let starts = || connection.storage_session_starts() - before;

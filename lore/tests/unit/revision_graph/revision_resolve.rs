@@ -27,6 +27,7 @@ use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetEntry;
 use lore::revision_tree::metadata_set::metadata_set;
 use lore::storage::handle;
 use lore::storage::handle::LoreStore;
+use lore::storage::store::StoreInternal;
 use lore::storage::store::in_memory_for_tests;
 use lore_base::error::BranchNotFound;
 use lore_base::error::Disconnected;
@@ -51,6 +52,7 @@ use lore_revision::interface::LoreMetadata;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
 use lore_revision::metadata::BRANCH;
+use lore_revision::metadata::Metadata;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::StateData;
@@ -64,20 +66,25 @@ use crate::call::test_support::take_without_log_lines;
 use crate::revision_graph::support::ListAnswer;
 use crate::revision_graph::support::NamingRevision;
 use crate::revision_graph::support::QueryAnswer;
+use crate::revision_graph::support::by_hash;
 use crate::revision_graph::support::close_handle;
 use crate::revision_graph::support::create;
 use crate::revision_graph::support::handle_failing;
 use crate::revision_graph::support::hash;
 use crate::revision_graph::support::in_setup_context;
+use crate::revision_graph::support::latest;
 use crate::revision_graph::support::location_outcomes;
 use crate::revision_graph::support::metadata_naming;
 use crate::revision_graph::support::new_branch;
 use crate::revision_graph::support::new_repository;
+use crate::revision_graph::support::numbered;
 use crate::revision_graph::support::open_in_memory_handle;
 use crate::revision_graph::support::partial_metadata;
 use crate::revision_graph::support::put_root_fragment;
+use crate::revision_graph::support::remote_only_line;
 use crate::revision_graph::support::revision_records;
 use crate::revision_graph::support::store_corrupt_metadata;
+use crate::revision_graph::support::store_over_remote_line;
 use crate::revision_graph::support::store_with_remote;
 use crate::revision_graph::support::store_with_remote_storage;
 use crate::revision_graph::support::write_line;
@@ -85,31 +92,6 @@ use crate::revision_tree::support::load_tree;
 
 /// The `id` every call in this file passes.
 const CALL_ID: u64 = 24;
-
-/// The identifier of the latest revision of `branch`.
-fn latest(branch: BranchId) -> LoreRevisionIdentifier {
-    LoreRevisionIdentifier {
-        branch,
-        ..Default::default()
-    }
-}
-
-/// The identifier of revision `number` on `branch`.
-fn numbered(branch: BranchId, number: u64) -> LoreRevisionIdentifier {
-    LoreRevisionIdentifier {
-        branch,
-        revision_number: number,
-        ..Default::default()
-    }
-}
-
-/// The identifier of the revision with `hash`.
-fn by_hash(hash: Hash) -> LoreRevisionIdentifier {
-    LoreRevisionIdentifier {
-        hash,
-        ..Default::default()
-    }
-}
 
 /// Runs `revision_resolve` on `store` for `identifier` in `repository` under `globals`, and returns
 /// its status and the events it sent other than log lines.
@@ -975,4 +957,187 @@ fn a_call_without_a_record_fails_branch_not_found_only_where_no_location_holds_t
         assert_eq!(err.is_branch_not_found(), branch_missing, "{misses:?}");
         assert_eq!(err.is_revision_not_found(), !branch_missing, "{misses:?}");
     }
+}
+
+/// A store whose remote alone holds a line of five revisions on `branch` in `peer`, each with
+/// metadata of its own naming the branch, and its handle. Returns the store, the handle and each
+/// revision of the line, newest first, as (number, hash, metadata hash).
+async fn remote_line_store(
+    peer: &Arc<MemoryPeer>,
+    repository: Partition,
+    branch: BranchId,
+) -> (Arc<StoreInternal>, LoreStore, Vec<(u64, Hash, Hash)>) {
+    let metadata: Vec<Metadata> = (1..=5)
+        .map(|number| {
+            let mut metadata = Metadata::new();
+            metadata.set_branch(branch).expect("sets the branch");
+            metadata.set_u64("number", number).expect("sets the number");
+            metadata
+        })
+        .collect();
+    let (_, page) = remote_only_line(peer, repository, &metadata).await;
+    let line = page
+        .iter()
+        .map(|item| (item.number, item.signature, item.metadata))
+        .collect();
+    let (store, _) = store_over_remote_line(repository, branch, peer, page).await;
+    let store = Arc::new(store);
+    (store.clone(), handle::register(store), line)
+}
+
+/// Whether the local store of `store` holds the blob `hash` names.
+async fn held_locally(store: &StoreInternal, repository: Partition, hash: Hash) -> bool {
+    immutable::is_stored_local(
+        local_read_context(store, repository),
+        Address::zero_context_hash(hash),
+    )
+    .await
+}
+
+/// A resolve at the remote stores what it reads there in the local store: the state and the
+/// metadata of the revision each form names, and for a number every state of the revision list's
+/// page that holds it.
+#[tokio::test]
+async fn a_remote_resolve_stores_what_it_reads() {
+    let repository = new_repository();
+    let branch = new_branch();
+    let remote_only = LoreGlobalArgs {
+        remote: 1,
+        ..Default::default()
+    };
+
+    for (form, named) in [("latest", 5), ("number", 2), ("hash", 3)] {
+        let peer = MemoryPeer::new();
+        let (store, handle, page) = remote_line_store(&peer, repository, branch).await;
+        let (_, revision, metadata) = page[5 - named];
+        let identifier = match form {
+            "latest" => latest(branch),
+            "number" => numbered(branch, named as u64),
+            _ => by_hash(revision),
+        };
+
+        let (status, events) =
+            resolve_with(remote_only.clone(), handle, repository, identifier).await;
+
+        assert_eq!(status, 0, "{form}");
+        assert_eq!(
+            resolved(&events),
+            [(LoreBranchLocation::Remote, revision, named as u64, branch)],
+            "{form}"
+        );
+        assert!(held_locally(&store, repository, metadata).await, "{form}");
+        for &(number, state, metadata) in &page {
+            assert_eq!(
+                held_locally(&store, repository, state).await,
+                form == "number" || number == named as u64,
+                "{form}: the state of revision {number}"
+            );
+            if number != named as u64 {
+                assert!(
+                    !held_locally(&store, repository, metadata).await,
+                    "{form}: {number}"
+                );
+            }
+        }
+        close_handle(handle).await;
+    }
+}
+
+/// A second resolve at the remote of a branch's latest or of a number reads the state and the
+/// metadata the first one stored from the local store, with no request for either. A hash's state
+/// is read from the remote each time.
+#[tokio::test]
+async fn a_remote_resolve_reads_what_the_local_store_holds() {
+    let repository = new_repository();
+    let branch = new_branch();
+    let remote_only = LoreGlobalArgs {
+        remote: 1,
+        ..Default::default()
+    };
+
+    for identifier in [latest(branch), numbered(branch, 2)] {
+        let peer = MemoryPeer::new();
+        let (_store, handle, _) = remote_line_store(&peer, repository, branch).await;
+
+        let (first, _) = resolve_with(remote_only.clone(), handle, repository, identifier).await;
+        let fetched = peer.gets();
+        let (second, events) =
+            resolve_with(remote_only.clone(), handle, repository, identifier).await;
+        close_handle(handle).await;
+
+        assert_eq!((first, second), (0, 0), "{identifier:?}");
+        assert!(fetched > 0, "{identifier:?}: the first resolve fetches");
+        assert_eq!(
+            peer.gets(),
+            fetched,
+            "{identifier:?}: the second resolve fetches nothing"
+        );
+        assert_eq!(resolved(&events).len(), 1, "{identifier:?}");
+    }
+
+    let peer = MemoryPeer::new();
+    let (_store, handle, page) = remote_line_store(&peer, repository, branch).await;
+    let hash = page[2].1;
+    let (first, _) = resolve_with(remote_only.clone(), handle, repository, by_hash(hash)).await;
+    let fetched = peer.gets();
+    let (second, _) = resolve_with(remote_only.clone(), handle, repository, by_hash(hash)).await;
+    close_handle(handle).await;
+
+    assert_eq!((first, second), (0, 0));
+    assert_eq!(
+        peer.gets(),
+        fetched + 1,
+        "the state of a hash is read from the remote"
+    );
+}
+
+/// A hash whose state the local store holds and the remote lacks names no revision at the remote,
+/// though the local store resolves it.
+#[tokio::test]
+async fn a_hash_only_the_local_store_holds_is_a_miss_at_the_remote() {
+    let repository = new_repository();
+    let branch = new_branch();
+    let peer = MemoryPeer::new();
+    let (store, handle, _) = remote_line_store(&peer, repository, branch).await;
+    let write = local_write_context(&store, repository);
+    let local = in_setup_context(write_line(&write, branch, 1)).await[0];
+
+    let (status, events) = resolve(handle, repository, by_hash(local)).await;
+    close_handle(handle).await;
+
+    assert_eq!(status, 0);
+    assert_eq!(
+        resolved(&events),
+        [(LoreBranchLocation::Local, local, 1, branch)]
+    );
+    assert_eq!(
+        location_outcomes(&events, CALL_ID),
+        [
+            (LoreBranchLocation::Remote, 0, 0),
+            (LoreBranchLocation::Local, 1, 0)
+        ]
+    );
+}
+
+/// With no location flag, a hash only the remote holds resolves at the remote, which stores its
+/// state and metadata, and then in the local store, which reports it too.
+#[tokio::test]
+async fn a_hash_the_remote_resolved_is_then_held_locally() {
+    let repository = new_repository();
+    let branch = new_branch();
+    let peer = MemoryPeer::new();
+    let (_store, handle, page) = remote_line_store(&peer, repository, branch).await;
+    let (number, revision, _) = page[1];
+
+    let (status, events) = resolve(handle, repository, by_hash(revision)).await;
+    close_handle(handle).await;
+
+    assert_eq!(status, 0);
+    assert_eq!(
+        resolved(&events),
+        [
+            (LoreBranchLocation::Remote, revision, number, branch),
+            (LoreBranchLocation::Local, revision, number, branch)
+        ]
+    );
 }

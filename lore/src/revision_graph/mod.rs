@@ -27,6 +27,7 @@ pub mod locations;
 pub(crate) mod record;
 #[cfg(feature = "test-util")]
 pub mod record;
+pub mod revision_find;
 pub mod revision_resolve;
 
 use std::convert::Infallible;
