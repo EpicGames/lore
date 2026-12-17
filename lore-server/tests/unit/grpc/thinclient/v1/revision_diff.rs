@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::BranchPoint;
@@ -27,10 +26,8 @@ use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state;
 use lore_revision::state::allow_all_repositories;
-use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
-use lore_server::authnz::repository_authorizer::VerifiedToken;
 use lore_server::grpc::get_write_token;
 use lore_server::grpc::handlers::branch_push;
 use lore_server::grpc::handlers::branch_push::PushHandler;
@@ -50,6 +47,7 @@ use tonic::Response;
 use tonic::Status;
 
 use crate::store::test_support::test_store_create;
+use crate::util::test_support::HostOnlyAuthorizer;
 
 fn allow_all() -> Arc<dyn RepositoryAuthorizer> {
     Arc::new(AllowAllRepositoryAuthorizer)
@@ -121,10 +119,32 @@ async fn push_merge_revision(
 async fn push_linked_revision(
     repository: &Arc<RepositoryContext>,
     branch_id: BranchId,
+    parents: [Hash; 2],
+    revision_number: u64,
+    files: &[(&str, &[u8])],
+    link: Option<(&str, RepositoryId, Hash, NodeID)>,
+) -> Hash {
+    push_linked_revision_reading(
+        repository,
+        branch_id,
+        parents,
+        revision_number,
+        files,
+        link,
+        BranchId::default(),
+    )
+    .await
+}
+
+/// [`push_linked_revision`] with the link reading `link_branch`.
+async fn push_linked_revision_reading(
+    repository: &Arc<RepositoryContext>,
+    branch_id: BranchId,
     [parent, parent_other]: [Hash; 2],
     revision_number: u64,
     files: &[(&str, &[u8])],
     link: Option<(&str, RepositoryId, Hash, NodeID)>,
+    link_branch: BranchId,
 ) -> Hash {
     let write_token = get_write_token();
     let mut metadata = Metadata::new();
@@ -192,7 +212,7 @@ async fn push_linked_revision(
             .link_add(
                 repository.clone(),
                 link_repository,
-                BranchId::default(),
+                link_branch,
                 link_revision,
                 node_id,
                 LinkFlags::NoFlags,
@@ -1482,22 +1502,6 @@ async fn partition_table_receiver_dropped_propagates() {
     );
 }
 
-/// Admits the caller to the request's repository and to no repository a link
-/// points into.
-struct HostOnlyAuthorizer;
-
-#[async_trait]
-impl RepositoryAuthorizer for HostOnlyAuthorizer {
-    async fn check_repository_access(
-        &self,
-        _token: Option<&VerifiedToken<'_>>,
-        _repository_id: RepositoryId,
-        _action: Action,
-    ) -> Result<(), Status> {
-        Ok(())
-    }
-}
-
 /// Serializes a revision of a linked repository holding `sub/a.txt`, and
 /// returns it with the node of `sub`. Revisions with the same `contents` mount
 /// the same tree under different signatures.
@@ -2200,4 +2204,414 @@ mod client_stopped_reading {
         }))
         .await;
     }
+}
+
+/// Runs `RevisionDiff(from, to)` for a caller `authorizer` admits and returns
+/// the changes it streams at `path`.
+async fn changes_at(
+    repository: RepositoryId,
+    stores: (Arc<dyn ImmutableStore>, Arc<dyn MutableStore>),
+    authorizer: Arc<dyn RepositoryAuthorizer>,
+    (from, to): (Hash, Hash),
+    path: &str,
+) -> Vec<thin_client_v1::DiffChange> {
+    let response = handler(
+        make_request(
+            repository,
+            QueryFrom::SignatureFrom(from.into()),
+            QueryTo::SignatureTo(to.into()),
+            false,
+        ),
+        stores.0,
+        stores.1,
+        authorizer,
+        RevisionDiffConfig::default(),
+        DEFAULT_HISTORY_STEP_SIZE,
+        RevisionListAcceleration::default(),
+    )
+    .await
+    .expect("handler ok");
+    collect(response)
+        .await
+        .into_iter()
+        .filter_map(|item| match item.expect("stream item").payload {
+            Some(Payload::Change(change)) if change.path == path => Some(change),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A link that changes on one branch is reported once at its mount, as a change of the link node
+/// from the pin it left to the pin it took, the same to a caller who may read the linked
+/// repository and to one who may not.
+#[tokio::test]
+async fn a_changed_link_is_reported_once_to_every_caller() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let linked_repository = |id| {
+            Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                allow_all_repositories(),
+            ))
+        };
+        let (linked_id, other_id) = (random::<RepositoryId>(), random::<RepositoryId>());
+        let (pin, _) = write_linked_revision(&linked_repository(linked_id), 1, b"v1").await;
+        let (new_pin, sub) = write_linked_revision(&linked_repository(linked_id), 2, b"v2").await;
+        let (other_pin, _) = write_linked_revision(&linked_repository(other_id), 1, b"o1").await;
+
+        let cases = [
+            ("re-pinned", (linked_id, new_pin, ROOT_NODE)),
+            ("re-pinned and remounted", (linked_id, new_pin, sub)),
+            (
+                "replaced by a link to another repository",
+                (other_id, other_pin, ROOT_NODE),
+            ),
+        ];
+        for (case, (to_repository, to_pin, mount_source)) in cases {
+            let repository = random::<RepositoryId>();
+            let repository_context = linked_repository(repository);
+            let main = create_branch(&repository_context, "main", vec![]).await;
+            let before = push_linked_revision(
+                &repository_context,
+                main,
+                [Hash::default(); 2],
+                1,
+                &[],
+                Some(("linked", linked_id, pin, ROOT_NODE)),
+            )
+            .await;
+            let after = push_linked_revision(
+                &repository_context,
+                main,
+                [before, Hash::default()],
+                2,
+                &[],
+                Some(("linked", to_repository, to_pin, mount_source)),
+            )
+            .await;
+
+            let mut reported = Vec::new();
+            for authorizer in [
+                allow_all(),
+                Arc::new(HostOnlyAuthorizer) as Arc<dyn RepositoryAuthorizer>,
+            ] {
+                reported.push(
+                    changes_at(
+                        repository,
+                        (immutable_store.clone(), mutable_store.clone()),
+                        authorizer,
+                        (before, after),
+                        "linked",
+                    )
+                    .await,
+                );
+            }
+            let address = |hash: Hash, repository: RepositoryId| model_v1::Address {
+                hash: hash.into(),
+                context: repository.into(),
+            };
+            let [reader, host_only] = reported.try_into().expect("two callers");
+            let [change] = reader.as_slice() else {
+                panic!("{case}: one change at the mount, got {reader:?}");
+            };
+            assert_eq!(
+                (
+                    change.node_type,
+                    change.content_from.clone(),
+                    change.content_to.clone()
+                ),
+                (
+                    thin_client_v1::NodeType::Link as i32,
+                    Some(address(pin, linked_id)),
+                    Some(address(to_pin, to_repository)),
+                ),
+                "{case}",
+            );
+            assert_eq!(host_only, reader, "{case}: the same to every caller");
+        }
+    }))
+    .await;
+}
+
+/// What a 3-way diff reports at a link's mount: the kind of item, then the pin each side of it
+/// leaves, the source's change first.
+type AtMount = (
+    &'static str,
+    Option<model_v1::Address>,
+    Option<model_v1::Address>,
+);
+
+/// Runs the thin-client `RevisionDiff(from, to)` and the legacy `BranchDiff` of the same sides for
+/// a caller `authorizer` admits, and returns what each reports at `path`.
+async fn three_way_at(
+    repository: RepositoryId,
+    stores: (Arc<dyn ImmutableStore>, Arc<dyn MutableStore>),
+    authorizer: Arc<dyn RepositoryAuthorizer>,
+    (from, to): ((BranchId, Hash), (BranchId, Hash)),
+    autoresolve: bool,
+    path: &str,
+) -> (Vec<AtMount>, Vec<AtMount>) {
+    let response = handler(
+        make_request(
+            repository,
+            QueryFrom::SignatureFrom(from.1.into()),
+            QueryTo::SignatureTo(to.1.into()),
+            autoresolve,
+        ),
+        stores.0.clone(),
+        stores.1.clone(),
+        authorizer.clone(),
+        RevisionDiffConfig::default(),
+        DEFAULT_HISTORY_STEP_SIZE,
+        RevisionListAcceleration::default(),
+    )
+    .await
+    .expect("handler ok");
+    let thin = collect(response)
+        .await
+        .into_iter()
+        .filter_map(|item| match item.expect("stream item").payload {
+            Some(Payload::Change(change)) if change.path == path => {
+                Some(("change", change.content_from, change.content_to))
+            }
+            Some(Payload::Conflict(conflict))
+                if conflict
+                    .change_from
+                    .as_ref()
+                    .is_some_and(|change| change.path == path) =>
+            {
+                let pin = |change: Option<thin_client_v1::DiffChange>| {
+                    change.and_then(|change| change.content_to)
+                };
+                Some((
+                    "conflict",
+                    pin(conflict.change_from),
+                    pin(conflict.change_to),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut request = Request::new(lore_proto::BranchDiffRequest {
+        branch_target: to.0.into(),
+        branch_source: from.0.into(),
+        revision_target: Some(to.1.into()),
+        revision_source: Some(from.1.into()),
+        autoresolve,
+    });
+    request.metadata_mut().insert_bin(
+        REPOSITORY_ID_KEY,
+        tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+    );
+    let legacy =
+        lore_server::grpc::handlers::branch_diff::handler(request, stores.0, stores.1, authorizer)
+            .await
+            .expect("branch diff")
+            .into_inner();
+    let address = |side: &Option<lore_proto::Path>| {
+        side.as_ref().map(|side| {
+            let address = lore_base::types::Address::from(side.address.clone());
+            model_v1::Address {
+                hash: address.hash.into(),
+                context: address.context.into(),
+            }
+        })
+    };
+    let at_path = |diff: &lore_proto::PathDiff| {
+        diff.to
+            .as_ref()
+            .or(diff.from.as_ref())
+            .is_some_and(|side| side.path == path)
+    };
+    let legacy = legacy
+        .diffs
+        .iter()
+        .filter(|diff| at_path(diff))
+        .map(|diff| ("change", address(&diff.from), address(&diff.to)))
+        .chain(
+            legacy
+                .conflicts
+                .iter()
+                .filter(|conflict| conflict.diff_base.as_ref().is_some_and(at_path))
+                .map(|conflict| {
+                    let pin = |diff: &Option<lore_proto::PathDiff>| {
+                        diff.as_ref().and_then(|diff| address(&diff.to))
+                    };
+                    (
+                        "conflict",
+                        pin(&conflict.diff_base),
+                        pin(&conflict.diff_compare),
+                    )
+                }),
+        )
+        .collect();
+    (thin, legacy)
+}
+
+/// A 3-way diff reports a link either side changed once at its mount, as a change where the
+/// source alone changed it, as a conflict where the two leave different links, and not at all
+/// where the two leave it alike, the same to a caller who may read the linked repository and to
+/// one who may not.
+#[tokio::test]
+async fn a_link_either_side_changed_is_reported_once_in_a_three_way_diff() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let linked_id = random::<RepositoryId>();
+        let linked = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            linked_id,
+            allow_all_repositories(),
+        ));
+        let (pin, _) = write_linked_revision(&linked, 1, b"v1").await;
+        let (new_pin, sub) = write_linked_revision(&linked, 2, b"v2").await;
+        let (other_pin, _) = write_linked_revision(&linked, 3, b"v3").await;
+        let other_branch = BranchId::from(uuid::Uuid::now_v7());
+        let address = |hash: Hash| {
+            Some(model_v1::Address {
+                hash: hash.into(),
+                context: linked_id.into(),
+            })
+        };
+
+        // The link each side leaves, as its pin, mount source and branch, what the diff reports at
+        // the mount, and whether the legacy `BranchDiff`, which takes branch moves from the source
+        // alone, reports the same.
+        let cases = [
+            (
+                "the source re-pins",
+                (new_pin, ROOT_NODE, BranchId::default()),
+                (pin, ROOT_NODE, BranchId::default()),
+                vec![("change", address(pin), address(new_pin))],
+                true,
+            ),
+            (
+                "the source moves only the branch",
+                (pin, ROOT_NODE, other_branch),
+                (pin, ROOT_NODE, BranchId::default()),
+                vec![("change", address(pin), address(pin))],
+                true,
+            ),
+            (
+                "both move only the branch, alike",
+                (pin, ROOT_NODE, other_branch),
+                (pin, ROOT_NODE, other_branch),
+                vec![],
+                false,
+            ),
+            (
+                "the source moves only the branch and the target re-pins",
+                (pin, ROOT_NODE, other_branch),
+                (new_pin, ROOT_NODE, BranchId::default()),
+                vec![("conflict", address(pin), address(new_pin))],
+                false,
+            ),
+            (
+                "the source re-pins and the target moves only the branch",
+                (new_pin, ROOT_NODE, BranchId::default()),
+                (pin, ROOT_NODE, other_branch),
+                vec![("conflict", address(new_pin), address(pin))],
+                false,
+            ),
+            (
+                "both re-pin to different pins",
+                (new_pin, ROOT_NODE, BranchId::default()),
+                (other_pin, ROOT_NODE, BranchId::default()),
+                vec![("conflict", address(new_pin), address(other_pin))],
+                true,
+            ),
+            (
+                "both re-pin to one pin with different mounts",
+                (new_pin, ROOT_NODE, BranchId::default()),
+                (new_pin, sub, BranchId::default()),
+                vec![("conflict", address(new_pin), address(new_pin))],
+                true,
+            ),
+        ];
+        for (
+            case,
+            (source_pin, source_mount, source_branch),
+            (target_pin, target_mount, target_branch),
+            expected,
+            legacy_alike,
+        ) in cases
+        {
+            let repository = random::<RepositoryId>();
+            let context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let main = create_branch(&context, "main", vec![]).await;
+            let base = push_linked_revision(
+                &context,
+                main,
+                [Hash::default(); 2],
+                1,
+                &[],
+                Some(("linked", linked_id, pin, ROOT_NODE)),
+            )
+            .await;
+            let stack = vec![BranchPoint {
+                branch: main,
+                revision: base,
+            }];
+            let branch_a = create_branch(&context, "branch_a", stack.clone()).await;
+            let source = push_linked_revision_reading(
+                &context,
+                branch_a,
+                [base, Hash::default()],
+                1,
+                &[("a.txt", b"a".as_slice())],
+                Some(("linked", linked_id, source_pin, source_mount)),
+                source_branch,
+            )
+            .await;
+            let branch_b = create_branch(&context, "branch_b", stack).await;
+            let target = push_linked_revision_reading(
+                &context,
+                branch_b,
+                [base, Hash::default()],
+                1,
+                &[("b.txt", b"b".as_slice())],
+                Some(("linked", linked_id, target_pin, target_mount)),
+                target_branch,
+            )
+            .await;
+
+            for autoresolve in [false, true] {
+                for (caller, authorizer) in [
+                    ("reader", allow_all()),
+                    (
+                        "host-only",
+                        Arc::new(HostOnlyAuthorizer) as Arc<dyn RepositoryAuthorizer>,
+                    ),
+                ] {
+                    let (thin, legacy) = three_way_at(
+                        repository,
+                        (immutable_store.clone(), mutable_store.clone()),
+                        authorizer,
+                        ((branch_a, source), (branch_b, target)),
+                        autoresolve,
+                        "linked",
+                    )
+                    .await;
+                    let context = format!("{case}, autoresolve {autoresolve}, {caller} caller");
+                    assert_eq!(thin, expected, "RevisionDiff: {context}");
+                    if legacy_alike {
+                        assert_eq!(legacy, expected, "BranchDiff: {context}");
+                    }
+                }
+            }
+        }
+    }))
+    .await;
 }

@@ -566,6 +566,7 @@ async fn a_walk_holds_each_subtree_once() {
                         from: FilterStates::ROOT,
                         to: FilterStates::ROOT,
                     },
+                    at_path: true,
                 },
                 graft: None,
             };
@@ -1497,6 +1498,7 @@ fn walk_without_view_difference(
                     from: from_states,
                     to: to_states,
                 },
+                at_path: true,
             },
             graft: None,
         },

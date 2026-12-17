@@ -11,6 +11,7 @@ use lore_revision::branch;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::revision::LinkSettlement;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
 use lore_telemetry::tracing::fields::REPOSITORY_ID;
@@ -146,7 +147,7 @@ async fn branch_diff_handler(
 
     let repository_id = repository.id;
     let link_repository = repository.clone();
-    let result = branch::diff3_collect(
+    let result = branch::diff3_collect_with_graft(
         repository,
         branch_source,
         revision_source.unwrap_or(source.latest),
@@ -155,6 +156,8 @@ async fn branch_diff_handler(
         None,  /* No path */
         false, /* Do not include identical changes */
         auto_resolve,
+        None,
+        LinkSettlement::Display,
     )
     .await;
     match result.filter_slow_down()?.filter_cancelled()? {

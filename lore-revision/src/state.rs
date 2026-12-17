@@ -9767,6 +9767,33 @@ pub async fn diff(
     changes: &ChangeSender,
     filter_mode: FilterMode,
 ) -> Result<DiffWalkStats, StateError> {
+    diff_flagged(
+        repository_from,
+        state_from,
+        repository_to,
+        state_to,
+        path,
+        graft,
+        DiffFlags::empty(),
+        changes,
+        filter_mode,
+    )
+    .await
+}
+
+/// [`diff`] with `flags` joined to the flags the sides derive.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn diff_flagged(
+    repository_from: Arc<RepositoryContext>,
+    state_from: Arc<State>,
+    repository_to: Arc<RepositoryContext>,
+    state_to: Arc<State>,
+    path: Option<RelativePath>,
+    graft: Option<Arc<GraftOracle>>,
+    flags: DiffFlags,
+    changes: &ChangeSender,
+    filter_mode: FilterMode,
+) -> Result<DiffWalkStats, StateError> {
     if let Some(path) = path {
         let (from_node, (repository_from, state_from)) = state_from
             .locate_node(repository_from.clone(), path.as_str())
@@ -9784,7 +9811,7 @@ pub async fn diff(
         let from = node_change_state(&repository_from, &state_from, from_node, path.clone()).await;
         let to = node_change_state(&repository_to, &state_to, to_node, path.clone()).await;
 
-        diff::diff_subtree(from, to, path, graft, changes, filter_mode).await
+        diff::diff_subtree_flagged(from, to, path, graft, flags, changes, filter_mode).await
     } else {
         diff_whole_trees(
             repository_from,
@@ -9792,7 +9819,7 @@ pub async fn diff(
             repository_to,
             state_to,
             graft,
-            DiffFlags::empty(),
+            flags,
             changes,
             filter_mode,
         )

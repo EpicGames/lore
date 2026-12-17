@@ -209,8 +209,8 @@ bitflags! {
         const PlacesDirectories = 0b100000;
         /// The walk descends a link whose pin or source differs and reports what changes below
         /// it, as without this flag, and, where it reports no change of the link node itself,
-        /// notes one beside them, flagged [`change::Flags::LinkNode`], for a caller that replaces
-        /// the link node whole.
+        /// notes one beside them, flagged [`change::Flags::LinkNode`], so every link whose node
+        /// changes is reported once, whether the walk descends into it or not.
         const NotesLinkNodes = 0b1000000;
     }
 }
@@ -467,6 +467,7 @@ fn seeded_subtree(
                     from: from_states,
                     to: to_states,
                 },
+                at_path: true,
             },
             graft,
         },
@@ -783,6 +784,8 @@ struct DiffStates {
 struct DiffCursor {
     paths: DiffPaths,
     states: DiffStates,
+    /// Whether the cursor stands at the path the walk was asked for, rather than below it.
+    at_path: bool,
 }
 
 impl DiffCursor {
@@ -832,11 +835,8 @@ fn diff_subtree_node(
         let to_listed = listed_changes(&to, flags).await?;
         // If path is a file then treat this as a call for the parent with only one child.
         let (from_nodes, to_nodes, popped) =
-            find_sorted_children(&mut cursor.paths, &from, &to, flags).await?;
+            find_sorted_children(&mut cursor, &from, &to, flags).await?;
         let to_parent = (!popped).then_some((to.mapping.node, to_listed));
-        if popped {
-            cursor.reseed(&from, &to);
-        }
         #[cfg(all(feature = "test-util", not(feature = "bench")))]
         if to_parent.is_some() && flags.contains(DiffFlags::FilesystemTo) {
             test_util::listed(&to.mapping.state, to.mapping.node, None).await;
@@ -1985,6 +1985,7 @@ async fn add_change_for_paired_nodes(
                                     depth: child_depth,
                                 },
                                 states: child_states,
+                                at_path: false,
                             },
                             flags,
                             // A linked repository merges through its own link.
@@ -2029,6 +2030,7 @@ async fn add_change_for_paired_nodes(
                                     depth: child_depth,
                                 },
                                 states: child_states,
+                                at_path: false,
                             },
                             flags,
                             graft,
@@ -2088,32 +2090,34 @@ async fn add_change_for_paired_nodes(
     Ok(())
 }
 
-/// The third element reports whether `directory_paths` was popped to the
-/// parent, which a caller holding a verdict for the path it passed in has to
-/// know about.
+/// The third element reports whether `cursor` was moved to the parent, its
+/// verdicts re-seeded there.
 async fn find_sorted_children(
-    directory_paths: &mut DiffPaths,
+    cursor: &mut DiffCursor,
     from: &NodeChangeState,
     to: &NodeChangeState,
     flags: DiffFlags,
 ) -> Result<(StateChildrenNodes, StateChildrenNodes, bool), StateError> {
     // If the given path and subtrees are files and not directories, which
     // can be the case when called from library interfaces like status with
-    // an explicit path, we need to handle this here.
+    // an explicit path, we need to handle this here. A walk noting link nodes
+    // walks a link at the path asked for the same way, so that its own node is
+    // compared before the walk descends into it.
+    let walks_link_at_path = cursor.at_path && flags.contains(DiffFlags::NotesLinkNodes);
     let is_file_path = {
         let is_from_file = from
             .mapping
             .state
             .node(from.mapping.repository.clone(), from.mapping.node)
             .await
-            .map(|node| node.is_file())
+            .map(|node| node.is_file() || (walks_link_at_path && node.is_link()))
             .unwrap_or_default();
         let is_to_file = to
             .mapping
             .state
             .node(to.mapping.repository.clone(), to.mapping.node)
             .await
-            .map(|node| node.is_file())
+            .map(|node| node.is_file() || (walks_link_at_path && node.is_link()))
             .unwrap_or_default();
         is_from_file || is_to_file
     };
@@ -2163,9 +2167,10 @@ async fn find_sorted_children(
                 NodeFlags::from_bits_retain(node.flags),
             ));
         }
-        directory_paths.from.pop();
-        directory_paths.to.pop();
-        directory_paths.depth = directory_paths.depth.saturating_sub(1);
+        cursor.paths.from.pop();
+        cursor.paths.to.pop();
+        cursor.paths.depth = cursor.paths.depth.saturating_sub(1);
+        cursor.reseed(from, to);
         (from_nodes, to_nodes, true)
     } else {
         // Given path was a directory, enumerate all nodes

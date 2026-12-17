@@ -106,8 +106,7 @@ bitflags! {
         // placing directories, see `DiffFlags::PlacesDirectories`.
         const KeptBeside = 0b1000000000000;
         // The change of a link node whose pin or source differs, noted by a walk under
-        // `DiffFlags::NotesLinkNodes` beside the changes it reports below the link, for a caller
-        // that replaces the link node whole. No change carrying it is reported.
+        // `DiffFlags::NotesLinkNodes` beside the changes it reports below the link.
         const LinkNode = 0b10000000000000;
         // The `from` side's node is in the target revision of the three-way diff that reported
         // the change, rather than in its base.
@@ -286,6 +285,23 @@ impl NodeChangeState {
         self.flags.contains(NodeFlags::Link)
     }
 
+    /// True when this side is a link node following its parent's branch. An unresolvable link
+    /// reference falls back to pinned.
+    pub async fn is_tracking_link(&self) -> bool {
+        if !self.is_link() {
+            return false;
+        }
+        self.mapping
+            .state
+            .link_find(
+                self.mapping.repository.clone(),
+                self.address.context.into(),
+                self.mapping.node,
+            )
+            .await
+            .is_ok_and(|link_reference| link_reference.is_tracking())
+    }
+
     /// Whether this side holds a directory, rather than another node or none.
     pub fn is_directory(&self) -> bool {
         self.mapping.node.is_valid_node_id() && self.flags.is_directory()
@@ -396,21 +412,8 @@ impl NodeChange {
     }
 
     /// True when the resolved side is a link node following its parent's branch.
-    /// An unresolvable link reference falls back to pinned.
     pub async fn is_tracking_link(&self) -> bool {
-        let side = self.resolved_side();
-        if !side.is_link() {
-            return false;
-        }
-        side.mapping
-            .state
-            .link_find(
-                side.mapping.repository.clone(),
-                side.address.context.into(),
-                side.mapping.node,
-            )
-            .await
-            .is_ok_and(|link_reference| link_reference.is_tracking())
+        self.resolved_side().is_tracking_link().await
     }
 
     pub fn reverse(&mut self) {

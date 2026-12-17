@@ -23,6 +23,7 @@ use crate::lore_debug;
 use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
 use crate::state;
+use crate::state::DiffFlags;
 use crate::state::State;
 use crate::util::path::RelativePath;
 
@@ -45,7 +46,9 @@ const PATH_LOOKAHEAD: NonZeroUsize = NonZeroUsize::new(256).expect("a nonzero li
 /// that describe going from revision 'source' to revision 'target',
 /// optionally filtered by a set of paths. Emits each change into `tx` as
 /// the per-path tasks discover them; concurrent per-path tasks may
-/// interleave their items on the channel.
+/// interleave their items on the channel. A link whose node changes is
+/// reported once as a change of its node, under
+/// [`state::DiffFlags::NotesLinkNodes`].
 ///
 /// Each per-path task streams its `state::diff` output directly into the
 /// shared sender, buffering no more than `PATH_LOOKAHEAD`, so a slow
@@ -79,13 +82,14 @@ pub async fn diff_revision_paths(
             let walker_repo = repository.clone();
             let mut walk =
                 state::ChangeStream::spawn_with_lookahead(PATH_LOOKAHEAD, async move |changes| {
-                    state::diff(
+                    state::diff_flagged(
                         walker_repo.clone(),
                         state_source,
                         walker_repo,
                         state_target,
                         path,
                         None,
+                        DiffFlags::NotesLinkNodes,
                         &changes,
                         FilterMode::View,
                     )

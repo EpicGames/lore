@@ -378,8 +378,8 @@ def test_link_pin_update_revision_diff_reports_link_and_content(new_lore_repo):
     entries = parse_revision_diff(output)
     paths = {path: action for action, path in entries}
 
-    assert paths.get(link_path) == "M", (
-        f"`lore revision diff` must report the link path {link_path!r} as a "
+    assert [entry for entry in entries if entry[1] == link_path] == [("M", link_path)], (
+        f"`lore revision diff` must report the link path {link_path!r} once, as a "
         "modification when its pin moved, so a consumer can tell the pin "
         f"changed and which paths belong to the link.\nOutput:\n{output}"
     )
@@ -427,8 +427,8 @@ def test_link_pin_update_revision_diff_reports_link_when_content_identical(
     entries = parse_revision_diff(output)
     paths = {path: action for action, path in entries}
 
-    assert paths.get(link_path) == "M", (
-        "`lore revision diff` must report the link path as a modification "
+    assert [entry for entry in entries if entry[1] == link_path] == [("M", link_path)], (
+        "`lore revision diff` must report the link path once, as a modification "
         "when the pin moved, even though no mounted file changed. Otherwise "
         f"the revision looks empty.\nOutput:\n{output}"
     )
@@ -742,3 +742,8 @@ def test_branch_diff_file_diff_patches_a_linked_file_the_source_branch_repins(
 
     assert "-before" in patches and "+after" in patches, patches
     assert without_lines(patched, listed) == patches.splitlines(), patched
+    assert [
+        entry
+        for entry in parse_revision_diff(listed)
+        if entry[1].rstrip("/") == DEFAULT_LINK_MOUNT
+    ] == [("M", f"{DEFAULT_LINK_MOUNT}/")], listed

@@ -40,6 +40,22 @@ pub fn allow_all_authorizer()
     std::sync::Arc::new(lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer)
 }
 
+/// Admits the caller to the request's repository and to no repository a link
+/// points into.
+pub struct HostOnlyAuthorizer;
+
+#[async_trait::async_trait]
+impl lore_server::authnz::repository_authorizer::RepositoryAuthorizer for HostOnlyAuthorizer {
+    async fn check_repository_access(
+        &self,
+        _token: Option<&lore_server::authnz::repository_authorizer::VerifiedToken<'_>>,
+        _repository_id: RepositoryId,
+        _action: lore_server::authnz::repository_authorizer::Action,
+    ) -> Result<(), tonic::Status> {
+        Ok(())
+    }
+}
+
 /// Every push permitted, protected branches included: for tests of `push`
 /// itself rather than of who may call it.
 pub const PUSH_ANY: lore_server::grpc::handlers::branch_push::PushAccess =

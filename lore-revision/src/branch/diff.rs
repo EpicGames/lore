@@ -367,7 +367,7 @@ async fn diff_following<F: FollowDiffItem, S: Extend<NodeChange>>(
         false, /* Do not include identical changes */
         auto_resolve,
         None,
-        revision::LinkSettlement::Tree,
+        revision::LinkSettlement::Display,
         resolved_sources,
     )
     .await?;

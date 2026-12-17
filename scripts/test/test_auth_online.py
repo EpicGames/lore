@@ -75,7 +75,15 @@ from mock_auth_server import (
     user_info_response,
     user_token_response,
 )
-from thin_client import revision_tree
+from thin_client import (
+    ACTION_KEEP,
+    NODE_TYPE_LINK,
+    ContentAddress,
+    DiffChange,
+    revision_diff,
+    revision_tree,
+    wire_identity,
+)
 
 from lore import Lore
 
@@ -1116,16 +1124,12 @@ def test_cross_partition_copy_requires_a_source_grant(auth_env):
 LINKER_API_KEY = "linker-api-key"
 
 
-@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
-@pytest.mark.smoke
-def test_cross_partition_link_read_follows_the_token_claim(auth_env, make_actor):
-    """A revision tree walk follows a link into another partition only when
-    the caller's token grants that partition: with the parent's grant alone
-    the link node is reported and nothing beneath it, with both grants the
-    linked content streams. The walk asks the authorizer synchronously, so
-    both verdicts must come from the access token's own `resources` claim:
-    no CheckUserPermission rule is scripted for either probe token, and the
-    stub's records prove nothing asked for one."""
+def mount_cross_partition_link(
+    auth_env, make_actor, link_path: str = "linked"
+) -> tuple[Lore, Lore, str, str]:
+    """A parent repository holding a link at `link_path` to a repository of its
+    own, both pushed, with a token granting the parent alone and one granting
+    both."""
     mock = auth_env.mock
     parent_id, linked_id = uuid.uuid4().hex, uuid.uuid4().hex
     parent_resource, linked_resource = f"urc-{parent_id}", f"urc-{linked_id}"
@@ -1151,20 +1155,32 @@ def test_cross_partition_link_read_follows_the_token_claim(auth_env, make_actor)
     parent = actor.make_repo(repo_id=parent_id)
     parent.repository_create(repo_id=parent_id, identity=USER1.user_id)
     commit_file(parent, "own.txt", "parent content")
-    parent.link_add("linked", linked_id, "/")
+    parent.link_add(link_path, linked_id, "/")
     parent.commit("mount the link")
     parent.push()
-
-    latest = parent.branch_info().local_latest
-    assert len(latest) == 64, f"expected a full revision signature, got {latest!r}"
-    target = grpc_target(auth_env.remote_url)
-    repository_id, signature = bytes.fromhex(parent_id), bytes.fromhex(latest)
 
     parent_only = mock.mint_token(USER1, resources=authz_resources(parent_resource))
     both = mock.mint_token(
         USER1,
         resources=authz_resources(parent_resource) + authz_resources(linked_resource),
     )
+    return parent, linked, parent_only, both
+
+
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+@pytest.mark.smoke
+def test_cross_partition_link_read_follows_the_token_claim(auth_env, make_actor):
+    """A revision tree walk follows a link into another partition only when
+    the caller's token grants that partition: with the parent's grant alone
+    the link node is reported and nothing beneath it, with both grants the
+    linked content streams. The walk asks the authorizer synchronously, so
+    both verdicts must come from the access token's own `resources` claim:
+    no CheckUserPermission rule is scripted for either probe token, and the
+    stub's records prove nothing asked for one."""
+    mock = auth_env.mock
+    parent, _, parent_only, both = mount_cross_partition_link(auth_env, make_actor)
+    target = grpc_target(auth_env.remote_url)
+    repository_id, signature = wire_identity(parent)
 
     def tree_paths(token: str) -> set[str]:
         return {
@@ -1197,6 +1213,57 @@ def test_cross_partition_link_read_follows_the_token_claim(auth_env, make_actor)
         "the link-read verdicts must come from the access token's resources "
         f"claim, not an online check: {probed}"
     )
+
+
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+@pytest.mark.smoke
+def test_revision_diff_reports_a_moved_link_once_whatever_the_token_grants(
+    auth_env, make_actor
+):
+    """A revision diff over a link a branch re-pinned reports one link entry at
+    the mount, the same whether the caller's token grants the linked
+    repository or not: against the branch point, and against main where main
+    moved on too."""
+    link_path = "platforms/linked"
+    parent, linked, parent_only, both = mount_cross_partition_link(
+        auth_env, make_actor, link_path
+    )
+    pin_before = linked.branch_info().local_latest
+    repository_id, branch_point = wire_identity(parent)
+    commit_file(linked, "inner.txt", "linked content, revised")
+    pin_after = linked.branch_info().local_latest
+    parent.branch_create("feature")
+    parent.link_update(link_path, pin=pin_after)
+    parent.commit("move the pin")
+    parent.push()
+    _, feature = wire_identity(parent)
+    parent.branch_switch("main")
+    commit_file(parent, "own.txt", "parent content, revised")
+    _, main = wire_identity(parent)
+
+    moved = DiffChange(
+        path=link_path,
+        action=ACTION_KEEP,
+        node_type=NODE_TYPE_LINK,
+        tracking=False,
+        partition=linked.get_id(),
+        content_from=ContentAddress(hash=pin_before, context=linked.get_id()),
+        content_to=ContentAddress(hash=pin_after, context=linked.get_id()),
+    )
+    target = grpc_target(auth_env.remote_url)
+    for diff, (source, against) in (
+        ("2-way", (branch_point, feature)),
+        ("3-way", (feature, main)),
+    ):
+        for caller, token in (("parent-only", parent_only), ("both", both)):
+            changes = revision_diff(
+                target, repository_id, source, against, authorization=token
+            )
+            at_mount = [change for change in changes if change.path == link_path]
+            assert at_mount == [moved], (
+                f"the {diff} diff must show the {caller} token the moved pin as "
+                f"one link entry, got {changes}"
+            )
 
 
 # ---------------------------------------------------------------------------

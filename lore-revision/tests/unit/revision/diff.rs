@@ -115,7 +115,7 @@ async fn the_link_pin_diff_is_held_without_a_change() {
             let state = State::new();
 
             let revision_diff = diff(repository.clone(), Hash::default(), Hash::default(), None);
-            let pin_diff = link::diff_link_pins(repository, &state, &state);
+            let pin_diff = link::diff_link_branches(repository, &state, &state);
 
             assert!(
                 size_of_val(&revision_diff) < size_of_val(&pin_diff) + size_of::<NodeChange>(),

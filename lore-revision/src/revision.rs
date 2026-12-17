@@ -416,11 +416,24 @@ pub enum LinkSettlement {
     /// only changed files, is a [`CarriedFolder`] rather than a conflict at the mount, as a branch
     /// merge of the repository the working tree holds carries such changes into the link.
     CarryingFolders,
+    /// [`Self::Tree`], for a diff that is shown rather than applied: every link whose node either
+    /// side changes is reported at its mount, whether or not the walk descends into it, and two
+    /// sides that each remount a link to another node of one pin conflict, where [`Self::Tree`]
+    /// leaves them to the link merge.
+    Display,
 }
 
 impl LinkSettlement {
     fn settles_rows(self) -> bool {
-        self != Self::Tree
+        matches!(self, Self::Rows | Self::CarryingFolders)
+    }
+
+    fn walk_flags(self) -> state::DiffFlags {
+        if self == Self::Display {
+            state::DiffFlags::NotesLinkNodes
+        } else {
+            state::DiffFlags::empty()
+        }
     }
 }
 
@@ -510,13 +523,14 @@ pub async fn diff3_with_source_cap(
         ))
     });
     let mut source_walk = state::ChangeStream::spawn(async move |changes| {
-        state::diff(
+        state::diff_flagged(
             source_walker_repo.clone(),
             source_walker_state_base,
             source_walker_repo,
             source_walker_state_source,
             source_walker_path,
             source_walker_graft,
+            link_settlement.walk_flags(),
             &changes,
             FilterMode::View,
         )
@@ -574,7 +588,7 @@ pub async fn diff3_with_source_cap(
     let walker_path = path.clone();
     let walker_state_target = state_target.clone();
     let target_walk = state::ChangeStream::spawn(async move |changes| {
-        state::diff(
+        state::diff_flagged(
             walker_repo.clone(),
             walker_state_base,
             walker_repo,
@@ -582,6 +596,7 @@ pub async fn diff3_with_source_cap(
             walker_path,
             // Adoption is a source-side decision.
             None,
+            link_settlement.walk_flags(),
             &changes,
             FilterMode::View,
         )
@@ -635,6 +650,7 @@ pub async fn diff3_with_source_cap(
             &mut joined_conflicts,
             (&repository, &state_target),
             include_same,
+            link_settlement,
         )
         .await?;
         let target_replacements = sorted_replacements(target_replacements);
@@ -1413,14 +1429,33 @@ fn edits(change: &NodeChange) -> bool {
 }
 
 /// Whether the two sides' changes of one file or link both change what it holds, a file's content
-/// or a link's pin, and leave it different.
-fn edits_both(source: &NodeChange, target: &NodeChange) -> bool {
+/// or a link's pin, and leave it different, or both change what a link mounts and leave it at one
+/// pin that [`settle_links_at_one_pin`] finds in conflict.
+async fn edits_both(
+    source: &NodeChange,
+    target: &NodeChange,
+    link_settlement: LinkSettlement,
+) -> Result<bool, StateError> {
+    if let Some(settled) = settle_links_at_one_pin(source, target, link_settlement).await? {
+        return Ok(matches!(settled, AtPath::Conflict)
+            && tokio::try_join!(remounts(source), remounts(target))? == (true, true));
+    }
     let holds = NodeFlags::File | NodeFlags::Link;
-    source.to.flags.intersects(holds)
+    Ok(source.to.flags.intersects(holds)
         && target.to.flags.intersects(holds)
         && edits(source)
         && edits(target)
-        && source.to.address.hash != target.to.address.hash
+        && source.to.address.hash != target.to.address.hash)
+}
+
+/// Whether `change` leaves a link mounting other than what it left: another pin, or another node
+/// of one pin.
+async fn remounts(change: &NodeChange) -> Result<bool, StateError> {
+    if !change.from.is_link() || change.from.address != change.to.address {
+        return Ok(true);
+    }
+    let (from, to) = tokio::try_join!(change.from.get_node(), change.to.get_node())?;
+    Ok(!from.mounts_same_source(&to))
 }
 
 /// The target's mounts, `target_mounts`, that win against the source's changes below them: those
@@ -1592,23 +1627,32 @@ fn mode_against_target(source: &NodeChange, target: &NodeChange) -> (Option<u16>
 
 /// What is left to apply of the source's move where the target made the same move: the source's
 /// edit, as a change of the node where the target holds it, standing where the source's change
-/// stands, with the mode the merge gives it. `None` where the source left the node as it
-/// was or as the target holds it, or moved a directory, unless `include_same` asks for the changes
-/// the two sides make alike.
-fn onto_target_move(
+/// stands, with the mode the merge gives it. A remount of a link to another node of the pin the
+/// target leaves it at is an edit where [`settle_links_at_one_pin`] finds the two in conflict.
+/// `None` where the source left the node as it was or as the target holds it, or moved a
+/// directory, unless `include_same` asks for the changes the two sides make alike.
+async fn onto_target_move(
     source: &NodeChange,
     target: &NodeChange,
     include_same: bool,
-) -> Option<NodeChange> {
-    let edited = edits(source) && source.to.address.hash != target.to.address.hash;
+    link_settlement: LinkSettlement,
+) -> Result<Option<NodeChange>, StateError> {
+    let edited = if edits(source) && source.to.address.hash != target.to.address.hash {
+        true
+    } else {
+        matches!(
+            settle_links_at_one_pin(source, target, link_settlement).await?,
+            Some(AtPath::Conflict)
+        ) && remounts(source).await?
+    };
     let (mode, mode_differs) = mode_against_target(source, target);
     if !edited && !mode_differs && !include_same {
-        return None;
+        return Ok(None);
     }
     let mut change = source.clone();
     change.action = FileAction::Keep;
     onto_target_node(&mut change, target, source.path(), !edited, mode);
-    Some(change)
+    Ok(Some(change))
 }
 
 /// What becomes of the source's change of a path where the target's change stands at the same
@@ -1627,8 +1671,8 @@ enum AtPath {
 /// Settles `source` with `target`, the target's change at the path `source` stands at. A change
 /// that only replaces a file's ID ([`is_file_id_only_churn`]) gives way. A change of a file's
 /// mode alone gives the mode to the file the other side's change leaves, and gives way to
-/// a delete or a replacement of the file. Two changes of a link that leave it at one pin give way
-/// to the target's, which leaves what each mounts to a link merge where one runs. Any other pair
+/// a delete or a replacement of the file. Two changes that leave a link at one pin settle as
+/// [`settle_links_at_one_pin`] settles them. Any other pair
 /// conflicts where [`is_conflict`] says so, and leaves the file the mode [`change::merged_mode`]
 /// gives it, on the target's node where the two leave one content, so the realize finds the file
 /// holding it. A pair that leaves the path alike lets the source's change stand only for
@@ -1637,11 +1681,13 @@ async fn settle_at_path(
     source: &NodeChange,
     target: &NodeChange,
     include_same: bool,
+    link_settlement: LinkSettlement,
 ) -> Result<AtPath, StateError> {
-    if is_file_id_only_churn(source)
-        || (source.to.is_link() && target.to.is_link() && source.to.address == target.to.address)
-    {
+    if is_file_id_only_churn(source) {
         return Ok(AtPath::GivesWay);
+    }
+    if let Some(settled) = settle_links_at_one_pin(source, target, link_settlement).await? {
+        return Ok(settled);
     }
     let (mode, mode_differs) = mode_against_target(source, target);
     if changes_mode_alone(source) {
@@ -1669,6 +1715,28 @@ async fn settle_at_path(
     Ok(AtPath::Stands(change))
 }
 
+/// Settles `source` and `target` where each leaves a link at one pin. The source's gives way where
+/// the two mount one source, and in any diff but a display, which leaves what each mounts to a
+/// link merge where one runs. The two conflict otherwise. `None` for any other pair.
+async fn settle_links_at_one_pin(
+    source: &NodeChange,
+    target: &NodeChange,
+    link_settlement: LinkSettlement,
+) -> Result<Option<AtPath>, StateError> {
+    if !(source.to.is_link() && target.to.is_link() && source.to.address == target.to.address) {
+        return Ok(None);
+    }
+    if link_settlement != LinkSettlement::Display {
+        return Ok(Some(AtPath::GivesWay));
+    }
+    let (source_node, target_node) = tokio::try_join!(source.to.get_node(), target.to.get_node())?;
+    Ok(Some(if source_node.mounts_same_source(&target_node) {
+        AtPath::GivesWay
+    } else {
+        AtPath::Conflict
+    }))
+}
+
 /// Whether `change` changes its node where it stands, at another path than the node stood at only
 /// because a rename of a directory above the node changed the path, rather than moving the node.
 fn is_carried(change: &NodeChange) -> bool {
@@ -1681,24 +1749,25 @@ fn is_carried(change: &NodeChange) -> bool {
 /// against a source change of its mode alone and conflicts with any other. An edit of a
 /// file the source edits too conflicts, and a source change that leaves the content as it was takes
 /// the target's. The file takes the mode [`change::merged_mode`] gives it.
-fn settle_with_target_change(
+async fn settle_with_target_change(
     source: &mut NodeChange,
     target: &NodeChange,
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
-) -> Settled {
+    link_settlement: LinkSettlement,
+) -> Result<Settled, StateError> {
     if is_file_id_only_churn(source) {
-        return Settled::GivesWay;
+        return Ok(Settled::GivesWay);
     }
     if target.action == FileAction::Delete || replaces(target) {
         if changes_mode_alone(source) {
-            return Settled::GivesWay;
+            return Ok(Settled::GivesWay);
         }
         push_conflict(conflicts, source.clone(), target.clone());
-        return Settled::Conflict;
+        return Ok(Settled::Conflict);
     }
-    if edits_both(source, target) {
+    if edits_both(source, target, link_settlement).await? {
         push_conflict(conflicts, source.clone(), target.clone());
-        return Settled::Conflict;
+        return Ok(Settled::Conflict);
     }
     let mode = change::merged_mode(source, target);
     if source.from.address.hash == source.to.address.hash {
@@ -1707,7 +1776,7 @@ fn settle_with_target_change(
     } else if let Some(mode) = mode {
         source.to.mode = mode;
     }
-    Settled::Stands
+    Ok(Settled::Stands)
 }
 
 /// Whether `change` renames a directory only in case.
@@ -2117,11 +2186,18 @@ impl Joined {
         self.source_consumed[index] = true;
         let source_change = &source_changes[index];
         if moves_alike(source_change, &target_change) {
-            if edits_both(source_change, &target_change) {
+            if edits_both(source_change, &target_change, self.link_settlement).await? {
                 push_conflict(&mut self.conflicts, source_change.clone(), target_change);
                 return Ok(());
             }
-            if let Some(change) = onto_target_move(source_change, &target_change, include_same) {
+            if let Some(change) = onto_target_move(
+                source_change,
+                &target_change,
+                include_same,
+                self.link_settlement,
+            )
+            .await?
+            {
                 self.changes.push(change);
             }
             if renames_directory(&target_change) {
@@ -2132,7 +2208,14 @@ impl Joined {
         {
             // The link's row settles what differs between the two.
         } else {
-            match settle_at_path(source_change, &target_change, include_same).await? {
+            match settle_at_path(
+                source_change,
+                &target_change,
+                include_same,
+                self.link_settlement,
+            )
+            .await?
+            {
                 AtPath::Conflict => {
                     push_conflict(&mut self.conflicts, source_change.clone(), target_change);
                 }
@@ -2163,11 +2246,12 @@ async fn settle_moved(
     index: usize,
     target: &NodeChange,
     include_same: bool,
+    link_settlement: LinkSettlement,
 ) -> Result<(), StateError> {
     if source_gone[index] || holds_node(target, &sources[index]) {
         return Ok(());
     }
-    match settle_at_path(&sources[index], target, include_same).await? {
+    match settle_at_path(&sources[index], target, include_same, link_settlement).await? {
         AtPath::Conflict => {
             push_conflict(conflicts, sources[index].clone(), target.clone());
             source_gone[index] = true;
@@ -2209,6 +2293,7 @@ async fn settle_moved(
 /// `target` is the target revision's tree and its repository, in which
 /// [`MovePairing::take_directory_deletes_from_target`] looks up the node of each directory delete
 /// it takes from the target.
+#[allow(clippy::too_many_arguments)]
 async fn pair_moved_nodes(
     sources: &mut Vec<NodeChange>,
     targets: &mut Vec<NodeChange>,
@@ -2217,6 +2302,7 @@ async fn pair_moved_nodes(
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
     target: (&Arc<RepositoryContext>, &Arc<State>),
     include_same: bool,
+    link_settlement: LinkSettlement,
 ) -> Result<(), StateError> {
     if target_moves.is_empty()
         && renamed_alike.is_empty()
@@ -2233,10 +2319,11 @@ async fn pair_moved_nodes(
         renamed_alike,
         conflicts,
         include_same,
+        link_settlement,
     );
-    pairing.pair_source_moves();
+    pairing.pair_source_moves().await?;
     pairing.carry_target_changes().await?;
-    let mut retargeted = pairing.pair_target_moves();
+    let mut retargeted = pairing.pair_target_moves().await?;
     pairing.take_directory_deletes_from_target(target).await?;
     pairing.follow_target_directory_moves(&mut retargeted);
     pairing.check_retargeted(retargeted).await?;
@@ -2257,6 +2344,7 @@ struct MovePairing<'a> {
     target_gone: Vec<bool>,
     target_move_paired: Vec<bool>,
     include_same: bool,
+    link_settlement: LinkSettlement,
     renames: Option<Box<DirectoryRenames>>,
 }
 
@@ -2268,6 +2356,7 @@ impl<'a> MovePairing<'a> {
         renamed_alike: Vec<NodeChange>,
         conflicts: &'a mut Vec<(NodeChange, NodeChange)>,
         include_same: bool,
+        link_settlement: LinkSettlement,
     ) -> Self {
         change::sort_by_path(sources);
         change::sort_by_path(targets);
@@ -2283,6 +2372,7 @@ impl<'a> MovePairing<'a> {
             target_moves,
             conflicts,
             include_same,
+            link_settlement,
         }
     }
 
@@ -2331,7 +2421,7 @@ impl<'a> MovePairing<'a> {
     ///   join settles it.
     /// - A source change a rename carried, against a target move, is left to
     ///   [`Self::pair_target_moves`].
-    fn pair_source_moves(&mut self) {
+    async fn pair_source_moves(&mut self) -> Result<(), StateError> {
         for index in 0..self.sources.len() {
             let from = relocation_source(&self.sources[index]);
             if from.is_empty() {
@@ -2352,10 +2442,16 @@ impl<'a> MovePairing<'a> {
                         Settled::Conflict
                     } else {
                         let target = &self.target_moves[other];
-                        settle_with_target_change(&mut self.sources[index], target, self.conflicts)
+                        settle_with_target_change(
+                            &mut self.sources[index],
+                            target,
+                            self.conflicts,
+                            self.link_settlement,
+                        )
+                        .await?
                     }
                 } else if moves_to_one_place(source, target) {
-                    self.settle_same_move(index, other)
+                    self.settle_same_move(index, other).await?
                 } else {
                     push_conflict(self.conflicts, source.clone(), target.clone());
                     if let Some(renames) = self.renames.as_deref_mut() {
@@ -2369,7 +2465,9 @@ impl<'a> MovePairing<'a> {
                     &mut self.sources[index],
                     &self.targets[other],
                     self.conflicts,
+                    self.link_settlement,
                 )
+                .await?
             } else {
                 Settled::Stands
             };
@@ -2380,6 +2478,7 @@ impl<'a> MovePairing<'a> {
                 renames.mark_source_conflict(self.sources, index);
             }
         }
+        Ok(())
     }
 
     /// Settles the source's change at `index` with the target's move at `other`, which put one node
@@ -2387,21 +2486,26 @@ impl<'a> MovePairing<'a> {
     /// conflict where both edit the file, and otherwise what is left of the source's change is what
     /// [`onto_target_move`] leaves, standing where the source's change stands, so the source's
     /// changes keep their order by path, and the target's move's other half is taken up.
-    fn settle_same_move(&mut self, index: usize, other: usize) -> Settled {
+    async fn settle_same_move(
+        &mut self,
+        index: usize,
+        other: usize,
+    ) -> Result<Settled, StateError> {
         let (source, target) = (&self.sources[index], &self.target_moves[other]);
-        if edits_both(source, target) {
+        if edits_both(source, target, self.link_settlement).await? {
             push_conflict(self.conflicts, source.clone(), target.clone());
-            return Settled::Conflict;
+            return Ok(Settled::Conflict);
         }
-        let left = onto_target_move(source, target, self.include_same);
+        let left =
+            onto_target_move(source, target, self.include_same, self.link_settlement).await?;
         self.take_move_half(other);
-        match left {
+        Ok(match left {
             Some(change) => {
                 self.sources[index] = change;
                 Settled::Stands
             }
             None => Settled::GivesWay,
-        }
+        })
     }
 
     /// Takes up the target's change where the target's move at `index` put its node, the move's
@@ -2444,6 +2548,7 @@ impl<'a> MovePairing<'a> {
                     at,
                     &target,
                     self.include_same,
+                    self.link_settlement,
                 )
                 .await?;
             }
@@ -2496,9 +2601,9 @@ impl<'a> MovePairing<'a> {
     ///   gives the file. The target's change where the move put the node, the move's other half,
     ///   goes with the change that follows.
     /// - Any other source change gives way to the move.
-    fn pair_target_moves(&mut self) -> Vec<usize> {
+    async fn pair_target_moves(&mut self) -> Result<Vec<usize>, StateError> {
         if self.target_moves.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let carried = relocated_indices(self.sources, is_carried);
         let mut followed = Vec::new();
@@ -2536,7 +2641,7 @@ impl<'a> MovePairing<'a> {
                 let below = indices_below(self.sources, self.sources[other].path().as_str());
                 self.source_gone[other] = true;
                 self.source_gone[below].fill(true);
-            } else if replaces(source) || edits_both(source, target) {
+            } else if replaces(source) || edits_both(source, target, self.link_settlement).await? {
                 push_conflict(self.conflicts, source.clone(), target.clone());
                 self.source_gone[other] = true;
             } else if self.include_same
@@ -2554,7 +2659,7 @@ impl<'a> MovePairing<'a> {
                 self.source_gone[other] = true;
             }
         }
-        followed
+        Ok(followed
             .into_iter()
             .map(|(other, index, destination)| {
                 let target = &self.target_moves[index];
@@ -2567,7 +2672,7 @@ impl<'a> MovePairing<'a> {
                 self.take_move_half(index);
                 other
             })
-            .collect()
+            .collect())
     }
 
     /// Where the source change at `other` follows the target move at `index` to: the move's
@@ -2718,6 +2823,7 @@ impl<'a> MovePairing<'a> {
                 index,
                 &self.targets[other],
                 self.include_same,
+                self.link_settlement,
             )
             .await?;
         }

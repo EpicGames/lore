@@ -230,7 +230,7 @@ async fn diff_following(
     state::detect_and_coalesce_moves(&mut diff);
     change::sort_by_path(&mut diff);
 
-    let pin_changes = link::diff_link_pins(repository.clone(), &state_source, &state_target)
+    let pin_changes = link::diff_link_branches(repository.clone(), &state_source, &state_target)
         .await
         .forward::<DiffError>("diffing link pins")?;
     for pin_change in pin_changes {

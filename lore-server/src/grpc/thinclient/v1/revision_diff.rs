@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
@@ -352,7 +353,7 @@ async fn run_two_way(
         link_pins(repository, &from_state),
         link_pins(repository, &to_state),
     )?;
-    let pin_changes = link::link_pin_changes(&from_pins, &to_pins);
+    let pin_changes = link::link_branch_changes(&from_pins, &to_pins);
 
     // Header first, before opening the producer's sender so a failure in
     // the producer setup surfaces before any header is emitted.
@@ -378,18 +379,11 @@ async fn run_two_way(
     {
         return Ok(());
     }
-    for pin_change in &pin_changes {
-        let Ok(index) = partitions
-            .resolve_or_announce(pin_change.link_repository, tx)
-            .await
-        else {
-            return Ok(());
-        };
-        let payload = Payload::Change(link_pin_change_to_diff_change(pin_change, index));
-        match send_payload(tx, payload).await {
-            SendOutcome::Sent => {}
-            SendOutcome::ReceiverDropped => return Ok(()),
-        }
+    if send_link_pin_changes(&mut partitions, &pin_changes, tx)
+        .await
+        .is_err()
+    {
+        return Ok(());
     }
 
     // End-to-end streaming: bounded channel between the diff producer and
@@ -544,16 +538,16 @@ async fn run_three_way(
             config.history_walk_concurrency,
             // The display diff reports every changed path individually.
             None,
-            LinkSettlement::Tree,
+            LinkSettlement::Display,
             producer_tx,
         ))
         .await
     });
 
     let forwarded = async {
-        let (base_id, touched_links) = tokio::try_join!(
+        let (base_id, (touched_links, branch_changes)) = tokio::try_join!(
             identifier_for_signature(repository, base),
-            touched_link_repositories(repository, base, from_sig, to_sig),
+            three_way_links(repository, base, from_sig, to_sig),
         )?;
         let header = thin_client_v1::RevisionDiffHeader {
             identifier_from: Some(from_id),
@@ -569,10 +563,18 @@ async fn run_three_way(
         if announce_partitions(&mut partitions, touched_links, tx)
             .await
             .is_err()
+            || send_link_branch_settlement(&mut partitions, &branch_changes, tx)
+                .await
+                .is_err()
         {
             return Ok(Forwarded::ClientGone);
         }
 
+        let conflicted: HashSet<&str> = branch_changes
+            .conflicts
+            .iter()
+            .map(|(source, _)| source.link_path.as_str())
+            .collect();
         // The producer emits nothing until it has walked both sides, so only request cancellation
         // signals a client disconnect during that time.
         let mut produced = pin!(until_request_cancelled(ReceiverStream::new(producer_rx)));
@@ -588,6 +590,12 @@ async fn run_three_way(
                 map_branch_error_to_status(err)
             })?;
             let payload = match item {
+                // The link's conflict, sent above, stands for it.
+                DiffItem::Change(change)
+                    if change.to.is_link() && conflicted.contains(change.path().as_str()) =>
+                {
+                    continue;
+                }
                 DiffItem::Change(change) => {
                     let Some(payload) = change_payload(&mut partitions, &change, tx).await else {
                         return Ok(Forwarded::ClientGone);
@@ -615,7 +623,7 @@ async fn run_three_way(
                     };
                     Payload::Conflict(diff_conflict_from_pair(&pair, index_from, index_to).await)
                 }
-                // Only a diff carrying folders, which this one's `LinkSettlement::Tree` isn't,
+                // Only a diff carrying folders, which this one's `LinkSettlement::Display` isn't,
                 // yields one.
                 DiffItem::CarriedFolder(_) => continue,
             };
@@ -698,13 +706,14 @@ fn map_branch_error_to_status(err: BranchError) -> Status {
 }
 
 /// Repositories of the links either side changed from `base`, read from the
-/// host's link registries alone so every caller gets the same set.
-async fn touched_link_repositories(
+/// host's link registries alone so every caller gets the same set, and the
+/// links either side moves only its branch from `base`, settled.
+async fn three_way_links(
     repository: &Arc<RepositoryContext>,
     base: Hash,
     from_sig: Hash,
     to_sig: Hash,
-) -> Result<Vec<RepositoryId>, Status> {
+) -> Result<(Vec<RepositoryId>, link::LinkBranchSettlement), Status> {
     let (base_state, from_state, to_state) = tokio::try_join!(
         load_state(repository, base),
         load_state(repository, from_sig),
@@ -715,9 +724,61 @@ async fn touched_link_repositories(
         link_pins(repository, &from_state),
         link_pins(repository, &to_state),
     )?;
-    Ok(link::touched_link_repositories(&base_pins, &from_pins)
+    let touched = link::touched_link_repositories(&base_pins, &from_pins)
         .chain(link::touched_link_repositories(&base_pins, &to_pins))
-        .collect())
+        .collect();
+    let settlement = link::settle_link_branch_changes(&base_pins, &from_pins, &to_pins);
+    Ok((touched, settlement))
+}
+
+/// Sends a change for each of `pin_changes`, its partition announced first where it is new.
+async fn send_link_pin_changes(
+    partitions: &mut PartitionTable,
+    pin_changes: &[link::LinkPinChange],
+    tx: &mpsc::Sender<Result<RevisionDiffResponse, Status>>,
+) -> Result<(), SendOutcome> {
+    for pin_change in pin_changes {
+        send_in_partition(partitions, pin_change.link_repository, tx, |index| {
+            Payload::Change(link_pin_change_to_diff_change(pin_change, index))
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// [`send_link_pin_changes`] for the moves `settlement` leaves standing, and a conflict for each
+/// it finds in conflict.
+async fn send_link_branch_settlement(
+    partitions: &mut PartitionTable,
+    settlement: &link::LinkBranchSettlement,
+    tx: &mpsc::Sender<Result<RevisionDiffResponse, Status>>,
+) -> Result<(), SendOutcome> {
+    send_link_pin_changes(partitions, &settlement.stands, tx).await?;
+    for (source, target) in &settlement.conflicts {
+        send_in_partition(partitions, source.link_repository, tx, |index| {
+            Payload::Conflict(thin_client_v1::DiffConflict {
+                change_from: Some(link_pin_change_to_diff_change(source, index)),
+                change_to: Some(link_pin_change_to_diff_change(target, index)),
+            })
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// Sends the payload `payload` makes of the index of `link_repository`'s partition, announced
+/// first where it is new.
+async fn send_in_partition(
+    partitions: &mut PartitionTable,
+    link_repository: RepositoryId,
+    tx: &mpsc::Sender<Result<RevisionDiffResponse, Status>>,
+    payload: impl FnOnce(u32) -> Payload,
+) -> Result<(), SendOutcome> {
+    let index = partitions.resolve_or_announce(link_repository, tx).await?;
+    match send_payload(tx, payload(index)).await {
+        SendOutcome::Sent => Ok(()),
+        SendOutcome::ReceiverDropped => Err(SendOutcome::ReceiverDropped),
+    }
 }
 
 async fn announce_partitions(

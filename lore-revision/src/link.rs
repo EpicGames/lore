@@ -3507,19 +3507,19 @@ async fn links_at_paths(
     Ok(pins)
 }
 
-/// Reports only links present in both revisions whose pin moved. A link added
-/// or removed between them already reaches a consumer as a single Add/Delete
-/// from the content walk.
+/// The links present in both revisions at one path that move only their branch, which leaves their
+/// link node as it is. A walk under [`crate::state::DiffFlags::NotesLinkNodes`] reports every other
+/// change of a link on its link node.
 ///
 /// Links are matched by path, not node id: node ids are not stable across
 /// revisions.
-pub async fn diff_link_pins(
+pub async fn diff_link_branches(
     repository: Arc<RepositoryContext>,
     state_from: &Arc<State>,
     state_to: &Arc<State>,
 ) -> Result<Vec<LinkPinChange>, LinkError> {
     let (from_pins, to_pins) = pins_of_both(repository, state_from, state_to).await?;
-    Ok(link_pin_changes(&from_pins, &to_pins))
+    Ok(link_branch_changes(&from_pins, &to_pins))
 }
 
 /// Whether a link of `state_from`'s registry differs from `state_to`'s, per
@@ -3578,28 +3578,90 @@ async fn pins_of_both(
     )
 }
 
-/// [`diff_link_pins`] over the pins [`link_pins_by_path`] returned.
-pub fn link_pin_changes(from_pins: &[LinkAtPath], to_pins: &[LinkAtPath]) -> Vec<LinkPinChange> {
+/// [`diff_link_branches`] over the pins [`link_pins_by_path`] returned.
+pub fn link_branch_changes(from_pins: &[LinkAtPath], to_pins: &[LinkAtPath]) -> Vec<LinkPinChange> {
+    let from_pins = by_path(from_pins);
     to_pins
         .iter()
         .filter_map(|to| {
-            let from_reference = &from_pins
-                .iter()
-                .find(|from| from.path == to.path)?
-                .reference;
-            let to_reference = &to.reference;
-            (from_reference.signature() != to_reference.signature()
-                || from_reference.branch() != to_reference.branch())
-            .then(|| LinkPinChange {
-                link_path: to.path.clone(),
-                link_repository: to_reference.repository(),
-                revision_from: from_reference.signature(),
-                revision_to: to_reference.signature(),
-                tracking_from: from_reference.is_tracking(),
-                tracking_to: to_reference.is_tracking(),
-            })
+            let from = from_pins
+                .get(to.path.as_str())
+                .filter(|from| moves_only_branch(from, to))?;
+            Some(pin_change(from, to))
         })
         .collect()
+}
+
+/// The links of a 3-way diff where either side moves only its branch from the base, which leaves
+/// the link node as it is, settled as a merge settles their rows.
+#[derive(Debug, Default)]
+pub struct LinkBranchSettlement {
+    /// The source's moves onto links the target leaves as the base holds them.
+    pub stands: Vec<LinkPinChange>,
+    /// The source's and the target's changes of each link both change otherwise.
+    pub conflicts: Vec<(LinkPinChange, LinkPinChange)>,
+}
+
+/// Settles the links of one repository on all three sides where either side moves only its branch
+/// from `base_pins`, whichever side it is: the source's move stands where the target leaves the
+/// link as it was, and the two conflict where both change it otherwise. A link only the target
+/// changes, or both change alike, is left out. Any other change of a link changes its node, which
+/// the walk settles.
+pub fn settle_link_branch_changes(
+    base_pins: &[LinkAtPath],
+    source_pins: &[LinkAtPath],
+    target_pins: &[LinkAtPath],
+) -> LinkBranchSettlement {
+    let (base_pins, target_pins) = (by_path(base_pins), by_path(target_pins));
+    let mut settlement = LinkBranchSettlement::default();
+    for source in source_pins {
+        let path = source.path.as_str();
+        let (Some(&base), Some(&target)) = (base_pins.get(path), target_pins.get(path)) else {
+            continue;
+        };
+        let repository = source.reference.repository();
+        if base.reference.repository() != repository
+            || target.reference.repository() != repository
+            || !(moves_only_branch(base, source) || moves_only_branch(base, target))
+        {
+            continue;
+        }
+        if target.same_link(base) {
+            if moves_only_branch(base, source) {
+                settlement.stands.push(pin_change(base, source));
+            }
+        } else if !source.same_link(base) && !source.same_link(target) {
+            settlement
+                .conflicts
+                .push((pin_change(base, source), pin_change(base, target)));
+        }
+    }
+    settlement
+}
+
+fn by_path(pins: &[LinkAtPath]) -> HashMap<&str, &LinkAtPath> {
+    pins.iter().map(|pin| (pin.path.as_str(), pin)).collect()
+}
+
+/// Whether `to` moves only its branch from `from`, which leaves its link node as it is.
+fn moves_only_branch(from: &LinkAtPath, to: &LinkAtPath) -> bool {
+    let (from_row, to_row) = (&from.reference, &to.reference);
+    from_row.repository() == to_row.repository()
+        && from_row.signature() == to_row.signature()
+        && from.mount_source == to.mount_source
+        && from_row.branch() != to_row.branch()
+}
+
+fn pin_change(from: &LinkAtPath, to: &LinkAtPath) -> LinkPinChange {
+    let (from_row, to_row) = (&from.reference, &to.reference);
+    LinkPinChange {
+        link_path: to.path.clone(),
+        link_repository: to_row.repository(),
+        revision_from: from_row.signature(),
+        revision_to: to_row.signature(),
+        tracking_from: from_row.is_tracking(),
+        tracking_to: to_row.is_tracking(),
+    }
 }
 
 /// Repositories of the links that differ between `from_pins` and `to_pins`: a
