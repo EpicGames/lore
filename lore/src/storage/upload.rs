@@ -13,6 +13,7 @@
 //! - Local payload missing → `ADDRESS_NOT_FOUND`.
 //! - Otherwise: load payload from local, then `store_fragment(.., remote_session=Some(..))`
 //!   which uploads the bytes and sets `PayloadStoredDurable` on the local entry on success.
+//! - An upload the remote does not take → `INTERNAL`.
 
 use std::sync::Arc;
 
@@ -146,6 +147,7 @@ async fn upload_local(
     .await
 }
 
+/// Uploads `item` and sends its terminal event.
 async fn upload_item(
     store: Arc<StoreInternal>,
     item: &LoreStorageUploadItem,
@@ -217,7 +219,16 @@ async fn upload_item(
         permit,
     )
     .await
-    .map(|_| ());
+    .and_then(|stored| {
+        if stored.stored_durable {
+            Ok(())
+        } else {
+            Err(StorageError::internal(format!(
+                "the remote did not take {} in partition {}",
+                item.address, item.partition
+            )))
+        }
+    });
     emit_complete(item, 0, stored)
 }
 

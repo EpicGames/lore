@@ -9016,7 +9016,7 @@ pub type LoreStorageUploadArgs = crate::storage::upload::LoreStorageUploadArgs;
 /// or when `globals.local=1`. Per-item: `partition == 0` → `INVALID_ARGUMENTS`; zero hash and
 /// already-durable both succeed with `already_durable=1` and no remote call; missing local
 /// payload → `ADDRESS_NOT_FOUND`. Otherwise the bytes are uploaded and the local entry is
-/// updated with `PayloadStoredDurable` set.
+/// updated with `PayloadStoredDurable` set; an upload the remote does not take → `INTERNAL`.
 ///
 /// # Events
 ///

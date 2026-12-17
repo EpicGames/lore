@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use lore::interface::LoreGlobalArgs;
+use lore::revision_graph::locations::local_read_context;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddEntry;
 use lore::revision_tree::add::add;
@@ -22,6 +24,7 @@ use lore::revision_tree::modify::LoreRevisionTreeModifyArgs;
 use lore::revision_tree::modify::LoreRevisionTreeModifyEntry;
 use lore::revision_tree::modify::modify;
 use lore::storage::handle::LoreStore;
+use lore::storage::store::in_memory_for_tests;
 use lore_base::error::InvalidArguments;
 use lore_base::types::Address;
 use lore_base::types::BranchId;
@@ -29,6 +32,7 @@ use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_base::types::TypedBytes as _;
+use lore_revision::branch;
 use lore_revision::change;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
@@ -51,10 +55,13 @@ use lore_revision::state::Ext;
 use lore_revision::state::Mark;
 use lore_revision::state::State;
 use lore_storage::hash::hash_string;
+use lore_storage::test_util::StoreCall;
 
 use crate::call::test_support::Recorded;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
+use crate::revision_graph::support::handle_failing;
+use crate::revision_graph::support::latest_in;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::load_tree;
@@ -1578,4 +1585,80 @@ async fn a_second_parent_on_a_handle_loaded_from_no_revision_is_refused() {
     assert_eq!(status, 0, "the handle still commits, got {events:?}");
 
     release(handle, store_handle_id);
+}
+
+/// A commit whose write of the branch's latest history fails after the latest moved reports the
+/// new revision as any successful commit does. The handle is left on that revision with nothing
+/// staged, and the next commit on it succeeds.
+#[tokio::test]
+async fn a_commit_whose_latest_history_write_fails_reports_the_new_revision() {
+    let repository = Partition::from([0x55u8; 16]);
+    let store = in_memory_for_tests("commit-history-write-fails").await;
+    let branch = Context::from(uuid::Uuid::now_v7());
+    let history_key = branch::mutable_key(
+        local_read_context(&store, repository).salt(),
+        branch::LATEST_HISTORY,
+        repository,
+        branch,
+    )
+    .0;
+    let armed = Arc::new(AtomicBool::new(false));
+    let refuses = armed.clone();
+    let store_handle = handle_failing(&store, move |call, key, _| {
+        call == StoreCall::Store && key == history_key && refuses.load(AtomicOrdering::SeqCst)
+    });
+    let handle = load_tree(store_handle, repository).await;
+    add_file(handle, 1, "a.bin", 0x11).await;
+    set_branch(handle, branch).await;
+    let (first_status, first_events) = run_commit(handle, 21).await;
+    assert_eq!(first_status, 0, "got {first_events:?}");
+    let (first, _, _) = commit_outcome(&first_events, 21);
+    add_file(handle, 2, "b.bin", 0x22).await;
+    set_message(handle, "recorded with the revision").await;
+    armed.store(true, AtomicOrdering::SeqCst);
+
+    let (status, events) = run_commit(handle, 22).await;
+
+    assert_eq!(status, 0, "got {events:?}");
+    let (revision, new_tip, code) = commit_outcome(&events, 22);
+    assert_eq!(code, LoreErrorCode::None, "got {events:?}");
+    assert!(new_tip.is_zero(), "got {events:?}");
+    let latest = latest_in(&store, repository, branch)
+        .await
+        .expect("the branch has a latest");
+    assert_ne!(latest, first, "the latest moved to the new revision");
+    assert_eq!(revision, latest, "got {events:?}");
+    assert!(
+        commit_revisions(&events).contains(&(latest, [first, Hash::default()], branch, 2)),
+        "got {events:?}"
+    );
+    assert_eq!(
+        published(store_handle.handle_id, repository, latest).await,
+        paths(&["a.bin", "b.bin"])
+    );
+    let state = handle_state(handle);
+    assert_eq!(state.revision(), latest);
+    assert!(!state.is_dirty());
+    assert!(
+        listed(handle, ROOT_NODE)
+            .await
+            .iter()
+            .all(|&(_, action)| action == LoreNodeStagedAction::None as u32)
+    );
+    assert_eq!(pending_metadata_keys(handle), 0);
+    assert!(!is_poisoned(handle));
+    armed.store(false, AtomicOrdering::SeqCst);
+    add_file(handle, 3, "c.bin", 0x33).await;
+
+    let (next_status, next_events) = run_commit(handle, 23).await;
+
+    assert_eq!(next_status, 0, "got {next_events:?}");
+    let (next_revision, _, next_code) = commit_outcome(&next_events, 23);
+    assert_eq!(next_code, LoreErrorCode::None, "got {next_events:?}");
+    assert_eq!(
+        latest_in(&store, repository, branch).await,
+        Some(next_revision)
+    );
+
+    release(handle, store_handle.handle_id);
 }

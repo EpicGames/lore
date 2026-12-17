@@ -1397,7 +1397,8 @@ pub enum BranchLatestStatus {
 /// On a client, the latest status is then stored: `latest` where `status` is
 /// divergent, and where it is convergent the status is cleared with a
 /// compare-and-swap from `previous`, so a status another writer stores for its
-/// own latest after the pointer write stays.
+/// own latest after the pointer write stays. The latest history is then stored;
+/// a failure to store it is logged as a warning and does not fail the call.
 pub async fn store_latest(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -1426,7 +1427,13 @@ pub async fn store_latest(
             clear_divergent_status(repository.clone(), branch, previous).await
         }
     };
-    store_latest_history(repository, branch, latest).await
+    if let Err(err) = store_latest_history(repository.clone(), branch, latest).await {
+        lore_warn!(
+            "Failed to store the latest history of branch {branch} of repository {} at {latest}: {err}",
+            repository.id
+        );
+    }
+    Ok(())
 }
 
 pub async fn store_last_sync(repository: Arc<RepositoryContext>, branch: BranchId, revision: Hash) {

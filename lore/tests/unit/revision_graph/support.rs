@@ -126,6 +126,21 @@ pub(crate) async fn in_setup_context<T>(body: impl Future<Output = T>) -> T {
     under_globals(LoreGlobalArgs::default(), body).await
 }
 
+/// The local latest of `branch` in the local store of `store`, `None` where it holds none.
+pub(crate) async fn latest_in(
+    store: &StoreInternal,
+    repository: Partition,
+    branch: BranchId,
+) -> Option<Hash> {
+    in_setup_context(branch::mutable_value(
+        local_read_context(store, repository),
+        branch::LATEST,
+        branch,
+    ))
+    .await
+    .expect("loads the local latest")
+}
+
 /// Registers a new instance of `repository` in `store` at `dir`, as
 /// `lore_revision::test_util::register_live_instance` does. Returns the instance's id.
 pub(crate) async fn register_live_instance(

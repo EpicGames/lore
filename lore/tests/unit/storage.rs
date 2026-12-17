@@ -22,6 +22,7 @@ mod open;
 mod put;
 mod put_stats;
 mod store;
+mod upload;
 
 use std::sync::Arc;
 
