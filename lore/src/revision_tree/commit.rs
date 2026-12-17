@@ -12,8 +12,15 @@ use std::sync::atomic::Ordering;
 
 use lore_base::cancellation::no_cancel;
 use lore_base::cancellation::unless_cancelled;
+use lore_base::error::BranchNotFound;
 use lore_base::error::Cancelled;
+use lore_base::error::Disconnected;
 use lore_base::error::InvalidArguments;
+use lore_base::error::Maintenance;
+use lore_base::error::NotAuthenticated;
+use lore_base::error::NotAuthorized;
+use lore_base::error::NotConnected;
+use lore_base::error::SlowDown;
 use lore_base::types::BranchId;
 use lore_base::types::Hash;
 use lore_error_set::prelude::*;
@@ -88,16 +95,22 @@ pub struct LoreRevisionTreeCommitArgs {
     pub options: LoreRevisionTreeCommitOptions,
 }
 
-/// Three variants on purpose: every one a caller can act on through the arguments is
-/// `InvalidArguments`, a commit a cancel stopped before it started to change the tree is
-/// `Cancelled`, and everything else is `Internal` with the reason in the error detail.
-///
-/// Nothing finer is worth adding: a tip collision and an empty commit report `Internal` with
-/// the reason in the detail, and a collision also carries `new_tip_hash`.
+/// A failure a caller can fix through the arguments is `InvalidArguments`, a commit a cancel
+/// stopped before it started to change the tree is `Cancelled`, a `branch` key naming a branch
+/// that doesn't exist, on a handle loaded from a revision, is `BranchNotFound`, and a refusal or
+/// an unavailable remote keeps its code. Everything else is `Internal` with the reason in the
+/// error detail, a tip collision and an empty commit included.
 #[error_set]
 enum CommitVerbError {
     Cancelled,
     InvalidArguments,
+    BranchNotFound,
+    NotAuthenticated,
+    NotAuthorized,
+    SlowDown,
+    Disconnected,
+    NotConnected,
+    Maintenance,
 }
 
 fn emit_commit_complete(
@@ -162,10 +175,12 @@ fn committed_nothing(id: u64, error: CommitVerbError) -> CommitVerbError {
 /// The one failure that still poisons is a restore that itself fails, leaving the
 /// handle on a tree neither committed nor restored. It reports `INTERNAL` saying so.
 ///
-/// Neither a tip collision nor an empty commit has a `LoreErrorCode` of its own, so
-/// both report `INTERNAL` with the reason in the completion detail — the same codes
-/// the file-system commit returns. **A non-zero `new_tip_hash` on the terminal is
-/// what identifies a tip collision**, and it carries the tip to reload from so the
+/// A `branch` key naming a branch that doesn't exist, on a handle loaded from a revision, reports
+/// `BRANCH_NOT_FOUND`. A refusal or an unavailable remote reports its code: `NOT_AUTHENTICATED`,
+/// `NOT_AUTHORIZED`, `SLOW_DOWN`, `DISCONNECTED`, `NOT_CONNECTED` or `MAINTENANCE`. Any other
+/// failure that isn't a caller mistake or a cancel reports `INTERNAL` with the reason in the
+/// completion detail, a tip collision and an empty commit included. **A non-zero `new_tip_hash` on
+/// the terminal is what identifies a tip collision**, and it carries the tip to reload from so the
 /// recovery needs no extra query.
 ///
 /// **A merge revision.** `options.parent_other` names a second parent, the merged
@@ -176,9 +191,9 @@ fn committed_nothing(id: u64, error: CommitVerbError) -> CommitVerbError {
 /// commits even with no edits and no metadata set. A second parent that is the loaded
 /// revision, that the handle's store doesn't hold, or that is given to a handle loaded from
 /// the zero revision, is refused with `InvalidArguments` before anything is written,
-/// naming its hash; another failure to read it reports `Internal`, as the
-/// call's other reads do. A second parent claims that the revision holds that revision's
-/// history: name one only where merging brought in the whole of the merged line.
+/// naming its hash; another failure to read it reports as the call's other reads do. A
+/// second parent claims that the revision holds that revision's history: name one only
+/// where merging brought in the whole of the merged line.
 ///
 /// `options.remote_write = 1` uploads within the call. It is a
 /// request, not a guarantee: a handle whose store is bound offline or local-only,
@@ -297,18 +312,7 @@ async fn commit_revision(
     .await
     {
         Ok(branch) => branch,
-        Err(error) if error.is_cancelled() => {
-            return Err(committed_nothing(id, map_commit_error(error)));
-        }
-        Err(error) => {
-            return Err(committed_nothing(
-                id,
-                InvalidArguments {
-                    reason: error.to_string(),
-                }
-                .into(),
-            ));
-        }
+        Err(error) => return Err(committed_nothing(id, map_commit_error(error))),
     };
 
     let token = StoreInternal::in_memory_write_token();
@@ -441,10 +445,10 @@ fn emit_commit_telemetry(
     .send();
 }
 
-/// Carry a commit failure into the verb's error set: what a caller can fix through
-/// the arguments stays `InvalidArguments`, a cancel stays `Cancelled`, and everything
-/// else becomes `Internal`. An oversized metadata buffer lands in the latter — the
-/// reason names the size, which is what a caller needs to shed keys and retry.
+/// Carry a failure of the branch resolution or of the commit into the verb's error set: a
+/// variant the set declares keeps its code, and everything else becomes `Internal`. An
+/// oversized metadata buffer lands in the latter — the reason names the size, which is what a
+/// caller needs to shed keys and retry.
 ///
 /// The error keeps its trace, so it reaches the completion detail. This is the
 /// deepest chain in the namespace — the freeze walks a tree, `rehash_directory` fans
@@ -452,6 +456,6 @@ fn emit_commit_telemetry(
 /// here than anywhere else.
 fn map_commit_error(error: CommitError) -> CommitVerbError {
     let Err(error) =
-        Err::<Infallible, _>(error).forward_any::<CommitVerbError>("commit_in_memory_revision");
+        Err::<Infallible, _>(error).forward_any::<CommitVerbError>("committing the revision");
     error
 }

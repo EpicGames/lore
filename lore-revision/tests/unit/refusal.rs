@@ -592,6 +592,21 @@ async fn served_committed_instance() -> (
     CachedConnection,
 ) {
     let (repository, linked, tempdir) = linked_committed_instance().await;
+    let (served, protocol, remote) = served_instance(&repository, &tempdir).await;
+    (served, linked, tempdir, protocol, remote)
+}
+
+/// `repository` opened again over a remote that serves its repository, holding no branch of it,
+/// and refuses the caller every other repository, beside the protocol that remote runs and the
+/// cached connection to it.
+async fn served_instance(
+    repository: &RepositoryContext,
+    tempdir: &TempDir,
+) -> (
+    Arc<RepositoryContext>,
+    Arc<RefusingProtocol>,
+    CachedConnection,
+) {
     let served: Arc<dyn Revision> = Arc::new(RefusingRevision {
         answer: BranchQueryAnswer::NotFound,
         ..RefusingRevision::default()
@@ -602,9 +617,7 @@ async fn served_committed_instance() -> (
     });
     let remote = connected(protocol.clone(), repository.id).await;
     (
-        reopened(&repository, &tempdir, Ok(remote.0.clone())),
-        linked,
-        tempdir,
+        reopened(repository, tempdir, Ok(remote.0.clone())),
         protocol,
         remote,
     )
@@ -1333,9 +1346,9 @@ async fn listing_links_reports_the_mounts_read_before_their_repository_refuses()
     let (listed, events) = recorded(
         LoreGlobalArgs::default(),
         Box::pin(async {
-            let (instance, _linked, _tempdir, _protocol, _remote) =
-                served_committed_instance().await;
-            let held = in_memory::linked_revision(&instance, linked_repository()).await;
+            let (committed, _linked, tempdir) = linked_committed_instance().await;
+            let held = in_memory::linked_revision(&committed, linked_repository()).await;
+            let (instance, _protocol, _remote) = served_instance(&committed, &tempdir).await;
             stage_mounts(
                 &instance,
                 &[

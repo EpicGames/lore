@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
@@ -26,7 +27,9 @@ use lore::revision_tree::modify::modify;
 use lore::storage::handle as storage_handle;
 use lore::storage::handle::LoreStore;
 use lore::storage::store::in_memory_for_tests;
+use lore_base::error::BranchNotFound;
 use lore_base::error::InvalidArguments;
+use lore_base::error::NotAuthorized;
 use lore_base::types::Address;
 use lore_base::types::BranchId;
 use lore_base::types::Context;
@@ -55,6 +58,7 @@ use lore_revision::node::node_to_file_metadata;
 use lore_revision::state::Ext;
 use lore_revision::state::Mark;
 use lore_revision::state::State;
+use lore_storage::StoreError;
 use lore_storage::hash::hash_string;
 use lore_storage::test_util::StoreCall;
 use lore_transport::test_util::MemoryPeer;
@@ -65,6 +69,7 @@ use crate::call::test_support::take_recorded;
 use crate::revision_graph::support::NamingRevision;
 use crate::revision_graph::support::QueryAnswer;
 use crate::revision_graph::support::handle_failing;
+use crate::revision_graph::support::handle_failing_with;
 use crate::revision_graph::support::latest_in;
 use crate::revision_graph::support::store_with_remote_storage;
 use crate::revision_tree::support::add_outcome;
@@ -1649,6 +1654,181 @@ async fn a_second_parent_on_a_handle_loaded_from_no_revision_is_refused() {
     assert!(!is_poisoned(handle));
 
     let (status, events) = run_commit(handle, 3).await;
+    assert_eq!(status, 0, "the handle still commits, got {events:?}");
+
+    release(handle, store_handle_id);
+}
+
+/// A revision tree loaded from the zero revision on a new in-memory store named `label`, whose
+/// mutable store fails each load of the key `failed` holds with `failure`, and the store's handle
+/// id.
+async fn load_failing_handle(
+    label: &str,
+    repository: Partition,
+    failed: Arc<Mutex<Option<Hash>>>,
+    failure: StoreError,
+) -> (LoreRevisionTree, u64) {
+    let store = in_memory_for_tests(label).await;
+    let store_handle = handle_failing_with(&store, failure, move |call, key, _| {
+        call == StoreCall::Load && *failed.lock().unwrap() == Some(key)
+    });
+    (
+        load_tree(store_handle, repository).await,
+        store_handle.handle_id,
+    )
+}
+
+/// The key of the `function` value of `branch` in the mutable store of `handle`.
+fn branch_key(handle: LoreRevisionTree, function: &str, branch: BranchId) -> Hash {
+    let repository = handle_repository(handle);
+    branch::mutable_key(repository.salt(), function, repository.id, branch).0
+}
+
+/// Commits one file on a new branch, asserting that the commit succeeds, and returns the branch
+/// and the revision.
+async fn commit_on_new_branch(handle: LoreRevisionTree, id: u64) -> (BranchId, Hash) {
+    let branch = Context::from(uuid::Uuid::now_v7());
+    add_file(handle, 1, "a.bin", 0x81).await;
+    set_branch(handle, branch).await;
+    let (status, events) = run_commit(handle, id).await;
+    assert_eq!(status, 0, "the first revision must commit, got {events:?}");
+    (branch, commit_outcome(&events, id).0)
+}
+
+/// Asserts that the commit `id` reported the status and code of `expected` and published nothing,
+/// leaving `handle` on `revision` and usable.
+fn assert_committed_nothing(
+    handle: LoreRevisionTree,
+    revision: Hash,
+    (status, events): (i32, Recorded),
+    id: u64,
+    expected: (i32, LoreErrorCode),
+) {
+    assert_eq!(status, expected.0, "got {events:?}");
+    let (committed, new_tip, code) = commit_outcome(&events, id);
+    assert_eq!(code, expected.1, "got {events:?}");
+    assert!(committed.is_zero() && new_tip.is_zero(), "got {events:?}");
+    assert!(
+        commit_revisions(&events).is_empty(),
+        "nothing must be published, got {events:?}"
+    );
+    assert_eq!(handle_state(handle).revision(), revision);
+    assert!(!is_poisoned(handle));
+}
+
+/// A commit whose metadata names a branch that doesn't exist reports `BRANCH_NOT_FOUND` and
+/// publishes nothing, and the handle commits once the metadata names its branch.
+#[tokio::test]
+async fn a_commit_naming_a_branch_that_does_not_exist_reports_branch_not_found() {
+    let (handle, store_handle_id) =
+        load_handle("commit-branch-not-found", Partition::from([0x55u8; 16])).await;
+    let (branch, first) = commit_on_new_branch(handle, 40).await;
+    add_file(handle, 2, "b.bin", 0x82).await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+
+    let outcome = run_commit(handle, 41).await;
+
+    assert_committed_nothing(
+        handle,
+        first,
+        outcome,
+        41,
+        (BranchNotFound::FFI_CODE, LoreErrorCode::BranchNotFound),
+    );
+    set_branch(handle, branch).await;
+    let (status, events) = run_commit(handle, 42).await;
+    assert_eq!(status, 0, "the handle still commits, got {events:?}");
+
+    release(handle, store_handle_id);
+}
+
+/// A refused read of the metadata of the branch a commit names reports `NOT_AUTHORIZED` and
+/// publishes nothing.
+#[tokio::test]
+async fn a_commit_whose_branch_metadata_read_is_refused_reports_not_authorized() {
+    let refused = Arc::new(Mutex::new(None));
+    let (handle, store_handle_id) = load_failing_handle(
+        "commit-branch-metadata-refused",
+        Partition::from([0x56u8; 16]),
+        refused.clone(),
+        StoreError::from(NotAuthorized),
+    )
+    .await;
+    let (_, first) = commit_on_new_branch(handle, 43).await;
+    add_file(handle, 2, "b.bin", 0x83).await;
+    let named = Context::from(uuid::Uuid::now_v7());
+    set_branch(handle, named).await;
+    *refused.lock().unwrap() = Some(branch_key(handle, branch::METADATA, named));
+
+    let outcome = run_commit(handle, 44).await;
+
+    assert_committed_nothing(
+        handle,
+        first,
+        outcome,
+        44,
+        (NotAuthorized::FFI_CODE, LoreErrorCode::NotAuthorized),
+    );
+
+    release(handle, store_handle_id);
+}
+
+/// A store failure, neither a refusal nor an absence, reading the metadata of the branch a commit
+/// names reports `INTERNAL` and publishes nothing, and the handle commits once the metadata names
+/// its branch.
+#[tokio::test]
+async fn a_commit_whose_branch_metadata_read_fails_in_the_store_reports_internal() {
+    let failed = Arc::new(Mutex::new(None));
+    let (handle, store_handle_id) = load_failing_handle(
+        "commit-branch-metadata-store-failure",
+        Partition::from([0x58u8; 16]),
+        failed.clone(),
+        StoreError::internal("the test fails this read"),
+    )
+    .await;
+    let (branch, first) = commit_on_new_branch(handle, 48).await;
+    add_file(handle, 2, "b.bin", 0x85).await;
+    let named = Context::from(uuid::Uuid::now_v7());
+    set_branch(handle, named).await;
+    *failed.lock().unwrap() = Some(branch_key(handle, branch::METADATA, named));
+
+    let outcome = run_commit(handle, 49).await;
+
+    assert_committed_nothing(handle, first, outcome, 49, (-1, LoreErrorCode::Internal));
+    set_branch(handle, branch).await;
+    let (status, events) = run_commit(handle, 50).await;
+    assert_eq!(status, 0, "the handle still commits, got {events:?}");
+
+    release(handle, store_handle_id);
+}
+
+/// A refused read of the latest revision of the branch a commit continues reports
+/// `NOT_AUTHORIZED` and publishes nothing, and the handle commits once the read is answered.
+#[tokio::test]
+async fn a_commit_whose_branch_latest_read_is_refused_reports_not_authorized() {
+    let refused = Arc::new(Mutex::new(None));
+    let (handle, store_handle_id) = load_failing_handle(
+        "commit-branch-latest-refused",
+        Partition::from([0x57u8; 16]),
+        refused.clone(),
+        StoreError::from(NotAuthorized),
+    )
+    .await;
+    let (branch, first) = commit_on_new_branch(handle, 45).await;
+    add_file(handle, 2, "b.bin", 0x84).await;
+    *refused.lock().unwrap() = Some(branch_key(handle, branch::LATEST, branch));
+
+    let outcome = run_commit(handle, 46).await;
+
+    assert_committed_nothing(
+        handle,
+        first,
+        outcome,
+        46,
+        (NotAuthorized::FFI_CODE, LoreErrorCode::NotAuthorized),
+    );
+    *refused.lock().unwrap() = None;
+    let (status, events) = run_commit(handle, 47).await;
     assert_eq!(status, 0, "the handle still commits, got {events:?}");
 
     release(handle, store_handle_id);

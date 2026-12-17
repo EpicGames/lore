@@ -5,13 +5,19 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::FutureExt;
+use lore_base::error::Cancelled;
+use lore_base::error::Disconnected;
+use lore_base::error::Maintenance;
+use lore_base::error::NotConnected;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::ZeroHeapAlloc;
+use lore_error_set::prelude::*;
 use lore_revision::change::FileAction;
 use lore_revision::filter::FilterMode;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::immutable::ImmutableError;
 use lore_revision::immutable::WriteToImmutable;
 use lore_revision::instance::InstanceId;
 use lore_revision::link::LinkFlags;
@@ -21,6 +27,7 @@ use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::state::allow_all_repositories;
+use lore_revision::state::state_data_read_failure;
 use lore_revision::util::path::RelativePath;
 use lore_revision::util::path::RelativePathBuf;
 use lore_storage::hash;
@@ -5536,4 +5543,22 @@ async fn a_collection_refuses_revision_metadata_holding_a_key_twice() {
             }
         })
         .await;
+}
+
+/// A read of a revision's state data that is cancelled, or finds the remote disconnected, not
+/// connected or in maintenance, fails with that variant.
+#[test]
+fn a_state_data_read_failure_keeps_cancel_and_remote_availability() {
+    for read in [
+        ImmutableError::from(Cancelled),
+        ImmutableError::from(Disconnected),
+        ImmutableError::from(NotConnected {
+            reason: String::from("offline"),
+        }),
+        ImmutableError::from(Maintenance),
+    ] {
+        let code = read.ffi_code();
+        let failure = state_data_read_failure(read);
+        assert_eq!(failure.ffi_code(), code, "{failure:?}");
+    }
 }

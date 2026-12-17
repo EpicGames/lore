@@ -565,20 +565,38 @@ pub(crate) fn handle_failing(
     store: &StoreInternal,
     fails: impl Fn(StoreCall, Hash, KeyType) -> bool + Send + Sync + 'static,
 ) -> LoreStore {
-    handle::register(Arc::new(failing_store(store, fails)))
+    handle_failing_with(store, StoreError::from(Disconnected), fails)
+}
+
+/// A handle over [`failing_store_with`] of `store`, `failure` and `fails`.
+pub(crate) fn handle_failing_with(
+    store: &StoreInternal,
+    failure: StoreError,
+    fails: impl Fn(StoreCall, Hash, KeyType) -> bool + Send + Sync + 'static,
+) -> LoreStore {
+    handle::register(Arc::new(failing_store_with(store, failure, fails)))
+}
+
+/// [`failing_store_with`] of `store`, failing each call `fails` picks with `Disconnected`.
+pub(crate) fn failing_store(
+    store: &StoreInternal,
+    fails: impl Fn(StoreCall, Hash, KeyType) -> bool + Send + Sync + 'static,
+) -> StoreInternal {
+    failing_store_with(store, StoreError::from(Disconnected), fails)
 }
 
 /// [`with_mutable_store`] over the mutable store of `store`, failing each call `fails` picks with
-/// `Disconnected`, given the call, the key and the key type, a zero key for a list.
-pub(crate) fn failing_store(
+/// `failure`, given the call, the key and the key type, a zero key for a list.
+pub(crate) fn failing_store_with(
     store: &StoreInternal,
+    failure: StoreError,
     fails: impl Fn(StoreCall, Hash, KeyType) -> bool + Send + Sync + 'static,
 ) -> StoreInternal {
     let hooked = HookedStore::wrap(
         store.mutable.clone(),
         move |call, key, key_type| {
             if fails(call, key, key_type) {
-                return Err(StoreError::from(Disconnected));
+                return Err(failure.clone());
             }
             Ok(())
         },

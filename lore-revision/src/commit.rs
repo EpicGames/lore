@@ -9610,7 +9610,9 @@ fn string_key_is_unset(metadata: &Metadata, key: &str) -> bool {
 /// `parent_self`, the revision the tree was loaded from, becomes the new revision's first
 /// parent, and the branch tip must still be on it: the check runs before anything is written
 /// so a caller fails fast, and the pointer write compares against the same observed value so a
-/// tip that advances during the freeze fails too.
+/// tip that advances during the freeze fails too. A `BranchNotFound` from the read, a branch the
+/// store doesn't hold, is read as a branch with no latest; any other error of the read rejects
+/// the commit with that error.
 ///
 /// A non-zero `parent_other` becomes the second parent of a merge revision, whose tree holds the
 /// result of merging ([`reject_unusable_second_parent`]). Every change the delta records is then
@@ -9670,12 +9672,12 @@ pub async fn commit_in_memory_revision(
 
     let observed_tip = match branch::load_latest(repository.clone(), branch).await {
         Ok(tip) => tip,
-        Err(error) if error.is_cancelled() => {
+        Err(error) if error.is_branch_not_found() => Hash::default(),
+        Err(error) => {
             return Err(error)
                 .forward::<CommitError>("Failed to read the branch's latest revision")
                 .map_err(InMemoryCommitFailure::rejected);
         }
-        Err(_) => Hash::default(),
     };
     if !observed_tip.is_zero() && observed_tip != parent_self {
         lore_debug!(

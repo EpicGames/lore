@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use in_memory::add;
 use in_memory::branch_id;
@@ -14,6 +15,7 @@ use in_memory::link_node;
 use in_memory::metadata_on;
 use in_memory::revision_state;
 use in_memory::token;
+use lore_base::error::NotAuthorized;
 use lore_base::error::NotFound;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
@@ -40,8 +42,11 @@ use lore_revision::state::State;
 use lore_revision::state::StateNodeChildrenIterator;
 use lore_revision::state::collect_fragments;
 use lore_revision::util::request_tracker::StoreRequestTracker;
+use lore_storage::StoreError;
 use lore_storage::hash::hash_string;
 use lore_storage::local::immutable_store::LocalImmutableStore;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
 use lore_transport::test_util::MemoryPeer;
 
 use crate::helper::*;
@@ -462,6 +467,96 @@ async fn commit_in_memory_revision_returns_branch_advanced_when_the_tip_moved() 
             assert!(
                 !error.tree_mutated(),
                 "a tip collision is caught before any write, so the handle stays usable"
+            );
+        }))
+        .await
+        .expect("Task failed");
+}
+
+/// A store that refuses the read of the branch's latest revision does not read as a branch with
+/// no latest: the commit is rejected with the refusal and the latest stays where it was.
+#[tokio::test]
+async fn commit_in_memory_revision_rejects_with_the_refusal_when_the_latest_read_is_refused() {
+    let (_immutable, mutable, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let refused = Arc::new(Mutex::new(None::<Hash>));
+            let refusing = refused.clone();
+            let hooked: Arc<dyn lore_storage::MutableStore> = HookedStore::wrap(
+                mutable,
+                move |call, key, _key_type| {
+                    if call == StoreCall::Load
+                        && *refusing.lock().expect("the refused key") == Some(key)
+                    {
+                        return Err(StoreError::from(NotAuthorized));
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            let repository = test_repository(hooked).await;
+            let branch = branch_id();
+            let state = State::new();
+            add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                file("a.bin"),
+                "a.bin",
+            )
+            .await;
+            let first = commit_in_memory_revision(
+                repository.clone(),
+                &token(),
+                state.clone(),
+                metadata_on(branch),
+                Hash::default(),
+                Hash::default(),
+                branch,
+            )
+            .await
+            .expect("the first revision must commit");
+
+            add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                file("b.bin"),
+                "b.bin",
+            )
+            .await;
+            let latest_key =
+                branch::mutable_key(repository.salt(), branch::LATEST, repository.id, branch).0;
+            *refused.lock().expect("the refused key") = Some(latest_key);
+
+            let error = commit_in_memory_revision(
+                repository.clone(),
+                &token(),
+                state,
+                metadata_on(branch),
+                first,
+                Hash::default(),
+                branch,
+            )
+            .await
+            .expect_err("a refused read of the latest must reject the commit");
+            assert!(
+                error.error.is_not_authorized(),
+                "Expected NotAuthorized, got {error}"
+            );
+            assert!(
+                !error.tree_mutated(),
+                "a refused read is caught before any write, so the handle stays usable"
+            );
+
+            *refused.lock().expect("the refused key") = None;
+            assert_eq!(
+                branch::load_latest(repository, branch)
+                    .await
+                    .expect("the branch latest must read back"),
+                first,
+                "a rejected commit must leave the branch latest where it was"
             );
         }))
         .await

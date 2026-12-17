@@ -16801,6 +16801,13 @@ void lore_revision_tree_metadata_clear_async(const struct lore_global_args_t *gl
 // tip collision and an empty commit both report `INTERNAL` with the reason in the
 // completion detail.
 //
+// A `branch` key naming a branch that doesn't exist, on a handle loaded from a revision, reports
+// `LORE_ERROR_CODE_BRANCH_NOT_FOUND`. A refusal or an unavailable remote reports its code:
+// `LORE_ERROR_CODE_NOT_AUTHENTICATED`, `LORE_ERROR_CODE_NOT_AUTHORIZED`,
+// `LORE_ERROR_CODE_SLOW_DOWN`, `LORE_ERROR_CODE_DISCONNECTED`, `LORE_ERROR_CODE_NOT_CONNECTED` or
+// `LORE_ERROR_CODE_MAINTENANCE`. Any other failure that isn't a caller mistake or a cancel reports
+// `LORE_ERROR_CODE_INTERNAL` with the reason in the completion detail.
+//
 // **A merge revision.** `options.parent_other` names a second parent, the merged
 // revision; zero commits a revision with one parent. The loaded revision is always the
 // first parent: load the handle at the revision the branch continues, apply the result of
@@ -16809,9 +16816,9 @@ void lore_revision_tree_metadata_clear_async(const struct lore_global_args_t *gl
 // commits even with no edits and no metadata set. A second parent that is the loaded
 // revision, that the handle's store doesn't hold, or that is given to a handle loaded from
 // the zero revision, is refused with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before anything is
-// written, naming its hash; another failure to read it reports `LORE_ERROR_CODE_INTERNAL`,
-// as the call's other reads do. A second parent claims that the revision holds that revision's
-// history: name one only where merging brought in the whole of the merged line.
+// written, naming its hash; another failure to read it reports as the call's other reads do.
+// A second parent claims that the revision holds that revision's history: name one only where
+// merging brought in the whole of the merged line.
 //
 // `options.remote_write = 1` uploads within the call. It is a request, not a
 // guarantee: a store bound offline or local-only, or a call passing

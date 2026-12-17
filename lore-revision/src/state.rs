@@ -2013,7 +2013,10 @@ fn push_named_child(children: &mut Vec<StateNamedNode>, child: StateNamedNode) {
 }
 
 /// The failure a read of a revision's state data reports: a missing address or payload is
-/// [`NotFound`], and a slow-down and the remote's refusal of the caller keep their variants.
+/// [`NotFound`]; a cancel, a slow-down, the remote's refusal of the caller, and a remote that is
+/// disconnected, not connected or in maintenance keep their variants; any other failure is
+/// `Internal`.
+#[lore_macro::test_pub]
 fn state_data_read_failure(err: ImmutableError) -> StateError {
     match err {
         ImmutableError::AddressNotFound(traced) => {
@@ -2022,9 +2025,13 @@ fn state_data_read_failure(err: ImmutableError) -> StateError {
         ImmutableError::PayloadNotFound(traced) => {
             StateError::NotFound(NotFound.chain_err(traced, "state data payload not found"))
         }
+        ImmutableError::Cancelled(traced) => StateError::Cancelled(traced),
         ImmutableError::SlowDown(traced) => StateError::SlowDown(traced),
         ImmutableError::NotAuthenticated(traced) => StateError::NotAuthenticated(traced),
         ImmutableError::NotAuthorized(traced) => StateError::NotAuthorized(traced),
+        ImmutableError::Disconnected(traced) => StateError::Disconnected(traced),
+        ImmutableError::NotConnected(traced) => StateError::NotConnected(traced),
+        ImmutableError::Maintenance(traced) => StateError::Maintenance(traced),
         err => StateError::internal_with_context(err, "Failed to read state data"),
     }
 }
