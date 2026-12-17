@@ -10489,7 +10489,7 @@ async fn scan_of_two_spellings_reads_the_directory_no_more_than_one_without() {
                         .expect("Failed to start filesystem operation");
                 operation.set_listing_through_operation(true);
                 let mut stream = state::diff_filesystem(
-                    &operation,
+                    operation.read_operation(),
                     FilesystemDiffTree {
                         repository: fixture.repository.clone(),
                         state: staged,

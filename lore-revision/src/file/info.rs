@@ -20,8 +20,8 @@ use crate::filter::FilterMode;
 use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
 use crate::interface::LoreString;
 use crate::lore::Context;
@@ -167,7 +167,7 @@ pub async fn info(
 ) -> Result<(), InfoError> {
     let (state, tree) = info_trees(&repository, options.revision).await?;
 
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         let mut tasks = JoinSet::new();
         for path in paths.iter() {
             lore_debug!("Info path: {path}");
@@ -342,7 +342,7 @@ impl InfoTree {
 /// it, or, where `tree` holds nothing there, left out of the local size where the filter leaves
 /// it out.
 async fn info_path(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     tree: InfoTree,
@@ -615,7 +615,7 @@ struct RequestedSizes {
 /// what a hash of the file taken on its own cannot answer for. `file_size` is the size already
 /// measured, which settles a differing one without reading anything.
 async fn compare_to_node(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     node: &Node,
     file_size: u64,
@@ -673,7 +673,7 @@ struct LocalFiltered {
 /// walk over that tree and the walk over the working tree ask it only about what it does not track
 /// ([ADR-00027](../../../docs/developing/decisions/00027-ignore-filter-applies-to-untracked-paths-only.md)).
 async fn calculate_local_filtered_size_hash(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     relative_path: RelativePath,
     measured: MeasuredNode,
     sizes: RequestedSizes,
@@ -1144,7 +1144,7 @@ fn local_size_task_semaphore() -> &'static Arc<Semaphore> {
 /// Inline rather than a blocking acquire: a parent holds its permit until its children finish, so
 /// waiting on one would wait on a descendant that cannot start.
 async fn local_size_subtree_dispatch(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     path: RelativePath,
     states: FilterStates,
@@ -1174,7 +1174,7 @@ async fn local_size_subtree_dispatch(
 /// out, once for the directory holding it.
 #[lore_macro::test_pub]
 async fn calculate_local_size(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     relative_path: RelativePath,
     info: FileInfo,
@@ -1215,7 +1215,7 @@ async fn calculate_local_size(
 /// measured by the listing that names it and stepped once from `states`, rather than folding the
 /// whole path per entry.
 fn local_size_below(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     relative_path: RelativePath,
     states: FilterStates,

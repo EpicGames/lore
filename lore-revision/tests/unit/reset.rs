@@ -67,7 +67,7 @@ async fn filesystem_changes(
         .await
         .expect("Failed to start filesystem operation");
     let changes = state::diff_filesystem(
-        &operation,
+        operation.read_operation(),
         FilesystemDiffTree {
             repository: repository.clone(),
             state: state.clone(),

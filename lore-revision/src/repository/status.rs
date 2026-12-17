@@ -34,8 +34,8 @@ use crate::find;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation_if;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
@@ -497,7 +497,7 @@ async fn file_size_from_node_change_id(change: &NodeChange) -> Result<u64, Statu
 /// as absent — deleted, or vanished under a concurrent `branch switch` between the
 /// walk and here — is size 0, matching a delete.
 async fn file_size_from_node_change_path(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     _repository: &Arc<RepositoryContext>,
     change: &NodeChange,
 ) -> Result<u64, StatusError> {
@@ -544,7 +544,7 @@ pub(crate) struct ScanReport {
 /// reserved beside the change while it is reported.
 #[lore_macro::test_pub]
 async fn report_scan_changes(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     report: &ScanReport,
     changes: &mut state::ChangeStream<state::FilesystemDiffStats>,
@@ -594,7 +594,7 @@ async fn report_scan_changes(
 /// the walk itself.
 #[lore_macro::test_pub]
 async fn report_scan_change(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     summary: &StatusSummaryStats,
     change: &NodeChange,
@@ -616,7 +616,7 @@ async fn report_scan_change(
 /// from the path `current` holds it at ([`directory_move`]), or as it is where `current` holds it
 /// nowhere else. Boxed by its caller, which takes it only for such a change.
 async fn report_scan_directory_move(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     summary: &StatusSummaryStats,
     current: &Arc<State>,
@@ -706,7 +706,7 @@ async fn directory_move(
 /// What the check settles is written, not only reported: a flag it finds stale is cleared on the
 /// node.
 async fn dirty_change_is_modified(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     change: &NodeChange,
     summary: &StatusSummaryStats,
@@ -823,7 +823,7 @@ fn reported_by_state_diff(change: &NodeChange, show_scan: bool) -> bool {
 struct StagedDiff {
     summary: Arc<StatusSummaryStats>,
     show_scan: bool,
-    check_dirty: Option<Arc<InstanceOperationImpl>>,
+    check_dirty: Option<Arc<InstanceReadOperation>>,
     cleared_links: Arc<parking_lot::Mutex<Vec<LinkedState>>>,
     /// As [`ScanReport::moves_from`].
     moves_from: Option<Arc<State>>,
@@ -1674,7 +1674,7 @@ async fn on_first_parent_history(
 /// cold path: most scans find nothing stale. Answers whether a scan held a node to discard or
 /// return.
 pub(crate) async fn scan_paths(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     paths: &[Option<RelativePath>],
     state_current: &Arc<state::State>,
@@ -1750,7 +1750,7 @@ struct ScanTarget {
 ///
 /// A resolution reads the tree and the working tree alone and has no failure of its own.
 async fn resolve_scan_targets(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     state: &Arc<state::State>,
     paths: &[Option<RelativePath>],
@@ -1823,7 +1823,7 @@ async fn resolve_scan_targets(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn resolve_scan_target(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state: Arc<state::State>,
     path: RelativePath,
@@ -1958,7 +1958,7 @@ async fn create_shared_untracked_ancestors(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
 fn scan_path(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<state::State>,
     state_staged: Arc<state::State>,
@@ -2090,94 +2090,96 @@ async fn report_tree_diffs(
         .iter()
         .all(|path| path.as_ref().is_none_or(RelativePath::is_empty))
         .then(|| state_current.clone());
-    with_operation_if(
-        repository.file_system(),
-        plan.reads_working_tree(),
-        async |operation| {
-            let mut cleared_links = vec![];
-            if plan.compare_staged {
-                // The diff marks a link whose row is unresolved, so the rows are read first.
-                let levels = if state_staged.link_merge_hash().is_zero() {
-                    None
-                } else {
-                    Some(
-                        branch::merge::merged_link_levels(
-                            repository,
-                            state_staged.clone(),
-                            branch,
-                            paths,
-                        )
-                        .await
-                        .forward::<StatusError>("reading the merge's merged links")?,
-                    )
-                };
-                let merge = levels.as_ref().map(|levels| {
-                    Arc::new(MergeNotes {
-                        rows: levels
-                            .iter()
-                            .flat_map(|level| &level.unresolved)
-                            .map(|row| row.link_path.to_lowercase())
-                            .collect(),
-                        ..MergeNotes::default()
-                    })
-                });
-                let diff = StagedDiff {
-                    summary: summary.clone(),
-                    show_scan: plan.scan,
-                    check_dirty: operation.clone().filter(|_| plan.checks_dirty()),
-                    cleared_links: Arc::default(),
-                    moves_from: moves_from.clone(),
-                    merge,
-                };
-                let cleared = diff.cleared_links.clone();
-                report_staged_diffs(
-                    repository,
-                    paths,
-                    state_current,
-                    state_staged,
-                    layers,
-                    diff.clone(),
-                )
-                .await?;
-                // Boxed, as only a merge of links reaches it.
-                if let Some(levels) = levels {
-                    Box::pin(report_merged_link_conflicts(repository, levels, &diff)).await?;
-                }
-                cleared_links = std::mem::take(&mut *cleared.lock());
-            }
-
-            let Some(operation) = operation.filter(|_| plan.scan) else {
-                return Ok(cleared_links);
-            };
-            let outside_layers;
-            let paths = if operation.holds_state() && !layers.is_empty() {
-                outside_layers = paths_outside_layer_mounts(paths, layers);
-                outside_layers.as_slice()
+    let work = async |operation: Option<Arc<InstanceReadOperation>>| {
+        let mut cleared_links = vec![];
+        if plan.compare_staged {
+            // The diff marks a link whose row is unresolved, so the rows are read first.
+            let levels = if state_staged.link_merge_hash().is_zero() {
+                None
             } else {
-                paths
+                Some(
+                    branch::merge::merged_link_levels(
+                        repository,
+                        state_staged.clone(),
+                        branch,
+                        paths,
+                    )
+                    .await
+                    .forward::<StatusError>("reading the merge's merged links")?,
+                )
             };
-            lore_debug!(
-                "Calculating deltas against filesystem for {} paths",
-                paths.len()
-            );
-            let report = ScanReport {
+            let merge = levels.as_ref().map(|levels| {
+                Arc::new(MergeNotes {
+                    rows: levels
+                        .iter()
+                        .flat_map(|level| &level.unresolved)
+                        .map(|row| row.link_path.to_lowercase())
+                        .collect(),
+                    ..MergeNotes::default()
+                })
+            });
+            let diff = StagedDiff {
                 summary: summary.clone(),
-                whole_deleted_directories: !plan.scan_asked,
-                moves_from,
+                show_scan: plan.scan,
+                check_dirty: operation.clone().filter(|_| plan.checks_dirty()),
+                cleared_links: Arc::default(),
+                moves_from: moves_from.clone(),
+                merge,
             };
-            scan_paths(
-                operation,
+            let cleared = diff.cleared_links.clone();
+            report_staged_diffs(
                 repository,
                 paths,
                 state_current,
                 state_staged,
-                layer_mounts,
-                Some(&report),
+                layers,
+                diff.clone(),
             )
             .await?;
-            Ok(cleared_links)
-        },
-    )
+            // Boxed, as only a merge of links reaches it.
+            if let Some(levels) = levels {
+                Box::pin(report_merged_link_conflicts(repository, levels, &diff)).await?;
+            }
+            cleared_links = std::mem::take(&mut *cleared.lock());
+        }
+
+        let Some(operation) = operation.filter(|_| plan.scan) else {
+            return Ok(cleared_links);
+        };
+        let outside_layers;
+        let paths = if operation.holds_state() && !layers.is_empty() {
+            outside_layers = paths_outside_layer_mounts(paths, layers);
+            outside_layers.as_slice()
+        } else {
+            paths
+        };
+        lore_debug!(
+            "Calculating deltas against filesystem for {} paths",
+            paths.len()
+        );
+        let report = ScanReport {
+            summary: summary.clone(),
+            whole_deleted_directories: !plan.scan_asked,
+            moves_from,
+        };
+        scan_paths(
+            operation,
+            repository,
+            paths,
+            state_current,
+            state_staged,
+            layer_mounts,
+            Some(&report),
+        )
+        .await?;
+        Ok(cleared_links)
+    };
+    if !plan.reads_working_tree() {
+        return work(None).await;
+    }
+    with_read_operation(repository.file_system(), async |operation| {
+        work(Some(operation)).await
+    })
     .await
 }
 

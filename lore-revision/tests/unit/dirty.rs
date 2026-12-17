@@ -4963,7 +4963,7 @@ async fn a_walk_handed_a_discard_queue_leaves_its_discards_to_the_caller() {
                 .expect("Failed to start filesystem operation");
             let discards = Arc::new(lore_revision::state::WalkDiscards::default());
             lore_revision::state::diff_filesystem_queuing(
-                &operation,
+                operation.read_operation(),
                 lore_revision::fs::filesystem_provider::FilesystemDiffTree {
                     repository: repository.clone(),
                     state: staged.clone(),
@@ -5038,7 +5038,7 @@ async fn a_walk_ended_at_a_new_directorys_emit_leaves_its_parent_dirty() {
                 .expect("Failed to start filesystem operation");
             // Abandoned at once: the walk's first emit, the new directory's, finds no reader.
             lore_revision::state::diff_filesystem(
-                &operation,
+                operation.read_operation(),
                 lore_revision::fs::filesystem_provider::FilesystemDiffTree {
                     repository: repository.clone(),
                     state: staged.clone(),

@@ -539,7 +539,7 @@ pub async fn test_scan_mounting(
     .await
     .expect("Failed to start filesystem operation");
     let changes = match lore_revision::state::diff_filesystem(
-        &operation,
+        operation.read_operation(),
         lore_revision::fs::filesystem_provider::FilesystemDiffTree {
             repository: repository.clone(),
             state: state_staged,
@@ -674,7 +674,7 @@ pub async fn test_scan_streaming(
     .await
     .expect("Failed to start filesystem operation");
     let mut stream = lore_revision::state::diff_filesystem(
-        &operation,
+        operation.read_operation(),
         lore_revision::fs::filesystem_provider::FilesystemDiffTree {
             repository: repository.clone(),
             state: state_staged,

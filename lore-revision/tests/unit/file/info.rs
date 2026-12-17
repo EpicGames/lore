@@ -58,7 +58,7 @@ async fn measure(root: &Path, path: RelativePath) -> u64 {
         .await
         .expect("an operation over the working tree");
     calculate_local_size(
-        operation,
+        operation.read_operation().clone(),
         repository,
         path,
         FileInfo::Directory,
@@ -265,7 +265,7 @@ async fn measure_folded_pair(root: &Path, directory_first: bool) -> u64 {
         path_len: "dir".len(),
     };
     calculate_local_size(
-        operation,
+        operation.read_operation().clone(),
         repository,
         RelativePath::new_from_initial_path("dir").expect("relative path"),
         FileInfo::Directory,

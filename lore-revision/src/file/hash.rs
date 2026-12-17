@@ -10,7 +10,7 @@ use crate::errors::InvalidArguments;
 use crate::event;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
 use crate::interface::LoreString;
 use crate::lore::Hash;
@@ -52,7 +52,7 @@ pub async fn hash(
         .and_then(|root| repository_relative_path(root, &path.as_ref().to_string_lossy()));
 
     let (size, hash) = if let Some(tracked) = &tracked {
-        with_operation::<_, HashError, _>(repository.file_system(), async |operation| {
+        with_read_operation::<_, HashError, _>(repository.file_system(), async |operation| {
             let size = hashed_file_size(
                 operation
                     .file_info(tracked)

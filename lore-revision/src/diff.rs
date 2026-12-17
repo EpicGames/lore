@@ -17,8 +17,8 @@ use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::lore_debug;
 use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
@@ -152,7 +152,7 @@ pub async fn diff_filesystem_paths(
     paths: Option<Vec<RelativePath>>,
 ) -> Result<Vec<NodeChange>, DiffError> {
     let filesystem = repository.file_system();
-    with_operation(filesystem, async |operation| {
+    with_read_operation(filesystem, async |operation| {
         diff_filesystem_paths_in(operation, repository, state_from, state_current, paths).await
     })
     .await
@@ -161,7 +161,7 @@ pub async fn diff_filesystem_paths(
 /// The changes every path in `paths` shows against the filesystem, walked concurrently
 /// through one operation.
 async fn diff_filesystem_paths_in(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
     state_current: Arc<State>,

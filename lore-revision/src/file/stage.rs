@@ -977,7 +977,7 @@ async fn mark_through_provider_diff(
             .collect()
     };
     status::scan_paths(
-        operation.clone(),
+        operation.read_operation().clone(),
         repository,
         &targets,
         state_current,

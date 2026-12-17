@@ -55,7 +55,7 @@ use crate::filter;
 use crate::filter::Filter;
 use crate::find;
 use crate::fs::filesystem_provider::FilesystemProvider;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::fs::mount_manager::MountRecord;
 use crate::fs::mount_manager_state::MountManagerState;
 use crate::fs::os::OsFilesystem;
@@ -5032,17 +5032,20 @@ pub async fn branch_switch(
         if global.force() {
             let _ = crate::instance::delete_staged_anchor(&repository).await;
         } else if options.bare {
-            with_operation::<_, RepositoryError, _>(repository.file_system(), async |operation| {
-                state::rebase_staged_anchor(
-                    repository.clone(),
-                    &operation,
-                    branch_signature,
-                    false,
-                    false,
-                )
-                .await
-                .forward::<RepositoryError>("Failed to rebase staged anchor")
-            })
+            with_read_operation::<_, RepositoryError, _>(
+                repository.file_system(),
+                async |operation| {
+                    state::rebase_staged_anchor(
+                        repository.clone(),
+                        &operation,
+                        branch_signature,
+                        false,
+                        false,
+                    )
+                    .await
+                    .forward::<RepositoryError>("Failed to rebase staged anchor")
+                },
+            )
             .await?;
         }
 

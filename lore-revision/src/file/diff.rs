@@ -17,8 +17,8 @@ use crate::diff;
 use crate::errors::*;
 use crate::event;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
 use crate::immutable::read_options_from_repository;
 use crate::infer::DIFFABLE_HEAD;
@@ -130,7 +130,7 @@ pub struct DiffOptions {
 #[derive(Clone, Copy)]
 pub(crate) enum DiffSide<'a> {
     Revision(&'a Arc<State>),
-    Working(&'a Arc<InstanceOperationImpl>),
+    Working(&'a Arc<InstanceReadOperation>),
 }
 
 /// The names the labels of a three-way diff's conflicts give its two sides.
@@ -325,7 +325,7 @@ async fn file_diff2(
     match state_target {
         Some(state_target) => emit(DiffSide::Revision(&state_target)).await,
         None => {
-            with_operation(repository.file_system(), async |operation| {
+            with_read_operation(repository.file_system(), async |operation| {
                 emit(DiffSide::Working(&operation)).await
             })
             .await
@@ -467,7 +467,7 @@ async fn file_diff3(
     match state_target {
         Some(state_target) => emit(DiffSide::Revision(&state_target)).await,
         None => {
-            with_operation(repository.file_system(), async |operation| {
+            with_read_operation(repository.file_system(), async |operation| {
                 emit(DiffSide::Working(&operation)).await
             })
             .await
@@ -1277,7 +1277,7 @@ enum SideSource {
     /// reads its content.
     Working(
         Arc<RepositoryContext>,
-        Arc<InstanceOperationImpl>,
+        Arc<InstanceReadOperation>,
         RelativePath,
     ),
 }
@@ -1371,7 +1371,7 @@ fn read_sides<const N: usize>(
 /// would make its future larger.
 async fn read_working_file(
     repository: &Arc<RepositoryContext>,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     relative_path: &RelativePath,
 ) -> Result<DiffContent, DiffError> {
     let source = operation
@@ -1445,7 +1445,7 @@ pub(crate) async fn read_working_content(
     repository: Arc<RepositoryContext>,
     relative_path: &RelativePath,
 ) -> Result<Option<DiffContent>, DiffError> {
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         let info = operation
             .file_info(relative_path)
             .await

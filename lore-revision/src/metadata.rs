@@ -24,7 +24,7 @@ use zerocopy::IntoBytes;
 
 use crate::errors::*;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
 use crate::lore::Address;
 use crate::lore::BranchId;
@@ -230,7 +230,7 @@ where
     {
         let path = RelativePath::new_from_user_path(repository_path, &user_path)
             .forward_any::<E>("Failed to resolve the binary metadata path")?;
-        return with_operation(repository.file_system(), async |operation| {
+        return with_read_operation(repository.file_system(), async |operation| {
             let source = operation
                 .content_source(&path)
                 .await
