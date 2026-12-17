@@ -1763,3 +1763,20 @@ def test_joining_a_file_added_again(new_lore_repo, operation):
     [expected_file] = joined.file_info(added_again, revision=incoming)
     [held] = joined.file_info(added_again, revision=result)
     assert (held.context, held.hash) == (expected_file.context, expected_file.hash)
+
+
+@pytest.mark.smoke
+def test_merge_of_a_branch_ahead_of_its_remote_takes_its_local_latest(new_lore_repo):
+    """A merge of another branch whose local latest holds its remote latest on its
+    history takes the local latest."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base\n"})
+    repo.branch_create("source")
+    repo.write_commit_push("Pushed", {"pushed.txt": "pushed\n"})
+    repo.write_commit_push("Unpushed", {"unpushed.txt": "unpushed\n"}, offline=True)
+
+    repo.branch_switch("main")
+    repo.branch_merge_start("source")
+
+    assert repo.file_exists("pushed.txt")
+    assert repo.file_exists("unpushed.txt")

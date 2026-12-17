@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use futures::future::Either;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::options::ReadOptions;
@@ -72,7 +73,7 @@ pub enum FindMatchResult {
 /// `with_metadata` is set ([`WithMetadata`]), and read the line no further down than its first
 /// revision numbered `floor` or lower, as [`find_down_to`] describes. A zero `floor` suits a walk
 /// whose matcher has no such stop.
-pub async fn find_revision<F>(
+pub fn find_revision<F>(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     revision: Hash,
@@ -80,16 +81,28 @@ pub async fn find_revision<F>(
     with_metadata: bool,
     search_limit: Option<usize>,
     matcher: F,
-) -> Result<Hash, FindError>
+) -> impl Future<Output = Result<Hash, FindError>>
 where
     F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult,
 {
     if with_metadata {
-        find_down_to::<WithMetadata, F>(repository, branch, revision, floor, search_limit, matcher)
-            .await
+        Either::Left(find_down_to::<WithMetadata, F>(
+            repository,
+            branch,
+            revision,
+            floor,
+            search_limit,
+            matcher,
+        ))
     } else {
-        find_down_to::<StatesOnly, F>(repository, branch, revision, floor, search_limit, matcher)
-            .await
+        Either::Right(find_down_to::<StatesOnly, F>(
+            repository,
+            branch,
+            revision,
+            floor,
+            search_limit,
+            matcher,
+        ))
     }
 }
 

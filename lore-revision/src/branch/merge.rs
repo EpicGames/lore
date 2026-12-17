@@ -647,35 +647,17 @@ async fn resolve_merge_source(
             .await
             .forward::<MergeError>("deserializing remote latest state")?;
 
-        // See if remote latest revision is ahead of local latest revision
-        if find::find_revision(
-            repository.clone(),
-            current_branch,
-            state_remote.revision(),
-            state_merge.revision_number().saturating_sub(1),
-            false,
-            None,
-            |state, _metadata| {
-                if state.revision() == state_merge.revision()
-                    || state.parent_other() == state_merge.revision()
-                {
-                    // Remote latest revision is ahead of local latest revision and no divergence, use it
-                    lore_debug!("Local LATEST found when iterating remote branch revisions");
-                    find::FindMatchResult::Match
-                } else if state.revision_number() < state_merge.revision_number() {
-                    // Divergence, the remote branch history passed the point
-                    // where local latest revision should have been found
-                    lore_debug!("Local LATEST is not found when iterating remote branch revisions");
-                    find::FindMatchResult::Abort
-                } else {
-                    find::FindMatchResult::Continue
-                }
-            },
-        )
-        .await
-        .is_ok()
-        {
-            // Use the remote latest as we found it to be ahead of local latest
+        if matches!(
+            find::try_is_on_history(
+                repository.clone(),
+                state_remote.revision(),
+                state_merge.revision(),
+                state_merge.revision_number(),
+                None,
+            )
+            .await,
+            Ok(true)
+        ) {
             revision = latest_remote;
         } else {
             // See if local latest revision is ahead of remote latest revision

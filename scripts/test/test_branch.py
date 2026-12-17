@@ -1743,3 +1743,24 @@ def test_branch_archive_unreachable_remote_fails(new_lore_repo):
     # and the connection failure is not a not-found, so the command must fail.
     with pytest.raises(LoreException):
         repo.branch_archive("unreachable-remote")
+
+
+@pytest.mark.smoke
+def test_branch_switch_to_a_divergent_branch_keeps_the_local_latest(new_lore_repo):
+    """A switch to a branch whose remote latest is numbered higher than its local
+    latest but does not hold it on its history takes the local latest."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base\n"})
+    other = repo.clone()
+
+    repo.write_commit_push("Local", {"local.txt": "local\n"}, offline=True)
+    local_latest = repo.revision_history(1)[0].signature
+    other.write_commit_push("Remote one", {"remote-one.txt": "one\n"})
+    other.write_commit_push("Remote two", {"remote-two.txt": "two\n"})
+
+    repo.branch_create("elsewhere")
+    repo.branch_switch("main")
+
+    assert repo.revision_history(1)[0].signature == local_latest
+    assert repo.file_exists("local.txt")
+    assert not repo.file_exists("remote-two.txt")

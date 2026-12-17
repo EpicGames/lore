@@ -956,29 +956,17 @@ pub(crate) async fn sync(
         if options.revision.is_none()
             && location == LoreBranchLocation::Remote
             && local_latest_diverged
-            && find::find_revision(
-                repository.clone(),
-                current_branch,
-                state_target.revision(),
-                state_current.revision_number().saturating_sub(1),
-                false,
-                None,
-                |state, _metadata| {
-                    if state.revision() == state_current.revision()
-                        || state.parent_other() == state_current.revision()
-                    {
-                        find::FindMatchResult::Match
-                    } else if state.revision_number() < state_current.revision_number() {
-                        // Divergence, the remote branch history passed the point
-                        // where local revision should have been found
-                        find::FindMatchResult::Abort
-                    } else {
-                        find::FindMatchResult::Continue
-                    }
-                },
+            && !matches!(
+                find::try_is_on_history(
+                    repository.clone(),
+                    state_target.revision(),
+                    state_current.revision(),
+                    state_current.revision_number(),
+                    None,
+                )
+                .await,
+                Ok(true)
             )
-            .await
-            .is_err()
         {
             if view_change {
                 // The merge realizes its result under one view and leaves it staged, so the view

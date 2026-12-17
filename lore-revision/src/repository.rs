@@ -5208,30 +5208,17 @@ async fn branch_switch_target(
                             remote_state.revision_number(),
                             local_state.revision_number()
                         );
-                        if find::find_revision(
-                            repository.clone(),
-                            branch_id,
-                            remote_head,
-                            local_state.revision_number().saturating_sub(1),
-                            false,
-                            None,
-                            |state, _metadata| {
-                                if state.revision() == local_head
-                                    || state.parent_other() == local_head
-                                {
-                                    find::FindMatchResult::Match
-                                } else if state.revision_number() < local_state.revision_number() {
-                                    // Divergence, the remote branch history passed the point
-                                    // where local revision should have been found
-                                    find::FindMatchResult::Abort
-                                } else {
-                                    find::FindMatchResult::Continue
-                                }
-                            },
-                        )
-                        .await
-                        .is_ok()
-                        {
+                        if matches!(
+                            find::try_is_on_history(
+                                repository.clone(),
+                                remote_head,
+                                local_head,
+                                local_state.revision_number(),
+                                None,
+                            )
+                            .await,
+                            Ok(true)
+                        ) {
                             lore_debug!("Branch is coherent, sync to remote LATEST");
                             (
                                 remote_head,
