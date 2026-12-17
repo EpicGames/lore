@@ -960,6 +960,7 @@ pub(crate) async fn sync(
                 repository.clone(),
                 current_branch,
                 state_target.revision(),
+                state_current.revision_number().saturating_sub(1),
                 false,
                 None,
                 |state, _metadata| {

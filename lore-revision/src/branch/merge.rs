@@ -652,6 +652,7 @@ async fn resolve_merge_source(
             repository.clone(),
             current_branch,
             state_remote.revision(),
+            state_merge.revision_number().saturating_sub(1),
             false,
             None,
             |state, _metadata| {
@@ -682,6 +683,7 @@ async fn resolve_merge_source(
                 repository.clone(),
                 current_branch,
                 state_merge.revision(),
+                state_remote.revision_number().saturating_sub(1),
                 false,
                 None,
                 |state, _metadata| {
@@ -11294,6 +11296,7 @@ pub async fn merge_into(
         repository.clone(),
         current_branch,
         current_latest,
+        0,
         false,
         None,
         |state, _metadata| {

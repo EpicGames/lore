@@ -693,6 +693,7 @@ pub(crate) async fn resolve_via_step_key(
         repository.clone(),
         branch,
         anchor,
+        revision_number,
         false,
         Some(search_limit),
         |state, _metadata| match state.revision_number().cmp(&revision_number) {

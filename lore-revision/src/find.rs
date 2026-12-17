@@ -64,11 +64,14 @@ pub enum FindMatchResult {
 /// connect is the whole cost such an operation asked to avoid. Revisions the
 /// local store lacks are read from the remote a page at a time by a
 /// [`LinePager`], whose pages cache the metadata of the revisions they list where
-/// `with_metadata` is set ([`WithMetadata`]).
+/// `with_metadata` is set ([`WithMetadata`]), and read the line no further down than its first
+/// revision numbered `floor` or lower, as [`find_down_to`] describes. A zero `floor` suits a walk
+/// whose matcher has no such stop.
 pub async fn find_revision<F>(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     revision: Hash,
+    floor: u64,
     with_metadata: bool,
     search_limit: Option<usize>,
     matcher: F,
@@ -77,16 +80,17 @@ where
     F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult,
 {
     if with_metadata {
-        find_down_to::<WithMetadata, F>(repository, branch, revision, 0, search_limit, matcher)
+        find_down_to::<WithMetadata, F>(repository, branch, revision, floor, search_limit, matcher)
             .await
     } else {
-        find_down_to::<StatesOnly, F>(repository, branch, revision, 0, search_limit, matcher).await
+        find_down_to::<StatesOnly, F>(repository, branch, revision, floor, search_limit, matcher)
+            .await
     }
 }
 
 /// [`find_revision`], whose pager reads pages down to the line's first revision numbered at or
-/// below the floor [`walk_floor`] answers: the higher of `floor` (the lowest revision number the
-/// walk reads, where the matcher stops it there) and the number of the last revision
+/// below the floor [`walk_floor`] answers: the higher of `floor` (where the matcher stops the walk
+/// at the line's first revision numbered `floor` or lower) and the number of the last revision
 /// `search_limit` lets the walk read on a line that skips no revision number. The page of the
 /// walk's first revision is read down to `floor`. The matcher is given each revision's metadata
 /// as `C` reads it.
@@ -373,6 +377,7 @@ pub async fn revision_by_metadata(
         repository.clone(),
         branch,
         revision,
+        0,
         true, /* With metadata */
         None,
         |state, metadata| {

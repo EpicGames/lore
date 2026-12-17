@@ -1633,6 +1633,7 @@ async fn on_first_parent_history(
         repository.clone(),
         branch,
         latest_state.revision(),
+        revision_number,
         false,
         None,
         |state, _metadata| {
@@ -2290,6 +2291,7 @@ pub(crate) async fn status(
                     repository.clone(),
                     current_branch,
                     search_point,
+                    0,
                     false,
                     None,
                     |state, _metadata| {

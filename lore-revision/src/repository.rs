@@ -5212,6 +5212,7 @@ async fn branch_switch_target(
                             repository.clone(),
                             branch_id,
                             remote_head,
+                            local_state.revision_number().saturating_sub(1),
                             false,
                             None,
                             |state, _metadata| {

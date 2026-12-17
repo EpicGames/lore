@@ -2391,6 +2391,8 @@ mod find_walk {
     use lore_revision::find::walk_floor;
     use lore_revision::interface::LoreGlobalArgs;
     use lore_revision::repository::RepositoryContext;
+    use lore_revision::repository::status::compare_with_remote;
+    use lore_revision::state::State;
     use lore_transport::ProtocolError;
 
     use crate::helper::cancellable_test_execution;
@@ -2563,6 +2565,7 @@ mod find_walk {
                     client.clone(),
                     branch(),
                     Hash::default(),
+                    0,
                     false,
                     Some(250),
                     |_, _| lore_revision::find::FindMatchResult::Continue,
@@ -2850,6 +2853,58 @@ mod find_walk {
                         &[line[249].signature, line[248].signature]
                     )
                     .await,
+                    [true, false]
+                );
+            })
+            .await;
+    }
+
+    /// A status check for whether the remote latest is on the history of a diverged branch latest,
+    /// down a long line only the remote holds, reads its pages no further down than the remote
+    /// latest's revision number, and requests no page ahead below it.
+    #[tokio::test]
+    async fn an_on_history_check_requests_no_page_below_its_stop() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 1000, 0).await;
+                let line = &served.line;
+                let mut pages = vec![
+                    (signature_of(line, 999), 999, 900),
+                    (signature_of(line, 899), 899, 800),
+                ];
+                for top in (99..=799).rev().step_by(100) {
+                    pages.push((Anchor::Number(top), top, top.saturating_sub(99).max(1)));
+                }
+                let remote = Arc::new(served.remote(&pages));
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+                let latest = State::deserialize(client.clone(), line[999].signature)
+                    .await
+                    .expect("reading the branch latest");
+                let remote_latest = State::deserialize(client.clone(), line[849].signature)
+                    .await
+                    .expect("reading the remote latest");
+
+                let compared = compare_with_remote(
+                    &client,
+                    branch(),
+                    &latest,
+                    &remote_latest,
+                    true,
+                    Hash::default(),
+                )
+                .await;
+
+                assert_eq!(compared, (true, false));
+                assert_eq!(
+                    anchors(&remote),
+                    (
+                        vec![signature_of(line, 999), signature_of(line, 899)],
+                        Vec::new()
+                    )
+                );
+                assert_eq!(
+                    stored_locally(&client, &[line[850].signature, line[848].signature]).await,
                     [true, false]
                 );
             })

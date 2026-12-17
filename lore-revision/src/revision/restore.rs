@@ -251,6 +251,7 @@ pub(crate) async fn restore(
             repository.clone(),
             current_branch,
             head_revision,
+            current_state.revision_number().saturating_sub(1),
             false,
             None,
             |state, _metadata| {
