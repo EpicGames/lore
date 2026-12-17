@@ -2381,9 +2381,12 @@ mod line_pager {
 mod find_walk {
     use std::sync::Arc;
 
+    use lore_base::error::NotAuthenticated;
+    use lore_base::error::NotAuthorized;
     use lore_base::runtime::LORE_CONTEXT;
     use lore_base::types::BranchId;
     use lore_base::types::Hash;
+    use lore_error_set::FfiError;
     use lore_revision::branch::BranchError;
     use lore_revision::find::FindError;
     use lore_revision::find::revision_by_metadata;
@@ -2680,6 +2683,43 @@ mod find_walk {
                 );
                 assert_eq!(served.states_asked(), 0);
                 assert_eq!(served.metadata_asked(), 0);
+            })
+            .await;
+    }
+
+    /// Where the remote refuses the caller the page holding the number, a find by number fails with
+    /// the refusal, and asks the remote nothing more.
+    #[tokio::test]
+    async fn a_find_by_number_the_remote_refuses_to_list_reports_the_refusal() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                for refusal in [
+                    ProtocolError::from(NotAuthenticated),
+                    ProtocolError::from(NotAuthorized),
+                ] {
+                    let served = ServedLine::new(branch(), 300, 0).await;
+                    let line = &served.line;
+                    let remote = Arc::new(
+                        served
+                            .remote(&walk_pages(line))
+                            .failing(Anchor::Number(150), refusal.clone()),
+                    );
+                    let stores = client_stores().await;
+
+                    let found = find_number(
+                        served.client(&stores, remote.clone()),
+                        150,
+                        LoreGlobalArgs::default(),
+                    )
+                    .await;
+
+                    let Err(err) = found else {
+                        panic!("a refused find by number fails, found {found:?}");
+                    };
+                    assert_eq!(err.ffi_code(), refusal.ffi_code(), "{err:?}");
+                    assert_eq!(anchors(&remote), (Vec::new(), vec![150]));
+                    assert_eq!(served.states_asked(), 0);
+                }
             })
             .await;
     }

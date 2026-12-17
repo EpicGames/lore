@@ -979,6 +979,75 @@ async fn a_state_read_the_remote_refuses_reports_the_refusal() {
     .await;
 }
 
+/// A find by metadata whose walk reads a state the instance does not hold from the remote, which
+/// refuses the caller, fails with the refusal.
+#[tokio::test]
+async fn a_find_by_metadata_the_remote_refuses_a_state_reports_the_refusal() {
+    Box::pin(with_execution(async {
+        for refusal in [
+            ProtocolError::from(NotAuthenticated),
+            ProtocolError::from(NotAuthorized),
+        ] {
+            let code = refusal.ffi_code();
+            let repository = context_with_remote(
+                RepositoryId::from(uuid::Uuid::now_v7()),
+                RemoteState::Failed(refusal),
+            )
+            .await;
+            let found = lore_revision::find::revision_by_metadata(
+                repository,
+                BranchId::from(uuid::Uuid::now_v7()),
+                Hash::from([6; 32]),
+                "key",
+                None,
+            )
+            .await;
+            let Err(error) = found else {
+                panic!("the remote refuses the find, found {found:?}");
+            };
+            assert_eq!(error.ffi_code(), code, "{error:?}");
+        }
+    }))
+    .await;
+}
+
+/// A find by number from the branch latest, whose local latest names a state the instance does not
+/// hold, fails with the refusal of the remote's connect.
+#[tokio::test]
+async fn a_find_by_number_the_remote_refuses_to_connect_reports_the_refusal() {
+    Box::pin(with_execution(async {
+        for refusal in [
+            ProtocolError::from(NotAuthenticated),
+            ProtocolError::from(NotAuthorized),
+        ] {
+            let code = refusal.ffi_code();
+            let repository = context_with_remote(
+                RepositoryId::from(uuid::Uuid::now_v7()),
+                RemoteState::Failed(refusal),
+            )
+            .await;
+            let branch = BranchId::from(uuid::Uuid::now_v7());
+            branch::store_latest(
+                repository.clone(),
+                branch,
+                Hash::default(),
+                Hash::from([6; 32]),
+                BranchLatestStatus::Divergent,
+            )
+            .await
+            .expect("the local latest is stored");
+            let found =
+                lore_revision::find::revision_by_number(repository, branch, Hash::default(), 5)
+                    .await;
+            let Err(error) = found else {
+                panic!("the remote refuses the find, found {found:?}");
+            };
+            assert_eq!(error.ffi_code(), code, "{error:?}");
+        }
+    }))
+    .await;
+}
+
 /// An audit whose chain crosses into a linked repository reports that repository's state, refused
 /// by the remote, as an unavailable link.
 #[tokio::test]

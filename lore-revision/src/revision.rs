@@ -25,7 +25,6 @@ use lore_base::error::Cancelled;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::options::ReadOptions;
-use lore_transport::RevisionListIdentifier;
 use serde::Serialize;
 use smallvec::SmallVec;
 use tokio::join;
@@ -3888,10 +3887,9 @@ async fn branch_latest(
 /// has no such revision.
 ///
 /// The remote answers from its revision list where it can, since that costs one
-/// request against a walk of every revision in between. The number the list
-/// labels an item with picks it, and the item's state, which its signature fixes,
-/// confirms it, as [`find::listed_revision`] reads it. Where no item is picked or
-/// confirmed, whichever latest the list did not answer from anchors that walk.
+/// request against a walk of every revision in between, as [`find::listed_number`]
+/// reads it. A refusal of the caller there fails the resolution. Where the list
+/// does not answer, the remote latest and then the local latest anchor that walk.
 ///
 /// Numbering starts at one, so zero names no revision and is refused before any
 /// lookup rather than after walking the whole history to find nothing.
@@ -3918,34 +3916,11 @@ async fn resolve_revision_number(
     let mut revision = Hash::default();
 
     if should_search_remote
-        && let Some(connection) = absent_unless_refused::<_, _, StateError>(
-            repository.remote_unless_cancelled().await,
-            "connecting to the remote",
-        )?
-        && let Some(revision_service) = absent_unless_refused::<_, _, StateError>(
-            connection.revision_unless_cancelled(repository.id).await,
-            "connecting to the remote revision service",
-        )?
-        && let Some(response) = absent_unless_refused::<_, _, StateError>(
-            revision_service
-                .revision_list(
-                    RevisionListIdentifier {
-                        branch,
-                        number: revision_number,
-                    }
-                    .into(),
-                )
-                .await,
-            "listing the remote revisions",
-        )?
+        && let Some(listed) = find::listed_number(&repository, branch, revision_number)
+            .await
+            .forward::<StateError>("asking the remote for the revision by number")?
     {
-        // A page the remote serves from a cached segment holds the number at any
-        // position, not first.
-        if let Ok(Some((listed, _))) = find::listed_revision(&response.items, revision_number) {
-            revision = listed;
-            lore_debug!("response revision {}", revision);
-        }
-        find::cache_revision_list_states(repository.clone(), &response.items).await;
+        revision = listed;
     }
 
     if revision.is_zero()

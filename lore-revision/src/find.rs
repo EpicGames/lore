@@ -18,8 +18,11 @@ use zerocopy::FromBytes;
 
 use crate::branch;
 use crate::errors::Cancelled;
+use crate::errors::NotAuthenticated;
+use crate::errors::NotAuthorized;
 use crate::errors::SlowDown;
 use crate::errors::absent_unless;
+use crate::errors::absent_unless_refused;
 use crate::errors::slowed_or_cancelled;
 use crate::event;
 use crate::immutable;
@@ -47,6 +50,8 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 1000;
 #[error_set]
 pub enum FindError {
     Cancelled,
+    NotAuthenticated,
+    NotAuthorized,
     SlowDown,
 }
 
@@ -415,12 +420,12 @@ pub async fn revision_by_metadata(
 /// From the branch latest, on a call that is neither offline nor local-only, the line is walked
 /// in the local store first, as [`revision_by_number_local`] walks it, which asks the remote
 /// nothing. Where that walk reaches a state the store lacks, the remote's page of the branch's
-/// history line that holds the number answers, as [`listed_number`] reads it. Where that walk
-/// finds no revision with the number, the find fails at once, and where one of its reads fails
-/// other than on a miss, or the call is cancelled, the find fails with that error, without
-/// reading the line from the remote. Otherwise the line is walked as
-/// [`find_down_to`] walks it, down to the number: from `revision_start`, or from the revision the
-/// store lacks where the remote cannot answer.
+/// history line that holds the number answers, as [`listed_number`] reads it, and a refusal of
+/// the caller there fails the find. Where that walk finds no revision with the number, the find
+/// fails at once, and where one of its reads fails other than on a miss, or the call is cancelled,
+/// the find fails with that error, without reading the line from the remote. Otherwise the line is
+/// walked as [`find_down_to`] walks it, down to the number: from `revision_start`, or from the
+/// revision the store lacks where the remote cannot answer.
 pub async fn revision_by_number(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -492,37 +497,35 @@ pub async fn revision_by_number(
 /// The revision the remote's revision list of `branch` holds with `number`, as [`listed_revision`]
 /// reads the page holding it, whose states are cached as [`cache_revision_list_states`] caches
 /// them. `None` where the repository has no remote, the remote cannot list the page, or the page
-/// holds no item labelled `number` that carries its own state with that number; a cancelled
-/// status from the remote fails the read. Its caller boxes it: a remote request on a cold path,
-/// once a call.
-async fn listed_number(
+/// holds no item labelled `number` that carries its own state with that number. A refusal of the
+/// caller and a cancel fail the read. [`revision_by_number`] boxes it: a remote request on a cold
+/// path, once a call.
+pub(crate) async fn listed_number(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
     number: u64,
 ) -> Result<Option<Hash>, FindError> {
-    let Some(remote) = absent_unless::<_, _, FindError>(
-        repository.remote_unless_cancelled().await,
-        ProtocolError::is_cancelled,
-        "connecting to the remote",
-    )?
-    else {
-        return Ok(None);
-    };
-    let Some(revision_protocol) = absent_unless::<_, _, FindError>(
-        remote.revision_unless_cancelled(repository.id).await,
-        ProtocolError::is_cancelled,
-        "connecting to the remote revision service",
-    )?
-    else {
-        return Ok(None);
-    };
-    let Some(page) = absent_unless::<_, _, FindError>(
+    let listing = {
+        let Some(remote) = absent_unless_refused::<_, _, FindError>(
+            repository.remote_unless_cancelled().await,
+            "connecting to the remote",
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(revision_protocol) = absent_unless_refused::<_, _, FindError>(
+            remote.revision_unless_cancelled(repository.id).await,
+            "connecting to the remote revision service",
+        )?
+        else {
+            return Ok(None);
+        };
         revision_protocol
             .revision_list(RevisionListIdentifier { branch, number }.into())
-            .await,
-        ProtocolError::is_cancelled,
-        "listing the remote revisions",
-    )?
+            .await
+    };
+    let Some(page) =
+        absent_unless_refused::<_, _, FindError>(listing, "listing the remote revisions")?
     else {
         return Ok(None);
     };

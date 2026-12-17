@@ -433,3 +433,49 @@ fn from_metadata_reads_every_origin_revision() {
     assert_eq!(rev.cherry_picked_from, Some(cherry_picked));
     assert_eq!(rev.reverted_from, Some(reverted));
 }
+
+/// A resolve by number the remote refuses the page holding the number fails with the refusal, of
+/// the kind the remote answered.
+#[tokio::test]
+async fn a_resolve_by_number_the_remote_refuses_to_list_reports_the_refusal() {
+    use lore_base::error::NotAuthenticated;
+    use lore_base::error::NotAuthorized;
+    use lore_base::types::BranchId;
+    use lore_error_set::FfiError;
+    use lore_transport::ProtocolError;
+
+    use crate::paged_remote::Anchor;
+    use crate::paged_remote::ServedLine;
+    use crate::paged_remote::client_stores;
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let branch = BranchId::from([7; 16]);
+            for refusal in [
+                ProtocolError::from(NotAuthenticated),
+                ProtocolError::from(NotAuthorized),
+            ] {
+                let served = ServedLine::new(branch, 300, 0).await;
+                let remote = Arc::new(
+                    served
+                        .remote(&[])
+                        .failing(Anchor::Number(150), refusal.clone()),
+                );
+                let stores = client_stores().await;
+
+                let resolved = revision::resolve_boxed(
+                    served.client(&stores, remote.clone()),
+                    format!("{branch}@150"),
+                    ResolveSearchLocation::Remote,
+                )
+                .await;
+
+                let Err(err) = resolved else {
+                    panic!("a refused resolve by number fails, resolved {resolved:?}");
+                };
+                assert_eq!(err.ffi_code(), refusal.ffi_code(), "{err:?}");
+                assert_eq!(remote.listed_anchors(), vec![Anchor::Number(150)]);
+            }
+        })
+        .await;
+}
