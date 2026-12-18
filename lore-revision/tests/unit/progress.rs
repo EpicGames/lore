@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use lore_revision::progress::DiscoveryStats;
@@ -45,7 +46,8 @@ fn a_progress_event_read_first_arrives_first() {
     assert_eq!(*sent.lock().expect("the sent events"), vec![false, true]);
 }
 
-/// A tick in flight as the ticker is dropped is sent before the drop returns.
+/// A tick in flight as the ticker is dropped is sent before the drop returns, and no tick is sent
+/// after it, however many ticks were sent before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_tick_is_sent_after_the_ticker_is_dropped() {
     let stats = Arc::new(DiscoveryStats::default());
@@ -59,13 +61,24 @@ async fn no_tick_is_sent_after_the_ticker_is_dropped() {
         ticks.lock().expect("the sent events").push("tick");
     });
     let recorded = sent.clone();
-    let dropped = std::thread::spawn(move || {
-        sending_rx.recv().expect("a tick is sending");
+    let (started, sent_by_drop) = std::thread::spawn(move || {
+        sending_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a tick is sending");
         drop(ticker);
-        recorded.lock().expect("the sent events").clone()
+        let started = 1 + sending_rx.try_iter().count();
+        let sent_by_drop = recorded.lock().expect("the sent events").len();
+        match sending_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => panic!("a tick started after the drop returned"),
+            Err(RecvTimeoutError::Timeout) => panic!("the dropped ticker's task never ended"),
+            Err(RecvTimeoutError::Disconnected) => (started, sent_by_drop),
+        }
     })
     .join()
-    .expect("the test thread");
+    .expect("the dropping thread");
 
-    assert_eq!(dropped, vec!["tick"]);
+    assert_eq!(
+        sent_by_drop, started,
+        "every tick started is sent before the drop returns"
+    );
 }
