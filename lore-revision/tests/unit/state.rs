@@ -1655,6 +1655,38 @@ async fn what_one_comparison_established_answers_the_next() {
     ));
 }
 
+/// A comparison of a cancelled call that chunks the file to hash it, as one above the minimum
+/// fragment size whose stored object cannot be read does, fails as cancelled.
+#[tokio::test]
+async fn a_cancelled_comparison_that_chunks_the_file_fails_as_cancelled() {
+    let dir = lore_base::test_util::TempDir::new("lore-state-cancelled-comparison-");
+    let repository = working_tree_repository(dir.path()).await;
+    let content = pseudo_random_bytes(2 * lore_storage::FRAGMENT_SIZE_MINIMUM);
+    let path = write_working_file(&repository, "hashed.bin", &content).await;
+    let operation = working_operation(&repository).await;
+    let mut node = content_node(&content);
+    node.address = Address::zero_context_hash(Hash::hash_buffer(b"an address nothing stores"));
+
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    cancellation.cancel();
+    let err = LORE_CONTEXT
+        .scope(
+            crate::helper::cancellable_test_execution(cancellation),
+            file_matches_node(
+                repository.clone(),
+                &node,
+                node.size,
+                0,
+                &path,
+                &operation,
+                &lore_storage::ContentHashes::default(),
+            ),
+        )
+        .await
+        .expect_err("a cancelled comparison that chunks the file answers nothing");
+    assert!(err.is_cancelled(), "{err:?}");
+}
+
 /// A file written right after [`time_before_next_write`] carries a later time, so a time recorded
 /// for content served from elsewhere never matches the file a later write puts at the path.
 /// Each round can write within the millisecond the time was taken in. The probe directory is
