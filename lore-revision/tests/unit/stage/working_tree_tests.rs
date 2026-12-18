@@ -6271,8 +6271,8 @@ async fn stage_keep_case_of_many_tracked_files_below_another_spelling() {
 /// A filesystem provider whose operations read and write in the working tree at `root`, carry
 /// out renames there, and read each directory a stage looks in for another spelling; each
 /// answer of file information, a content source, the spellings of a name, the listing of a
-/// directory or the create of a directory awaits `path_hook` before it is handed back, where
-/// given.
+/// directory, the create of a directory or the write of a node awaits `path_hook` before it is
+/// handed back, where given, but for the spellings it was told to fail.
 struct ReadingThrough {
     root: std::path::PathBuf,
     path_hook: Option<lore_revision::fs::filesystem_provider::test_util::PathHook>,

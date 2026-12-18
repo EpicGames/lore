@@ -95,6 +95,10 @@ pub struct TestFilesystemProvider {
     /// What its operations await once they answer a call for a path
     /// ([`TestOperation::path_hook`]).
     path_hook: Option<PathHook>,
+    /// Paths whose file information its operations answer with `Cancelled`.
+    cancelled_file_infos: Vec<String>,
+    /// Paths whose content its operations cannot compare with stored content.
+    failing_comparisons: Vec<String>,
 }
 
 impl TestFilesystemProvider {
@@ -125,6 +129,23 @@ impl TestFilesystemProvider {
     pub fn with_path_hook(self, path_hook: PathHook) -> TestFilesystemProvider {
         Self {
             path_hook: Some(path_hook),
+            ..self
+        }
+    }
+
+    /// This provider, its operations answering `Cancelled` for the file information of `paths`.
+    pub fn with_cancelled_file_infos(self, paths: &[&str]) -> TestFilesystemProvider {
+        Self {
+            cancelled_file_infos: paths.iter().map(|path| path.to_string()).collect(),
+            ..self
+        }
+    }
+
+    /// This provider, its operations failing to compare the content of `paths` with stored
+    /// content.
+    pub fn with_failing_comparisons(self, paths: &[&str]) -> TestFilesystemProvider {
+        Self {
+            failing_comparisons: paths.iter().map(|path| path.to_string()).collect(),
             ..self
         }
     }
@@ -310,6 +331,8 @@ impl FilesystemProvider for TestFilesystemProvider {
                 write_fails: self.write_fails,
                 file_info_fails: self.file_info_fails,
                 failing_file_infos: Arc::default(),
+                failing_comparisons: Arc::new(Mutex::new(self.failing_comparisons.clone())),
+                cancelled_file_infos: Arc::new(Mutex::new(self.cancelled_file_infos.clone())),
                 failing_spellings: Arc::default(),
                 content_source_fails: self.content_source_fails,
                 content_source_missing: self.content_source_missing,

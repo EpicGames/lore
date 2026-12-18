@@ -2700,6 +2700,7 @@ pub mod test_util {
     use std::sync::atomic::Ordering;
 
     use bytes::Bytes;
+    use lore_base::error::Cancelled;
     use lore_base::error::FileNotFound;
     use lore_base::error::LocalModifications;
     use lore_base::types::Fragment;
@@ -2749,6 +2750,8 @@ pub mod test_util {
         Listing,
         /// The create of the directory at the path and its ancestors.
         DirectoryCreate,
+        /// The write of a node's content to the path.
+        Write,
     }
 
     /// What a [`TestOperation`] awaits once it has answered a call for a path and before it hands
@@ -2766,7 +2769,9 @@ pub mod test_util {
     pub struct TestOperation {
         pub file_info_count: Arc<AtomicUsize>,
         /// Awaited once each file information, content source, spellings of a name, listing of a
-        /// directory and directory create is answered, where given.
+        /// directory, directory create and node write is answered, where given. A file
+        /// information, content source or spellings of a name the provider was told to fail
+        /// returns at once.
         pub path_hook: Option<PathHook>,
         /// Whether `holds_name_exactly` and `names_folding_to` read the directory the provider
         /// reads from, where it reads from one, rather than answering as `holds_paths` says.
@@ -2783,6 +2788,10 @@ pub mod test_util {
         pub file_info_fails: bool,
         /// Paths the provider cannot describe.
         pub failing_file_infos: Arc<Mutex<Vec<String>>>,
+        /// Paths whose content the provider cannot compare with stored content.
+        pub failing_comparisons: Arc<Mutex<Vec<String>>>,
+        /// Paths whose file information answers `Cancelled`.
+        pub cancelled_file_infos: Arc<Mutex<Vec<String>>>,
         /// Directories the provider cannot read for the spellings of a name.
         pub failing_spellings: Arc<Mutex<Vec<String>>>,
         pub holds_paths: bool,
@@ -2918,7 +2927,7 @@ pub mod test_util {
 
         /// Counts the lookup, and reports what the directory it reads from holds where given and
         /// otherwise what the provider was told to hold, except where it was told it cannot
-        /// describe the path.
+        /// describe the path or that describing it answers `Cancelled`.
         async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
             self.file_info_count.fetch_add(1, Ordering::AcqRel);
             if self.file_info_fails
@@ -2929,6 +2938,14 @@ pub mod test_util {
                     .any(|failing| failing == path.as_str())
             {
                 return Err(FsError::internal("File information failed"));
+            }
+            if self
+                .cancelled_file_infos
+                .lock()
+                .iter()
+                .any(|cancelled| cancelled == path.as_str())
+            {
+                return Err(Cancelled.into());
             }
             let info = match &self.reads {
                 Some(reads) => reads.file_info(path).await,
@@ -3031,8 +3048,8 @@ pub mod test_util {
             source
         }
 
-        /// Compares the file under the directory the provider reads from, and panics where it
-        /// reads from none.
+        /// Fails where the provider was told it cannot compare the path, and otherwise compares the
+        /// file under the directory the provider reads from, and panics where it reads from none.
         async fn file_holds_content(
             &self,
             repository: Arc<RepositoryContext>,
@@ -3042,6 +3059,14 @@ pub mod test_util {
             previous_size: u64,
             established: &lore_storage::ContentHashes,
         ) -> Result<NodeComparison, FsError> {
+            if self
+                .failing_comparisons
+                .lock()
+                .iter()
+                .any(|failing| failing == path.as_str())
+            {
+                return Err(FsError::internal("Comparison failed"));
+            }
             match &self.reads {
                 Some(reads) => {
                     reads
@@ -3145,16 +3170,21 @@ pub mod test_util {
         }
 
         /// Writes under the directory the provider reads from, and panics where it reads from none.
+        /// Awaits `path_hook` once the write has answered, where given.
         async fn write_node(
             &self,
             repository: Arc<RepositoryContext>,
             node: &Node,
             path: &RelativePath,
         ) -> Result<FileInfo, FsError> {
-            match &self.reads {
+            let written = match &self.reads {
                 Some(reads) => reads.write_node(repository, node, path).await,
                 None => panic!("Test operation unimplemented except finalize"),
+            };
+            if let Some(hook) = &self.path_hook {
+                hook(PathCall::Write, path).await;
             }
+            written
         }
 
         async fn set_file_to_immutable_store_contents(

@@ -2157,6 +2157,7 @@ async fn open_deleted_link(delete: &NodeChange) -> Option<(NodeID, crate::link::
 /// node holds. A file that differs from its node is lost unless `incoming` holds a move that
 /// carries it out of the directory to a node holding the same content, compared by size before
 /// content.
+#[lore_macro::test_pub]
 async fn holds_local_work(
     operation: &InstanceOperationImpl,
     change: &NodeChange,
@@ -3001,7 +3002,7 @@ pub async fn verify_filesystem(
                 .held((repository.clone(), current.state.clone()))
                 .into_parts();
             let state_from = change.from.mapping.state.clone();
-            let mut directory_changes = state::diff_filesystem_subtree(
+            let directory_changes = state::diff_filesystem_subtree(
                 &operation,
                 NodeMapping {
                     repository: change.from.mapping.repository.clone(),
@@ -3024,46 +3025,8 @@ pub async fn verify_filesystem(
             .forward::<SyncError>(
                 "Failed to calculate delta changes between file system and target state",
             )?;
-            let mut has_modified_file = false;
-            loop {
-                let Some(subchange) = directory_changes.next().await else {
-                    break;
-                };
-                if stats.refused.load(Ordering::Relaxed) {
-                    directory_changes.abandon().await;
-                    return Err(LocalModifications.into());
-                }
-                let incoming = (!has_modified_file).then_some(incoming);
-                if !holds_local_work(&operation, &subchange, incoming).await? {
-                    lore_trace!(
-                        "Deleted directory entry {} holds no local work",
-                        subchange.path()
-                    );
-                    continue;
-                }
-
-                if !has_modified_file {
-                    lore_error!(
-                        "Deleted directory has modified files in file system: {}",
-                        change.path()
-                    );
-                }
-                has_modified_file = true;
-                Box::pin(report_local_work(&operation, &subchange)).await;
-            }
-            let walked = directory_changes.finish().await.forward::<SyncError>(
-                "Failed to calculate delta changes between file system and target state",
-            )?;
-            if let Some(path) = walked.unreadable.into_inner() {
-                lore_error!(
-                    "Deleted directory {} holds what cannot be read: {path}",
-                    change.path()
-                );
-                return Err(LocalModifications.into());
-            }
-            if has_modified_file {
-                return Err(LocalModifications.into());
-            }
+            refuse_local_work_below(&operation, change, directory_changes, &stats, incoming)
+                .await?;
             return Ok(Verdict::Realize);
         }
         // If this is a change from directory to file, there will have been a previous change
@@ -3077,6 +3040,80 @@ pub async fn verify_filesystem(
     }
 
     Ok(Verdict::Realize)
+}
+
+/// Refuses, with `LocalModifications`, the delete of the directory `change` deletes where the
+/// walk `directory_changes` of it against the working tree finds local work the delete would lose
+/// ([`holds_local_work`]), or what cannot be read, and answers the failure of a comparison or of
+/// the walk. `incoming` answers for the moves that carry a file out of the directory. Stops at the
+/// next difference where `stats` says another change refused the sync. The walk has ended when this
+/// answers: it is read to its end, or abandoned and waited for.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
+#[allow(clippy::manual_async_fn)]
+fn refuse_local_work_below<'a>(
+    operation: &'a InstanceOperationImpl,
+    change: &'a NodeChange,
+    mut directory_changes: state::ChangeStream<state::FilesystemDiffStats>,
+    stats: &'a SyncVerifyStats,
+    incoming: &'a IncomingChanges,
+) -> impl Future<Output = Result<(), SyncError>> + 'a {
+    async move {
+        let mut has_modified_file = false;
+        loop {
+            let Some(subchange) = directory_changes.next().await else {
+                break;
+            };
+            if stats.refused.load(Ordering::Relaxed) {
+                directory_changes.abandon().await;
+                return Err(LocalModifications.into());
+            }
+            let holds = match holds_local_work(
+                operation,
+                &subchange,
+                (!has_modified_file).then_some(incoming),
+            )
+            .await
+            {
+                Ok(holds) => holds,
+                Err(err) => {
+                    directory_changes.abandon().await;
+                    return Err(err);
+                }
+            };
+            if !holds {
+                lore_trace!(
+                    "Deleted directory entry {} holds no local work",
+                    subchange.path()
+                );
+                continue;
+            }
+
+            if !has_modified_file {
+                lore_error!(
+                    "Deleted directory has modified files in file system: {}",
+                    change.path()
+                );
+            }
+            has_modified_file = true;
+            Box::pin(report_local_work(operation, &subchange)).await;
+        }
+        let walked = directory_changes.finish().await.forward::<SyncError>(
+            "Failed to calculate delta changes between file system and target state",
+        )?;
+        if let Some(path) = walked.unreadable.into_inner() {
+            lore_error!(
+                "Deleted directory {} holds what cannot be read: {path}",
+                change.path()
+            );
+            return Err(LocalModifications.into());
+        }
+        if has_modified_file {
+            return Err(LocalModifications.into());
+        }
+        Ok(())
+    }
 }
 
 /// What a realize of a merge's changes, which start from the merge's base, reads the working tree
@@ -3241,10 +3278,7 @@ pub(crate) fn realize_changes<'a>(
             .map(drop),
             _ => Ok(()),
         };
-        let producer_result = producer_result.internal("Recursion task failed")?;
-        let consumer_result = consumer_result.internal("Recursion task failed")?;
-        consumer_result?;
-        producer_result?;
+        modify_add_result(producer_result, consumer_result)?;
         drained?;
 
         remove_directories_moved_out_of(&operation, &changes, kept_directories).await;
@@ -3610,6 +3644,7 @@ async fn realize_subtree_delete(
     listed: &[NodeChange],
     move_sources: &[&str],
 ) -> Result<Vec<NodeChange>, SyncError> {
+    const JOINING: &str = "Deleting a file below a deleted directory";
     let mut expansion = subtrees.expand(change);
     let mut directories = DirectoryLog::default();
     let mut tasks = JoinSet::new();
@@ -3624,13 +3659,13 @@ async fn realize_subtree_delete(
             .intersects(NodeFlags::File | NodeFlags::Link);
         if is_file {
             while let Some(result) = tasks.try_join_next() {
-                keep_first_failure(&mut failure, result);
+                keep_first_failure(&mut failure, joined(result, JOINING));
             }
             while failure.is_none()
                 && tasks.len() >= MAX_CONCURRENT_TREE_TASKS
                 && let Some(result) = tasks.join_next().await
             {
-                keep_first_failure(&mut failure, result);
+                keep_first_failure(&mut failure, joined(result, JOINING));
             }
             if failure.is_some() {
                 break;
@@ -3657,7 +3692,7 @@ async fn realize_subtree_delete(
             .forward::<SyncError>("Failed to walk a deleted directory")
     };
     while let Some(result) = tasks.join_next().await {
-        keep_first_failure(&mut failure, result);
+        keep_first_failure(&mut failure, joined(result, JOINING));
     }
     if let Some(err) = failure {
         return Err(err);
@@ -3702,18 +3737,24 @@ async fn realize_subtree_delete(
     Ok(kept)
 }
 
-/// Holds on to the first failure of the tasks `result` comes from in `failure`.
-fn keep_first_failure(
-    failure: &mut Option<SyncError>,
-    result: Result<Result<(), SyncError>, tokio::task::JoinError>,
-) {
-    if let Err(err) = result
-        .internal("Deleting a file below a deleted directory")
-        .map_err(SyncError::from)
-        .flatten()
-    {
-        *failure = failure.take().or(Some(err));
-    }
+/// Keeps the failure of `result` in `failure` where it holds none, and answers whether `result`
+/// failed with `Cancelled`.
+fn keep_first_failure(failure: &mut Option<SyncError>, result: Result<(), SyncError>) -> bool {
+    let Err(err) = result else {
+        return false;
+    };
+    let cancelled = err.is_cancelled();
+    failure.get_or_insert(err);
+    cancelled
+}
+
+/// The answer of the task whose join answered `result`, and an internal error with `context` where
+/// the join failed.
+fn joined<T>(
+    result: Result<Result<T, SyncError>, tokio::task::JoinError>,
+    context: &str,
+) -> Result<T, SyncError> {
+    result.internal(context).map_err(SyncError::from).flatten()
 }
 
 /// Removes the file or link `change` deletes from the working tree, unless under a dry run, and
@@ -4487,9 +4528,14 @@ async fn sync_discover_modify_add(
     Ok(())
 }
 
+/// The context of a failure to join the producer, the consumer or a write of the realize's adds and
+/// modifications.
+const MODIFY_ADD_JOINING: &str = "Recursion task failed";
+
 /// Realizes each change `rx` hands over ([`realize_change_modify_add`]), one after another,
 /// against what `moves` holds for the realize, and answers the first failure once every write it
-/// spawned has ended.
+/// spawned has ended. A change that fails leaves the others to go on, but once a change, or a write
+/// it has joined, answers `Cancelled`, no further change is taken.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -4505,11 +4551,10 @@ fn sync_execute_modify_add(
     const MAX_TASK_COUNT: usize = 10000;
     async move {
         let mut tasks = JoinSet::new();
-        // Finish independent changes even when one file cannot be written. The first
-        // failure remains the terminal result; warnings identify every failed attempt.
         let mut sync_error = None;
+        let mut cancelled = false;
 
-        while let Some(item) = rx.recv().await {
+        while !cancelled && let Some(item) = rx.recv().await {
             let result = realize_change_modify_add(
                 &mut tasks,
                 &mut moves,
@@ -4522,45 +4567,23 @@ fn sync_execute_modify_add(
                 stats.clone(),
             )
             .await;
-            sync_error = sync_error.or(result
-                .inspect_err(|err| {
-                    lore_warn!("Sync could not materialize content: {err}\n{}", err.trace());
-                })
-                .err());
+            cancelled |= keep_first_failure(&mut sync_error, warned(result));
 
             while let Some(result) = tasks.try_join_next() {
-                sync_error = sync_error.or(result
-                    .internal("Recursion task failed")
-                    .map_err(SyncError::from)
-                    .flatten()
-                    .inspect_err(|err| {
-                        lore_warn!("Sync could not materialize content: {err}\n{}", err.trace());
-                    })
-                    .err());
+                cancelled |=
+                    keep_first_failure(&mut sync_error, warned(joined(result, MODIFY_ADD_JOINING)));
             }
             while tasks.len() > MAX_TASK_COUNT
                 && let Some(result) = tasks.join_next().await
             {
-                sync_error = sync_error.or(result
-                    .internal("Recursion task failed")
-                    .map_err(SyncError::from)
-                    .flatten()
-                    .inspect_err(|err| {
-                        lore_warn!("Sync could not materialize content: {err}\n{}", err.trace());
-                    })
-                    .err());
+                cancelled |=
+                    keep_first_failure(&mut sync_error, warned(joined(result, MODIFY_ADD_JOINING)));
             }
         }
+        drop(rx);
 
         while let Some(result) = tasks.join_next().await {
-            sync_error = sync_error.or(result
-                .internal("Recursion task failed")
-                .map_err(SyncError::from)
-                .flatten()
-                .inspect_err(|err| {
-                    lore_warn!("Sync could not materialize content: {err}\n{}", err.trace());
-                })
-                .err());
+            keep_first_failure(&mut sync_error, warned(joined(result, MODIFY_ADD_JOINING)));
         }
 
         if let Some(err) = sync_error {
@@ -4569,6 +4592,29 @@ fn sync_execute_modify_add(
             Ok(())
         }
     }
+}
+
+/// Logs the failure of `result`, a change or a write realized, as a warning unless it is
+/// `Cancelled`, so that each failed attempt is named while the first failure is the answer.
+fn warned(result: Result<(), SyncError>) -> Result<(), SyncError> {
+    if let Err(err) = &result
+        && !err.is_cancelled()
+    {
+        lore_warn!("Sync could not materialize content: {err}\n{}", err.trace());
+    }
+    result
+}
+
+/// The answer of the realize's producer and consumer, from what joining each answered: the
+/// consumer's failure first, since the producer fails with an internal error where it still has a
+/// change to hand over once the consumer has stopped and closed the channel between them.
+#[lore_macro::test_pub]
+fn modify_add_result(
+    producer: Result<Result<(), SyncError>, tokio::task::JoinError>,
+    consumer: Result<Result<(), SyncError>, tokio::task::JoinError>,
+) -> Result<(), SyncError> {
+    joined(consumer, MODIFY_ADD_JOINING)?;
+    joined(producer, MODIFY_ADD_JOINING)
 }
 
 /// Record a link node the change just staged in the staged state's link registry.

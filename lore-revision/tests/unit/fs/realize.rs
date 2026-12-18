@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-#[cfg(target_os = "linux")]
 use lore_base::types::FragmentFlags;
 use lore_revision::change;
 use lore_revision::change::FileAction;
@@ -11,7 +10,10 @@ use lore_revision::change::NodeChange;
 use lore_revision::change::NodeChangeState;
 use lore_revision::filter::Filter;
 use lore_revision::filter::FilterMode;
+use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::InstanceOperation;
+use lore_revision::fs::filesystem_provider::test_util::PathCall;
+use lore_revision::fs::filesystem_provider::test_util::PathHook;
 use lore_revision::fs::filesystem_provider::test_util::TestIdentity;
 use lore_revision::fs::realize::*;
 use lore_revision::lore::RepositoryId;
@@ -45,7 +47,6 @@ use crate::helper::in_memory;
 use crate::helper::in_memory::directory;
 use crate::helper::in_memory::file;
 use crate::repository::test_helpers::file_node;
-#[cfg(target_os = "linux")]
 use crate::repository::test_helpers::store_fragment;
 use crate::repository::test_helpers::stored_as_list;
 use crate::repository::test_helpers::working_tree_repository;
@@ -4599,6 +4600,374 @@ async fn relinking_a_move_into_a_path_below_a_link_fails_and_stages_nothing() {
 
         assert!(refused.is_internal(), "{refused:?}");
         assert_eq!(placed().await, placed_before);
+    }))
+    .await;
+}
+
+/// A realize, one of whose changes answers `Cancelled`, takes no change after it and reports
+/// `Cancelled`.
+#[tokio::test]
+async fn a_realize_takes_no_change_after_one_answers_cancelled() {
+    const FILES: usize = 50;
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-cancelled-change-");
+        let repository = working_tree_repository(dir.path()).await;
+        let target = State::new();
+        let mut first = added(&repository, &target, "a.txt", file_node(b"first")).await;
+        first.flags |= change::Flags::LocalMode;
+        let mut changes = vec![first];
+        changes.extend(stored_adds(&repository, &target, "b", FILES).await);
+        let operation = TestFilesystemProvider::reading(dir.path())
+            .with_cancelled_file_infos(&["a.txt"])
+            .begin_operation()
+            .await
+            .expect("the operation begins");
+
+        let realized = Box::pin(realize_changes(
+            repository.clone(),
+            operation,
+            Arc::new(changes),
+            &[],
+            None,
+            None,
+            false,
+            None,
+            None,
+            false,
+            Arc::default(),
+        ))
+        .await;
+
+        let written = files_below(dir.path().to_path_buf())
+            .iter()
+            .filter(|name| name.starts_with("b-"))
+            .count();
+        assert!(
+            matches!(realized, Err(SyncError::Cancelled(_))) && written == 0,
+            "{realized:?}, {written} of {FILES} files written"
+        );
+    }))
+    .await;
+}
+
+/// A realize takes no change after a write it spawned answers `Cancelled` and reports `Cancelled`.
+/// The write of a file stored as a fragment list, with the call cancelled, stops at its first leaf
+/// and ends while the next change waits for its file information.
+#[tokio::test]
+async fn a_realize_takes_no_change_after_a_write_answers_cancelled() {
+    const FILES: usize = 50;
+    let call = lore_revision::runtime::Cancellation::new();
+    let execution = crate::helper::cancellable_test_execution(call.clone());
+    Box::pin(
+        lore_base::runtime::LORE_CONTEXT.scope(execution, async move {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-cancelled-joined-write-");
+            let repository = working_tree_repository(dir.path()).await;
+            let target = State::new();
+            let listed =
+                stored_as_list(&repository, &pseudo_random_bytes(64 * 1024, 0), 4 * 1024).await;
+            let mut waiting = added(&repository, &target, "b.txt", file_node(b"b")).await;
+            waiting.flags |= change::Flags::LocalMode;
+            let mut changes = vec![added(&repository, &target, "a.bin", listed).await, waiting];
+            changes.extend(stored_adds(&repository, &target, "c", FILES).await);
+            let write_answered = Arc::new(tokio::sync::Notify::new());
+            let hook: PathHook = Arc::new(move |call, path| {
+                if call == PathCall::Write && path.as_str() == "a.bin" {
+                    write_answered.notify_one();
+                }
+                let waits = call == PathCall::FileInfo && path.as_str() == "b.txt";
+                let write_answered = write_answered.clone();
+                Box::pin(async move {
+                    if waits {
+                        write_answered.notified().await;
+                    }
+                })
+            });
+            let operation = TestFilesystemProvider::reading(dir.path())
+                .with_path_hook(hook)
+                .begin_operation()
+                .await
+                .expect("the operation begins");
+
+            call.cancel();
+            let realized = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                Box::pin(realize_changes(
+                    repository.clone(),
+                    operation,
+                    Arc::new(changes),
+                    &[],
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    false,
+                    Arc::default(),
+                )),
+            )
+            .await
+            .expect("the realize ends");
+
+            let taken = files_below(dir.path().to_path_buf())
+                .iter()
+                .filter(|name| name.starts_with("c-"))
+                .count();
+            assert!(
+                matches!(realized, Err(SyncError::Cancelled(_))) && taken == 0,
+                "{realized:?}, {taken} of {FILES} files written"
+            );
+        }),
+    )
+    .await;
+}
+
+/// The changes adding `count` files named `{prefix}-{index:02}.txt` below the root of `target`,
+/// which it adds them to, with their content stored.
+async fn stored_adds(
+    repository: &Arc<RepositoryContext>,
+    target: &Arc<State>,
+    prefix: &str,
+    count: usize,
+) -> Vec<NodeChange> {
+    let mut changes = Vec::with_capacity(count);
+    for index in 0..count {
+        let content = format!("file {index}");
+        store_fragment(
+            repository,
+            content.as_bytes(),
+            FragmentFlags::empty(),
+            content.len() as u64,
+        )
+        .await;
+        let name = format!("{prefix}-{index:02}.txt");
+        changes.push(added(repository, target, &name, file_node(content.as_bytes())).await);
+    }
+    changes
+}
+
+/// The change adding `node` at `name` below the root of `target`, which it adds `node` to.
+async fn added(
+    repository: &Arc<RepositoryContext>,
+    target: &Arc<State>,
+    name: &str,
+    node: Node,
+) -> NodeChange {
+    let path = relative(name);
+    let id = target
+        .node_add(repository.clone(), ROOT_NODE, node, name)
+        .await
+        .expect("the node adds");
+    let to = NodeChangeState::of(
+        NodeMapping {
+            repository: repository.clone(),
+            state: target.clone(),
+            path: path.clone(),
+            node: id,
+        },
+        &node,
+    );
+    NodeChange {
+        action: FileAction::Add,
+        flags: change::Flags::None,
+        from: to.invalid(path),
+        to,
+    }
+}
+
+/// A check of a directory a sync deletes, whose comparison of a file in it with the content a move
+/// carries out of it fails, answers the failure only once the walk of the directory has ended. The
+/// walk is still handing over changes when the comparison fails.
+#[tokio::test]
+async fn a_failed_check_of_a_deleted_directory_ends_its_walk_before_it_answers() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-deleted-walk-");
+        let repository = working_tree_repository(dir.path()).await;
+        let stored = async |content: &[u8]| {
+            store_fragment(
+                &repository,
+                content,
+                FragmentFlags::empty(),
+                content.len() as u64,
+            )
+            .await;
+            file_node(content)
+        };
+
+        let current = State::new();
+        let gone = add_clean(
+            &repository,
+            &current,
+            ROOT_NODE,
+            (committed_directory, "gone"),
+        )
+        .await;
+        let held = stored(b"aa").await;
+        let held_id = current
+            .node_add(repository.clone(), gone, held, "a.txt")
+            .await
+            .expect("the node adds");
+        let target = State::new();
+        let kept = add_clean(
+            &repository,
+            &target,
+            ROOT_NODE,
+            (committed_directory, "kept"),
+        )
+        .await;
+        let moved = stored(b"cccc").await;
+        let moved_id = target
+            .node_add(repository.clone(), kept, moved, "a.txt")
+            .await
+            .expect("the node adds");
+
+        let held_at = |state: &Arc<State>, path: &str, node: NodeID, at: &Node| {
+            NodeChangeState::of(
+                NodeMapping {
+                    repository: repository.clone(),
+                    state: state.clone(),
+                    path: relative(path),
+                    node,
+                },
+                at,
+            )
+        };
+        let measured = |path: &str| NodeChangeState {
+            observed: Some(lore_revision::fs::filesystem_provider::FileInfo::File {
+                executable: None,
+                size: 4,
+                mtime: 1,
+            }),
+            flags: NodeFlags::File,
+            ..NodeChangeState::absent(repository.clone(), current.clone(), relative(path))
+        };
+        let delete = delete_of(&repository, &current, "gone", gone).await;
+        let carried = NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::None,
+            from: held_at(&current, "gone/a.txt", held_id, &held),
+            to: held_at(&target, "kept/a.txt", moved_id, &moved),
+        };
+        let incoming = IncomingChanges::new(Arc::new(vec![delete.clone(), carried]));
+        let modified = NodeChange {
+            action: FileAction::Keep,
+            flags: change::Flags::Modify,
+            from: held_at(&current, "gone/a.txt", held_id, &held),
+            to: measured("gone/a.txt"),
+        };
+        let untracked = NodeChange {
+            action: FileAction::Add,
+            flags: change::Flags::None,
+            from: NodeChangeState::absent(
+                repository.clone(),
+                current.clone(),
+                relative("gone/b.txt"),
+            ),
+            to: measured("gone/b.txt"),
+        };
+
+        let walking = Arc::new(());
+        let walk_holds = walking.clone();
+        let walk =
+            state::ChangeStream::<state::FilesystemDiffStats>::spawn(move |changes| async move {
+                let _walking = walk_holds;
+                state::stream::emit(&changes, || modified).await?;
+                for _ in 0..2000 {
+                    state::stream::emit(&changes, || untracked.clone()).await?;
+                }
+                Ok(state::FilesystemDiffStats::default())
+            });
+        let operation = TestFilesystemProvider::reading(dir.path())
+            .with_failing_comparisons(&["gone/a.txt"])
+            .begin_operation()
+            .await
+            .expect("the operation begins");
+
+        let refused = refuse_local_work_below(
+            &operation,
+            &delete,
+            walk,
+            &lore_revision::revision::sync::SyncVerifyStats::default(),
+            &incoming,
+        )
+        .await;
+
+        assert!(
+            refused.as_ref().is_err_and(SyncError::is_internal) && Arc::strong_count(&walking) == 1,
+            "{refused:?}, the walk still running: {}",
+            Arc::strong_count(&walking) > 1
+        );
+    }))
+    .await;
+}
+
+/// A realize answers its consumer's failure before its producer's, which fails with an internal
+/// error once the consumer has stopped and closed the channel between them.
+#[test]
+fn a_realize_answers_its_consumers_failure_before_its_producers() {
+    let realized = modify_add_result(
+        Ok(Err(SyncError::internal("Recursion task failed"))),
+        Ok(Err(lore_base::error::Cancelled.into())),
+    );
+    assert!(
+        matches!(realized, Err(SyncError::Cancelled(_))),
+        "{realized:?}"
+    );
+}
+
+/// The check of a deleted directory holds its references once, beside the walk it reads, the
+/// entry it checks and the check of that entry it awaits.
+#[tokio::test]
+async fn a_deleted_directory_check_holds_its_references_once() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-deleted-check-size-");
+        let repository = working_tree_repository(dir.path()).await;
+        let current = State::new();
+        let gone = add_clean(
+            &repository,
+            &current,
+            ROOT_NODE,
+            (committed_directory, "gone"),
+        )
+        .await;
+        let delete = delete_of(&repository, &current, "gone", gone).await;
+        let entry = NodeChange {
+            action: FileAction::Add,
+            flags: change::Flags::None,
+            from: NodeChangeState::absent(
+                repository.clone(),
+                current.clone(),
+                relative("gone/a.txt"),
+            ),
+            to: NodeChangeState::absent(
+                repository.clone(),
+                current.clone(),
+                relative("gone/a.txt"),
+            ),
+        };
+        let incoming = IncomingChanges::new(Arc::new(vec![delete.clone()]));
+        let stats = lore_revision::revision::sync::SyncVerifyStats::default();
+        let operation = TestFilesystemProvider::new()
+            .begin_operation()
+            .await
+            .expect("the operation begins");
+        let walk = state::ChangeStream::<state::FilesystemDiffStats>::spawn(|_| async {
+            Ok(state::FilesystemDiffStats::default())
+        });
+        let check = size_of_val(&holds_local_work(&operation, &entry, Some(&incoming)));
+        let walked = size_of_val(&walk);
+
+        let refuse = refuse_local_work_below(&operation, &delete, walk, &stats, &incoming);
+
+        assert!(
+            size_of_val(&refuse)
+                <= check + size_of::<NodeChange>() + walked + 6 * size_of::<usize>(),
+            "the check holds {} bytes beside a check of an entry of {}, an entry of {} and a walk \
+             of {}",
+            size_of_val(&refuse),
+            check,
+            size_of::<NodeChange>(),
+            walked
+        );
     }))
     .await;
 }
