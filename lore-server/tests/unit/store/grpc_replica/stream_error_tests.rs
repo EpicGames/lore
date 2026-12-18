@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio_stream::Stream;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
@@ -68,24 +68,20 @@ impl ReplicationServiceTrait for ErrorAfterNService {
     }
 }
 
-/// Starts a test gRPC server on a random port and returns the port number.
+/// Starts a test gRPC server on a port of its own and returns the port number. The server
+/// serves the listener this binds, so a connection made as soon as this returns waits in its
+/// backlog.
 async fn start_test_server(service: ErrorAfterNService) -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
-
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
 
     lore_spawn!(async move {
         tonic::transport::Server::builder()
             .add_service(ReplicationServiceServer::new(service))
-            .serve(addr)
+            .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .unwrap();
     });
-
-    // Allow the server to start listening
-    tokio::time::sleep(Duration::from_millis(100)).await;
 
     port
 }

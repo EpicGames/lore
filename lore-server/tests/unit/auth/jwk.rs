@@ -1576,6 +1576,7 @@ async fn an_oversized_jwks_response_is_refused() {
 /// from the login issuer. Both providers serve one HS256 key under the same key id, so only
 /// choosing the keys by `iss` keeps one provider's key from verifying the other's tokens.
 mod separate_exchange_issuer {
+    use lore_base::test_util::closed_port_url;
     use lore_server::auth::jwt::JwtVerifier;
     use lore_server::auth::jwt::JwtVerifierError;
     use lore_server::settings::AuthSettings;
@@ -1669,10 +1670,7 @@ mod separate_exchange_issuer {
     async fn an_unreachable_exchange_issuer_fails_construction() {
         let login = spawn_discovery_provider(None, false).await;
         let exchange = spawn_discovery_provider_with_jwks(OTHER_JWKS).await;
-        let unreachable = {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            format!("http://{}", listener.local_addr().expect("address"))
-        };
+        let unreachable = closed_port_url("http");
 
         JwtVerifier::from_settings(&auth(&login.base, &exchange.base, None))
             .await

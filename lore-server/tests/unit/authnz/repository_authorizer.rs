@@ -900,9 +900,7 @@ mod failed_checks {
             raw: "identity.jwt",
             claims: &claims,
         };
-        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let auth_url = format!("http://{}", unused.local_addr().unwrap());
-        drop(unused);
+        let auth_url = lore_base::test_util::closed_port_url("http");
         let err = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(&auth_url))
             .check_repository_access(Some(&token), Context::default().into(), Action::Read)
             .await
