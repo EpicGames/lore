@@ -16,6 +16,7 @@ from link_helpers import (
     assert_pin_committed,
     build_nested_link_repos_at,
     diverge,
+    link_pin_at,
     make_parent_with_link,
     make_parent_with_links,
     make_repo,
@@ -307,6 +308,37 @@ def test_link_commit_on_a_pin_that_is_a_merge_has_the_pin_as_its_only_parent(
     assert committed.message == "Edit through the link"
     assert committed.merge == ""
     assert committed.parent == pin
+
+
+@pytest.mark.smoke
+def test_link_update_onto_a_fast_forward_merge_commits_nothing_in_the_link(
+    new_lore_repo,
+):
+    """A commit of a link that `link update` moved onto a merge a `push --fast-forward-merge`
+    made records the new pin and commits no revision in the linked repository, so the push
+    goes through and the linked branch stays at the merge."""
+    link_path = "linked/repo"
+    urc, link_repo = make_parent_with_link(
+        new_lore_repo, link_path, {"a.txt": "a\n", "b.txt": "b\n"}, {"p.txt": "p\n"}
+    )
+
+    other = link_repo.clone()
+    other.write_commit_push("Other change", {"b.txt": "other\n"})
+    link_repo.write_files({"a.txt": "mine\n"})
+    link_repo.stage("a.txt")
+    link_repo.commit("My change", non_interactive=True)
+    link_repo.push(fast_forward_merge=True)
+    link_repo.sync()
+    pin = link_repo.revision_info()
+    assert pin.merge != "", "the fast-forward merge is a merge revision"
+
+    urc.link_update(link_path)
+    urc.commit("Repin the link", non_interactive=True)
+    urc.push()
+
+    assert link_pin_at(urc, link_path) == pin.signature
+    link_repo.sync()
+    assert link_repo.revision_info().signature == pin.signature
 
 
 @pytest.mark.smoke
