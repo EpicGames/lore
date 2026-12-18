@@ -158,7 +158,7 @@ async fn current_anchor_for(
 }
 
 /// Point the registration key of `instance_id` at `blob`, directly in the store.
-async fn store_registration_key(
+pub(crate) async fn store_registration_key(
     mutable_store: &Arc<dyn lore_storage::MutableStore>,
     repository_id: RepositoryId,
     instance_id: InstanceId,

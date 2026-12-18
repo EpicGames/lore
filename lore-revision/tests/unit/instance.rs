@@ -3,7 +3,7 @@
 // Fixtures write external `.lore` configs directly; what these test is how staleness reads them.
 #![allow(clippy::disallowed_methods)]
 
-mod registry_tests;
+pub(crate) mod registry_tests;
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
