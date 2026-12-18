@@ -43,9 +43,6 @@ use crate::fs::filesystem_provider::with_operation;
 use crate::fs::hold;
 use crate::immutable;
 use crate::infer::ConflictMarkers;
-use crate::interface::LoreArray;
-use crate::interface::LoreMetadataType;
-use crate::interface::LoreString;
 use crate::layer;
 use crate::link;
 use crate::lore::Address;
@@ -63,6 +60,7 @@ use crate::lore_trace;
 use crate::lore_warn;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataEntries;
 use crate::metadata::MetadataType;
 use crate::node;
 use crate::node::INVALID_NODE;
@@ -598,14 +596,7 @@ pub fn commit_boxed(
     token: &RepositoryWriteToken,
     options: CommitOptions,
 ) -> crate::BoxFuture<'_, Result<Hash, CommitError>> {
-    commit_with_metadata_boxed(
-        repository,
-        token,
-        options,
-        LoreArray::from_vec(Vec::default()),
-        LoreArray::from_vec(Vec::default()),
-        LoreArray::from_vec(Vec::default()),
-    )
+    commit_with_metadata_boxed(repository, token, options, MetadataEntries::default())
 }
 
 /// Wraps [`commit_with_metadata_in_operation`] in the one filesystem operation the whole call
@@ -626,29 +617,24 @@ pub(crate) async fn commit_with_metadata(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: MetadataEntries,
 ) -> Result<Hash, CommitError> {
     complete_interrupted_commit(&repository).await?;
     with_operation(repository.file_system(), async |operation| {
         Box::pin(commit_with_metadata_in_operation(
-            &operation, repository, token, options, keys, values, formats,
+            &operation, repository, token, options, &entries,
         ))
         .await
     })
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn commit_with_metadata_in_operation(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
 ) -> Result<Hash, CommitError> {
     if operation.holds_state() {
         if options.link.is_some() {
@@ -692,9 +678,7 @@ async fn commit_with_metadata_in_operation(
             token.share(),
             options.message.clone(),
             link_path.clone(),
-            keys,
-            values,
-            formats,
+            entries,
             reporting.clone(),
         )
         .await;
@@ -712,18 +696,13 @@ async fn commit_with_metadata_in_operation(
             token.share(),
             layer_message,
             layer_path.clone(),
-            keys,
-            values,
-            formats,
+            entries,
             reporting.clone(),
         )
         .await;
     }
 
-    commit_staged_with_layers(
-        operation, repository, token, options, keys, values, formats, &reporting,
-    )
-    .await
+    commit_staged_with_layers(operation, repository, token, options, entries, &reporting).await
 }
 
 /// Commits the staged revision, then each layer staged beside it.
@@ -733,15 +712,12 @@ async fn commit_with_metadata_in_operation(
 ///
 /// Its own future: inline, what it holds across its awaits would be reserved in the states of
 /// [`commit_with_metadata_in_operation`] that commit a link or a layer alone.
-#[allow(clippy::too_many_arguments)]
 async fn commit_staged_with_layers(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
     reporting: &CommitReporting,
 ) -> Result<Hash, CommitError> {
     let context = execution_context();
@@ -821,9 +797,7 @@ async fn commit_staged_with_layers(
         &state_staged,
         current_branch,
         options.message.clone(),
-        keys,
-        values,
-        formats,
+        entries,
     )
     .await?;
 
@@ -1095,13 +1069,9 @@ pub fn commit_with_metadata_boxed(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: MetadataEntries,
 ) -> crate::BoxFuture<'_, Result<Hash, CommitError>> {
-    Box::pin(commit_with_metadata(
-        repository, token, options, keys, values, formats,
-    ))
+    Box::pin(commit_with_metadata(repository, token, options, entries))
 }
 
 /// Commits staged changes in a single layer without committing the parent.
@@ -1113,16 +1083,13 @@ pub fn commit_with_metadata_boxed(
 ///
 /// The parent's staged anchor and tree state are NOT modified — layer pins
 /// live in `.urc/layer.toml`, not in the parent's revision tree.
-#[allow(clippy::too_many_arguments)]
 async fn commit_layer_only(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     message: String,
     layer_path: String,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
     reporting: CommitReporting,
 ) -> Result<Hash, CommitError> {
     // Resolve the layer by target_path against the parent's configured layers.
@@ -1186,9 +1153,7 @@ async fn commit_layer_only(
         &layer_state.state_staged,
         parent_current_branch,
         message,
-        keys,
-        values,
-        formats,
+        entries,
     )
     .await?;
 
@@ -1285,16 +1250,13 @@ async fn commit_layer_only(
 ///
 /// A commit that fails before it stages the parent moves back every linked branch it moved
 /// ([`LinkCommits::roll_back`]).
-#[allow(clippy::too_many_arguments)]
 async fn commit_link_only(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     message: String,
     link_path: String,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
     reporting: CommitReporting,
 ) -> Result<Hash, CommitError> {
     let link_commits = Arc::default();
@@ -1303,7 +1265,7 @@ async fn commit_link_only(
         repository,
         token,
         (message, link_path),
-        (keys, values, formats),
+        entries,
         reporting,
         &link_commits,
     )
@@ -1320,11 +1282,7 @@ async fn commit_link_only_moving(
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     (message, link_path): (String, String),
-    (keys, values, formats): (
-        LoreArray<LoreString>,
-        LoreArray<LoreString>,
-        LoreArray<LoreMetadataType>,
-    ),
+    entries: &MetadataEntries,
     reporting: CommitReporting,
     link_commits: &Arc<LinkCommits>,
 ) -> Result<Hash, CommitError> {
@@ -1525,9 +1483,7 @@ async fn commit_link_only_moving(
         &link_state_staged,
         link_branch,
         message.clone(),
-        keys,
-        values,
-        formats,
+        entries,
     )
     .await?;
 
@@ -1618,9 +1574,7 @@ async fn commit_link_only_moving(
             &child_state,
             level.branch,
             message.clone(),
-            LoreArray::default(),
-            LoreArray::default(),
-            LoreArray::default(),
+            entries,
         )
         .await?;
 
@@ -1861,28 +1815,15 @@ async fn reject_unresolved_link_holders(
     Ok(())
 }
 
-/// Converts interface metadata args and prepares the commit metadata object.
+/// The metadata committing `state_staged` on `branch` records: the staged metadata, with the
+/// commit's own keys and `entries` written over it.
 async fn build_commit_metadata(
     repository: Arc<RepositoryContext>,
     state_staged: &Arc<State>,
     branch: BranchId,
     message: String,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
 ) -> Result<Arc<Metadata>, CommitError> {
-    let metadata_keys = keys
-        .as_slice()
-        .iter()
-        .map(|k| String::from(k.as_str()))
-        .collect();
-    let metadata_values = values
-        .as_slice()
-        .iter()
-        .map(|v| String::from(v.as_str()))
-        .collect();
-    let metadata_formats = formats.as_slice().to_vec();
-
     let metadata_hash = state_staged.metadata_hash();
     let original_metadata = if metadata_hash.is_zero() {
         Metadata::new()
@@ -1892,16 +1833,7 @@ async fn build_commit_metadata(
             .forward::<CommitError>("Failed to deserialize metadata")?
     };
 
-    prepare_commit_metadata(
-        repository,
-        original_metadata,
-        branch,
-        message,
-        Some(metadata_keys),
-        Some(metadata_values),
-        Some(metadata_formats),
-    )
-    .await
+    prepare_commit_metadata(repository, original_metadata, branch, message, entries).await
 }
 
 /// Stores branch latest, records the sync point of a merge of divergent history, keeps the dirty
@@ -7223,7 +7155,7 @@ async fn commit_link_node(
 
 /// `metadata` for a linked revision committed onto `branch`, with `message` in place of its own
 /// where given.
-fn link_commit_metadata(
+pub(crate) fn link_commit_metadata(
     metadata: &Arc<Metadata>,
     branch: BranchId,
     message: Option<&String>,
@@ -8491,14 +8423,14 @@ fn record_first_parent_change(
     }
 }
 
+/// The metadata a revision committed on `branch` with `message` records: `metadata`, with the keys
+/// the commit writes and then `entries` written over it.
 pub async fn prepare_commit_metadata(
     repository: Arc<RepositoryContext>,
     metadata: Metadata,
     branch: BranchId,
     message: String,
-    keys: Option<Vec<String>>,
-    values: Option<Vec<String>>,
-    formats: Option<Vec<MetadataType>>,
+    entries: &MetadataEntries,
 ) -> Result<Arc<Metadata>, CommitError> {
     let mut metadata = metadata;
 
@@ -8544,60 +8476,9 @@ pub async fn prepare_commit_metadata(
             .forward::<CommitError>("Failed setting revision metadata")?;
     }
 
-    if let (Some(keys), Some(values), Some(formats)) = (keys, values, formats) {
-        // Set any additional metadata
-        for index in 0..keys.len() {
-            let key = &keys.as_slice()[index];
-            let value = &values.as_slice()[index];
-            let format = formats.as_slice()[index];
-            match format {
-                MetadataType::Binary => {
-                    return Err(CommitError::internal("Unsupported metadata type"));
-                }
-                MetadataType::Numeric => {
-                    let number = value
-                        .as_str()
-                        .parse::<u64>()
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_u64(key.as_str(), number)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::String => {
-                    metadata
-                        .set_string(key.as_str(), value.as_str())
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Address => {
-                    let address = Address::from_str(value.as_str())
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_address(key.as_str(), address)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Boolean => {
-                    let bool = value == "1" || value.to_lowercase() == "true";
-                    metadata
-                        .set_bool(key.as_str(), bool)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Context => {
-                    let context = Context::from_str(value.as_str())
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_context(key.as_str(), context)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Hash => {
-                    let hash = Hash::from_str(value.as_str())
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_hash(key.as_str(), hash)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-            }
-        }
-    }
+    entries
+        .write(&mut metadata)
+        .forward::<CommitError>("Failed setting revision metadata")?;
 
     Ok(Arc::new(metadata))
 }

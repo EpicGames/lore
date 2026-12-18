@@ -16,6 +16,7 @@ use lore::interface::LoreEvent;
 use lore::interface::LoreEventCallback;
 use lore::interface::LoreGlobalArgs;
 use lore::interface::LoreMaintenanceEventData;
+use lore::interface::LoreMetadataType;
 use lore::interface::LorePathIgnoreEventData;
 use lore::interface::LoreRevisionResolveEventData;
 use lore::interface::LoreRevisionResolveTarget;
@@ -160,6 +161,33 @@ fn resolve_targets_file_path(base_path: &Path, target: String) -> String {
 
 pub fn convert_to_lore_string_vec(paths: &[String]) -> Vec<LoreString> {
     paths.iter().map(LoreString::from).collect()
+}
+
+/// Splits a `--metadata` value at its first `=` into a key, which must not be empty, and a value.
+pub fn parse_metadata_entry(entry: &str) -> Result<(String, String), String> {
+    match entry.split_once('=') {
+        Some((key, value)) if !key.is_empty() => Ok((key.to_string(), value.to_string())),
+        _ => Err(format!("expected <key>=<value>; got '{entry}'")),
+    }
+}
+
+/// The keys, values and formats of `--metadata` entries, each set as a string.
+pub fn metadata_entry_arrays(
+    entries: &[(String, String)],
+) -> (
+    LoreArray<LoreString>,
+    LoreArray<LoreString>,
+    LoreArray<LoreMetadataType>,
+) {
+    let (keys, values) = entries
+        .iter()
+        .map(|(key, value)| (LoreString::from(key), LoreString::from(value)))
+        .unzip();
+    (
+        LoreArray::from_vec(keys),
+        LoreArray::from_vec(values),
+        LoreArray::from_vec(vec![LoreMetadataType::String; entries.len()]),
+    )
 }
 
 pub fn split_path_messages(values: &[String]) -> (Vec<LoreString>, Vec<LoreString>) {

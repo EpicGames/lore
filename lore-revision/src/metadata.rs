@@ -26,6 +26,8 @@ use crate::errors::*;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
+use crate::interface::LoreArray;
+use crate::interface::LoreString;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -104,8 +106,8 @@ pub const TIMESTAMP: &str = "timestamp";
 /// Origin of the work in the revision ([`MetadataType::String`]). Set by the
 /// caller or carried by an inherit list; a commit fills it only when unset.
 pub const CREATED_BY: &str = "created-by";
-/// Who put the revision into the chain ([`MetadataType::String`]). Always the
-/// committer, so never inheritable.
+/// Who put the revision into the chain ([`MetadataType::String`]): the committer,
+/// unless the metadata entries the commit is given set it. Never inheritable.
 pub const COMMITTED_BY: &str = "committed-by";
 /// Reviewer(s) of the revision ([`MetadataType::String`])
 pub const REVIEWED_BY: &str = "reviewed-by";
@@ -338,6 +340,159 @@ impl MetadataInherit {
     /// Whether this carries nothing, the default.
     pub fn is_empty(&self) -> bool {
         matches!(self, MetadataInherit::Keys(keys) if keys.is_empty())
+    }
+}
+
+/// Metadata a caller sets on the revision a commit or merge creates: the key, value and format at
+/// each index form one entry, and an entry replaces what the revision holds under its key.
+///
+/// Holds only arrays of equal length and values that parse as their formats, as
+/// [`Metadata::decode_to_value`] parses them, and no binary entry and no entry for the [`BRANCH`]
+/// key, which revision lookups read. Each value is parsed once, when the entries are built. The
+/// default sets nothing.
+#[derive(Clone, Debug, Default)]
+pub struct MetadataEntries {
+    keys: LoreArray<LoreString>,
+    values: LoreArray<LoreString>,
+    parsed: Box<[ParsedValue]>,
+}
+
+impl MetadataEntries {
+    /// Refuses arrays of different lengths, an entry for the [`BRANCH`] key, the binary format, and
+    /// a value that does not parse as its format.
+    pub fn new(
+        keys: LoreArray<LoreString>,
+        values: LoreArray<LoreString>,
+        formats: LoreArray<MetadataType>,
+    ) -> Result<Self, InvalidArguments> {
+        if keys.len() != values.len() || keys.len() != formats.len() {
+            return Err(InvalidArguments {
+                reason: format!(
+                    "metadata requires matching keys, values, and formats (got {} keys, {} values, {} formats)",
+                    keys.len(),
+                    values.len(),
+                    formats.len()
+                ),
+            });
+        }
+        if keys.as_slice().iter().any(|key| key.as_str() == BRANCH) {
+            return Err(InvalidArguments {
+                reason: format!(
+                    "the {BRANCH} metadata key is set by the command that creates the revision"
+                ),
+            });
+        }
+        if formats.as_slice().contains(&MetadataType::Binary) {
+            return Err(InvalidArguments {
+                reason: "binary metadata can't be set on the revision a commit or merge creates"
+                    .into(),
+            });
+        }
+        let parsed = keys
+            .as_slice()
+            .iter()
+            .zip(values.as_slice())
+            .zip(formats.as_slice())
+            .map(|((key, value), format)| {
+                ParsedValue::parse(value.as_str(), *format).map_err(|_invalid| InvalidArguments {
+                    reason: format!("invalid {format:?} metadata value for {key}: {value}"),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            keys,
+            values,
+            parsed,
+        })
+    }
+
+    /// Whether this sets nothing.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Writes each entry into `metadata`.
+    pub fn write(&self, metadata: &mut Metadata) -> Result<(), MetadataError> {
+        for ((key, value), parsed) in self
+            .keys
+            .as_slice()
+            .iter()
+            .zip(self.values.as_slice())
+            .zip(&self.parsed)
+        {
+            metadata.set_typed(key.as_str(), parsed.bytes(value.as_str()), parsed.format())?;
+        }
+        Ok(())
+    }
+}
+
+/// A metadata value parsed from the text a caller gives for its format. A string or binary value
+/// is the text itself.
+#[derive(Clone, Copy, Debug)]
+enum ParsedValue {
+    String,
+    Binary,
+    Numeric([u8; 8]),
+    Boolean(u8),
+    Address(Address),
+    Hash(Hash),
+    Context(Context),
+}
+
+impl ParsedValue {
+    /// Parses `text` as `format`. A Boolean value is `true`, `1`, `yes` or `on`, or `false`, `0`,
+    /// `no` or `off`, in any case.
+    fn parse(text: &str, format: MetadataType) -> Result<Self, MetadataError> {
+        let any_of = |words: [&str; 4]| words.iter().any(|word| text.eq_ignore_ascii_case(word));
+        Ok(match format {
+            MetadataType::String => Self::String,
+            MetadataType::Binary => Self::Binary,
+            MetadataType::Numeric => Self::Numeric(
+                text.parse::<u64>()
+                    .map_err(|_parse_err| MetadataError::internal("invalid numeric value"))?
+                    .to_le_bytes(),
+            ),
+            MetadataType::Boolean if any_of(["true", "1", "yes", "on"]) => Self::Boolean(1),
+            MetadataType::Boolean if any_of(["false", "0", "no", "off"]) => Self::Boolean(0),
+            MetadataType::Boolean => return Err(MetadataError::internal("invalid boolean value")),
+            MetadataType::Address => Self::Address(
+                Address::from_str(text)
+                    .map_err(|_parse_err| MetadataError::internal("invalid address value"))?,
+            ),
+            MetadataType::Hash => Self::Hash(
+                Hash::from_str(text)
+                    .map_err(|_parse_err| MetadataError::internal("invalid hash value"))?,
+            ),
+            MetadataType::Context => Self::Context(
+                Context::from_str(text)
+                    .map_err(|_parse_err| MetadataError::internal("invalid context value"))?,
+            ),
+        })
+    }
+
+    /// The format of the value.
+    fn format(&self) -> MetadataType {
+        match self {
+            Self::String => MetadataType::String,
+            Self::Binary => MetadataType::Binary,
+            Self::Numeric(_) => MetadataType::Numeric,
+            Self::Boolean(_) => MetadataType::Boolean,
+            Self::Address(_) => MetadataType::Address,
+            Self::Hash(_) => MetadataType::Hash,
+            Self::Context(_) => MetadataType::Context,
+        }
+    }
+
+    /// The bytes a metadata buffer stores for the value parsed from `text`.
+    fn bytes<'a>(&'a self, text: &'a str) -> &'a [u8] {
+        match self {
+            Self::String | Self::Binary => text.as_bytes(),
+            Self::Numeric(bytes) => bytes,
+            Self::Boolean(byte) => std::slice::from_ref(byte),
+            Self::Address(address) => address.as_bytes(),
+            Self::Hash(hash) => hash.as_bytes(),
+            Self::Context(context) => context.as_bytes(),
+        }
     }
 }
 
@@ -856,38 +1011,7 @@ impl Metadata {
     /// value set this way can only carry bytes that are valid text, which is one
     /// reason the revision-tree verbs take a typed value.
     pub fn decode_to_value(value: &str, format: &MetadataType) -> Result<Vec<u8>, MetadataError> {
-        match format {
-            MetadataType::Numeric => {
-                let parsed: u64 = value
-                    .parse()
-                    .map_err(|_parse_err| MetadataError::internal("invalid numeric value"))?;
-                Ok(parsed.to_le_bytes().to_vec())
-            }
-            MetadataType::Boolean => {
-                let parsed = match value.to_ascii_lowercase().as_str() {
-                    "true" | "1" | "yes" | "on" => true,
-                    "false" | "0" | "no" | "off" => false,
-                    _ => return Err(MetadataError::internal("invalid boolean value")),
-                };
-                Ok(vec![u8::from(parsed)])
-            }
-            MetadataType::Address => {
-                let parsed = Address::from_str(value)
-                    .map_err(|_parse_err| MetadataError::internal("invalid address value"))?;
-                Ok(parsed.as_bytes().to_vec())
-            }
-            MetadataType::Hash => {
-                let parsed = Hash::from_str(value)
-                    .map_err(|_parse_err| MetadataError::internal("invalid hash value"))?;
-                Ok(parsed.data().to_vec())
-            }
-            MetadataType::Context => {
-                let parsed = Context::from_str(value)
-                    .map_err(|_parse_err| MetadataError::internal("invalid context value"))?;
-                Ok(parsed.data().to_vec())
-            }
-            MetadataType::String | MetadataType::Binary => Ok(value.as_bytes().to_vec()),
-        }
+        Ok(ParsedValue::parse(value, *format)?.bytes(value).to_vec())
     }
 
     pub fn to_bool(value: &[u8]) -> Result<bool, MetadataError> {

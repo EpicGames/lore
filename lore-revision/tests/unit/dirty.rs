@@ -6092,6 +6092,7 @@ async fn merge_in_progress(
                     no_commit: true,
                     scope: lore_revision::branch::merge::MergeScope::MainOnly,
                     inherit_metadata: Default::default(),
+                    metadata: Default::default(),
                 },
             )),
         )
@@ -8028,6 +8029,7 @@ async fn status_lists_a_merge_conflict_on_an_ignored_path() {
                             no_commit: false,
                             scope: lore_revision::branch::merge::MergeScope::MainOnly,
                             inherit_metadata: Default::default(),
+                            metadata: Default::default(),
                         },
                     )),
                 )

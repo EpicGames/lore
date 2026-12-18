@@ -4,11 +4,11 @@ import logging
 import random
 
 import pytest
-from error_types import ImproperArgumentsError
+from error_types import INVALID_ARGUMENTS, ImproperArgumentsError, LoreException
 from lore_parsers import parse_jsonl
+from test_utils import metadata_value, revision_metadata_keys
 
 from lore import Lore
-from test_utils import revision_metadata_keys
 
 logger = logging.getLogger(__name__)
 
@@ -246,13 +246,6 @@ def test_revision_metadata_get_across_branches(new_lore_repo):
     )
 
 
-def _metadata_value(output: str) -> str:
-    """The value from a single-key `revision metadata get`, which prints the
-    key's display label ahead of it."""
-    _, _, value = output.partition(":")
-    return value.strip()
-
-
 def _commit_feature_with_metadata(repo: Lore) -> None:
     """Branch `feature` off main carrying planted provenance on its tip.
 
@@ -343,8 +336,8 @@ def test_revision_metadata_inherit_all_excludes_the_merger(new_lore_repo):
         f"The sentinel must carry an unknown key.\nGot: {status_checks}"
     )
 
-    merged_by = _metadata_value(repo.revision_metadata_get("merged-by"))
-    committed_by = _metadata_value(repo.revision_metadata_get("committed-by"))
+    merged_by = metadata_value(repo.revision_metadata_get("merged-by"))
+    committed_by = metadata_value(repo.revision_metadata_get("committed-by"))
     assert "source.merger@example.com" not in merged_by, (
         f"The sentinel must not carry the source revision's merger.\nGot: {merged_by}"
     )
@@ -352,6 +345,134 @@ def test_revision_metadata_inherit_all_excludes_the_merger(new_lore_repo):
         f"A client-side merge records its operator as merger.\n"
         f"merged-by: {merged_by}\ncommitted-by: {committed_by}"
     )
+
+
+#: Metadata a caller sets on a merge revision: a merger other than the operator, a key the
+#: source revision also holds, and a value holding `=`.
+CALLER_METADATA = {
+    "merged-by": "caller.merger@example.com",
+    "reviewed-by": "caller.reviewer@example.com",
+    "links": "a=b",
+}
+
+
+def _assert_holds_caller_metadata(repo: Lore, revision: str | None = None) -> None:
+    for key, value in CALLER_METADATA.items():
+        got = metadata_value(repo.revision_metadata_get(key, revision=revision))
+        assert got == value, f"{key}: expected {value!r}, got {got!r}"
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("no_commit", [False, True], ids=["auto-commit", "no-commit"])
+def test_revision_metadata_set_by_merge_start(new_lore_repo, no_commit):
+    """--metadata sets its entries on the merge revision over the merger and over an inherited
+    key, whether the merge commits or a commit follows it."""
+    repo: Lore = new_lore_repo()
+
+    _commit_feature_with_metadata(repo)
+    repo.branch_switch("main")
+    repo.branch_merge_start(
+        "feature",
+        message="Merge feature into main",
+        no_commit=no_commit,
+        inherit_metadata=["reviewed-by"],
+        metadata=CALLER_METADATA,
+    )
+    if no_commit:
+        repo.commit("Merge feature into main")
+
+    _assert_holds_caller_metadata(repo)
+
+
+@pytest.mark.smoke
+def test_revision_metadata_set_by_branch_merge(new_lore_repo):
+    """`branch merge <branch>`, which starts a merge, sets the --metadata entries on the merge
+    revision."""
+    repo: Lore = new_lore_repo()
+
+    _commit_feature_with_metadata(repo)
+    repo.branch_switch("main")
+    repo.branch_merge(
+        "feature",
+        message="Merge feature into main",
+        inherit_metadata=["reviewed-by"],
+        metadata=CALLER_METADATA,
+    )
+
+    _assert_holds_caller_metadata(repo)
+
+
+@pytest.mark.smoke
+def test_revision_metadata_set_by_merge_start_stopped_by_a_conflict(new_lore_repo):
+    """A merge stopped by a conflict keeps the --metadata entries for the commit that follows."""
+    repo: Lore = new_lore_repo()
+
+    repo.write_commit_push("Initial commit", {"shared.txt": "base\n"})
+    repo.branch_create("feature")
+    repo.write_commit_push("Feature change", {"shared.txt": "feature\n"})
+    repo.branch_switch("main")
+    repo.write_commit_push("Main change", {"shared.txt": "main\n"})
+    repo.branch_merge_start(
+        "feature", message="Merge feature into main", metadata=CALLER_METADATA
+    )
+    repo.branch_merge_resolve_theirs("shared.txt")
+    repo.commit("Merge feature into main")
+
+    _assert_holds_caller_metadata(repo)
+
+
+@pytest.mark.smoke
+def test_revision_metadata_set_by_merge_into(new_lore_repo):
+    """`branch merge into` sets the --metadata entries on the revision it creates on the target
+    branch, over the merger and the committer it records."""
+    repo: Lore = new_lore_repo()
+
+    _commit_feature_with_metadata(repo)
+    repo.branch_merge_into(
+        "main",
+        "Merge feature into main",
+        metadata=CALLER_METADATA | {"committed-by": "caller.committer@example.com"},
+    )
+
+    _assert_holds_caller_metadata(repo, revision="main@LATEST")
+    committed_by = repo.revision_metadata_get("committed-by", revision="main@LATEST")
+    assert metadata_value(committed_by) == "caller.committer@example.com"
+
+
+@pytest.mark.smoke
+def test_revision_metadata_set_by_commit(new_lore_repo):
+    """`commit` sets the --metadata entries on the revision it creates, over the keys it writes
+    itself."""
+    repo: Lore = new_lore_repo()
+
+    repo.write_files({"main.txt": "main\n"})
+    repo.stage("main.txt")
+    repo.commit(
+        "Initial commit",
+        metadata={"committed-by": "caller.committer@example.com", "links": "a=b"},
+    )
+
+    assert (
+        metadata_value(repo.revision_metadata_get("committed-by"))
+        == "caller.committer@example.com"
+    )
+    assert metadata_value(repo.revision_metadata_get("links")) == "a=b"
+
+
+@pytest.mark.smoke
+def test_revision_metadata_branch_entry_refused_by_commit(new_lore_repo):
+    """`commit` refuses a --metadata entry for the key the revision records its branch under,
+    before it commits."""
+    repo: Lore = new_lore_repo()
+    repo.write_files({"main.txt": "main\n"})
+    repo.stage("main.txt")
+
+    with pytest.raises(LoreException) as refused:
+        repo.commit("Initial commit", metadata={"branch": "other"})
+
+    assert refused.value.returncode == INVALID_ARGUMENTS, refused.value
+    repo.commit("Initial commit")
+    assert "branch" in revision_metadata_keys(repo)
 
 
 @pytest.mark.smoke

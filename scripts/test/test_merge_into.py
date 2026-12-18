@@ -5,7 +5,7 @@ import os
 import shutil
 
 import pytest
-from error_types import FileNotFound, MergeRequired
+from error_types import BRANCH_ADVANCED, FileNotFound, LoreException
 from lore_parsers import parse_jsonl
 
 from lore import Lore, verify_signatures
@@ -107,8 +107,9 @@ def test_merge_into(new_lore_repo):
 
     # Merge attempt into main branch from feature branch
     # This should fail because latest revision from main isn't merged to feature branch
-    with pytest.raises(MergeRequired):
+    with pytest.raises(LoreException) as refused:
         repo.branch_merge_into("main", "Commit merge into main from feature branch")
+    assert refused.value.returncode == BRANCH_ADVANCED, refused.value
 
     repo.branch_merge_start("main", no_commit=True)
     repo.branch_merge_resolve_mine(example_file, offline=True)

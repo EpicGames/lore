@@ -30,7 +30,7 @@ from link_helpers import (
 )
 from lore_parsers import parse_commit_stats_json, parse_jsonl, parse_status_json
 from service_util import LORE_SERVICE_ENVIRONMENT, SERVICE_UNAVAILABLE
-from test_utils import status_by_path, working_tree_files
+from test_utils import metadata_value, status_by_path, working_tree_files
 
 from lore import Lore
 
@@ -1023,3 +1023,43 @@ def test_revision_info_metadata_reads_each_file_of_a_shared_block_and_revision(
         entry["value"]["data"] for entry in metadata if entry["key"] == "owner"
     )
     assert owners == ["a@example.com", "b@example.com", "parent@example.com"], metadata
+
+
+@pytest.mark.smoke
+def test_link_commit_of_a_nested_link_sets_the_metadata_on_each_revision_it_creates(
+    new_lore_repo,
+):
+    """`commit --link` of a nested link sets --metadata on the revision it creates in the linked
+    repository holding the link, as on the revision in the nested one."""
+    repo_a, repo_b, repo_c, _, nested = build_nested_link_repos_at(
+        new_lore_repo, "b", "c"
+    )
+    inner = f"{nested}/c-data/inner.txt"
+    repo_a.write_files({inner: "changed through both links\n"})
+    repo_a.stage(inner)
+    repo_a.commit(
+        "Change the inner file", link=nested, metadata={"change-request": "CR-9"}
+    )
+    repo_a.commit("Take the link's commit")
+    repo_a.push()
+
+    for name, repo in (("holding", repo_b), ("nested", repo_c)):
+        repo.sync()
+        got = metadata_value(repo.revision_metadata_get("change-request"))
+        assert got == "CR-9", (name, got)
+
+
+@pytest.mark.smoke
+def test_link_commit_sets_the_metadata_on_the_linked_revision(new_lore_repo):
+    """`commit --metadata` of a change inside a link sets the entries on the revision it creates
+    in the linked repository, as on the parent's revision."""
+    parent, link_repo = make_parent_with_link(new_lore_repo)
+    parent.write_files({f"{DEFAULT_LINK_MOUNT}/changed.txt": "changed\n"})
+    parent.stage(scan=True)
+
+    parent.commit("Change the link", metadata={"change-request": "CR-9"})
+    parent.push()
+
+    for repo in (parent, link_repo.clone()):
+        got = metadata_value(repo.revision_metadata_get("change-request"))
+        assert got == "CR-9", got

@@ -195,6 +195,13 @@ def _inherit_metadata_args(keys: list[str] | None) -> list[str]:
     return [arg for key in keys or [] for arg in ("--inherit-metadata", key)]
 
 
+def _metadata_args(metadata: dict[str, str] | None) -> list[str]:
+    """Repeat --metadata once per key, as the flag takes one <key>=<value> each."""
+    return [
+        arg for key, value in (metadata or {}).items() for arg in ("--metadata", f"{key}={value}")
+    ]
+
+
 def _link_message_args(link_messages: dict[str, str] | None) -> list[str]:
     return [
         arg
@@ -852,6 +859,7 @@ class Lore:
         message: str | None = None,
         inherit_metadata: list[str] | None = None,
         link_messages: dict[str, str] | None = None,
+        metadata: dict[str, str] | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
@@ -860,7 +868,8 @@ class Lore:
             + (["--id", repo_id] if repo_id else [])
             + (["--message", message] if message else [])
             + _inherit_metadata_args(inherit_metadata)
-            + _link_message_args(link_messages),
+            + _link_message_args(link_messages)
+            + _metadata_args(metadata),
             **kwargs,
         )
 
@@ -886,6 +895,7 @@ class Lore:
         link: str | None = None,
         ignore_links: bool = False,
         inherit_metadata: list[str] | None = None,
+        metadata: dict[str, str] | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
@@ -899,7 +909,8 @@ class Lore:
             + (["--id", repo_id] if repo_id else [])
             + (["--link", link] if link else [])
             + (["--ignore-links"] if ignore_links else [])
-            + _inherit_metadata_args(inherit_metadata),
+            + _inherit_metadata_args(inherit_metadata)
+            + _metadata_args(metadata),
             **kwargs,
         )
 
@@ -913,6 +924,8 @@ class Lore:
         dry_run: bool = False,
         ignore_links: bool = False,
         link_messages: dict[str, str] | None = None,
+        inherit_metadata: list[str] | None = None,
+        metadata: dict[str, str] | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
@@ -924,7 +937,9 @@ class Lore:
             + (["--link", link] if link else [])
             + (["--dry-run"] if dry_run else [])
             + (["--ignore-links"] if ignore_links else [])
-            + _link_message_args(link_messages),
+            + _link_message_args(link_messages)
+            + _inherit_metadata_args(inherit_metadata)
+            + _metadata_args(metadata),
             **kwargs,
         )
 
@@ -2615,6 +2630,7 @@ class Lore:
         link_messages: dict[str, str] | None = None,
         layer: str | None = None,
         layer_messages: dict[str, str] | None = None,
+        metadata: dict[str, str] | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         if message is None:
@@ -2629,7 +2645,8 @@ class Lore:
             + (["--link", link] if link else [])
             + _link_message_args(link_messages)
             + (["--layer", layer] if layer else [])
-            + layer_args,
+            + layer_args
+            + _metadata_args(metadata),
             **kwargs,
         )
 

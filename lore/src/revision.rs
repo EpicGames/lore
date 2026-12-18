@@ -19,6 +19,7 @@ use lore_revision::lore::execution_context;
 use lore_revision::lore_warn;
 use lore_revision::metadata;
 use lore_revision::metadata::Metadata;
+use lore_revision::metadata::MetadataEntries;
 use lore_revision::metadata::MetadataErrors;
 use lore_revision::metadata::MetadataType;
 use lore_revision::metadata::set::SetError;
@@ -71,6 +72,15 @@ pub struct LoreRevisionCommitArgs {
     pub layer_paths: LoreArray<LoreString>,
     /// Array of messages corresponding to each layer path (parallel array with `layer_paths`)
     pub layer_messages: LoreArray<LoreString>,
+    /// Metadata keys to set on each revision the commit creates, over the keys the commit writes. In a
+    /// commit of the whole instance, a per-link or per-layer message replaces `message` on its revision
+    pub metadata_keys: LoreArray<LoreString>,
+    /// Metadata values, parsed per the matching format
+    pub metadata_values: LoreArray<LoreString>,
+    /// Value type for each metadata entry. Arrays of different lengths, the key `branch`,
+    /// `LORE_METADATA_TYPE_BINARY` or a value that doesn't parse fail with
+    /// `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+    pub metadata_formats: LoreArray<LoreMetadataType>,
 }
 
 /// Commits all staged changes to the current branch as a new revision.
@@ -118,6 +128,11 @@ fn commit_local(
         args,
         commit,
         move |repository, token, args| async move {
+            let entries = MetadataEntries::new(
+                args.metadata_keys,
+                args.metadata_values,
+                args.metadata_formats,
+            )?;
             let message = args.message.to_string();
             let link_str = args.link.to_string();
             let link = if link_str.is_empty() {
@@ -149,7 +164,8 @@ fn commit_local(
                 repository.set_disable_upload(false);
             }
 
-            lore_revision::commit::commit_boxed(repository, &token, options).await
+            lore_revision::commit::commit_with_metadata_boxed(repository, &token, options, entries)
+                .await
         },
     )
 }
@@ -162,7 +178,8 @@ pub struct LoreRevisionCommitWithMetadataArgs {
     pub keys: LoreArray<LoreString>,
     /// An array of values
     pub values: LoreArray<LoreString>,
-    /// An array of formats
+    /// An array of formats. Arrays of different lengths, the key `branch`, the binary format or a
+    /// value that doesn't parse fail with `InvalidArguments`
     pub formats: LoreArray<LoreMetadataType>,
 }
 
@@ -177,8 +194,8 @@ pub async fn commit_with_metadata(
         args,
         commit_with_metadata,
         move |repository, token, args| async move {
-            let message = args.message.to_string();
-            let options = CommitOptions::new(message);
+            let entries = MetadataEntries::new(args.keys, args.values, args.formats)?;
+            let options = CommitOptions::new(args.message.to_string());
 
             // Enable upload to remote during commit unless offline or local
             let ctx = lore_revision::lore::execution_context();
@@ -186,15 +203,8 @@ pub async fn commit_with_metadata(
                 repository.set_disable_upload(false);
             }
 
-            lore_revision::commit::commit_with_metadata_boxed(
-                repository,
-                &token,
-                options,
-                args.keys,
-                args.values,
-                args.formats,
-            )
-            .await
+            lore_revision::commit::commit_with_metadata_boxed(repository, &token, options, entries)
+                .await
         },
     )
     .await

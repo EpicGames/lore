@@ -700,6 +700,7 @@ async fn a_merge_deletes_a_directory_holding_a_case_variant_of_its_file() {
                     no_commit: true,
                     scope: branch::merge::MergeScope::MainOnly,
                     inherit_metadata: lore_revision::metadata::MetadataInherit::default(),
+                    metadata: Default::default(),
                 },
             ))
             .await
@@ -1988,6 +1989,7 @@ async fn a_merge_of_a_directory_case_rename_onto_an_untracked_directory_checks_i
                         no_commit: true,
                         scope: branch::merge::MergeScope::MainOnly,
                         inherit_metadata: lore_revision::metadata::MetadataInherit::default(),
+                        metadata: Default::default(),
                     },
                 ))
                 .await;

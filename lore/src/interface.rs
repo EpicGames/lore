@@ -1238,6 +1238,11 @@ pub type LoreBranchMergeIntoArgs = crate::branch::LoreBranchMergeIntoArgs;
 
 /// Merge the current branch into a target branch.
 ///
+/// A target branch whose latest revision the current branch has not merged fails with
+/// `LORE_ERROR_CODE_BRANCH_ADVANCED`, before anything is written. With metadata entries or an
+/// inherit list, metadata over the 1 MiB limit on any revision the merge commits fails with
+/// `LORE_ERROR_CODE_OVERSIZED`, before it commits any.
+///
 /// This call does not take a cancel yet.
 ///
 /// # Events
@@ -1613,6 +1618,10 @@ pub extern "C" fn lore_branch_merge_restart_async(
 pub type LoreBranchMergeStartArgs = crate::branch::LoreBranchMergeStartArgs;
 
 /// Start a merge from another branch into the current branch.
+///
+/// With metadata entries or an inherit list, metadata over the 1 MiB limit on any revision the
+/// merge stages, or, unless `no_commit` is set, on what the commit of the merge records, fails with
+/// `LORE_ERROR_CODE_OVERSIZED`, before the working tree or the staged state changes.
 ///
 /// This call does not take a cancel yet.
 ///

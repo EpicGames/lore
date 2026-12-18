@@ -59,6 +59,7 @@ use crate::merge::TextConflict;
 use crate::merge::TextRules;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataEntries;
 use crate::metadata::MetadataInherit;
 use crate::node;
 use crate::node::Node;
@@ -499,6 +500,24 @@ pub struct MergeStartOptions {
     pub scope: MergeScope,
     /// Metadata keys carried from the source revision onto the merge revision.
     pub inherit_metadata: MetadataInherit,
+    /// Metadata set on the merge revision, over the keys the merge carries and `merged-by`. The
+    /// commit of the merge writes its own keys, such as `message` and `committed-by`, over it.
+    pub metadata: MetadataEntries,
+}
+
+impl MergeStartOptions {
+    /// The commit a merge start makes of the merge it stages unless the merge stops on conflicts,
+    /// `None` with `no_commit` or in a dry run.
+    fn commit(&self) -> Option<MergeCommit<'_>> {
+        (!self.no_commit && !execution_context().globals().dry_run()).then(|| MergeCommit {
+            message: &self.message,
+            entries: None,
+            longest_link_message: self
+                .link_messages
+                .values()
+                .max_by_key(|message| message.len()),
+        })
+    }
 }
 
 /// The revisions a merge's three-way diff ran between, other than the target.
@@ -561,7 +580,8 @@ struct MergeSource {
 }
 
 /// Merges the latest of `source_branch` into `current_signature` on `current_branch`, checked
-/// against the working tree, and stages the result, with the states of the merge's base and source.
+/// against the working tree and, with the commit `commit` the call makes of it, against the
+/// metadata size limit, and stages the result, with the states of the merge's base and source.
 /// `current` is the revision the merge starts from, at the path the working tree holds it.
 #[allow(clippy::too_many_arguments)]
 async fn merge_repository(
@@ -571,7 +591,8 @@ async fn merge_repository(
     current_branch: BranchId,
     current_signature: Hash,
     current: NodeMapping,
-    inherit: &MetadataInherit,
+    (inherit, metadata): (&MetadataInherit, &MetadataEntries),
+    commit: Option<MergeCommit<'_>>,
 ) -> Result<(MergeRepositoryResult, Arc<State>, Arc<State>), MergeError> {
     let source = resolve_merge_source(
         &repository,
@@ -603,7 +624,18 @@ async fn merge_repository(
         None,
     )
     .await?;
-    let merged = apply_prepared_merge(repository, token, merge, inherit).await?;
+    check_merge_metadata(
+        std::iter::once((
+            &repository,
+            merge.source.revision,
+            merge.source.current_branch,
+            commit,
+        )),
+        inherit,
+        metadata,
+    )
+    .await?;
+    let merged = apply_prepared_merge(repository, token, merge, inherit, metadata).await?;
     Ok((merged, state_base, state_source))
 }
 
@@ -906,6 +938,7 @@ async fn apply_prepared_merge(
     token: &RepositoryWriteToken,
     merge: PreparedMerge,
     inherit: &MetadataInherit,
+    metadata: &MetadataEntries,
 ) -> Result<MergeRepositoryResult, MergeError> {
     let PreparedMerge {
         source:
@@ -952,6 +985,7 @@ async fn apply_prepared_merge(
         current_branch == source_branch,
         current_branch,
         inherit,
+        metadata,
     )
     .await?;
 
@@ -1070,7 +1104,8 @@ pub async fn merge_start(
                 current_branch,
                 state_current.revision(),
                 NodeMapping::root(repository.clone(), state_current.clone()),
-                &options.inherit_metadata,
+                (&options.inherit_metadata, &options.metadata),
+                options.commit(),
             )
             .await?;
 
@@ -1180,7 +1215,12 @@ pub async fn merge_start(
 /// The merge's pin is staged in the state of the repository holding the link, and each repository
 /// on the way to it pins the staged state of the next. Each of these records a rollback row for
 /// the link it repins, so abort and commit reach the merge level by level. `root` is the staged
-/// state of the instance's own repository the merge starts from.
+/// state of the instance's own repository the merge starts from. That repository's staged state
+/// takes the caller's entries only where the call commits the merge, so a merge stopped by
+/// conflicts or run with `no_commit` leaves nothing of them there. Its metadata with the entries
+/// and the keys that commit adds, where the call is set to commit, and the metadata of each merge
+/// revision the merge stages are built before the merge writes anything, so metadata over the size
+/// limit refuses the merge with nothing changed.
 async fn merge_start_link(
     root: NodeMapping,
     token: &RepositoryWriteToken,
@@ -1319,7 +1359,7 @@ async fn merge_start_link(
         (branch, Some(link_context.id)),
         dry_run,
     );
-    let Some(planned) = plan_link_merges(
+    let planned = plan_link_merges(
         eligible,
         &HashMap::new(),
         branch,
@@ -1327,10 +1367,31 @@ async fn merge_start_link(
         &mut reached,
         LinkCheck::WorkingTree(&scope),
     )
-    .await?
-    .into_iter()
-    .next() else {
+    .await?;
+    check_merge_metadata(
+        planned_merge_revisions(&planned, &[])
+            .map(|(repository, source)| (repository, source.revision, source.current_branch, None)),
+        &options.inherit_metadata,
+        &options.metadata,
+    )
+    .await?;
+    let Some(planned) = planned.into_iter().next() else {
         return Ok(state.revision());
+    };
+    let parent_metadata = if options.metadata.is_empty() || options.commit().is_none() {
+        None
+    } else {
+        let metadata = metadata_with_entries(
+            &repository,
+            state.metadata_hash(),
+            |_| Ok(()),
+            &options.metadata,
+        )
+        .await?;
+        if let Some(commit) = options.commit() {
+            check_commit_metadata(&repository, metadata.clone(), current_branch, commit).await?;
+        }
+        Some(metadata)
     };
 
     let Some(WrittenLink {
@@ -1341,6 +1402,7 @@ async fn merge_start_link(
         MergeWrite {
             token,
             inherit: &options.inherit_metadata,
+            metadata: &options.metadata,
             dry_run,
         },
         planned,
@@ -1437,6 +1499,14 @@ async fn merge_start_link(
     if has_conflicts {
         state.set_merge_conflict();
     }
+    if !has_conflicts && let Some(metadata) = parent_metadata {
+        state.set_metadata_hash(
+            metadata
+                .serialize(repository.clone())
+                .await
+                .forward::<MergeError>("serializing metadata")?,
+        );
+    }
 
     let signature = state
         .serialize(repository.clone(), token)
@@ -1454,6 +1524,211 @@ async fn merge_start_link(
     }
 
     Ok(signature)
+}
+
+/// The metadata of `hash` in `repository`, empty for a zero hash, with `stamp` applied and the
+/// caller's `entries` written over it. Refuses metadata over the size limit with `Oversized`.
+async fn metadata_with_entries(
+    repository: &Arc<RepositoryContext>,
+    hash: Hash,
+    stamp: impl FnOnce(&mut Metadata) -> Result<(), MergeError>,
+    entries: &MetadataEntries,
+) -> Result<Metadata, MergeError> {
+    let mut metadata = if hash.is_zero() {
+        Metadata::new()
+    } else {
+        Metadata::deserialize(repository.clone(), hash)
+            .await
+            .forward::<MergeError>("deserializing metadata")?
+    };
+    stamp(&mut metadata)?;
+    entries
+        .write(&mut metadata)
+        .forward::<MergeError>("setting the caller's merge metadata")?;
+    metadata
+        .check_size()
+        .forward::<MergeError>("checking the size of the merge metadata")?;
+    Ok(metadata)
+}
+
+/// The metadata a merge of the revision whose metadata is `source_metadata` stages in
+/// `repository` on `branch`: the keys of the source metadata `inherit` carries, the branch,
+/// `merger` as `merged-by` and the caller's `entries`, as [`metadata_with_entries`] builds it.
+async fn branch_merge_metadata(
+    repository: &Arc<RepositoryContext>,
+    (source_metadata, branch): (Hash, BranchId),
+    merger: &str,
+    inherit: &MetadataInherit,
+    entries: &MetadataEntries,
+) -> Result<Metadata, MergeError> {
+    let inherited = if inherit.is_empty() {
+        Hash::default()
+    } else {
+        source_metadata
+    };
+    metadata_with_entries(
+        repository,
+        inherited,
+        |metadata| {
+            metadata.retain_inherited(inherit);
+            metadata
+                .set_branch(branch)
+                .forward::<MergeError>("setting metadata branch")?;
+            stamp_merged_by(metadata, merger)
+        },
+        entries,
+    )
+    .await
+}
+
+/// The commit a merge start or merge into makes of a revision it merges, in the same call.
+#[derive(Clone, Copy)]
+struct MergeCommit<'a> {
+    message: &'a str,
+    /// The entries the commit writes over its own keys, `None` for none.
+    entries: Option<&'a MetadataEntries>,
+    /// The longest per-link message the commit gives a linked revision in place of `message`,
+    /// `None` for none.
+    longest_link_message: Option<&'a String>,
+}
+
+/// A revision a merge stages or commits, before the merge writes it: the repository it is made in,
+/// the revision the merge takes in, whose metadata the inherit list carries keys of, the branch it
+/// is made on, and the commit the call makes of it, `None` where a later command commits it.
+type MergeRevision<'a> = (
+    &'a Arc<RepositoryContext>,
+    Hash,
+    BranchId,
+    Option<MergeCommit<'a>>,
+);
+
+/// The merge revisions the link merges `planned` and the repositories `incoming` brings in stage,
+/// with the merges nested in them, as each repository's [`MergeSource`]. Walks the plan only as
+/// far as the revisions taken, and allocates only to enter a nested level.
+fn planned_merge_revisions<'a>(
+    planned: &'a [PlannedLinkMerge],
+    incoming: &'a [IncomingLinks],
+) -> impl Iterator<Item = (&'a Arc<RepositoryContext>, &'a MergeSource)> {
+    let mut top = (planned.iter(), incoming.iter());
+    let mut nested_levels = Vec::new();
+    std::iter::from_fn(move || {
+        loop {
+            let (planned, incoming) = nested_levels.last_mut().unwrap_or(&mut top);
+            let (repository, source, nested) = if let Some(link) = planned.next() {
+                let Some(own) = &link.own else {
+                    continue;
+                };
+                (
+                    &link.eligible.link_context,
+                    &own.source,
+                    own.nested.as_ref(),
+                )
+            } else if let Some(links) = incoming.next() {
+                let IncomingMerge::Merge(source, nested) = &links.merge else {
+                    continue;
+                };
+                (&links.link_context, source, nested.as_deref())
+            } else {
+                let _done = nested_levels.pop()?;
+                continue;
+            };
+            if let Some(nested) = nested {
+                nested_levels.push((nested.planned.iter(), nested.incoming.iter()));
+            }
+            return Some((repository, source));
+        }
+    })
+}
+
+/// Refuses with `Oversized`, before a merge writes a revision or the working tree, metadata over
+/// the size limit that the merge would otherwise refuse part way: on each of `revisions`, as
+/// [`branch_merge_metadata`] builds it, and on what the commit the call makes of a revision
+/// records ([`check_commit_metadata`]). The revisions are built as [`link::try_join_links`] runs
+/// per-link work, and each is dropped once checked and built again when the merge writes it.
+///
+/// Without an inherit list every revision records the keys of the first, which alone is checked,
+/// so `revisions` lists first the one the call commits. A merge that carries no key and sets no
+/// entry is not checked.
+async fn check_merge_metadata<'a>(
+    revisions: impl Iterator<Item = MergeRevision<'a>>,
+    inherit: &MetadataInherit,
+    entries: &MetadataEntries,
+) -> Result<(), MergeError> {
+    if inherit.is_empty() && entries.is_empty() {
+        return Ok(());
+    }
+    let checked = if inherit.is_empty() { 1 } else { usize::MAX };
+    let merger = execution_context().user_id().await;
+    link::try_join_links(
+        revisions
+            .take(checked)
+            .map(|revision| check_revision_metadata(revision, &merger, inherit, entries))
+            .collect(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Refuses with `Oversized` the metadata `revision` records, merged by `merger`, as
+/// [`check_merge_metadata`] checks it.
+async fn check_revision_metadata(
+    (repository, source, branch, commit): MergeRevision<'_>,
+    merger: &str,
+    inherit: &MetadataInherit,
+    entries: &MetadataEntries,
+) -> Result<(), MergeError> {
+    let source_metadata = if inherit.is_empty() {
+        Hash::default()
+    } else {
+        State::deserialize(repository.clone(), source)
+            .await
+            .forward::<MergeError>("deserializing the merge's source state")?
+            .metadata_hash()
+    };
+    let metadata = branch_merge_metadata(
+        repository,
+        (source_metadata, branch),
+        merger,
+        inherit,
+        entries,
+    )
+    .await?;
+    match commit {
+        Some(commit) => check_commit_metadata(repository, metadata, branch, commit).await,
+        None => Ok(()),
+    }
+}
+
+/// Refuses with `Oversized` the metadata `commit` records over `metadata`, that of a revision
+/// staged on `branch`: on the revision, as [`commit::prepare_commit_metadata`] builds it, and on
+/// the linked revision that takes it with a longer per-link message, as
+/// [`commit::link_commit_metadata`] builds it.
+async fn check_commit_metadata(
+    repository: &Arc<RepositoryContext>,
+    metadata: Metadata,
+    branch: BranchId,
+    commit: MergeCommit<'_>,
+) -> Result<(), MergeError> {
+    const CONTEXT: &str = "checking the size of the merge's commit metadata";
+    let committed = commit::prepare_commit_metadata(
+        repository.clone(),
+        metadata,
+        branch,
+        commit.message.to_owned(),
+        commit.entries.unwrap_or(&MetadataEntries::default()),
+    )
+    .await
+    .forward::<MergeError>(CONTEXT)?;
+    committed.check_size().forward::<MergeError>(CONTEXT)?;
+    if let Some(message) = commit.longest_link_message
+        && message.len() > commit.message.len()
+    {
+        commit::link_commit_metadata(&committed, branch, Some(message))
+            .forward::<MergeError>(CONTEXT)?
+            .check_size()
+            .forward::<MergeError>(CONTEXT)?;
+    }
+    Ok(())
 }
 
 /// Refuses `chain`, the links holding the link at `link_path`, where a repository on the way is
@@ -2686,7 +2961,9 @@ async fn merged_link_rows(
 /// already-merged entries and merge again those whose pin was never staged,
 /// check the main repository's merge against the working tree, skip the links
 /// its diff removes, plan the merge of the following links it brings in, check
-/// the merge of each remaining eligible link, write each link's merge in turn,
+/// the merge of each remaining eligible link, check the metadata of every merge
+/// revision the merge stages, and of the commit it makes, against the size limit,
+/// write each link's merge in turn,
 /// and finalize either as a merge-in-conflict (if any link conflicted) or by
 /// writing the main repository's merge. A resumed merge whose main repository is merged
 /// already is refused.
@@ -2857,10 +3134,27 @@ async fn merge_start_all(
         Some(&Mount::root()),
     )
     .await?;
+    check_merge_metadata(
+        std::iter::once((
+            &repository,
+            main_merge.source.revision,
+            main_merge.source.current_branch,
+            options.commit(),
+        ))
+        .chain(
+            planned_merge_revisions(&planned_links, &incoming_links).map(|(repository, source)| {
+                (repository, source.revision, source.current_branch, None)
+            }),
+        ),
+        &options.inherit_metadata,
+        &options.metadata,
+    )
+    .await?;
 
     let write = MergeWrite {
         token,
         inherit: &options.inherit_metadata,
+        metadata: &options.metadata,
         dry_run,
     };
     let mut nested = LinkMergeOutcome::default();
@@ -2924,6 +3218,7 @@ async fn merge_start_all(
             std::mem::take(&mut nested.pending_conflicts),
             &reached,
             &link_merge_entries,
+            &options.metadata,
         )
         .await?;
         let missing: Vec<NestedMissingBranches> = merged_links
@@ -3906,6 +4201,7 @@ fn conflicts_out_of_the_working_tree(link_path: &str) -> MergeError {
 struct MergeWrite<'a> {
     token: &'a RepositoryWriteToken,
     inherit: &'a MetadataInherit,
+    metadata: &'a MetadataEntries,
     dry_run: bool,
 }
 
@@ -4039,9 +4335,15 @@ async fn write_repository_merge(
     reached: &mut FirstReaches,
 ) -> Result<(Hash, Option<ConflictRealizeContext>, LinkMergeOutcome), MergeError> {
     let link_branch = merge.source.current_branch;
-    let result = apply_prepared_merge(link_context.clone(), write.token, merge, write.inherit)
-        .await
-        .forward_with::<MergeError, _>(|| format!("merging link {shown_path}"))?;
+    let result = apply_prepared_merge(
+        link_context.clone(),
+        write.token,
+        merge,
+        write.inherit,
+        write.metadata,
+    )
+    .await
+    .forward_with::<MergeError, _>(|| format!("merging link {shown_path}"))?;
     let (signature, mut outcome) = match nested {
         Some(nested) => {
             Box::pin(stage_nested(
@@ -5058,12 +5360,13 @@ pub(crate) async fn land_resolved(
             None,
         )
     };
-    let inherit = MetadataInherit::default();
+    let (inherit, metadata) = (MetadataInherit::default(), MetadataEntries::default());
     let landed = land_incoming_links(
         repository,
         MergeWrite {
             token,
             inherit: &inherit,
+            metadata: &metadata,
             dry_run: false,
         },
         state_staged,
@@ -5327,8 +5630,11 @@ async fn land_incoming_links(
 
 /// Finalize the parent staged state when at least one linked merge produced
 /// file conflicts. Stages all merged link pins onto the parent, realizes
-/// conflict markers + sidecars on disk, persists the merge metadata, and
-/// returns the staged signature.
+/// conflict markers + sidecars on disk, persists the merge metadata, sets the
+/// caller's `entries` as the parent's metadata for the commit that finishes the
+/// merge, and returns the staged signature. The entries fit the size limit, as
+/// the main repository's merge revision holding them does ([`check_merge_metadata`]).
+#[allow(clippy::too_many_arguments)]
 async fn finalize_link_conflict_state(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -5337,6 +5643,7 @@ async fn finalize_link_conflict_state(
     pending_conflict_realizes: Vec<PendingConflictRealize>,
     reached: &FirstReaches,
     link_merge_entries: &[LinkMergeEntry],
+    entries: &MetadataEntries,
 ) -> Result<Hash, MergeError> {
     // `state_current.clone()` clones the `Arc`, not the `State` interior;
     // `conflict_state` and `state_current` alias the same mutable cell.
@@ -5385,6 +5692,16 @@ async fn finalize_link_conflict_state(
     // recognise this as an in-progress merge via
     // `is_merge_or_cherry_pick_or_revert()`.
     conflict_state.set_merge_conflict();
+    if !entries.is_empty() {
+        let metadata =
+            metadata_with_entries(repository, Hash::default(), |_| Ok(()), entries).await?;
+        conflict_state.set_metadata_hash(
+            metadata
+                .serialize(repository.clone())
+                .await
+                .forward::<MergeError>("serializing metadata")?,
+        );
+    }
     let signature = conflict_state
         .serialize(repository.clone(), token)
         .await
@@ -5664,6 +5981,7 @@ async fn finalize_main_merge(
         token,
         main_merge,
         &options.inherit_metadata,
+        &options.metadata,
     )
     .await?;
     let staged_links = link::LinkRows::read(&state_staged, repository.clone())
@@ -5730,6 +6048,7 @@ async fn finalize_main_merge(
             MergeWrite {
                 token,
                 inherit: &options.inherit_metadata,
+                metadata: &options.metadata,
                 dry_run,
             },
             &state_staged,
@@ -6969,6 +7288,7 @@ pub fn apply_diff<'a>(
             reverse_parents,
             target_branch,
             inherit,
+            &MetadataEntries::default(),
         )
         .await
     }
@@ -7028,6 +7348,7 @@ async fn apply_prepared_diff(
     reverse_parents: bool,
     target_branch: BranchId,
     inherit: &MetadataInherit,
+    entries: &MetadataEntries,
 ) -> Result<ApplyDiffResults, MergeError> {
     let PreparedDiff {
         base,
@@ -7129,33 +7450,27 @@ async fn apply_prepared_diff(
                 state_staged.set_parent_self(parent_self);
                 state_staged.set_parent_other(parent_other);
 
-                // Set file/revision metadata
-                merge_metadata(
+                merge_file_metadata(
                     repository.clone(),
                     changes.clone(),
                     state_from.clone(),
                     state_staged.clone(),
-                    inherit,
                 )
                 .await?;
-
-                let metadata_hash = state_staged.metadata_hash();
-                let mut metadata = if metadata_hash.is_zero() {
-                    Metadata::new()
-                } else {
-                    Metadata::deserialize(repository.clone(), metadata_hash)
+                let metadata = branch_merge_metadata(
+                    &repository,
+                    (state_from.metadata_hash(), target_branch),
+                    &execution_context().user_id().await,
+                    inherit,
+                    entries,
+                )
+                .await?;
+                state_staged.set_metadata_hash(
+                    metadata
+                        .serialize(repository.clone())
                         .await
-                        .forward::<MergeError>("deserializing metadata")?
-                };
-                metadata
-                    .set_branch(target_branch)
-                    .forward::<MergeError>("setting metadata branch")?;
-                stamp_merged_by(&mut metadata).await?;
-                let new_metadata_hash = metadata
-                    .serialize(repository.clone())
-                    .await
-                    .forward::<MergeError>("serializing metadata")?;
-                state_staged.set_metadata_hash(new_metadata_hash);
+                        .forward::<MergeError>("serializing metadata")?,
+                );
             }
             MergeType::CherryPick => {
                 state_staged.set_parent_self(parent_self);
@@ -10329,6 +10644,9 @@ pub struct MergeIntoOptions {
     /// Metadata keys carried from the current branch onto the revision created
     /// on the target branch.
     pub inherit_metadata: MetadataInherit,
+    /// Metadata set on the revision created on the target branch, over the keys the merge carries
+    /// and writes.
+    pub metadata: MetadataEntries,
 }
 
 /// Copies the file metadata of `source_node` in `state_source`, or of the node `state_source`
@@ -10514,13 +10832,12 @@ pub async fn merge_metadata(
 /// Record who performed the merge, leaving the key unset without an identity.
 ///
 /// Called only by the branch-merge paths; a cherry-pick performs no merge.
-async fn stamp_merged_by(metadata: &mut Metadata) -> Result<(), MergeError> {
-    let merge_user = execution_context().user_id().await;
-    if merge_user.is_empty() {
+fn stamp_merged_by(metadata: &mut Metadata, merger: &str) -> Result<(), MergeError> {
+    if merger.is_empty() {
         return Ok(());
     }
     metadata
-        .set_string(metadata::MERGED_BY, &merge_user)
+        .set_string(metadata::MERGED_BY, merger)
         .forward::<MergeError>("setting merged-by metadata")?;
     Ok(())
 }
@@ -10541,6 +10858,7 @@ async fn merge_into_link(
     branch_latest: Hash,
     link_path: &str,
     inherit: &MetadataInherit,
+    entries: &MetadataEntries,
 ) -> Result<(), MergeError> {
     // Resolve link in current state (source) to get the updated pin
     let link_path_owned = link_path.to_string();
@@ -10588,7 +10906,7 @@ async fn merge_into_link(
         target_branch,
         target_branch,
         [branch_latest, state_current.revision()],
-        message,
+        (message, entries),
     )
     .await?;
 
@@ -10618,8 +10936,8 @@ async fn merge_into_link(
 }
 
 /// Commits `state_staged`, the merge of `parents[1]` into `parents[0]`, on `branch` with
-/// `message`, writing nothing to the working tree. `rehash_branch` is the branch the rehash
-/// commits linked content for. Returns the revision's signature.
+/// `message` and `entries`, writing nothing to the working tree. `rehash_branch` is the branch the
+/// rehash commits linked content for. Returns the revision's signature.
 async fn commit_merge_into(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -10627,7 +10945,7 @@ async fn commit_merge_into(
     branch: BranchId,
     rehash_branch: BranchId,
     parents: [Hash; 2],
-    message: String,
+    (message, entries): (String, &MetadataEntries),
 ) -> Result<Hash, MergeError> {
     let metadata_hash = state_staged.metadata_hash();
     let mut original_metadata = if metadata_hash.is_zero() {
@@ -10637,16 +10955,14 @@ async fn commit_merge_into(
             .await
             .forward::<MergeError>("deserializing metadata")?
     };
-    stamp_merged_by(&mut original_metadata).await?;
+    stamp_merged_by(&mut original_metadata, &execution_context().user_id().await)?;
 
     let metadata = commit::prepare_commit_metadata(
         repository.clone(),
         original_metadata,
         branch,
         message,
-        None,
-        None,
-        None,
+        entries,
     )
     .await
     .forward::<MergeError>("preparing commit metadata")?;
@@ -10803,7 +11119,9 @@ struct LinkMergedInto {
 }
 
 /// The following links `merge into` brings into `target_branch`, each repository's merged into
-/// the branch they land on with the links it holds, as [`merge_incoming_into`] does.
+/// the branch they land on with the links it holds, as [`merge_incoming_into`] does. Before it
+/// commits any, it refuses metadata over the size limit on each revision the merge commits, the
+/// one on `target_branch` included ([`check_merge_metadata`]).
 async fn merge_incoming_links_into(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -10841,6 +11159,21 @@ async fn merge_incoming_links_into(
         }
         .into());
     }
+    let commit = Some(MergeCommit {
+        message: &options.message,
+        entries: Some(&options.metadata),
+        longest_link_message: None,
+    });
+    check_merge_metadata(
+        std::iter::once((repository, state_current.revision(), target_branch, commit)).chain(
+            planned_merge_revisions(&[], &incoming).map(|(repository, source)| {
+                (repository, source.revision, source.current_branch, commit)
+            }),
+        ),
+        &options.inherit_metadata,
+        &options.metadata,
+    )
+    .await?;
     merge_incoming_into(token, incoming, options).await
 }
 
@@ -11063,7 +11396,7 @@ async fn commit_link_merge_into(
         source.current_branch,
         source.current_branch,
         [source.current_signature, source.revision],
-        options.message.clone(),
+        (options.message.clone(), &options.metadata),
     )
     .await?;
     committed.merged.push(LinkMergedInto {
@@ -11208,6 +11541,53 @@ async fn land_incoming_links_into(
     Ok(landed_links)
 }
 
+/// Refuses with `BranchAdvanced` a merge into a target whose latest revision, `branch_latest`, the
+/// history of `current_latest` on `current_branch` holds neither as a merged parent nor as the
+/// parent it was made on, walking back to `branch_point` or to the first revision. A failure of
+/// the walk itself keeps its own error.
+#[lore_macro::test_pub]
+async fn refuse_unmerged_target(
+    repository: &Arc<RepositoryContext>,
+    current_branch: BranchId,
+    current_latest: Hash,
+    branch_latest: Hash,
+    branch_point: Hash,
+) -> Result<(), MergeError> {
+    let mut not_merged = false;
+    let found = find::find_revision(
+        repository.clone(),
+        current_branch,
+        current_latest,
+        0,
+        false,
+        None,
+        |state, _metadata| {
+            if state.parent_other() == branch_latest || state.parent_self() == branch_latest {
+                return find::FindMatchResult::Match;
+            }
+            let at_branch_point = state.revision() == branch_point;
+            not_merged = at_branch_point || state.parent_self().is_zero();
+            if at_branch_point {
+                find::FindMatchResult::Abort
+            } else {
+                find::FindMatchResult::Continue
+            }
+        },
+    )
+    .await;
+    const CONTEXT: &str = "searching this branch's history for the target's latest revision";
+    match found {
+        Ok(_) => Ok(()),
+        Err(err) if not_merged => Err(MergeError::BranchAdvanced(
+            BranchAdvanced {
+                reason: "merge the target branch into this branch first".into(),
+            }
+            .chain_err_from(err, CONTEXT),
+        )),
+        Err(err) => Err(err).forward::<MergeError>(CONTEXT),
+    }
+}
+
 /// Merges the current branch into `branch` and pushes the result.
 ///
 /// The link-only merge `--link` asks for is boxed. Only that option reaches it, and inline it
@@ -11257,32 +11637,14 @@ pub async fn merge_into(
         return Err(MergeError::internal("Invalid branch latest revision"));
     }
 
-    // Verify branch latest was merged into current branch
-    let result = find::find_revision(
-        repository.clone(),
+    refuse_unmerged_target(
+        &repository,
         current_branch,
         current_latest,
-        0,
-        false,
-        None,
-        |state, _metadata| {
-            let is_branch_point = state.revision() == branch_point;
-
-            if state.parent_other() == branch_latest /* merged in */ || state.parent_self() == branch_latest /* branch point */ {
-                find::FindMatchResult::Match
-            } else if is_branch_point {
-                find::FindMatchResult::Abort
-            } else {
-                find::FindMatchResult::Continue
-            }
-        },
+        branch_latest,
+        branch_point,
     )
-    .await;
-    if result.is_err() {
-        return Err(MergeError::internal(
-            "Target branch to merge into has a newer revision, merge target branch first",
-        ));
-    }
+    .await?;
 
     let state_branch = state::State::deserialize(repository.clone(), branch_latest)
         .await
@@ -11302,6 +11664,7 @@ pub async fn merge_into(
             branch_latest,
             link_path,
             &options.inherit_metadata,
+            &options.metadata,
         ))
         .await;
     }
@@ -11458,7 +11821,7 @@ pub async fn merge_into(
         branch,
         current_branch,
         [branch_latest, state_current.revision()],
-        options.message.clone(),
+        (options.message.clone(), &options.metadata),
     )
     .await?;
     let state_new = state_staged;

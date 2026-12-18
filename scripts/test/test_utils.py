@@ -201,6 +201,32 @@ def get_unstage_counts(output: str) -> dict:
     return events[0]["count"]
 
 
+#: The size of each metadata value `hold_large_metadata` sets, with one per command line, which keeps
+#: each command line well under the shortest limit of the platforms the tests run on.
+HELD_METADATA_VALUE_SIZE = 20_000
+
+#: How many values `hold_large_metadata` sets: together they stay under the 1 MiB metadata limit
+#: with the keys a commit writes, and go over it with an entry of `CALLER_ENTRY_SIZE` beside them.
+HELD_METADATA_VALUES = 52
+
+#: The size of a metadata value a test passes on the command line beside held metadata.
+CALLER_ENTRY_SIZE = 10_000
+
+
+def hold_large_metadata(repo: "Lore") -> None:
+    """Sets the keys `held-<index>` on the staged revision of `repo`, one command per key, to
+    `HELD_METADATA_VALUES` values of `HELD_METADATA_VALUE_SIZE` characters."""
+    for index in range(HELD_METADATA_VALUES):
+        repo.revision_metadata_set([f"held-{index}", "h" * HELD_METADATA_VALUE_SIZE])
+
+
+def metadata_value(output: str) -> str:
+    """The value from a single-key `revision metadata get`, which prints the
+    key's display label ahead of it."""
+    _, _, value = output.partition(":")
+    return value.strip()
+
+
 def revision_metadata_keys(repo: "Lore") -> set[str]:
     """The keys of the current revision's metadata."""
     events = parse_jsonl(repo.revision_metadata_get(json=True), "metadata")

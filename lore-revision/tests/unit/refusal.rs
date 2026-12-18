@@ -1623,7 +1623,29 @@ async fn merging_into_a_branch_reports_the_refusal() {
                 link: None,
                 ignore_links: false,
                 inherit_metadata: MetadataInherit::default(),
+                metadata: Default::default(),
             },
+        )
+        .await
+        .expect_err("the remote refuses the connect");
+        assert!(error.is_not_authorized(), "{error:?}");
+    }))
+    .await;
+}
+
+/// The check of `merge into` that this branch holds the target's latest revision reports the
+/// remote's refusal of a revision its history walk reads, rather than refusing the target as
+/// advanced.
+#[tokio::test]
+async fn the_history_walk_of_a_merge_into_reports_the_refusal() {
+    Box::pin(with_execution(async {
+        let instance = refused_instance().await;
+        let error = branch::merge::refuse_unmerged_target(
+            &instance.repository,
+            BranchId::from([1; 16]),
+            Hash::from([7; 32]),
+            Hash::from([8; 32]),
+            Hash::from([9; 32]),
         )
         .await
         .expect_err("the remote refuses the connect");

@@ -24,6 +24,7 @@ use lore_revision::lore::BranchId;
 use lore_revision::lore::execution_context;
 use lore_revision::lore_debug;
 use lore_revision::lore_warn;
+use lore_revision::metadata::MetadataEntries;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::metadata::branch::BranchMetadataError;
 use lore_revision::repository;
@@ -366,6 +367,18 @@ pub struct LoreBranchMergeStartArgs {
     pub link_paths: LoreArray<LoreString>,
     /// Array of messages corresponding to each link path (parallel array with `link_paths`)
     pub link_messages: LoreArray<LoreString>,
+    /// Metadata keys to set on the merge revision, over the keys the merge carries and `merged-by`.
+    /// The commit of the merge writes its own keys, such as `message` and `committed-by`, over them.
+    /// With `link`, after the merge stops on a conflict or runs with `no_commit`, a
+    /// `lore_revision_commit` without `link` that finishes it records them only when its
+    /// `metadata_keys` hold them
+    pub metadata_keys: LoreArray<LoreString>,
+    /// Metadata values, parsed per the matching format
+    pub metadata_values: LoreArray<LoreString>,
+    /// Value type for each metadata entry. Arrays of different lengths, the key `branch`,
+    /// `LORE_METADATA_TYPE_BINARY` or a value that doesn't parse fail with
+    /// `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+    pub metadata_formats: LoreArray<LoreMetadataType>,
 }
 
 /// Begins merging a source branch into the current branch, auto-committing if there are no conflicts.
@@ -427,6 +440,11 @@ fn merge_start_local(
             };
 
             async move {
+                let metadata = MetadataEntries::new(
+                    args.metadata_keys,
+                    args.metadata_values,
+                    args.metadata_formats,
+                )?;
                 let options = MergeStartOptions {
                     message: args.message.to_string(),
                     link_messages: path_messages("link", &args.link_paths, &args.link_messages)
@@ -439,6 +457,7 @@ fn merge_start_local(
                             .iter()
                             .map(LoreString::as_str),
                     ),
+                    metadata,
                 };
 
                 let branch = branch::resolve(repository.clone(), args.branch.as_str())
@@ -657,9 +676,21 @@ pub struct LoreBranchMergeIntoArgs {
     /// created on the target branch. Empty carries nothing; the single entry
     /// `*` carries every key that is not reserved to the merge itself.
     pub inherit_metadata: LoreArray<LoreString>,
+    /// Metadata keys to set on the revision created on the target branch, over the keys the merge
+    /// carries and writes
+    pub metadata_keys: LoreArray<LoreString>,
+    /// Metadata values, parsed per the matching format
+    pub metadata_values: LoreArray<LoreString>,
+    /// Value type for each metadata entry. Arrays of different lengths, the key `branch`,
+    /// `LORE_METADATA_TYPE_BINARY` or a value that doesn't parse fail with
+    /// `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+    pub metadata_formats: LoreArray<LoreMetadataType>,
 }
 
 /// Merges the current branch's staged changes into a target branch and auto-commits if conflict-free.
+///
+/// A target branch whose latest revision the current branch has not merged fails with
+/// [`BranchAdvanced`](lore_base::error::BranchAdvanced), before anything is written.
 ///
 /// # Events
 ///
@@ -711,23 +742,28 @@ fn merge_into_local(
         move |repository, token, args| {
             let link_str = args.link.to_string();
             let ignore_links = args.ignore_links != 0;
-            let options = MergeIntoOptions {
-                message: args.message.to_string(),
-                link: if ignore_links || link_str.is_empty() {
-                    None
-                } else {
-                    Some(link_str)
-                },
-                ignore_links,
-                inherit_metadata: MetadataInherit::from_keys(
-                    args.inherit_metadata
-                        .as_slice()
-                        .iter()
-                        .map(LoreString::as_str),
-                ),
-            };
-
             async move {
+                let options = MergeIntoOptions {
+                    message: args.message.to_string(),
+                    link: if ignore_links || link_str.is_empty() {
+                        None
+                    } else {
+                        Some(link_str)
+                    },
+                    ignore_links,
+                    inherit_metadata: MetadataInherit::from_keys(
+                        args.inherit_metadata
+                            .as_slice()
+                            .iter()
+                            .map(LoreString::as_str),
+                    ),
+                    metadata: MetadataEntries::new(
+                        args.metadata_keys,
+                        args.metadata_values,
+                        args.metadata_formats,
+                    )?,
+                };
+
                 let branch = branch::resolve(repository.clone(), args.branch.as_str())
                     .await
                     .forward::<MergeError>("resolving branch")?;

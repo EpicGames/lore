@@ -2041,9 +2041,7 @@ async fn commit_staged(
         repository.clone(),
         token,
         options,
-        LoreArray::from_vec(Vec::default()),
-        LoreArray::from_vec(Vec::default()),
-        LoreArray::from_vec(Vec::default()),
+        Default::default(),
     ))
     .await
 }

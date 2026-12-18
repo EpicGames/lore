@@ -913,6 +913,9 @@ Merge two branches
 * `--message <MESSAGE>` — Change the message for committing when no conflicts arise from the merge
 * `--inherit-metadata <KEY>` — Carry this metadata key from the source revision onto the merge revision. Repeatable.
   Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not given
+* `--metadata <KEY=VALUE>` — Set this metadata on the merge revision, over what the merge carries and `merged-by`, as a
+  string. The commit of the merge writes its own keys, such as `message` and `committed-by`, over it. Repeatable. The
+  value starts after the first `=`. The key `branch` is refused
 
 ## `lore branch merge unresolve`
 
@@ -932,6 +935,9 @@ Marks the merge unresolved
 
 Merge into branch
 
+A target branch whose latest revision the current branch has not merged is refused with exit status 41: merge the
+target branch into the current branch first.
+
 **Usage:** `lore branch merge into [OPTIONS] <branch|--id <branch-id>> <MESSAGE>`
 
 ###### **Arguments:**
@@ -947,6 +953,8 @@ Merge into branch
 * `--inherit-metadata <KEY>` — Carry this metadata key from the current branch onto the revision created on the target
   branch. Repeatable. Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not
   given
+* `--metadata <KEY=VALUE>` — Set this metadata on the revision created on the target branch, over what the merge carries
+  and writes, as a string. Repeatable. The value starts after the first `=`. The key `branch` is refused
 
 ## `lore branch merge start`
 
@@ -969,6 +977,11 @@ Start a merge process
 * `--ignore-links` — Merge only the main repository, skipping all linked repositories
 * `--inherit-metadata <KEY>` — Carry this metadata key from the source revision onto the merge revision. Repeatable.
   Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not given
+* `--metadata <KEY=VALUE>` — Set this metadata on the merge revision, over what the merge carries and `merged-by`, as a
+  string. The commit of the merge writes its own keys, such as `message` and `committed-by`, over it. With `--link`,
+  after the merge stops on a conflict or runs with `--no-commit`, the `lore commit` of the whole instance that finishes
+  it records this metadata only when given it as `--metadata`. Repeatable. The value starts after the first `=`. The key
+  `branch` is refused
 
 ## `lore branch merge restart`
 
@@ -1287,6 +1300,9 @@ Commit the staged state
 * `--layer <LAYER>` — Commit only changes in this layer (mount path relative to repo root)
 * `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple
   times
+* `--metadata <KEY=VALUE>` — Set this metadata on each revision the commit creates, over what the commit writes, as a
+  string. In a commit of the whole instance, a `--link-message` or `--layer-message` replaces `message` on its revision.
+  Repeatable. The value starts after the first `=`. The key `branch` is refused
 
 ## `lore revision amend`
 
@@ -2767,6 +2783,9 @@ Commit the staged revision
 * `--layer <LAYER>` — Commit only changes in this layer (mount path relative to repo root)
 * `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple
   times
+* `--metadata <KEY=VALUE>` — Set this metadata on each revision the commit creates, over what the commit writes, as a
+  string. In a commit of the whole instance, a `--link-message` or `--layer-message` replaces `message` on its revision.
+  Repeatable. The value starts after the first `=`. The key `branch` is refused
 
 ## `lore sync`
 

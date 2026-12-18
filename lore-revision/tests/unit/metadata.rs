@@ -1029,6 +1029,138 @@ async fn metadata_larger_than_a_fragment_is_uploaded_whole() {
     .await;
 }
 
+/// Metadata entries of `keys` keys and `values` values, with `formats` as their formats.
+fn entries_of(
+    keys: usize,
+    values: usize,
+    formats: &[MetadataType],
+) -> Result<MetadataEntries, lore_base::error::InvalidArguments> {
+    let strings = |count| {
+        lore_revision::interface::LoreArray::from_vec(
+            (0..count)
+                .map(|index: usize| lore_revision::interface::LoreString::from(index.to_string()))
+                .collect(),
+        )
+    };
+    MetadataEntries::new(
+        strings(keys),
+        strings(values),
+        lore_revision::interface::LoreArray::from_vec(formats.to_vec()),
+    )
+}
+
+/// Entries whose keys, values and formats differ in number are refused, whichever array is short.
+#[test]
+fn metadata_entries_of_different_lengths_are_refused() {
+    let string = MetadataType::String;
+    for (keys, values, formats) in [
+        (2, 1, vec![string; 2]),
+        (1, 2, vec![string; 2]),
+        (2, 2, vec![string; 1]),
+        (0, 1, vec![]),
+    ] {
+        assert!(
+            entries_of(keys, values, &formats).is_err(),
+            "{keys} keys, {values} values and {} formats",
+            formats.len()
+        );
+    }
+    assert!(entries_of(0, 0, &[]).is_ok_and(|entries| entries.is_empty()));
+}
+
+/// A binary entry is refused: no commit or merge reads the file it names.
+#[test]
+fn a_binary_metadata_entry_is_refused() {
+    assert!(entries_of(2, 2, &[MetadataType::String, MetadataType::Binary]).is_err());
+}
+
+/// An entry for the key a revision records its branch under is refused as `InvalidArguments`, in
+/// any format, and an entry for another key is not.
+#[test]
+fn a_branch_metadata_entry_is_refused() {
+    let branch = Context::from([1; 16]).to_string();
+    for (key, value, format, refused) in [
+        (BRANCH, "main", MetadataType::String, true),
+        (BRANCH, branch.as_str(), MetadataType::Context, true),
+        ("change-request", "main", MetadataType::String, false),
+    ] {
+        assert_eq!(
+            entry(key, value, format).is_err(),
+            refused,
+            "{key} as {format:?}"
+        );
+    }
+}
+
+/// One entry under `key`, holding `value` as `format`.
+fn entry(
+    key: &str,
+    value: &str,
+    format: MetadataType,
+) -> Result<MetadataEntries, lore_base::error::InvalidArguments> {
+    MetadataEntries::new(
+        lore_revision::interface::LoreArray::from_vec(vec![key.into()]),
+        lore_revision::interface::LoreArray::from_vec(vec![value.into()]),
+        lore_revision::interface::LoreArray::from_vec(vec![format]),
+    )
+}
+
+/// An entry whose value does not parse as its format is refused before anything is written, and
+/// one that parses is written as its format.
+#[test]
+fn a_metadata_entry_that_does_not_parse_is_refused() {
+    for format in [
+        MetadataType::Numeric,
+        MetadataType::Boolean,
+        MetadataType::Address,
+        MetadataType::Context,
+        MetadataType::Hash,
+    ] {
+        let entries = entry("key", "not a value", format);
+        assert!(entries.is_err(), "{format:?}: {entries:?}");
+    }
+
+    let mut metadata = Metadata::new();
+    entry("key", "42", MetadataType::Numeric)
+        .expect("a numeric value parses")
+        .write(&mut metadata)
+        .expect("the entry is written");
+    assert_eq!(metadata.get_u64("key").ok(), Some(42));
+}
+
+/// A Boolean entry parses as `lore revision metadata set` parses it: it refuses what that refuses
+/// and writes the value that writes.
+#[test]
+fn a_boolean_metadata_entry_parses_as_metadata_set_parses_it() {
+    for (value, expected) in [
+        ("true", Some(true)),
+        ("1", Some(true)),
+        ("Yes", Some(true)),
+        ("ON", Some(true)),
+        ("false", Some(false)),
+        ("0", Some(false)),
+        ("no", Some(false)),
+        ("Off", Some(false)),
+        ("maybe", None),
+        ("2", None),
+        ("", None),
+    ] {
+        let decoded = Metadata::decode_to_value(value, &MetadataType::Boolean)
+            .ok()
+            .map(|bytes| Metadata::to_bool(&bytes).expect("a Boolean value is one byte"));
+        assert_eq!(decoded, expected, "decoding {value:?}");
+
+        let mut metadata = Metadata::new();
+        let written = entry("key", value, MetadataType::Boolean)
+            .ok()
+            .map(|entries| {
+                entries.write(&mut metadata).expect("the entry is written");
+                metadata.get_bool("key").expect("the entry holds a Boolean")
+            });
+        assert_eq!(written, expected, "writing {value:?}");
+    }
+}
+
 /// A value of each type, with its key, as a metadata buffer stores it.
 fn one_value_of_each_type() -> [(&'static str, Vec<u8>, MetadataType); 7] {
     let address = Address {

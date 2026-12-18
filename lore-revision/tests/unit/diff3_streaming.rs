@@ -674,6 +674,7 @@ async fn merge_under_view_filter_must_not_drop_out_of_view_changes() {
                     no_commit: false,
                     scope: lore_revision::branch::merge::MergeScope::MainOnly,
                     inherit_metadata: Default::default(),
+                    metadata: Default::default(),
                 },
             ))
             .await
@@ -767,6 +768,7 @@ async fn merge_main_under_view(
             no_commit,
             scope: lore_revision::branch::merge::MergeScope::MainOnly,
             inherit_metadata: Default::default(),
+            metadata: Default::default(),
         },
     ))
     .await
@@ -871,6 +873,7 @@ async fn start_conflicted_merge(fixture: &DiffFixture, file: &str) {
             no_commit: true,
             scope: branch::merge::MergeScope::MainOnly,
             inherit_metadata: Default::default(),
+            metadata: Default::default(),
         },
     ))
     .await
@@ -2531,6 +2534,7 @@ async fn history_walk_resolves_conflict() {
                         no_commit: false,
                         scope: lore_revision::branch::merge::MergeScope::MainOnly,
                         inherit_metadata: Default::default(),
+                        metadata: Default::default(),
                     },
                 ))
                 .await

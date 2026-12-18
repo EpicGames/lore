@@ -22,9 +22,6 @@ class UnknownLoreError(LoreException): ...
 class CommitFailed(LoreException): ...
 
 
-class MergeRequired(LoreException): ...
-
-
 class RepositoryAlreadyExistsError(LoreException): ...
 
 
@@ -70,6 +67,9 @@ class LocalModificationsError(LocalChanges):
 #: The exit status of a command refused by local modifications.
 LOCAL_MODIFICATIONS = 44
 
+#: The exit status of a command refused because a branch's latest revision has moved on.
+BRANCH_ADVANCED = 41
+
 #: The exit status of a command refused by a divergent history.
 DIVERGENT = 42
 
@@ -111,6 +111,9 @@ NOT_AUTHENTICATED = 16
 
 #: The exit status of a command the remote refuses for the caller's permissions.
 NOT_AUTHORIZED = 17
+
+#: The exit status of a command refused for a size over its limit.
+OVERSIZED = 118
 
 #: The exit status of an internal error, `Internal`: -1 as a `u8`.
 INTERNAL = 255
@@ -272,10 +275,6 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
     ("partial revision hash signature", NotSupportedError),
     ("is still in conflict", UnresolvedConflictError),
     ("Unable to commit", CommitFailed),
-    (
-        "Target branch to merge into has a newer revision, merge target branch first",
-        MergeRequired,
-    ),
     ("Failed to connect to repo", ServerConnectionError),
     ("Repository already exist", RepositoryAlreadyExistsError),
     (re.compile(r"error: the argument.*cannot be used with"), ImproperArgumentsError),

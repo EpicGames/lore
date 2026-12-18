@@ -96,3 +96,27 @@ mod rfc2822_display_tests {
         assert_eq!(rfc2822_display(1 << 63), None);
     }
 }
+
+mod metadata_entry_tests {
+    use lore_client::util::parse_metadata_entry;
+
+    /// The value starts after the first `=`, so it may hold `=` itself or be empty.
+    #[test]
+    fn splits_at_the_first_equals_sign() {
+        let entry = |key: &str, value: &str| Ok((key.to_string(), value.to_string()));
+        assert_eq!(
+            parse_metadata_entry("merged-by=a@b"),
+            entry("merged-by", "a@b")
+        );
+        assert_eq!(parse_metadata_entry("links=a=b=c"), entry("links", "a=b=c"));
+        assert_eq!(parse_metadata_entry("empty="), entry("empty", ""));
+    }
+
+    /// An entry without `=`, or without a key before it, is refused.
+    #[test]
+    fn refuses_an_entry_without_a_key() {
+        for entry in ["merged-by", "=value", ""] {
+            assert!(parse_metadata_entry(entry).is_err(), "{entry:?}");
+        }
+    }
+}

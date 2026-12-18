@@ -180,6 +180,12 @@ pub struct BranchMergeArgs {
     #[clap(long = "inherit-metadata", value_name = "KEY")]
     inherit_metadata: Vec<String>,
 
+    /// Set this metadata on the merge revision, over what the merge carries and `merged-by`, as a
+    /// string. The commit of the merge writes its own keys, such as `message` and `committed-by`,
+    /// over it. Repeatable. The value starts after the first `=`. The key `branch` is refused.
+    #[clap(long = "metadata", value_name = "KEY=VALUE", value_parser = util::parse_metadata_entry)]
+    metadata: Vec<(String, String)>,
+
     /// Per-link auto commit message. Takes two values: <path> <message>. Can be specified multiple times.
     #[clap(long = "link-message", num_args = 2, value_names = ["PATH", "MESSAGE"])]
     link_messages: Vec<String>,
@@ -216,6 +222,15 @@ pub struct BranchMergeStartArgs {
     /// to the merge itself. Carries nothing when not given.
     #[clap(long = "inherit-metadata", value_name = "KEY")]
     inherit_metadata: Vec<String>,
+
+    /// Set this metadata on the merge revision, over what the merge carries and `merged-by`, as a
+    /// string. The commit of the merge writes its own keys, such as `message` and `committed-by`,
+    /// over it. With `--link`, after the merge stops on a conflict or runs with `--no-commit`, the
+    /// `lore commit` of the whole instance that finishes it records this metadata only when given
+    /// it as `--metadata`. Repeatable. The value starts after the first `=`. The key `branch` is
+    /// refused.
+    #[clap(long = "metadata", value_name = "KEY=VALUE", value_parser = util::parse_metadata_entry)]
+    metadata: Vec<(String, String)>,
 
     /// Per-link auto commit message. Takes two values: <path> <message>. Can be specified multiple times.
     #[clap(
@@ -286,6 +301,12 @@ pub struct BranchMergeIntoArgs {
     /// given.
     #[clap(long = "inherit-metadata", value_name = "KEY")]
     inherit_metadata: Vec<String>,
+
+    /// Set this metadata on the revision created on the target branch, over what the merge
+    /// carries and writes, as a string. Repeatable. The value starts after the first `=`.
+    /// The key `branch` is refused.
+    #[clap(long = "metadata", value_name = "KEY=VALUE", value_parser = util::parse_metadata_entry)]
+    metadata: Vec<(String, String)>,
 }
 
 #[derive(Args)]
@@ -401,6 +422,9 @@ pub enum BranchMergeCommands {
     Unresolve(BranchMergeUnresolveArgs),
 
     /// Merge into branch
+    ///
+    /// A target branch whose latest revision the current branch has not merged is refused with exit
+    /// status 41: merge the target branch into the current branch first.
     Into(BranchMergeIntoArgs),
 
     /// Start a merge process
@@ -472,7 +496,7 @@ pub enum BranchCommands {
     Push(BranchPushArgs),
 
     /// Merge two branches
-    Merge(BranchMergeArgs),
+    Merge(Box<BranchMergeArgs>),
 
     /// Diff two branches using the common ancestor base revision
     /// Will calculate the set of changes between source branch latest revision
@@ -1171,6 +1195,8 @@ fn handle_branch_merge_into(globals: LoreGlobalArgs, args: &BranchMergeIntoArgs)
     let branch_id = args.branch.id.unwrap_or_default();
     let message = LoreString::from(&args.message);
 
+    let (metadata_keys, metadata_values, metadata_formats) =
+        util::metadata_entry_arrays(&args.metadata);
     let merge_into_args = LoreBranchMergeIntoArgs {
         branch,
         branch_id,
@@ -1180,6 +1206,9 @@ fn handle_branch_merge_into(globals: LoreGlobalArgs, args: &BranchMergeIntoArgs)
         inherit_metadata: LoreArray::from_vec(util::convert_to_lore_string_vec(
             &args.inherit_metadata,
         )),
+        metadata_keys,
+        metadata_values,
+        metadata_formats,
     };
 
     let debug = progress_debug();
@@ -1241,6 +1270,8 @@ fn handle_branch_merge_into(globals: LoreGlobalArgs, args: &BranchMergeIntoArgs)
 
 fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArgs) -> u8 {
     let (link_paths, link_messages) = util::split_path_messages(&args.link_messages);
+    let (metadata_keys, metadata_values, metadata_formats) =
+        util::metadata_entry_arrays(&args.metadata);
     let merge_start_args = LoreBranchMergeStartArgs {
         branch: LoreString::from(&args.branch),
         message: LoreString::from(&args.message),
@@ -1252,6 +1283,9 @@ fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArg
         inherit_metadata: LoreArray::from_vec(util::convert_to_lore_string_vec(
             &args.inherit_metadata,
         )),
+        metadata_keys,
+        metadata_values,
+        metadata_formats,
     };
 
     let debug = progress_debug();
@@ -1478,6 +1512,7 @@ pub fn handle_branch_merge(globals: LoreGlobalArgs, args: &BranchMergeArgs) -> u
             link: None,
             ignore_links: false,
             inherit_metadata: args.inherit_metadata.clone(),
+            metadata: args.metadata.clone(),
             link_messages: args.link_messages.clone(),
         };
 

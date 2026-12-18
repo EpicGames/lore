@@ -78,6 +78,7 @@ use crate::lore_trace;
 use crate::lore_warn;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataEntries;
 use crate::metadata::MetadataError;
 use crate::metadata::MetadataType;
 use crate::node::NodeBlock;
@@ -4639,9 +4640,7 @@ async fn store_repin_revision(
         Metadata::new(),
         cascade.branch,
         format!("Repin links onto branch {}", cascade.name),
-        None,
-        None,
-        None,
+        &MetadataEntries::default(),
     )
     .await
     .forward::<BranchError>("Failed setting revision metadata")?;

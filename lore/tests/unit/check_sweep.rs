@@ -133,6 +133,9 @@ async fn stage_and_commit_with(globals: LoreGlobalArgs, message: &str) {
             layer: LoreString::default(),
             layer_paths: LoreArray::default(),
             layer_messages: LoreArray::default(),
+            metadata_keys: LoreArray::default(),
+            metadata_values: LoreArray::default(),
+            metadata_formats: LoreArray::default(),
         },
         None,
     )

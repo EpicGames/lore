@@ -187,6 +187,12 @@ pub struct RevisionCommitArgs {
     /// Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple times.
     #[clap(long = "layer-message", num_args = 2, value_names = ["PATH", "MESSAGE"])]
     pub layer_messages: Vec<String>,
+    /// Set this metadata on each revision the commit creates, over what the commit writes, as a
+    /// string. In a commit of the whole instance, a `--link-message` or `--layer-message` replaces
+    /// `message` on its revision. Repeatable. The value starts after the first `=`.
+    /// The key `branch` is refused.
+    #[clap(long = "metadata", value_name = "KEY=VALUE", value_parser = util::parse_metadata_entry)]
+    pub metadata: Vec<(String, String)>,
 }
 
 #[derive(Args)]
@@ -1187,6 +1193,8 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
         Err(code) => return code,
     };
 
+    let (metadata_keys, metadata_values, metadata_formats) =
+        util::metadata_entry_arrays(&args.metadata);
     let commit_args = LoreRevisionCommitArgs {
         message: LoreString::from(&args.message),
         link: LoreString::from(args.link.as_deref().unwrap_or("")),
@@ -1195,6 +1203,9 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
         layer: LoreString::from(args.layer.as_deref().unwrap_or("")),
         layer_paths: LoreArray::from_vec(layer_paths),
         layer_messages: LoreArray::from_vec(layer_msgs),
+        metadata_keys,
+        metadata_values,
+        metadata_formats,
     };
 
     let commit_entry_data: Arc<Mutex<Vec<RevisionEntryData>>> =

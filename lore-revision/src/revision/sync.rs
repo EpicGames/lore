@@ -1001,6 +1001,7 @@ pub(crate) async fn sync(
                 no_commit: false,
                 scope: merge::MergeScope::MainOnly,
                 inherit_metadata: crate::metadata::MetadataInherit::default(),
+                metadata: crate::metadata::MetadataEntries::default(),
             };
             let revision_staged = Box::pin(merge::merge_start(
                 repository.clone(),

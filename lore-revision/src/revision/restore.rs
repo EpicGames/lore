@@ -25,8 +25,8 @@ use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataEntries;
 use crate::metadata::MetadataInherit;
-use crate::metadata::MetadataType;
 use crate::metadata::RESTORED_FROM;
 use crate::node::Node;
 use crate::node::NodeBlock;
@@ -401,13 +401,16 @@ pub(crate) async fn restore(
 
     // Get or create metadata chunk
     let metadata_hash = state_staged.metadata_hash();
-    let original_metadata = if metadata_hash.is_zero() {
+    let mut original_metadata = if metadata_hash.is_zero() {
         Metadata::new()
     } else {
         Metadata::deserialize(repository.clone(), metadata_hash)
             .await
             .forward::<RestoreError>("deserializing original metadata")?
     };
+    original_metadata
+        .set_hash(RESTORED_FROM, current_state.revision())
+        .forward::<RestoreError>("recording the restored revision")?;
 
     let message = options.message.unwrap_or(
         restored_metadata
@@ -416,18 +419,12 @@ pub(crate) async fn restore(
             .to_owned(),
     );
 
-    let metadata_keys = vec![String::from(RESTORED_FROM)];
-    let metadata_values = vec![current_state.revision().to_string()];
-    let metadata_formats = vec![MetadataType::Hash];
-
     let metadata = commit::prepare_commit_metadata(
         repository.clone(),
         original_metadata,
         current_branch,
         message.clone(),
-        Some(metadata_keys),
-        Some(metadata_values),
-        Some(metadata_formats),
+        &MetadataEntries::default(),
     )
     .await
     .forward::<RestoreError>("preparing commit metadata")?;

@@ -7871,3 +7871,41 @@ async fn protect_and_unprotect_propagate_remote_connect_failure() {
     }))
     .await;
 }
+
+/// `merge into` refuses as `BranchAdvanced` a target whose latest revision the current branch's
+/// history holds neither as a merged parent nor as the parent it was made on, whether the walk
+/// stops at the branch point or at the first revision, and accepts a target that history holds.
+#[tokio::test]
+async fn a_merge_into_refuses_a_target_this_branch_has_not_merged() {
+    let (immutable, mutable, execution) = crate::helper::test_store_create()
+        .await
+        .expect("creating the stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let repository = in_memory::repository(immutable, mutable);
+            let line = commit_line(&repository, "line", Hash::default(), 3).await;
+            let (first, second, last) = (line[0].0, line[1].0, line[2].0);
+            let unmerged = commit_line(&repository, "target", first, 1).await[0].0;
+            let refuse = async |target, branch_point| {
+                lore_revision::branch::merge::refuse_unmerged_target(
+                    &repository,
+                    in_memory::branch_id(),
+                    last,
+                    target,
+                    branch_point,
+                )
+                .await
+            };
+
+            let held = refuse(second, first).await;
+            assert!(held.is_ok(), "{held:?}");
+            for branch_point in [second, unmerged] {
+                let refused = refuse(unmerged, branch_point).await;
+                assert!(
+                    refused.as_ref().is_err_and(|err| err.is_branch_advanced()),
+                    "{refused:?}"
+                );
+            }
+        })
+        .await;
+}

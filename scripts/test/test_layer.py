@@ -22,6 +22,7 @@ from lore_parsers import (
 from service_util import LORE_SERVICE_ENVIRONMENT, SERVICE_UNAVAILABLE
 from test_utils import (
     commit_unstaged_below_a_staged_deletion,
+    metadata_value,
     revision_metadata_keys,
     status_by_path,
 )
@@ -54,6 +55,23 @@ def _setup_repo_with_layer(new_lore_repo):
 
     repo.layer_add("lay", layer_repo, "lay/")
     return repo, layer_repo
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("layer", [None, "lay"], ids=["whole", "layer alone"])
+def test_layer_commit_sets_the_metadata_on_the_layer_revision(new_lore_repo, layer):
+    """`commit --metadata` of a change inside a layer sets the entries on the revision it creates
+    in the layered repository."""
+    repo, layer_repo = _setup_repo_with_layer(new_lore_repo)
+    repo.write_files({LAYER_FILE: "layer content v2"})
+    repo.stage(LAYER_FILE)
+
+    repo.commit("Change the layer", layer=layer, metadata={"change-request": "CR-9"})
+    repo.push()
+
+    layer_repo.sync()
+    got = metadata_value(layer_repo.revision_metadata_get("change-request"))
+    assert got == "CR-9", got
 
 
 @pytest.mark.smoke

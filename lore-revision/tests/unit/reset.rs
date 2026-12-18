@@ -1925,6 +1925,7 @@ async fn a_reset_to_a_merged_in_revision_finds_the_staged_file_by_its_path() {
                         no_commit: false,
                         scope: branch::merge::MergeScope::MainOnly,
                         inherit_metadata: Default::default(),
+                        metadata: Default::default(),
                     },
                 )),
             )
@@ -2418,6 +2419,7 @@ async fn a_reset_to_the_last_merge_from_a_branch_created_from_the_current_one_re
                         no_commit: false,
                         scope: branch::merge::MergeScope::MainOnly,
                         inherit_metadata: Default::default(),
+                        metadata: Default::default(),
                     },
                 )),
             )
@@ -2597,6 +2599,7 @@ async fn a_reset_to_the_last_merge_gives_a_dirty_move_one_result_whichever_order
                             no_commit: false,
                             scope: branch::merge::MergeScope::MainOnly,
                             inherit_metadata: Default::default(),
+                            metadata: Default::default(),
                         },
                     )),
                 )

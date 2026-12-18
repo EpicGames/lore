@@ -5361,6 +5361,15 @@ typedef struct lore_branch_merge_unresolve_args_t {
   struct lore_string_array_t paths;
 } lore_branch_merge_unresolve_args_t;
 
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_metadata_type_array_t {
+  // Pointer to the first element.
+  const enum lore_metadata_type_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_metadata_type_array_t;
+
 // Arguments for merging the current branch's staged changes into a target branch.
 typedef struct lore_branch_merge_into_args_t {
   // Name of the target branch to merge into
@@ -5377,6 +5386,15 @@ typedef struct lore_branch_merge_into_args_t {
   // created on the target branch. Empty carries nothing; the single entry
   // `*` carries every key that is not reserved to the merge itself.
   struct lore_string_array_t inherit_metadata;
+  // Metadata keys to set on the revision created on the target branch, over the keys the merge
+  // carries and writes
+  struct lore_string_array_t metadata_keys;
+  // Metadata values, parsed per the matching format
+  struct lore_string_array_t metadata_values;
+  // Value type for each metadata entry. Arrays of different lengths, the key `branch`,
+  // `LORE_METADATA_TYPE_BINARY` or a value that doesn't parse fail with
+  // `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+  struct lore_metadata_type_array_t metadata_formats;
 } lore_branch_merge_into_args_t;
 
 // Arguments for marking conflicted paths as resolved.
@@ -5423,6 +5441,18 @@ typedef struct lore_branch_merge_start_args_t {
   struct lore_string_array_t link_paths;
   // Array of messages corresponding to each link path (parallel array with `link_paths`)
   struct lore_string_array_t link_messages;
+  // Metadata keys to set on the merge revision, over the keys the merge carries and `merged-by`.
+  // The commit of the merge writes its own keys, such as `message` and `committed-by`, over them.
+  // With `link`, after the merge stops on a conflict or runs with `no_commit`, a
+  // `lore_revision_commit` without `link` that finishes it records them only when its
+  // `metadata_keys` hold them
+  struct lore_string_array_t metadata_keys;
+  // Metadata values, parsed per the matching format
+  struct lore_string_array_t metadata_values;
+  // Value type for each metadata entry. Arrays of different lengths, the key `branch`,
+  // `LORE_METADATA_TYPE_BINARY` or a value that doesn't parse fail with
+  // `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+  struct lore_metadata_type_array_t metadata_formats;
 } lore_branch_merge_start_args_t;
 
 // Arguments for switching the working directory to a different branch or revision.
@@ -5468,15 +5498,6 @@ typedef struct lore_branch_metadata_get_args_t {
   // Metadata key (empty string lists all)
   struct lore_string_t key;
 } lore_branch_metadata_get_args_t;
-
-// A contiguous array of elements described by a pointer and a count.
-// Holds zero or more values of the element type laid out one after another.
-typedef struct lore_metadata_type_array_t {
-  // Pointer to the first element.
-  const enum lore_metadata_type_t *ptr;
-  // Number of elements in the array.
-  uintptr_t count;
-} lore_metadata_type_array_t;
 
 // Arguments for setting one or more key-value pairs on branch metadata.
 typedef struct lore_branch_metadata_set_args_t {
@@ -6163,6 +6184,15 @@ typedef struct lore_revision_commit_args_t {
   struct lore_string_array_t layer_paths;
   // Array of messages corresponding to each layer path (parallel array with `layer_paths`)
   struct lore_string_array_t layer_messages;
+  // Metadata keys to set on each revision the commit creates, over the keys the commit writes. In a
+  // commit of the whole instance, a per-link or per-layer message replaces `message` on its revision
+  struct lore_string_array_t metadata_keys;
+  // Metadata values, parsed per the matching format
+  struct lore_string_array_t metadata_values;
+  // Value type for each metadata entry. Arrays of different lengths, the key `branch`,
+  // `LORE_METADATA_TYPE_BINARY` or a value that doesn't parse fail with
+  // `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+  struct lore_metadata_type_array_t metadata_formats;
 } lore_revision_commit_args_t;
 
 // Arguments for amending the most recent revision's commit message.
@@ -8784,6 +8814,11 @@ void lore_branch_merge_unresolve_async(const struct lore_global_args_t *globals,
 
 // Merge the current branch into a target branch.
 //
+// A target branch whose latest revision the current branch has not merged fails with
+// `LORE_ERROR_CODE_BRANCH_ADVANCED`, before anything is written. With metadata entries or an
+// inherit list, metadata over the 1 MiB limit on any revision the merge commits fails with
+// `LORE_ERROR_CODE_OVERSIZED`, before it commits any.
+//
 // This call does not take a cancel yet.
 //
 // # Events
@@ -9099,6 +9134,10 @@ void lore_branch_merge_restart_async(const struct lore_global_args_t *globals,
                                      struct lore_event_callback_config_t callback);
 
 // Start a merge from another branch into the current branch.
+//
+// With metadata entries or an inherit list, metadata over the 1 MiB limit on any revision the
+// merge stages, or, unless `no_commit` is set, on what the commit of the merge records, fails with
+// `LORE_ERROR_CODE_OVERSIZED`, before the working tree or the staged state changes.
 //
 // This call does not take a cancel yet.
 //
