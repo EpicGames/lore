@@ -41,6 +41,7 @@ use super::clone_file;
 use super::connect_link;
 use super::ensure_directory;
 use super::record_write;
+use crate::errors::Cancelled;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
 use crate::lore::Hash;
@@ -1332,12 +1333,13 @@ fn create_walked_directory(
 /// slot before it is reaped, so a turn whose writes end as fast as it hands them out, as in a dry
 /// run, holds no more ended tasks than that. Then it waits for a write task to end where it was
 /// refused a slot, else for a post, or for a large file to end where only large files wait. Only
-/// this task adds large-file charges, so a charge that fits still fits as it is added. Once the
-/// walk stops, it hands nothing more out, within a turn too, and lets the started writes end. Ends
-/// once every walker ended, nothing waits and every write task is joined, storing the files'
-/// modified times and answering the first write failure ([`record_write`]); every failure is
-/// logged and the other items are still written. It is the one task that hands writes out, so the
-/// rate of hand-outs is bound to one core.
+/// this task adds large-file charges, so a charge that fits still fits as it is added. It stops the
+/// walk where a write it reaps failed with `Cancelled`. Once the walk stops, it hands nothing more
+/// out, within a turn too, and lets the started writes end. Ends once every walker ended, nothing
+/// waits and every write task is joined, storing the files' modified times and answering the first
+/// write failure ([`record_write`]); every failure but `Cancelled` is logged, and after it the
+/// other items are still written. It is the one task that hands writes out, so the rate of
+/// hand-outs is bound to one core.
 async fn collector_writer(
     walk: Arc<TreeWalk>,
     mut received: mpsc::UnboundedReceiver<WalkedBatch>,
@@ -1457,7 +1459,7 @@ async fn collector_writer(
             },
             joined = tasks.join_next(), if waits_for_slot || drained => {
                 if let Some(joined) = joined {
-                    record_write(joined, &walk.ctx.modified_times, &mut failure);
+                    record_walk_write(&walk, joined, &mut failure);
                 }
             }
             () = walk.large_ended.notified(), if waits_for_large => {}
@@ -1536,11 +1538,23 @@ fn spawn_large(
     )
 }
 
-/// Reaps the write tasks of `tasks` that ended ([`record_write`]), after counting every task
+/// Reaps the write tasks of `tasks` that ended ([`record_walk_write`]), after counting every task
 /// `tasks` holds in [`WalkCounts::most_tasks`]: `tasks` grows only between reaps.
 fn reap_ended(tasks: &mut JoinSet<Written>, walk: &TreeWalk, failure: &mut Option<CloneError>) {
     raise(&walk.counts.most_tasks, tasks.len());
     while let Some(joined) = tasks.try_join_next() {
-        record_write(joined, &walk.ctx.modified_times, failure);
+        record_walk_write(walk, joined, failure);
+    }
+}
+
+/// Records the outcome of the write task `joined` ([`record_write`]), and stops `walk` where the
+/// write failed with `Cancelled`, so that nothing more is handed out.
+fn record_walk_write(
+    walk: &TreeWalk,
+    joined: Result<Written, tokio::task::JoinError>,
+    failure: &mut Option<CloneError>,
+) {
+    if record_write(joined, &walk.ctx.modified_times, failure) {
+        walk.stop(Cancelled.into());
     }
 }

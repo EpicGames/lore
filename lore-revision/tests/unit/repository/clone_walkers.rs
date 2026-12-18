@@ -1359,6 +1359,42 @@ async fn a_stop_during_a_hand_out_hands_nothing_more_out() {
         .await;
 }
 
+/// A write that fails with `Cancelled` stops the walk: with one write slot, the collector-writer
+/// hands out no file after the first, whose write a cancel of the call stops between the fragments
+/// of its content.
+#[tokio::test]
+async fn a_write_that_fails_as_cancelled_stops_the_walk() {
+    LORE_CONTEXT
+        .scope(
+            crate::repository::clone::cancelled_execution(LoreGlobalArgs::default()),
+            async {
+                let temp = TempDir::new("lore-clone-walkers-cancelled-write-");
+                let repository =
+                    crate::repository::test_helpers::working_tree_repository(temp.path()).await;
+                apply_clone_settings(&repository, &CloneOptions::default());
+                let state = State::new();
+                stage(&repository, &state, "d", Node::new_zeroed()).await;
+                for file in 0..3u8 {
+                    let content: Vec<u8> = (0..1024u32).map(|index| index as u8 ^ file).collect();
+                    let node =
+                        crate::repository::test_helpers::stored_as_list(&repository, &content, 256)
+                            .await;
+                    stage(&repository, &state, &format!("d/f{file}"), node).await;
+                }
+                let ctx = clone_context(repository, state).await;
+                let walk = TreeWalk::new(ctx, limits(1, 1_000, 1, 512));
+
+                let error = walked_with(walk.clone())
+                    .await
+                    .expect_err("the walk reports the cancel");
+
+                assert!(error.is_cancelled(), "{error:?}");
+                assert_eq!(files_of(walk.handed_out()).len(), 1);
+            },
+        )
+        .await;
+}
+
 /// A link task that starts once the walk stopped, on a structural error, resolves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_task_of_a_stopped_walk_resolves_nothing() {

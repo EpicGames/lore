@@ -1695,6 +1695,241 @@ async fn a_clone_leaves_a_name_another_branch_holds() {
         .await;
 }
 
+/// An execution whose global arguments are `args`, for a call already cancelled.
+pub(crate) fn cancelled_execution(
+    args: LoreGlobalArgs,
+) -> Arc<lore_revision::interface::ExecutionContext> {
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    cancellation.cancel();
+    Arc::new(
+        lore_revision::interface::ExecutionContext::new_client_with_user_id(
+            args,
+            lore_revision::relay::EventDispatcher::no_dispatch(),
+            "test-user".to_string(),
+        )
+        .with_cancellation(cancellation),
+    )
+}
+
+/// Where a cancel of the call stops the comparison with the file at the path, the write fails with
+/// `Cancelled`, with `force` too, and leaves the file as it is: the file holds content of the
+/// node's size that differs from it, and no store holds the node's content, so the comparison
+/// hashes the file.
+#[tokio::test]
+async fn a_write_whose_compare_is_cancelled_fails_as_cancelled_and_keeps_the_file() {
+    LORE_CONTEXT
+        .scope(
+            cancelled_execution(LoreGlobalArgs {
+                force: 1,
+                ..LoreGlobalArgs::default()
+            }),
+            async {
+                let temp = TempDir::new("clone-cancelled-compare-");
+                let held: Vec<u8> = (0..256 * 1024u32).map(|index| index as u8).collect();
+                std::fs::write(temp.path().join("held.bin"), &held).expect("write the held file");
+                let mut node_content = held.clone();
+                node_content[0] ^= 0xff;
+                let repository = working_tree_repository(temp.path()).await;
+                apply_clone_settings(&repository, &CloneOptions::default());
+                let writes = Arc::new(FileWriteContext {
+                    operation: repository
+                        .file_system()
+                        .begin_operation()
+                        .await
+                        .expect("Starting test operation"),
+                    options: Arc::default(),
+                    stats: Arc::default(),
+                });
+                let permit = Arc::new(tokio::sync::Semaphore::new(1))
+                    .acquire_owned()
+                    .await
+                    .expect("a write permit");
+
+                let written = clone_file(
+                    writes,
+                    repository,
+                    file_node(&node_content),
+                    relative_path("held.bin"),
+                    permit,
+                )
+                .await;
+
+                assert!(
+                    written.as_ref().is_err_and(CloneError::is_cancelled),
+                    "{written:?}"
+                );
+                assert_eq!(
+                    std::fs::read(temp.path().join("held.bin")).expect("read the held file"),
+                    held
+                );
+            },
+        )
+        .await;
+}
+
+/// A write of a file taken from the channel that fails with `Cancelled`, as a cancel of the call
+/// stops it between the fragments of its content, stops the files taken: a file sent once that
+/// write has ended is not written, and the cancel is answered.
+#[tokio::test]
+async fn a_write_that_fails_as_cancelled_stops_the_files_taken_from_the_channel() {
+    LORE_CONTEXT
+        .scope(cancelled_execution(LoreGlobalArgs::default()), async {
+            let temp = TempDir::new("clone-cancelled-write-stops-");
+            let repository = working_tree_repository(temp.path()).await;
+            apply_clone_settings(&repository, &CloneOptions::default());
+            let content: Vec<u8> = (0..1024u32).map(|index| index as u8).collect();
+            let first = stored_as_list(&repository, &content, 256).await;
+            let second = stored_as_list(&repository, &content[..512], 256).await;
+            let stats = Arc::new(CloneStats::default());
+            let ctx = CloneContext {
+                operation: repository
+                    .file_system()
+                    .begin_operation()
+                    .await
+                    .expect("Starting test operation"),
+                repository: repository.clone(),
+                state: State::new(),
+                options: Arc::default(),
+                stats: stats.clone(),
+                modified_times: Arc::default(),
+            };
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let consumer = lore_spawn!(clone_execute(rx, ctx));
+            tx.send(CloneWorkItem {
+                repository: repository.clone(),
+                node: first,
+                repository_path: relative_path("first.bin"),
+            })
+            .await
+            .expect("send the first file");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while stats.complete.file_count.load(Ordering::Acquire) == 0
+                    || stats.file_inflight_count.load(Ordering::Acquire) > 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the first file's write ends");
+            let _sent = tx
+                .send(CloneWorkItem {
+                    repository: repository.clone(),
+                    node: second,
+                    repository_path: relative_path("second.bin"),
+                })
+                .await;
+            drop(tx);
+
+            let result = consumer.await.expect("the consumer joins");
+
+            assert!(
+                result.as_ref().is_err_and(CloneError::is_cancelled),
+                "{result:?}"
+            );
+            assert_eq!(stats.complete.file_count.load(Ordering::Acquire), 1);
+            assert!(!temp.path().join("second.bin").exists());
+        })
+        .await;
+}
+
+/// A write that failed with `Cancelled` is kept as the failure without a warning, and answered as
+/// cancelled, where a write that failed otherwise is warned of.
+#[tokio::test]
+async fn a_write_that_failed_as_cancelled_is_kept_without_a_warning() {
+    let modified_times = lore_revision::state::RecordedModifiedTimes::default();
+    let mut failure = None;
+
+    let ((cancelled, failed), warnings) = crate::helper::warned(async {
+        (
+            record_write(
+                Ok(Err(CloneError::from(lore_base::error::Cancelled))),
+                &modified_times,
+                &mut failure,
+            ),
+            record_write(
+                Ok(Err(CloneError::internal("the write fails"))),
+                &modified_times,
+                &mut None,
+            ),
+        )
+    })
+    .await;
+
+    assert!(cancelled);
+    assert!(!failed);
+    assert!(failure.is_some_and(|err| err.is_cancelled()));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+/// Recording the cloned branch, where a cancel of the call ends the read of the branch's local
+/// latest, fails with `Cancelled` and records no latest for the branch: the local store cannot
+/// read the branch's metadata, so the read asks the remote, whose answer the cancel ends.
+#[tokio::test]
+async fn a_cancelled_read_of_the_local_latest_records_no_latest_of_the_cloned_branch() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let id = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
+            let remote = lore_transport::Connection::detached_revision(
+                Vec::new(),
+                Ok(()),
+                id,
+                Arc::new(crate::refusal::RefusingRevision::answering(
+                    crate::refusal::BranchQueryAnswer::Cancelled,
+                )),
+            );
+            let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+                .await
+                .expect("in-memory stores should be creatable");
+            let mutable: Arc<dyn lore_storage::MutableStore> = HookedStore::wrap(
+                mutable,
+                |call, _key, key_type| {
+                    if call == StoreCall::Load
+                        && key_type == lore_storage::store_types::KeyType::BranchMetadata
+                    {
+                        return Err(StoreError::internal(
+                            "the local store cannot read branch metadata",
+                        ));
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            let repository = Arc::new(
+                RepositoryContext::new_with_state(
+                    None,
+                    immutable,
+                    mutable,
+                    id,
+                    lore_revision::instance::InstanceId::default(),
+                    lore_revision::repository::RemoteState::Connected(remote),
+                    Arc::default(),
+                    None,
+                )
+                .with_write_token(crate::helper::in_memory::token()),
+            );
+            let cloned = BranchId::from([2; 16]);
+
+            let stored = store_cloned_branch(
+                repository.clone(),
+                cloned,
+                "cloned".to_string(),
+                Hash::from([5; 32]),
+                Hash::from([3; 32]),
+            )
+            .await;
+
+            assert!(
+                stored.as_ref().is_err_and(CloneError::is_cancelled),
+                "{stored:?}"
+            );
+            assert_eq!(
+                branch::load_latest_local(repository, cloned).await.ok(),
+                None
+            );
+        })
+        .await;
+}
+
 /// Copies the directory `from` to `to`, files and directories alike.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).expect("make the copy");

@@ -1,6 +1,45 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
+/// Where a cancel of the call ends the read of the local latest, the layer's latest revision fails
+/// with `Cancelled` rather than answering the remote's latest.
+#[tokio::test]
+async fn a_layer_latest_whose_local_read_is_cancelled_fails_as_cancelled() {
+    let id = lore_base::types::RepositoryId::from(uuid::Uuid::now_v7());
+    let remote = lore_transport::Connection::detached_revision(
+        Vec::new(),
+        Ok(()),
+        id,
+        std::sync::Arc::new(crate::refusal::RefusingRevision::answering(
+            crate::refusal::BranchQueryAnswer::CancelledThenLatest(lore_base::types::Hash::from(
+                [7; 32],
+            )),
+        )),
+    );
+    let repository = crate::refusal::context_with_remote(
+        id,
+        lore_revision::repository::RemoteState::Connected(remote),
+    )
+    .await;
+
+    let latest = lore_base::runtime::LORE_CONTEXT
+        .scope(
+            crate::fs::filesystem_provider::setup_test_execution(),
+            lore_revision::layer::latest_revision(
+                repository,
+                lore_base::types::BranchId::from([2; 16]),
+            ),
+        )
+        .await;
+
+    assert!(
+        latest
+            .as_ref()
+            .is_err_and(lore_revision::layer::LayerError::is_cancelled),
+        "{latest:?}"
+    );
+}
+
 mod find_revision_match {
     use std::sync::Arc;
 

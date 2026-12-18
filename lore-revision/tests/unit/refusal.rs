@@ -145,6 +145,9 @@ pub(crate) enum BranchQueryAnswer {
     /// The branch with this metadata and no latest at the first query, and a cancel of the call
     /// at every later one.
     KnownThenCancelled(Hash),
+    /// A cancel of the call at the first query, and the branch at this latest revision at every
+    /// later one.
+    CancelledThenLatest(Hash),
 }
 
 /// What a [`RefusingRevision`] answers a revision listing with.
@@ -239,7 +242,12 @@ impl Revision for RefusingRevision {
         let asked = self.queries.fetch_add(1, Ordering::SeqCst);
         let latest = match self.answer {
             BranchQueryAnswer::Refusal => return Err(refusal()),
-            BranchQueryAnswer::Latest(latest) => latest,
+            BranchQueryAnswer::CancelledThenLatest(_) if asked == 0 => {
+                return Err(ProtocolError::from(Cancelled));
+            }
+            BranchQueryAnswer::Latest(latest) | BranchQueryAnswer::CancelledThenLatest(latest) => {
+                latest
+            }
             BranchQueryAnswer::NotFound => return Err(ProtocolError::from(NotFound)),
             BranchQueryAnswer::Unauthenticated => {
                 return Err(ProtocolError::from(NotAuthenticated));

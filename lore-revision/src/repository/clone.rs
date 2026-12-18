@@ -1825,7 +1825,9 @@ async fn join_pruning(
 /// another branch holds the name or the mapping changes during the clone
 /// ([`branch::claim_name_unless_held`]), failing where its read of the mapping fails. Metadata
 /// another writer stored first is left as it is, with its name, and logged. A non-zero `revision`
-/// is stored as the branch's latest, converged with the remote, and as its last sync.
+/// is stored as the branch's latest, converged with the remote, and as its last sync, over the
+/// local latest it reads, which counts as zero where it cannot be read. A cancelled read of the
+/// local latest fails with `Cancelled`, and no latest is stored.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[lore_macro::test_pub]
@@ -1862,9 +1864,12 @@ fn store_cloned_branch(
             }
         }
         if !revision.is_zero() {
-            let local_latest = branch::load_latest(repository.clone(), branch_id)
-                .await
-                .unwrap_or_default();
+            let local_latest = absent_unless::<_, _, CloneError>(
+                branch::load_latest(repository.clone(), branch_id).await,
+                branch::BranchError::is_cancelled,
+                "Failed to create local branch",
+            )?
+            .unwrap_or_default();
             branch::store_synced_latest(&repository, branch_id, local_latest, revision)
                 .await
                 .forward::<CloneError>("Failed to create local branch")?;
@@ -2079,8 +2084,9 @@ async fn clone_materialize(
 /// directory walkers ([`walkers::clone_walking`]), or, when cloning with root files, the files
 /// they depend on, discovering them in one task and writing them in another.
 ///
-/// File writes continue after an individual failure. The first write failure takes precedence
-/// over a discovery failure; structural metadata errors still stop discovery.
+/// File writes continue after an individual failure, except one with `Cancelled`, after which no
+/// more writes start. The first write failure takes precedence over a discovery failure;
+/// structural metadata errors still stop discovery.
 #[lore_macro::test_pub]
 async fn clone_in_path(ctx: CloneContext) -> Result<(), CloneError> {
     if ctx.options.root_files.is_empty() {
@@ -2460,6 +2466,11 @@ async fn warm_discover_mounted(
     dispatcher.join().await
 }
 
+/// Writes each file `rx` hands over ([`clone_file`]), at most as many at once as
+/// [`CloneStats::file_inflight`] holds permits, and stores the modified times of the files written
+/// once every write has ended. A failed write does not stop the others; the first failure is
+/// answered. Once it finds a write failed with `Cancelled`, as it takes the next file, it writes no
+/// more files: it drops that one, closes `rx` and waits for the writes in flight.
 pub async fn clone_execute(
     mut rx: mpsc::Receiver<CloneWorkItem>,
     ctx: CloneContext,
@@ -2478,6 +2489,14 @@ pub async fn clone_execute(
     let writes = FileWriteContext::of(&ctx);
 
     while let Some(item) = rx.recv().await {
+        let mut cancelled = false;
+        while let Some(result) = tasks.try_join_next() {
+            cancelled |= record_write(result, &modified_times, &mut failure);
+        }
+        if cancelled {
+            rx.close();
+            break;
+        }
         // Target = queue backlog + headroom so the next recv never stalls on acquire; jump to max once discovery is done and no more items will arrive.
         let target = if stats.discovery.complete.load(Ordering::Relaxed) {
             CLONE_FILE_MAX
@@ -2508,10 +2527,6 @@ pub async fn clone_execute(
                 permit
             )
         );
-
-        while let Some(result) = tasks.try_join_next() {
-            record_write(result, &modified_times, &mut failure);
-        }
     }
 
     while let Some(result) = tasks.join_next().await {
@@ -2528,25 +2543,34 @@ pub async fn clone_execute(
 }
 
 /// Records the outcome of a write task: its modified-time entry in `modified_times`, or its
-/// failure, logged and kept in `failure` where none came first. A task that panicked or was
-/// cancelled fails with an internal error.
+/// failure, kept in `failure` where none came first and logged unless it is `Cancelled`. A task
+/// that panicked or was aborted fails with an internal error. Answers whether the write failed
+/// with `Cancelled`.
+#[lore_macro::test_pub]
 fn record_write(
     joined: Result<Result<Option<state::ModifiedTimeEntry>, CloneError>, tokio::task::JoinError>,
     modified_times: &state::RecordedModifiedTimes,
     failure: &mut Option<CloneError>,
-) {
+) -> bool {
     match joined
         .map_err(|err| CloneError::internal_with_context(err, "A write task failed"))
         .and_then(|written| written)
     {
-        Ok(Some(entry)) => modified_times.push(entry),
-        Ok(None) => {}
+        Ok(Some(entry)) => {
+            modified_times.push(entry);
+            false
+        }
+        Ok(None) => false,
         Err(err) => {
-            lore_warn!(
-                "Cloning could not materialize content: {err}\n{}",
-                err.trace()
-            );
+            let cancelled = err.is_cancelled();
+            if !cancelled {
+                lore_warn!(
+                    "Cloning could not materialize content: {err}\n{}",
+                    err.trace()
+                );
+            }
             failure.get_or_insert(err);
+            cancelled
         }
     }
 }
@@ -2814,10 +2838,12 @@ fn spans_fragments(node: &Node) -> bool {
 /// the store, its writes and the stat after them, to the setting of its executable bit, takes at
 /// least the syscall pool's high priority ([`lore_io::high_priority`]), which lifts its writes. Its
 /// checks of the file already at the path, and [`ensure_directory`]'s creation of the directory it
-/// goes in, which other files share, keep the default priorities. Not an `async fn`, which would
-/// hold a second copy of its arguments.
+/// goes in, which other files share, keep the default priorities. A cancelled comparison with the
+/// file already at the path fails the write with `Cancelled` and leaves the file as it is. Not an
+/// `async fn`, which would hold a second copy of its arguments.
 ///
 /// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
+#[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn clone_file(
     writes: Arc<FileWriteContext>,
@@ -2858,20 +2884,28 @@ fn clone_file(
             // Check if the existing file matches what we will realize from state. Only an
             // established match retains the file: a file that cannot be read settles nothing, and
             // keeping it would leave content nobody compared standing in for the node.
-            let matches_node = matches!(
-                file_modification(
-                    repository.clone(),
-                    &node,
-                    file_info.mtime(),
-                    file_info.size(),
-                    &repository_path,
-                    force,
-                    operation,
-                    &lore_storage::ContentHashes::default(),
-                )
-                .await,
-                Ok(FileModification::UnmodifiedByMtime | FileModification::UnmodifiedByHash)
-            );
+            let matches_node = match file_modification(
+                repository.clone(),
+                &node,
+                file_info.mtime(),
+                file_info.size(),
+                &repository_path,
+                force,
+                operation,
+                &lore_storage::ContentHashes::default(),
+            )
+            .await
+            {
+                Ok(modification) => matches!(
+                    modification,
+                    FileModification::UnmodifiedByMtime | FileModification::UnmodifiedByHash
+                ),
+                Err(err) if err.is_cancelled() => {
+                    return Err(err)
+                        .forward_any::<CloneError>("Comparing the file at the path to the node");
+                }
+                Err(_) => false,
+            };
             if matches_node {
                 // Existing file is identical, just use it
                 match_node_executable::<CloneError>(operation, &repository_path, &node, &file_info)
