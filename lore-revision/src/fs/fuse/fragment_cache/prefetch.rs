@@ -392,14 +392,19 @@ impl FragmentCache {
     }
 
     /// Keeps a prefetched leaf in its empty `cell` if it fits the inode budget and the share of
-    /// it prefetched leaves may hold, evicting nothing.
+    /// it prefetched leaves may hold, evicting nothing. The leaf is counted in that share only
+    /// once it fits, so the count never passes the share.
     fn keep_ahead(&self, slot: &InodeSlot, stream: &Stream, cell: &Cell, cached: Cached) -> bool {
         let len = cached.payload.len();
-        let ahead = self.ahead_held.fetch_add(len, Ordering::SeqCst) + len;
-        if ahead > self.inode_budget / AHEAD_SHARE
-            || self.inode_held.load(Ordering::SeqCst) + len > self.inode_budget
+        let share = self.inode_budget / AHEAD_SHARE;
+        if self.inode_held.load(Ordering::SeqCst) + len > self.inode_budget
+            || self
+                .ahead_held
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |ahead| {
+                    Some(ahead + len).filter(|&ahead| ahead <= share)
+                })
+                .is_err()
         {
-            self.ahead_held.fetch_sub(len, Ordering::SeqCst);
             return false;
         }
         stream.streamed.store(true, Ordering::SeqCst);
