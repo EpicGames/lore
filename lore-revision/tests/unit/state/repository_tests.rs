@@ -4311,6 +4311,7 @@ mod new_file_stream {
     use futures::StreamExt;
     use futures::task::ArcWake;
     use lore_revision::state::new_file_contents;
+    use tokio::sync::mpsc::channel;
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
@@ -4332,6 +4333,9 @@ mod new_file_stream {
     }
 
     type Item = Option<Result<Address, StateError>>;
+
+    /// How many lists [`send_lists`] sends.
+    const LISTS: usize = 3;
 
     /// Polls `stream` once with a waker that sets `woken`.
     fn poll_next(
@@ -4383,14 +4387,16 @@ mod new_file_stream {
     }
 
     /// Sends three lists of addresses on `addresses`, and returns the addresses in the order sent.
-    fn send_lists(addresses: &tokio::sync::mpsc::UnboundedSender<Vec<Address>>) -> Vec<Address> {
+    fn send_lists(addresses: &tokio::sync::mpsc::Sender<Vec<Address>>) -> Vec<Address> {
         let lists = [
             vec![address(0), address(1)],
             vec![address(2)],
             vec![address(3), address(4)],
         ];
         for list in &lists {
-            addresses.send(list.clone()).expect("the stream receives");
+            addresses
+                .try_send(list.clone())
+                .expect("the stream receives");
         }
         lists.concat()
     }
@@ -4401,7 +4407,7 @@ mod new_file_stream {
     #[test]
     fn every_list_sent_is_yielded_when_the_failures_sender_drops_first() {
         for polled_first in [false, true] {
-            let (addresses, sent) = unbounded_channel();
+            let (addresses, sent) = channel(LISTS);
             let (failures, failed) = unbounded_channel::<StateError>();
             let mut stream = new_file_contents(sent, failed);
             let woken = Arc::new(Woken::default());
@@ -4437,7 +4443,7 @@ mod new_file_stream {
     #[test]
     fn a_failure_is_yielded_ahead_of_the_lists_sent_before_it() {
         for taken in [0, 1] {
-            let (addresses, sent) = unbounded_channel();
+            let (addresses, sent) = channel(LISTS);
             let (failures, failed) = unbounded_channel();
             let mut stream = new_file_contents(sent, failed);
             let woken = Arc::new(Woken::default());
@@ -4462,7 +4468,7 @@ mod new_file_stream {
     #[test]
     fn the_stream_ends_only_once_both_senders_are_dropped() {
         for polled_first in [false, true] {
-            let (addresses, sent) = unbounded_channel();
+            let (addresses, sent) = channel(LISTS);
             let (failures, failed) = unbounded_channel();
             let mut stream = new_file_contents(sent, failed);
             let woken = Arc::new(Woken::default());
@@ -4509,8 +4515,15 @@ mod collect_fragment_lists {
     use lore_revision::state::CollectFrame;
     use lore_revision::state::DESCRIBE_BATCH;
     use lore_revision::state::ListsSeen;
+    use lore_revision::state::NEW_FILE_BATCH;
+    use lore_revision::state::NEW_FILE_FEED;
+    use lore_revision::state::NEW_FILE_WALKERS;
     use lore_revision::state::NamedBy;
+    use lore_revision::state::NewFileContents;
+    use lore_revision::state::NewFileDirectories;
     use lore_revision::state::collect_new_content_fragments;
+    use lore_revision::state::collect_new_file_addresses;
+    use lore_revision::state::collect_new_file_fragments;
     use lore_revision::state::collect_streamed_addresses;
     use lore_revision::state::next_list_entry;
     use lore_revision::store::composite::CompositeStoreBuilder;
@@ -5987,6 +6000,372 @@ mod collect_fragment_lists {
             let err = collected.expect_err("the input fails");
             assert!(err.is_disconnected(), "{err:?}");
             assert_eq!(fixture.loads_of(list), 0);
+        })
+        .await;
+    }
+
+    /// An input that yields an address and then an error, both ready, fails the walk with the
+    /// error, and the store is never asked to describe the address: the batch the error ends is
+    /// not started.
+    #[tokio::test]
+    async fn a_walk_whose_input_fails_after_an_address_describes_none() {
+        with_fixture(None, |fixture| async move {
+            let content = Address::zero_context_hash(fixture.leaf(1).await);
+            let walked = collect_streamed_addresses(
+                fixture.collecting.clone(),
+                futures::stream::iter([Ok(content), Err(StateError::from(Disconnected))]),
+                Collection::New,
+                Arc::new(StoreRequestTracker::default()),
+                &ListsSeen::default(),
+            )
+            .await;
+            let err = walked.expect_err("the input fails");
+            assert!(err.is_disconnected(), "{err:?}");
+            assert_eq!(fixture.calls_of(ImmutableCall::GetMetadata, content), 0);
+        })
+        .await;
+    }
+
+    /// Adds below `parent` of `state` `count` directories, each holding a file of each of
+    /// `files` stored leaves of its own, the seeds from `seed`, and returns their addresses.
+    async fn add_directories(
+        fixture: &Fixture,
+        state: &Arc<State>,
+        parent: NodeID,
+        count: usize,
+        files: usize,
+        seed: u64,
+    ) -> Vec<Address> {
+        let repository = &fixture.repository;
+        let mut contents = Vec::with_capacity(count * files);
+        for index in 0..count {
+            let name = format!("directory-{seed}-{index}");
+            let directory = state
+                .node_add(
+                    repository.clone(),
+                    parent,
+                    super::super::directory(&name),
+                    &name,
+                )
+                .await
+                .expect("Failed to add a directory");
+            for _ in 0..files {
+                let content =
+                    Address::zero_context_hash(fixture.leaf(seed + contents.len() as u64).await);
+                let name = format!("file-{}", contents.len());
+                state
+                    .node_add(
+                        repository.clone(),
+                        directory,
+                        file_node(&name, content),
+                        &name,
+                    )
+                    .await
+                    .expect("Failed to add a file");
+                contents.push(content);
+            }
+        }
+        contents
+    }
+
+    /// `state`, stored and read back as a pushed revision is.
+    async fn stored(fixture: &Fixture, state: &Arc<State>) -> Arc<State> {
+        let signature = state
+            .serialize(
+                fixture.repository.clone(),
+                &fixture.test_repository.write_token,
+            )
+            .await
+            .expect("Failed to serialize the state");
+        State::deserialize(fixture.repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize the state")
+    }
+
+    /// The new file addresses a push of `state_to` against an empty revision collects, its tree
+    /// diff taking directories from `directories`, bounded by a timeout so that a walker left
+    /// waiting fails the test.
+    async fn collect_new_files(
+        fixture: &Fixture,
+        state_to: Arc<State>,
+        directories: &Arc<NewFileDirectories>,
+    ) -> Result<Vec<Address>, StateError> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            collect_new_file_addresses(
+                fixture.collecting.clone(),
+                State::new(),
+                state_to,
+                Collection::New,
+                Arc::new(StoreRequestTracker::default()),
+                &ListsSeen::default(),
+                directories.clone(),
+            ),
+        )
+        .await
+        .expect("the collection ends")
+    }
+
+    /// Waits until `ready` holds, under a timeout.
+    async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !ready() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// Waits until the tree diff of a collection of a revision of `total` directories, the root
+    /// included, taking them from `directories`, has read as many as it reads ahead of a walk whose
+    /// descriptions `gate` holds: the root, those whose addresses the walk took, [`NEW_FILE_FEED`]
+    /// whose messages are queued and [`NEW_FILE_WALKERS`] whose walkers wait for room. Pauses
+    /// 10 ms, so that a tree diff reading more has time to show it, and checks the count again.
+    async fn wait_for_walkers_waiting_for_room(
+        gate: &CallGate,
+        directories: &NewFileDirectories,
+        total: usize,
+    ) {
+        let read = || total - directories.unread();
+        let expected = 1 + COLLECT_LOOKUPS + NEW_FILE_FEED + NEW_FILE_WALKERS;
+        wait_until("the walkers wait for room in the feed", || {
+            gate.held() == COLLECT_LOOKUPS
+                && directories.walking() >= NEW_FILE_WALKERS
+                && read() >= expected
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(directories.walking(), NEW_FILE_WALKERS);
+        assert_eq!(read(), expected, "directories read");
+        assert_eq!(gate.held(), COLLECT_LOOKUPS);
+    }
+
+    /// A gate holding the descriptions of the addresses `held` holds once set.
+    fn description_gate() -> (Arc<CallGate>, Arc<Mutex<HashSet<Hash>>>) {
+        let held: Arc<Mutex<HashSet<Hash>>> = Arc::default();
+        let holds = held.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::GetMetadata && holds.lock().unwrap().contains(&address.hash)
+        });
+        (gate, held)
+    }
+
+    /// While the walk of the fragments waits for its descriptions, the tree diff of a revision of
+    /// more directories of new files than the feed and the walk hold reads no more directories
+    /// than the walk takes addresses from, [`NEW_FILE_FEED`] messages queued and one for each of
+    /// the [`NEW_FILE_WALKERS`] walkers waiting for room, each walker holding one directory; and
+    /// every new file is collected once the descriptions pass.
+    #[tokio::test]
+    async fn the_tree_diff_reads_a_bounded_number_of_directories_ahead_of_the_walk() {
+        let (gate, held) = description_gate();
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let count = COLLECT_LOOKUPS + NEW_FILE_FEED + NEW_FILE_WALKERS + 100;
+            let state = State::new();
+            let contents = add_directories(&fixture, &state, ROOT_NODE, count, 1, 0).await;
+            let state_to = stored(&fixture, &state).await;
+            held.lock()
+                .unwrap()
+                .extend(contents.iter().map(|content| content.hash));
+            let directories = Arc::new(NewFileDirectories::default());
+            let (collected, ()) =
+                tokio::join!(collect_new_files(&fixture, state_to, &directories), async {
+                    wait_for_walkers_waiting_for_room(&gate, &directories, count + 1).await;
+                    gate.open();
+                });
+            let collected = collected.expect("every new file is collected");
+            assert_eq!(sorted(collected), sorted(contents));
+            assert_eq!(Arc::strong_count(&directories), 1, "every walker has ended");
+        })
+        .await;
+    }
+
+    /// A directory of more new files than one message holds sends them all, in messages of at
+    /// most [`NEW_FILE_BATCH`] addresses.
+    #[tokio::test]
+    async fn a_directory_of_more_new_files_than_a_message_holds_is_sent_whole() {
+        with_fixture(None, |fixture| async move {
+            let state = State::new();
+            let contents =
+                add_directories(&fixture, &state, ROOT_NODE, 1, 2 * NEW_FILE_BATCH + 1, 0).await;
+            let state_to = stored(&fixture, &state).await;
+            let (addresses, mut sent) = tokio::sync::mpsc::channel(NEW_FILE_FEED);
+            let (failures, mut failed) = tokio::sync::mpsc::unbounded_channel();
+            let traversed = collect_new_file_fragments(
+                fixture.collecting.clone(),
+                State::new(),
+                state_to,
+                NewFileContents {
+                    addresses,
+                    failures,
+                },
+                Arc::new(NewFileDirectories::default()),
+            );
+            let ((), received) = tokio::join!(traversed, async {
+                let mut received = Vec::new();
+                while let Some(message) = sent.recv().await {
+                    assert!(
+                        message.len() <= NEW_FILE_BATCH,
+                        "{} addresses",
+                        message.len()
+                    );
+                    received.extend(message);
+                }
+                received
+            });
+            assert!(
+                failed.try_recv().is_err(),
+                "the tree diff records no failure"
+            );
+            assert_eq!(sorted(received), sorted(contents));
+        })
+        .await;
+    }
+
+    /// A walk of the fragments that fails while the walkers of the tree diff wait for room in the
+    /// feed fails the collection with its failure, and every walker ends: the one file of the root
+    /// is a fragment list whose load fails, its description held with those of the files of the
+    /// directories beside it until the walkers wait.
+    #[tokio::test]
+    async fn a_walk_that_fails_while_walkers_wait_for_room_ends_every_walker() {
+        let (gate, held) = description_gate();
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let state = State::new();
+            let failing = fixture.leaf_list(0, 0).await;
+            state
+                .node_add(
+                    fixture.repository.clone(),
+                    ROOT_NODE,
+                    file_node("failing", failing),
+                    "failing",
+                )
+                .await
+                .expect("Failed to add a file");
+            let name = "wide";
+            let wide = state
+                .node_add(
+                    fixture.repository.clone(),
+                    ROOT_NODE,
+                    super::super::directory(name),
+                    name,
+                )
+                .await
+                .expect("Failed to add a directory");
+            let count = COLLECT_LOOKUPS + NEW_FILE_FEED + NEW_FILE_WALKERS + 100;
+            let contents = add_directories(&fixture, &state, wide, count, 1, 1).await;
+            let state_to = stored(&fixture, &state).await;
+            held.lock().unwrap().extend(
+                contents
+                    .iter()
+                    .chain([&failing])
+                    .map(|content| content.hash),
+            );
+            *fixture.refused.lock().unwrap() = Some((ImmutableCall::Get, failing));
+            let directories = Arc::new(NewFileDirectories::default());
+            let (collected, ()) =
+                tokio::join!(collect_new_files(&fixture, state_to, &directories), async {
+                    wait_for_walkers_waiting_for_room(&gate, &directories, count + 2).await;
+                    assert_eq!(
+                        fixture.calls_of(ImmutableCall::GetMetadata, failing),
+                        1,
+                        "the description of the failing list is held"
+                    );
+                    gate.open();
+                });
+            let err = collected.expect_err("the walk fails");
+            assert!(err.is_address_not_found(), "{err:?}");
+            assert_eq!(Arc::strong_count(&directories), 1, "every walker has ended");
+            assert_eq!(directories.walking(), 0);
+        })
+        .await;
+    }
+
+    /// A collection cancelled while the walkers of its tree diff wait for room in the feed
+    /// returns `Cancelled`, and every walker ends.
+    #[tokio::test]
+    async fn a_collection_cancelled_while_walkers_wait_for_room_ends_every_walker() {
+        let (gate, held) = description_gate();
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let count = COLLECT_LOOKUPS + NEW_FILE_FEED + NEW_FILE_WALKERS + 100;
+            let state = State::new();
+            let contents = add_directories(&fixture, &state, ROOT_NODE, count, 1, 0).await;
+            let state_to = stored(&fixture, &state).await;
+            held.lock()
+                .unwrap()
+                .extend(contents.iter().map(|content| content.hash));
+            let cancellation = Cancellation::new();
+            let cancelled = Arc::new(
+                lore_revision::interface::ExecutionContext::new_client(
+                    lore_revision::interface::LoreGlobalArgs::default(),
+                    lore_revision::relay::EventDispatcher::no_dispatch(),
+                )
+                .with_cancellation(cancellation.clone()),
+            );
+            let directories = Arc::new(NewFileDirectories::default());
+            let collect: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> =
+                Box::pin(LORE_CONTEXT.scope(
+                    cancelled,
+                    collect_new_files(&fixture, state_to, &directories),
+                ));
+            let (collected, ()) = tokio::join!(collect, async {
+                wait_for_walkers_waiting_for_room(&gate, &directories, count + 1).await;
+                cancellation.cancel();
+                gate.open();
+            });
+            let err = collected.expect_err("a cancelled collection returns no list");
+            assert!(err.is_cancelled(), "{err:?}");
+            assert_eq!(Arc::strong_count(&directories), 1, "every walker has ended");
+            assert_eq!(directories.walking(), 0);
+        })
+        .await;
+    }
+
+    /// A tree diff cancelled before its first directory, the root, is read sends `Cancelled`, and
+    /// no walker reads that directory's children: the store sees no read, though no node block of
+    /// the revision is loaded and the feed stays open.
+    #[tokio::test]
+    async fn a_tree_diff_cancelled_before_a_directory_is_read_reads_none_of_its_children() {
+        with_fixture(None, |fixture| async move {
+            let state = State::new();
+            add_directories(&fixture, &state, ROOT_NODE, 2, 1, 0).await;
+            let state_to = stored(&fixture, &state).await;
+            fixture.calls.lock().unwrap().clear();
+            let cancellation = Cancellation::new();
+            cancellation.cancel();
+            let cancelled = Arc::new(
+                lore_revision::interface::ExecutionContext::new_client(
+                    lore_revision::interface::LoreGlobalArgs::default(),
+                    lore_revision::relay::EventDispatcher::no_dispatch(),
+                )
+                .with_cancellation(cancellation),
+            );
+            let (addresses, mut sent) = tokio::sync::mpsc::channel(NEW_FILE_FEED);
+            let (failures, mut failed) = tokio::sync::mpsc::unbounded_channel();
+            let directories = Arc::new(NewFileDirectories::default());
+            LORE_CONTEXT
+                .scope(
+                    cancelled,
+                    collect_new_file_fragments(
+                        fixture.collecting.clone(),
+                        State::new(),
+                        state_to,
+                        NewFileContents {
+                            addresses,
+                            failures,
+                        },
+                        directories.clone(),
+                    ),
+                )
+                .await;
+            let err = failed.try_recv().expect("the tree diff sends its failure");
+            assert!(err.is_cancelled(), "{err:?}");
+            assert!(sent.try_recv().is_err(), "no address is sent");
+            assert_eq!(
+                *fixture.calls.lock().unwrap(),
+                vec![],
+                "no read of the root's children"
+            );
+            assert_eq!(Arc::strong_count(&directories), 1, "every walker has ended");
         })
         .await;
     }

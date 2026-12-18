@@ -13220,7 +13220,13 @@ pub async fn collect_fragments(
                 .time_step(
                     CollectStep::NewFiles,
                     collect_new_file_addresses(
-                        repository, state_from, state_to, collection, tracker, &lists,
+                        repository,
+                        state_from,
+                        state_to,
+                        collection,
+                        tracker,
+                        &lists,
+                        Arc::new(NewFileDirectories::default()),
                     ),
                 )
                 .await
@@ -13631,11 +13637,17 @@ pub async fn collect_fragments(
 
 /// The addresses `collection` keeps of the file content `state_to` holds and `state_from` does not
 /// hold at the same path, and of the fragments their lists name, the walk
-/// ([`collect_streamed_addresses`]) taking each directory's addresses as the tree diff sends them
-/// ([`collect_new_file_fragments`]), and a failure of the diff ahead of the addresses sent before
-/// it.
+/// ([`collect_streamed_addresses`]) taking the addresses as the tree diff sends them
+/// ([`collect_new_file_fragments`]) from the directories `directories` holds, and a failure of the
+/// diff ahead of the addresses sent before it.
+///
+/// Holds at most [`NEW_FILE_FEED`] messages of at most [`NEW_FILE_BATCH`] addresses sent and not
+/// yet taken, beside one message the walk takes from and one being filled by each of the
+/// [`NEW_FILE_WALKERS`] walkers of the tree diff, which wait for room in the feed, so that the tree
+/// diff reads ahead of the walk by a bounded number of addresses.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments and of the walks it joins.
+#[lore_macro::test_pub]
 fn collect_new_file_addresses(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
@@ -13643,19 +13655,19 @@ fn collect_new_file_addresses(
     collection: Collection,
     tracker: Arc<StoreRequestTracker>,
     lists: &ListsSeen,
+    directories: Arc<NewFileDirectories>,
 ) -> impl Future<Output = Result<Vec<Address>, StateError>> {
-    let (addresses, sent) = tokio::sync::mpsc::unbounded_channel();
+    let (addresses, sent) = tokio::sync::mpsc::channel(NEW_FILE_FEED);
     let (failures, failed) = tokio::sync::mpsc::unbounded_channel();
     let traversed = collect_new_file_fragments(
         repository.clone(),
         state_from,
         state_to,
-        ROOT_NODE,
-        ROOT_NODE,
         NewFileContents {
             addresses,
             failures,
         },
+        directories,
     );
     let collected = collect_streamed_addresses(
         repository,
@@ -13670,22 +13682,42 @@ fn collect_new_file_addresses(
     )
 }
 
+/// How many messages of new file addresses the tree diff of a [`collect_new_file_addresses`]
+/// holds sent and not yet taken by the walk of their fragments. A walker of the tree diff with a
+/// message to send while the feed is full waits for room.
+#[lore_macro::test_pub]
+const NEW_FILE_FEED: usize = 64;
+
+/// How many addresses one message of the tree diff of a [`collect_new_file_addresses`] holds at
+/// most: a directory of more new files sends them in several messages.
+#[lore_macro::test_pub]
+const NEW_FILE_BATCH: usize = 256;
+
+/// How many directories the tree diff of a [`collect_new_file_addresses`] walks at once, each by a
+/// walker task of its own, which holds the children of one directory read at a time. A directory
+/// found waits in [`NewFileDirectories`] for a walker before its children are read.
+#[lore_macro::test_pub]
+const NEW_FILE_WALKERS: usize = 64;
+
 /// Where the walk of the new files of a tree diff ([`collect_new_file_fragments`]) sends what it
-/// finds: the addresses of each directory's new file content, and each failure, on a channel of
-/// its own so that the collection takes it ahead of the addresses sent before it
-/// ([`new_file_contents`]).
+/// finds: the addresses of the new file content, at most [`NEW_FILE_BATCH`] to a message, and each
+/// failure, on a channel of its own so that the collection takes it ahead of the addresses sent
+/// before it ([`new_file_contents`]).
+#[lore_macro::test_pub]
 #[derive(Clone)]
 struct NewFileContents {
-    addresses: tokio::sync::mpsc::UnboundedSender<Vec<Address>>,
+    addresses: tokio::sync::mpsc::Sender<Vec<Address>>,
     failures: tokio::sync::mpsc::UnboundedSender<StateError>,
 }
 
 /// The addresses `addresses` receives, one at a time, and each failure `failures` receives, ahead
 /// of the addresses not yet yielded, for the collection of the walk of the new files of a tree diff
-/// ([`NewFileContents`]). Ends once both channels are closed.
+/// ([`NewFileContents`]). Ends once both channels are closed. The first check for a queued failure
+/// is a `try_recv`, which takes a failure ahead of the rest of a message partly yielded, where a
+/// poll under the task's cooperative budget could report nothing and miss it.
 #[lore_macro::test_pub]
 fn new_file_contents(
-    mut addresses: tokio::sync::mpsc::UnboundedReceiver<Vec<Address>>,
+    mut addresses: tokio::sync::mpsc::Receiver<Vec<Address>>,
     mut failures: tokio::sync::mpsc::UnboundedReceiver<StateError>,
 ) -> impl futures::Stream<Item = Result<Address, StateError>> + Unpin {
     let mut directory = Vec::new().into_iter();
@@ -13713,35 +13745,117 @@ fn new_file_contents(
     })
 }
 
-/// Sends to `contents` the addresses of the file content under `node_to` in `state_to` that
-/// `node_from` in `state_from` does not hold at the same path, unwalked, those of each directory
-/// in one message, sorted and deduplicated, as the directory is read, and each failure as a
-/// directory records it ([`new_file_level`]). Stops once `contents` is closed.
+/// The directories the tree diff of a [`collect_new_file_addresses`] has found new or changed and
+/// not yet read, each as the node of the earlier revision and of the later one at its path, and
+/// how many directories its walkers are walking. A directory waits here, holding no child list,
+/// until one of the [`NEW_FILE_WALKERS`] walkers takes it. The list holds one pair of node ids for
+/// each new or changed directory found and not yet read, so it grows with the changed directories
+/// of the push, not with a constant.
+#[lore_macro::test_pub]
+#[derive(Default)]
+struct NewFileDirectories {
+    pending: parking_lot::Mutex<PendingDirectories>,
+    /// Notified when a directory is found, and when the last directory walked ends with none left.
+    changed: tokio::sync::Notify,
+}
+
+/// The directories [`NewFileDirectories`] holds not yet read, last found last, and how many are
+/// being walked.
+#[derive(Default)]
+struct PendingDirectories {
+    unread: Vec<(NodeID, NodeID)>,
+    walking: usize,
+}
+
+impl NewFileDirectories {
+    /// Holds the directory `node_to` of the later revision, at the path of `node_from` of the
+    /// earlier one, for a walker, and wakes one waiting.
+    fn found(&self, node_from: NodeID, node_to: NodeID) {
+        self.pending.lock().unread.push((node_from, node_to));
+        self.changed.notify_one();
+    }
+
+    /// The directory found last and not yet taken, counted as walked until [`Self::walked`], or
+    /// `None` once none is left and none is being walked, so that none can be found. Waits while
+    /// none is left and one is being walked. The wakeup is registered before the directories are
+    /// read, so a directory found or a walk ended between the two is not missed.
+    async fn next(&self) -> Option<(NodeID, NodeID)> {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut pending = self.pending.lock();
+                if let Some(directory) = pending.unread.pop() {
+                    pending.walking += 1;
+                    return Some(directory);
+                }
+                if pending.walking == 0 {
+                    return None;
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// Ends the walk of a directory [`Self::next`] gave, and wakes every walker waiting where it
+    /// was the last walked and none is left.
+    fn walked(&self) {
+        let ended = {
+            let mut pending = self.pending.lock();
+            pending.walking -= 1;
+            pending.walking == 0 && pending.unread.is_empty()
+        };
+        if ended {
+            self.changed.notify_waiters();
+        }
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl NewFileDirectories {
+    /// How many directories are being walked.
+    pub fn walking(&self) -> usize {
+        self.pending.lock().walking
+    }
+
+    /// How many directories found are not yet taken by a walker.
+    pub fn unread(&self) -> usize {
+        self.pending.lock().unread.len()
+    }
+}
+
+/// Sends to `contents` the addresses of the file content `state_to` holds that `state_from` does
+/// not hold at the same path, unwalked, at most [`NEW_FILE_BATCH`] to a message, each message sorted
+/// and deduplicated, as each directory is read, and each failure as a walker records it. The
+/// directories are walked from the root by [`NEW_FILE_WALKERS`] walkers
+/// ([`walk_new_file_directories`]), which take them from `directories`. Stops once `contents` is
+/// closed.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn collect_new_file_fragments(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
     state_to: Arc<State>,
-    node_from: NodeID,
-    node_to: NodeID,
     contents: NewFileContents,
+    directories: Arc<NewFileDirectories>,
 ) -> impl Future<Output = ()> + Send {
     async move {
+        directories.found(ROOT_NODE, ROOT_NODE);
         let mut tasks = JoinSet::new();
-        if let Err(err) = new_file_level(
-            &repository,
-            &state_from,
-            &state_to,
-            node_from,
-            node_to,
-            &contents,
-            &mut tasks,
-        )
-        .await
-        {
-            let _ = contents.failures.send(err);
+        for _ in 0..NEW_FILE_WALKERS {
+            lore_spawn!(
+                tasks,
+                walk_new_file_directories(
+                    repository.clone(),
+                    state_from.clone(),
+                    state_to.clone(),
+                    contents.clone(),
+                    directories.clone(),
+                )
+            );
         }
         while let Some(joined) = tasks.join_next().await {
             if let Err(err) = joined.internal("Task failure") {
@@ -13751,10 +13865,50 @@ fn collect_new_file_fragments(
     }
 }
 
+/// Walks the directories `directories` holds, one at a time ([`new_file_level`]), until none is
+/// left and no walker walks one, `contents` is closed, or a directory fails, its failure sent to
+/// `contents`.
+///
+/// A walker waits for a directory holding nothing, and for room in `contents` holding the
+/// directory it reads. Neither wait depends on another walker: the walk of the fragments takes from
+/// `contents` whatever the walkers do, and a directory found is left in `directories` rather than
+/// walked by the walker that found it.
+async fn walk_new_file_directories(
+    repository: Arc<RepositoryContext>,
+    state_from: Arc<State>,
+    state_to: Arc<State>,
+    contents: NewFileContents,
+    directories: Arc<NewFileDirectories>,
+) {
+    loop {
+        let Some((node_from, node_to)) = directories.next().await else {
+            return;
+        };
+        let walked = new_file_level(
+            &repository,
+            &state_from,
+            &state_to,
+            node_from,
+            node_to,
+            &contents,
+            &directories,
+        )
+        .await;
+        directories.walked();
+        if let Err(err) = walked {
+            let _ = contents.failures.send(err);
+            return;
+        }
+        if contents.addresses.is_closed() {
+            return;
+        }
+    }
+}
+
 /// Sends to `contents` the addresses of the new file content of the directory `node_to` of
-/// `state_to`, against `node_from` of `state_from`, once it is read, and walks each of its new or
-/// changed directories in a task of its own ([`collect_new_file_fragments`]) spawned into `tasks`,
-/// which the caller drains. A failure of this directory stops it spawning.
+/// `state_to`, against `node_from` of `state_from`, at most [`NEW_FILE_BATCH`] to a message, as it
+/// is read, waiting for room where `contents` is full, and holds each of its new or changed
+/// directories in `directories` for a walker. Stops once `contents` is closed.
 ///
 /// Both child lists are sorted by name hash, so each child of `node_to` is paired with the child of
 /// `node_from` carrying its name in one pass over the two, the pairing [`diff()`] makes.
@@ -13768,8 +13922,13 @@ async fn new_file_level(
     node_from: NodeID,
     node_to: NodeID,
     contents: &NewFileContents,
-    tasks: &mut JoinSet<()>,
+    directories: &NewFileDirectories,
 ) -> Result<(), StateError> {
+    let cancellation = CancellationCheck::current();
+    cancellation.check()?;
+    if contents.addresses.is_closed() {
+        return Ok(());
+    }
     let (from, to) = join!(
         state_from.collect_children_unsorted(
             repository.clone(),
@@ -13793,9 +13952,8 @@ async fn new_file_level(
     }
 
     let mut from_index = 0;
-    let mut new_addresses = vec![];
-    let cancellation = CancellationCheck::current();
-    for to_named_node in to.children {
+    let mut new_addresses = Vec::new();
+    for to_named_node in &to.children {
         cancellation.check()?;
         if contents.addresses.is_closed() {
             return Ok(());
@@ -13824,29 +13982,41 @@ async fn new_file_level(
         }
 
         if !from_node_id.is_valid_node_id() || modified {
-            if to_node.is_file() {
-                new_addresses.push(to_node.address);
+            if !to_node.is_file() {
+                directories.found(from_node_id, to_node_id);
             } else {
-                lore_spawn!(
-                    tasks,
-                    collect_new_file_fragments_recurse(
-                        to.repository.clone(),
-                        from.state.clone(),
-                        to.state.clone(),
-                        from_node_id,
-                        to_node_id,
-                        contents.clone(),
-                    )
-                );
+                if new_addresses.capacity() == 0 {
+                    new_addresses.reserve_exact(to.children.len().min(NEW_FILE_BATCH));
+                }
+                new_addresses.push(to_node.address);
+                if new_addresses.len() == NEW_FILE_BATCH
+                    && !send_new_files(&contents.addresses, std::mem::take(&mut new_addresses))
+                        .await
+                {
+                    return Ok(());
+                }
             }
         }
     }
     if !new_addresses.is_empty() {
-        new_addresses.sort_unstable();
-        new_addresses.dedup();
-        let _ = contents.addresses.send(new_addresses);
+        send_new_files(&contents.addresses, new_addresses).await;
     }
     Ok(())
+}
+
+/// Sends `addresses`, sorted and deduplicated, on `sender` once it has room. Whether it was sent:
+/// not where the receiver is dropped.
+async fn send_new_files(
+    sender: &tokio::sync::mpsc::Sender<Vec<Address>>,
+    mut addresses: Vec<Address>,
+) -> bool {
+    addresses.sort_unstable();
+    addresses.dedup();
+    let Ok(permit) = sender.reserve().await else {
+        return false;
+    };
+    permit.send(addresses);
+    true
 }
 
 /// Whether `children`, sorted by name hash ([`named_node_sort`]), hold two nodes of one name
@@ -13875,19 +14045,6 @@ async fn folded_pair_refused(
         reason: format!("{path} holds two entries whose names differ only in case"),
     }
     .into()
-}
-
-fn collect_new_file_fragments_recurse(
-    repository: Arc<RepositoryContext>,
-    state_from: Arc<State>,
-    state_to: Arc<State>,
-    node_from: NodeID,
-    node_to: NodeID,
-    contents: NewFileContents,
-) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-    Box::pin(collect_new_file_fragments(
-        repository, state_from, state_to, node_from, node_to, contents,
-    ))
 }
 
 /// Appends the addresses the [`MetadataType::Address`] values in `metadata` name.
@@ -14493,9 +14650,10 @@ impl CollectWalk {
     /// found first, while it holds fewer than [`COLLECT_LISTS`] lists; and the descriptions, [`DESCRIBE_BATCH`] to a task, of the entries of the list of
     /// fragment lists last loaded, then of the addresses `inputs` has ready, while fewer than
     /// [`COLLECT_LOOKUPS`] are in flight and fewer than [`COLLECT_LOOKUPS`] lists wait. Where it has
-    /// room for none of them, it takes the step past its bounds [`Self::beyond_bounds`] names. An
-    /// error `inputs` yields is kept in `failure`, where no earlier one is, and no entry is taken
-    /// for description after it.
+    /// room for none of them, it takes the step past its bounds [`Self::beyond_bounds`] names. A
+    /// failure an entry taken records, such as an error `inputs` yields, is kept in `failure`,
+    /// where no earlier one is, and no description is spawned after it: the batch it ends is not
+    /// spawned, and its buffer goes back to [`Self::described`].
     fn spawn_lookups(
         &mut self,
         tasks: &mut JoinSet<Collected>,
@@ -14547,6 +14705,11 @@ impl CollectWalk {
                 && let Some(entry) = self.next_entry(inputs, waiting_bound, failure)
             {
                 entries.push(entry);
+            }
+            if failure.is_some() {
+                entries.clear();
+                self.described.push(entries);
+                break;
             }
             looking += entries.len();
             lore_spawn!(
