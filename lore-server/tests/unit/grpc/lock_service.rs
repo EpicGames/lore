@@ -217,6 +217,44 @@ mod lock {
         assert_eq!(sent.into_inner().resources, one_resource());
     }
 
+    /// The forwarding server has no `Lock` hook of its own, yet passes the client's user agent on
+    /// for the peer's hooks.
+    #[tokio::test]
+    async fn forwards_the_client_user_agent() {
+        let sent = sent::<LockRequest>();
+        let keep = Arc::clone(&sent);
+        let mut client = MockLockClient::new();
+        client.expect_lock().return_once(move |request| {
+            *keep.lock().unwrap() = Some(request);
+            Ok(Ok(Response::new(LockResponse { locks: vec![] })))
+        });
+        let lock_service = lock_service_forwarding(
+            store::with_limit(None),
+            Arc::new(AllowAllRepositoryAuthorizer),
+            every_rpc(),
+            client,
+        );
+        let mut request = from_caller(
+            LockRequest {
+                resources: one_resource(),
+            },
+            random::<RepositoryId>(),
+        );
+        request.metadata_mut().insert(
+            "user-agent",
+            tonic::metadata::MetadataValue::from_static("lore-cli/1.2"),
+        );
+
+        lock_service
+            .lock(request)
+            .await
+            .expect("forwarded lock should succeed");
+
+        let caller = CallerContext::from_forwarded_request(&take_sent(&sent))
+            .expect("the forwarded request should carry the caller");
+        assert_eq!(caller.user_agent.as_deref(), Some("lore-cli/1.2"));
+    }
+
     #[tokio::test]
     async fn empty_request_is_answered_without_forwarding() {
         let lock_service = lock_service_forwarding(
@@ -932,7 +970,7 @@ mod actions {
 
     /// Tier 2, reading per-repository grants from the legacy-shaped
     /// `resources` claim.
-    fn tier2() -> Arc<dyn RepositoryAuthorizer> {
+    pub(super) fn tier2() -> Arc<dyn RepositoryAuthorizer> {
         Arc::new(ResourceGrantsAuthorizer::new(
             "resources".to_string(),
             "resource_id".to_string(),
@@ -1547,5 +1585,342 @@ mod query {
 
         assert_eq!(err.code(), Code::Internal);
         assert_eq!(err.message(), "Error making forwarded request");
+    }
+}
+
+/// The `Lock` hook point: one post-handler call per acquisition that grants new locks.
+mod lock_hook {
+    use lore_proto::lock::AdminLockRequest;
+    use lore_proto::lock::LockRequest;
+    use lore_revision::lore::BranchId;
+    use lore_server::auth::jwt::AuthorizationToken;
+    use lore_server::hooks::HookContext;
+    use lore_server::hooks::HookPoint;
+    use lore_server::hooks::context::METADATA_CALLER;
+    use lore_server::hooks::context::METADATA_LOCK_COUNT;
+    use lore_server::lock::store::LocalLockStore;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use tonic::metadata::MetadataValue;
+
+    use super::*;
+    use crate::util::hook_recorder::context_recording_dispatcher;
+    use crate::util::hook_recorder::next_context;
+
+    /// A lock service over a real local lock store, whose `Lock` post-hook records each context.
+    fn service() -> (LoreLockService, UnboundedReceiver<HookContext>) {
+        service_with(Arc::new(AllowAllRepositoryAuthorizer))
+    }
+
+    /// [`service`] with `authorizer`.
+    fn service_with(
+        authorizer: Arc<dyn RepositoryAuthorizer>,
+    ) -> (LoreLockService, UnboundedReceiver<HookContext>) {
+        let (hook_dispatcher, contexts) = context_recording_dispatcher(&[HookPoint::Lock]);
+        let service = LoreLockService::new(
+            Arc::new(LocalLockStore::default()),
+            Arc::new(lore_server::notification::local::NotificationSender::default()),
+            authorizer,
+            None,
+            Duration::from_secs(60),
+        )
+        .with_hook_dispatcher(hook_dispatcher);
+        (service, contexts)
+    }
+
+    /// Resources `first..last` of [`resources`], on `branch`.
+    fn on_branch(branch: BranchId, range: std::ops::Range<usize>) -> Vec<Resource> {
+        resources(range.end)
+            .into_iter()
+            .skip(range.start)
+            .map(|resource| Resource {
+                branch: branch.into(),
+                ..resource
+            })
+            .collect()
+    }
+
+    /// `message` to `repository`, from `user`, with a user agent.
+    fn from_user<T>(repository: RepositoryId, user: &str, message: T) -> Request<T> {
+        let mut request = Request::new(message);
+        request.metadata_mut().insert_bin(
+            REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+        request
+            .metadata_mut()
+            .insert("user-agent", MetadataValue::from_static("lore-test/1.0"));
+        request.extensions_mut().insert(AuthorizationToken {
+            user_id: user.into(),
+            ..AuthorizationToken::default()
+        });
+        request
+    }
+
+    async fn lock(
+        service: &LoreLockService,
+        repository: RepositoryId,
+        user: &str,
+        resources: Vec<Resource>,
+    ) -> Result<(), tonic::Status> {
+        service
+            .lock(from_user(repository, user, LockRequest { resources }))
+            .await
+            .map(drop)
+    }
+
+    #[tokio::test]
+    async fn fires_once_with_the_count_and_the_holder() {
+        let (service, mut contexts) = service();
+        let repository = random::<RepositoryId>();
+        let branch = random::<BranchId>();
+
+        lock(&service, repository, "alice", on_branch(branch, 0..3))
+            .await
+            .expect("the lock should succeed");
+
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.hook_point(), HookPoint::Lock);
+        assert_eq!(ctx.repository(), repository);
+        assert_eq!(ctx.branch(), Some(branch));
+        assert_eq!(ctx.user(), Some("alice"));
+        assert_eq!(ctx.user_agent(), Some("lore-test/1.0"));
+        assert_eq!(ctx.get_metadata(METADATA_LOCK_COUNT), Some("3"));
+        assert_eq!(ctx.get_metadata(METADATA_CALLER), Some("alice"));
+        assert_eq!(ctx.revision(), None);
+        lock(&service, repository, "alice", on_branch(branch, 3..4))
+            .await
+            .expect("the second lock should succeed");
+        let next = next_context(&mut contexts).await;
+        assert_eq!(
+            next.get_metadata(METADATA_LOCK_COUNT),
+            Some("1"),
+            "one acquisition fires once"
+        );
+    }
+
+    #[tokio::test]
+    async fn counts_only_the_locks_the_branch_did_not_hold() {
+        let (service, mut contexts) = service();
+        let repository = random::<RepositoryId>();
+        let branch = random::<BranchId>();
+        lock(&service, repository, "alice", on_branch(branch, 0..2))
+            .await
+            .expect("the first lock should succeed");
+        next_context(&mut contexts).await;
+
+        lock(&service, repository, "alice", on_branch(branch, 0..2))
+            .await
+            .expect("a re-lock should succeed");
+        lock(&service, repository, "alice", on_branch(branch, 0..3))
+            .await
+            .expect("a lock adding one resource should succeed");
+
+        // The re-lock granted nothing, so the next context is the third acquisition's.
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.get_metadata(METADATA_LOCK_COUNT), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn fires_once_for_each_branch_with_its_count() {
+        let (service, mut contexts) = service();
+        let repository = random::<RepositoryId>();
+        let first = random::<BranchId>();
+        let second = random::<BranchId>();
+        let resources = [on_branch(first, 0..1), on_branch(second, 0..2)].concat();
+
+        lock(&service, repository, "alice", resources)
+            .await
+            .expect("a lock across two branches should succeed");
+
+        let mut counts = vec![
+            branch_count(next_context(&mut contexts).await),
+            branch_count(next_context(&mut contexts).await),
+        ];
+        counts.sort();
+        let mut expected = vec![(first, "1".to_owned()), (second, "2".to_owned())];
+        expected.sort();
+        assert_eq!(counts, expected);
+    }
+
+    #[tokio::test]
+    async fn names_only_the_branches_granted_new_locks() {
+        let (service, mut contexts) = service();
+        let repository = random::<RepositoryId>();
+        let held = random::<BranchId>();
+        let free = random::<BranchId>();
+        lock(&service, repository, "alice", on_branch(held, 0..1))
+            .await
+            .expect("the first lock should succeed");
+        next_context(&mut contexts).await;
+
+        let resources = [on_branch(held, 0..1), on_branch(free, 0..1)].concat();
+        lock(&service, repository, "alice", resources)
+            .await
+            .expect("a lock adding a resource on another branch should succeed");
+        lock(&service, repository, "alice", on_branch(held, 1..2))
+            .await
+            .expect("a later lock should succeed");
+
+        // The second acquisition granted no new locks to the held branch, so it produces only the
+        // free branch's context. The next context belongs to the third acquisition.
+        assert_eq!(
+            branch_count(next_context(&mut contexts).await),
+            (free, "1".to_owned())
+        );
+        assert_eq!(
+            branch_count(next_context(&mut contexts).await),
+            (held, "1".to_owned())
+        );
+    }
+
+    /// Announces nothing: its lock announcement never finishes, and nothing else is asked of it.
+    struct StalledNotification;
+
+    #[async_trait::async_trait]
+    impl lore_revision::notification::NotificationSender for StalledNotification {
+        async fn branch_created(&self, _: RepositoryId, _: BranchId) {
+            unreachable!("only locks are announced")
+        }
+
+        async fn branch_pushed(&self, _: RepositoryId, _: BranchId, _: &str, _: Hash, _: u64) {
+            unreachable!("only locks are announced")
+        }
+
+        async fn branch_deleted(&self, _: RepositoryId, _: BranchId) {
+            unreachable!("only locks are announced")
+        }
+
+        async fn resource_locked(
+            &self,
+            _: RepositoryId,
+            _: BranchId,
+            _: &str,
+            _: &[lore_base::types::LockResource],
+        ) {
+            std::future::pending::<()>().await;
+        }
+
+        async fn resource_unlocked(
+            &self,
+            _: RepositoryId,
+            _: BranchId,
+            _: &str,
+            _: &[lore_base::types::LockResource],
+        ) {
+            unreachable!("only locks are announced")
+        }
+
+        async fn obliterate(
+            &self,
+            _: RepositoryId,
+            _: lore_base::types::Address,
+        ) -> Result<(), lore_revision::notification::NotificationError> {
+            unreachable!("only locks are announced")
+        }
+
+        async fn compliance_check(
+            &self,
+            _: &str,
+            _: RepositoryId,
+            _: BranchId,
+            _: &str,
+            _: Hash,
+            _: u64,
+            _: Option<String>,
+        ) {
+            unreachable!("only locks are announced")
+        }
+    }
+
+    /// The hook reports granted locks before the lock announcement, so a request dropped while
+    /// that announcement is under way still reports the locks it took.
+    #[tokio::test]
+    async fn fires_for_a_request_dropped_while_its_locks_are_announced() {
+        let (hook_dispatcher, mut contexts) = context_recording_dispatcher(&[HookPoint::Lock]);
+        let service = LoreLockService::new(
+            Arc::new(LocalLockStore::default()),
+            Arc::new(StalledNotification),
+            Arc::new(AllowAllRepositoryAuthorizer),
+            None,
+            Duration::from_secs(60),
+        )
+        .with_hook_dispatcher(hook_dispatcher);
+        let repository = random::<RepositoryId>();
+        let branch = random::<BranchId>();
+
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            lock(&service, repository, "alice", on_branch(branch, 0..2)),
+        )
+        .await
+        .expect_err("the lock waits on its announcement until it is dropped");
+
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.branch(), Some(branch));
+        assert_eq!(ctx.get_metadata(METADATA_LOCK_COUNT), Some("2"));
+    }
+
+    /// The branch a `Lock` context names, and its lock count.
+    fn branch_count(ctx: HookContext) -> (BranchId, String) {
+        (
+            ctx.branch().expect("a Lock context names its branch"),
+            ctx.get_metadata(METADATA_LOCK_COUNT)
+                .expect("a Lock context carries its count")
+                .to_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_failed_acquisition_fires_nothing() {
+        let (service, mut contexts) = service();
+        let repository = random::<RepositoryId>();
+        let branch = random::<BranchId>();
+        lock(&service, repository, "alice", on_branch(branch, 0..1))
+            .await
+            .expect("alice's lock should succeed");
+        next_context(&mut contexts).await;
+
+        lock(&service, repository, "bob", on_branch(branch, 0..2))
+            .await
+            .expect_err("bob cannot take alice's lock");
+        lock(&service, repository, "bob", on_branch(branch, 4..5))
+            .await
+            .expect("bob's lock of a free resource should succeed");
+
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.user(), Some("bob"));
+        assert_eq!(ctx.get_metadata(METADATA_LOCK_COUNT), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn an_admin_lock_names_the_holder_as_user_and_the_admin_as_caller() {
+        let (service, mut contexts) = service_with(super::actions::tier2());
+        let repository = random::<RepositoryId>();
+        let branch = random::<BranchId>();
+        let mut request = super::actions::request_with_token(
+            AdminLockRequest {
+                resources: on_branch(branch, 0..2),
+                owner: "alice".into(),
+            },
+            repository,
+            Some(AuthorizationToken {
+                user_id: "admin".into(),
+                ..super::actions::token_granting(repository, &["migrate"])
+            }),
+        );
+        request
+            .metadata_mut()
+            .insert("user-agent", MetadataValue::from_static("lore-test/1.0"));
+
+        service
+            .admin_lock(request)
+            .await
+            .expect("the admin lock should succeed");
+
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.user(), Some("alice"));
+        assert_eq!(ctx.get_metadata(METADATA_CALLER), Some("admin"));
+        assert_eq!(ctx.get_metadata(METADATA_LOCK_COUNT), Some("2"));
+        assert_eq!(ctx.user_agent(), Some("lore-test/1.0"));
     }
 }

@@ -27,6 +27,7 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::hook_error_to_status;
+use crate::grpc::hook_user_agent;
 use crate::grpc::warn_mapped_error_status;
 use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
@@ -70,6 +71,7 @@ pub async fn handler(
     let extensions = request.extensions().clone();
     let user_id = get_user_id(&extensions);
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
+    let user_agent = hook_user_agent(&request, hook_dispatcher, HookPoint::Obliterate);
     let req = request.into_inner();
     let address = Address::from(req.address.unwrap_or_default());
 
@@ -90,6 +92,7 @@ pub async fn handler(
                 .hook_point(HookPoint::Obliterate)
                 .repository(repository)
                 .user(user_id)
+                .user_agent(user_agent)
                 .build();
 
             hook_dispatcher

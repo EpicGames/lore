@@ -13,17 +13,21 @@ fn test_hook_point_display() {
     assert_eq!(HookPoint::BranchDelete.to_string(), "BranchDelete");
     assert_eq!(HookPoint::RepositoryCreate.to_string(), "RepositoryCreate");
     assert_eq!(HookPoint::Obliterate.to_string(), "Obliterate");
+    assert_eq!(HookPoint::Lock.to_string(), "Lock");
+    assert_eq!(HookPoint::StorageUsage.to_string(), "StorageUsage");
 }
 
 #[test]
 fn test_hook_point_all() {
     let all = HookPoint::all();
-    assert_eq!(all.len(), 5);
+    assert_eq!(all.len(), 7);
     assert!(all.contains(&HookPoint::BranchPush));
     assert!(all.contains(&HookPoint::BranchCreate));
     assert!(all.contains(&HookPoint::BranchDelete));
     assert!(all.contains(&HookPoint::RepositoryCreate));
     assert!(all.contains(&HookPoint::Obliterate));
+    assert!(all.contains(&HookPoint::Lock));
+    assert!(all.contains(&HookPoint::StorageUsage));
 }
 
 #[test]

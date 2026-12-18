@@ -52,6 +52,7 @@ use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::get_user_id;
 use crate::grpc::require_action;
 use crate::grpc::until_request_cancelled;
+use crate::hooks::HookDispatcher;
 use crate::legacy::rpc::storage_service_server::StorageService;
 use crate::protocol::attribute_map::get_user_id_from_context;
 use crate::protocol::attribute_map::repository_id_from_context;
@@ -79,6 +80,7 @@ pub struct LoreStorageService {
     local_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
+    hook_dispatcher: Arc<HookDispatcher>,
 }
 
 impl LoreStorageService {
@@ -93,7 +95,19 @@ impl LoreStorageService {
             local_store,
             mutable_store,
             repository_authorizer,
+            hook_dispatcher: Arc::new(HookDispatcher::empty()),
         }
+    }
+
+    /// Dispatches the `StorageUsage` hooks of the `lore.storage.v1` streaming calls through
+    /// `hook_dispatcher`, instead of a dispatcher without hooks.
+    pub fn with_hook_dispatcher(mut self, hook_dispatcher: Arc<HookDispatcher>) -> Self {
+        self.hook_dispatcher = hook_dispatcher;
+        self
+    }
+
+    pub fn hook_dispatcher(&self) -> &Arc<HookDispatcher> {
+        &self.hook_dispatcher
     }
 
     pub fn local_immutable_store(&self) -> &Arc<dyn lore_storage::ImmutableStore> {

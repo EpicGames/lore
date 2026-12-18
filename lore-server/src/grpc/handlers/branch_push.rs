@@ -79,6 +79,7 @@ use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
 use crate::grpc::hook_error_to_status;
+use crate::grpc::hook_user_agent;
 use crate::grpc::no_repository_access_status;
 use crate::grpc::none_or_status;
 use crate::grpc::warn_error_to_status;
@@ -86,6 +87,8 @@ use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookPoint;
 use crate::hooks::context::METADATA_BRANCH_NAME;
+use crate::hooks::context::METADATA_NEW_LATEST;
+use crate::hooks::context::METADATA_PREVIOUS_LATEST;
 use crate::util::setup_execution;
 
 struct BranchPushInstrumentProvider;
@@ -771,6 +774,7 @@ pub async fn handler(
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
     let repository = get_repository(request.metadata())?;
+    let user_agent = hook_user_agent(&request, hook_dispatcher, HookPoint::BranchPush);
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
     PushReport::new(
@@ -820,6 +824,7 @@ pub async fn handler(
             .hook_point(HookPoint::BranchPush)
             .repository(repository_id)
             .user(user_id.clone())
+            .user_agent(user_agent.as_deref())
             .branch(branch)
             .revision(revision);
 
@@ -857,6 +862,7 @@ pub async fn handler(
         let PushResult {
             outcome,
             revision,
+            previous_revision,
             revision_number,
             branch_name,
         } = pushed?;
@@ -875,7 +881,13 @@ pub async fn handler(
             });
 
             // Post-hook dispatch (async, non-blocking)
-            hook_ctx.set_revision_number(revision_number);
+            set_push_outcome(
+                hook_dispatcher,
+                &mut hook_ctx,
+                previous_revision,
+                revision,
+                revision_number,
+            );
             hook_dispatcher.spawn_post(HookPoint::BranchPush, hook_ctx);
         }
 
@@ -887,6 +899,7 @@ pub async fn handler(
                 hook_dispatcher,
                 &correlation_id,
                 &user_id,
+                user_agent.as_deref(),
                 repository_id,
                 branch,
                 &branch_name,
@@ -906,6 +919,25 @@ pub async fn handler(
         }))
     })
     .await
+}
+
+/// Gives the post-handlers' context of a push that moved, or kept, the branch latest what it
+/// found: the revision number of the new latest, and the previous and new latest
+/// ([`METADATA_PREVIOUS_LATEST`], [`METADATA_NEW_LATEST`]), which it formats only when a
+/// `BranchPush` hook is registered to read them.
+pub(crate) fn set_push_outcome(
+    hook_dispatcher: &HookDispatcher,
+    hook_ctx: &mut HookContext,
+    previous_latest: Hash,
+    new_latest: Hash,
+    revision_number: u64,
+) {
+    hook_ctx.set_revision_number(revision_number);
+    if !hook_dispatcher.has_hooks(HookPoint::BranchPush) {
+        return;
+    }
+    hook_ctx.insert_metadata(METADATA_PREVIOUS_LATEST, previous_latest.to_string());
+    hook_ctx.insert_metadata(METADATA_NEW_LATEST, new_latest.to_string());
 }
 
 /// The repository metadata the response hooks of a push read, or `None` when no hook is
@@ -935,6 +967,7 @@ pub(crate) fn dispatch_response_message(
     hook_dispatcher: &HookDispatcher,
     correlation_id: &str,
     user_id: &str,
+    user_agent: Option<&str>,
     repository_id: RepositoryId,
     branch: BranchId,
     branch_name: &str,
@@ -946,6 +979,7 @@ pub(crate) fn dispatch_response_message(
         .hook_point(HookPoint::BranchPush)
         .repository(repository_id)
         .user(user_id)
+        .user_agent(user_agent)
         .branch(branch)
         .revision(revision)
         .metadata(METADATA_BRANCH_NAME, branch_name);
@@ -999,7 +1033,11 @@ pub enum DeclineReason {
 
 pub struct PushResult {
     pub outcome: HeadOutcome,
+    /// The latest revision of the branch when the push is answered.
     pub revision: Hash,
+    /// The latest revision the push replaced, zero when the push created the branch. For a
+    /// declined push, the latest revision it left in place.
+    pub previous_revision: Hash,
     pub revision_number: u64,
     /// The name the branch metadata held when the push checked it, empty when it holds none.
     pub branch_name: String,
@@ -1009,6 +1047,8 @@ struct HeadUpdate {
     outcome: HeadOutcome,
     /// The latest revision of the branch when the push is answered.
     revision: Hash,
+    /// The latest revision the push replaced, as [`PushResult::previous_revision`].
+    previous_revision: Hash,
     revision_number: u64,
 }
 
@@ -1018,6 +1058,7 @@ impl HeadUpdate {
         Self {
             outcome: HeadOutcome::Declined(reason),
             revision: current,
+            previous_revision: current,
             revision_number: 0,
         }
     }
@@ -1225,6 +1266,7 @@ pub(crate) async fn push_loaded(
     Ok(PushResult {
         outcome: update.outcome,
         revision: update.revision,
+        previous_revision: update.previous_revision,
         revision_number: update.revision_number,
         branch_name,
     })
@@ -1400,6 +1442,7 @@ async fn prepare_push(
         return Ok(PreparedPush::Done(HeadUpdate {
             outcome: HeadOutcome::Stored,
             revision: loaded.head,
+            previous_revision: loaded.head,
             revision_number: loaded.incoming.revision_number(),
         }));
     }
@@ -1557,6 +1600,7 @@ async fn store_new_head(
             return Ok(HeadUpdate {
                 outcome: HeadOutcome::Stored,
                 revision: new_head,
+                previous_revision: current,
                 revision_number: incoming.revision_number(),
             });
         }
@@ -1824,6 +1868,7 @@ async fn try_fast_forward_merge(
             return Ok(HeadUpdate {
                 outcome: HeadOutcome::FastForwardMerged,
                 revision: new_revision,
+                previous_revision: current_head,
                 revision_number,
             });
         }

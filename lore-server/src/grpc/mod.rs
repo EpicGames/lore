@@ -292,6 +292,32 @@ pub fn link_read_authorizer(
     })
 }
 
+/// The user agent a hook context at `point` carries for `request`: its `user-agent` header, when a
+/// hook is registered for `point` and the header holds a valid user agent
+/// ([`valid_user_agent`](crate::protocol::client_identify::valid_user_agent)). Without such a hook
+/// it reads no header, so a request no hook observes does no extra work.
+#[lore_macro::test_pub]
+pub(crate) fn hook_user_agent<T>(
+    request: &tonic::Request<T>,
+    hook_dispatcher: &HookDispatcher,
+    point: HookPoint,
+) -> Option<String> {
+    if !hook_dispatcher.has_hooks(point) {
+        return None;
+    }
+    metadata_user_agent(request.metadata(), "user-agent")
+}
+
+/// The user agent the `key` entry of `metadata` holds, when it holds a valid one
+/// ([`valid_user_agent`](crate::protocol::client_identify::valid_user_agent)).
+pub(crate) fn metadata_user_agent(
+    metadata: &tonic::metadata::MetadataMap,
+    key: &str,
+) -> Option<String> {
+    let value = metadata.get(key)?;
+    crate::protocol::client_identify::valid_user_agent(value.as_bytes()).map(str::to_owned)
+}
+
 pub fn get_user_id(extensions: &Extensions) -> String {
     let auth = extensions.get::<AuthorizationToken>();
     get_user_id_from_token_ref(auth)

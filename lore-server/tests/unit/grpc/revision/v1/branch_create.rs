@@ -701,6 +701,7 @@ mod forwarded_request {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
+    use lore_server::grpc::forwarded_requests::CallerContext;
     use lore_server::grpc::forwarded_requests::ForwardedRequestResult;
     use lore_server::grpc::forwarded_requests::ForwardedRequests;
     use lore_server::grpc::forwarded_requests::InternalClientError;
@@ -714,14 +715,18 @@ mod forwarded_request {
     /// Single-use client that returns a pre-configured result on its one call.
     struct SingleShotClient {
         response: Arc<Mutex<Option<ForwardedRequestResult<BranchCreateResponse>>>>,
+        sent_user_agent: Arc<Mutex<Option<String>>>,
     }
 
     #[async_trait]
     impl ForwardedRevisionServiceClient for SingleShotClient {
         async fn branch_create(
             &mut self,
-            _request: Request<BranchCreateRequest>,
+            request: Request<BranchCreateRequest>,
         ) -> ForwardedRequestResult<BranchCreateResponse> {
+            *self.sent_user_agent.lock().unwrap() = CallerContext::from_forwarded_request(&request)
+                .expect("the forwarded request carries the caller")
+                .user_agent;
             self.response
                 .lock()
                 .unwrap()
@@ -755,6 +760,7 @@ mod forwarded_request {
     struct StubForwardedRequests {
         flags: RpcFlags,
         response: Arc<Mutex<Option<ForwardedRequestResult<BranchCreateResponse>>>>,
+        sent_user_agent: Arc<Mutex<Option<String>>>,
     }
 
     impl StubForwardedRequests {
@@ -765,6 +771,7 @@ mod forwarded_request {
                     ..Default::default()
                 },
                 response: Arc::new(Mutex::new(Some(response))),
+                sent_user_agent: Arc::default(),
             })
         }
 
@@ -777,6 +784,7 @@ mod forwarded_request {
                     ..Default::default()
                 },
                 response: Arc::new(Mutex::new(Some(response))),
+                sent_user_agent: Arc::default(),
             })
         }
     }
@@ -789,6 +797,7 @@ mod forwarded_request {
         fn forwarded_revision_service(&self) -> Box<dyn ForwardedRevisionServiceClient> {
             Box::new(SingleShotClient {
                 response: Arc::clone(&self.response),
+                sent_user_agent: Arc::clone(&self.sent_user_agent),
             })
         }
 
@@ -867,6 +876,49 @@ mod forwarded_request {
                 .expect("response should include Branch");
             assert_eq!(branch.name, "main");
             assert_eq!(branch.creator, "alice");
+        }))
+        .await;
+    }
+
+    /// The forwarding server has no hook of its own, yet passes the client's user agent on for the
+    /// peer's hooks.
+    #[tokio::test]
+    async fn forwards_the_client_user_agent() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let forwarded_requests = StubForwardedRequests::forwarding_enabled(Ok(Ok(Response::new(
+            BranchCreateResponse::default(),
+        ))));
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let mut request = make_request(repository, BranchId::from(uuid::Uuid::now_v7()));
+            request.metadata_mut().insert(
+                "user-agent",
+                tonic::metadata::MetadataValue::from_static("lore-cli/1.2"),
+            );
+
+            handler(
+                request,
+                &crate::util::test_support::allow_all_authorizer(),
+                immutable_store,
+                mutable_store,
+                Arc::new(MockNotificationSender::new()),
+                &Some(Arc::clone(&forwarded_requests) as Arc<dyn ForwardedRequests>),
+                &Arc::new(HookDispatcher::empty()),
+                &TestInstrumentProvider {},
+            )
+            .await
+            .expect("should succeed");
+
+            assert_eq!(
+                forwarded_requests
+                    .sent_user_agent
+                    .lock()
+                    .unwrap()
+                    .as_deref(),
+                Some("lore-cli/1.2")
+            );
         }))
         .await;
     }
@@ -982,6 +1034,55 @@ mod forwarded_request {
                 .branch
                 .expect("response should include Branch");
             assert_eq!(branch.name, "main");
+        }))
+        .await;
+    }
+
+    /// With `revision_branch_create` off, the local `BranchCreate` hook takes the user agent
+    /// from the client's `user-agent` header.
+    #[tokio::test]
+    async fn a_local_hook_sees_the_client_user_agent() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let mut notification_sender = MockNotificationSender::new();
+        notification_sender
+            .expect_branch_created()
+            .return_once(|_, _| ());
+        let notification_sender = Arc::new(notification_sender);
+        let instrument_provider = TestInstrumentProvider {};
+
+        // response is irrelevant — client must never be called
+        let forwarded_result = Ok(Err(Status::internal("should not be called")));
+        let forwarded_requests = StubForwardedRequests::forwarding_disabled(forwarded_result);
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let branch_id = BranchId::from(uuid::Uuid::now_v7());
+            let (hook_dispatcher, mut contexts) =
+                crate::util::hook_recorder::context_recording_dispatcher(&[
+                    lore_server::hooks::HookPoint::BranchCreate,
+                ]);
+            let mut request = make_request(repository, branch_id);
+            request.metadata_mut().insert(
+                "user-agent",
+                tonic::metadata::MetadataValue::from_static("lore-cli/1.2"),
+            );
+
+            handler(
+                request,
+                &crate::util::test_support::allow_all_authorizer(),
+                immutable_store,
+                mutable_store,
+                notification_sender,
+                &Some(forwarded_requests as Arc<dyn ForwardedRequests>),
+                &hook_dispatcher,
+                &instrument_provider,
+            )
+            .await
+            .expect("local execution should succeed");
+
+            let ctx = crate::util::hook_recorder::next_context(&mut contexts).await;
+            assert_eq!(ctx.user_agent(), Some("lore-cli/1.2"));
         }))
         .await;
     }

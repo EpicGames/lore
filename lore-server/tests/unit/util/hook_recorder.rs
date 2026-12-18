@@ -119,3 +119,63 @@ fn dispatcher_with(hook: impl Hook + 'static) -> Arc<HookDispatcher> {
         Duration::from_secs(60),
     ))
 }
+
+/// A post-hook on `points` that sends each call's whole context.
+struct ContextRecordingHook {
+    points: &'static [HookPoint],
+    sent: UnboundedSender<HookContext>,
+}
+
+#[async_trait]
+impl Hook for ContextRecordingHook {
+    fn name(&self) -> &'static str {
+        "context-recording"
+    }
+
+    fn hook_points(&self) -> &'static [HookPoint] {
+        self.points
+    }
+
+    async fn post_handler(&self, ctx: &HookContext) -> Result<(), HookError> {
+        // A test that stopped listening has nothing left to check.
+        let _ = self.sent.send(ctx.clone());
+        Ok(())
+    }
+}
+
+/// A dispatcher with one post-hook on `points` that sends each call's context, and the receiver
+/// of those contexts.
+pub(crate) fn context_recording_dispatcher(
+    points: &'static [HookPoint],
+) -> (Arc<HookDispatcher>, UnboundedReceiver<HookContext>) {
+    let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+    let hook = ContextRecordingHook { points, sent };
+    (dispatcher_with(hook), received)
+}
+
+/// A dispatcher with one post-hook on `StorageUsage` that sends each call's context, whose usage
+/// windows report every `interval`, and the receiver of those contexts.
+pub(crate) fn usage_recording_dispatcher(
+    interval: Duration,
+) -> (Arc<HookDispatcher>, UnboundedReceiver<HookContext>) {
+    let (sent, received) = tokio::sync::mpsc::unbounded_channel();
+    let hook = ContextRecordingHook {
+        points: &[HookPoint::StorageUsage],
+        sent,
+    };
+    let dispatcher = HookDispatcher::new(
+        vec![(hook.name().to_string(), Box::new(hook))],
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+    )
+    .with_storage_usage_report_interval(interval);
+    (Arc::new(dispatcher), received)
+}
+
+/// The next context the post-hook sends, failing the test when none arrives within a minute.
+pub(crate) async fn next_context(received: &mut UnboundedReceiver<HookContext>) -> HookContext {
+    tokio::time::timeout(Duration::from_secs(60), received.recv())
+        .await
+        .expect("the post-hook should run")
+        .expect("the dispatcher should hold the hook")
+}

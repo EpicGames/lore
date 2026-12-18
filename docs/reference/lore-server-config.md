@@ -103,6 +103,7 @@ The `[server]` table and its sub-tables configure the network endpoints, gracefu
 | --- | --- | --- |
 | `server.connection_close_timeout_seconds` | `5` | Seconds to wait for open connections to close after a shutdown signal. |
 | `server.runtime_shutdown_timeout_seconds` | `25` | Seconds to wait for the async runtime to shut down after connections close. Accepts the alias `shutdown_delay_seconds`. |
+| `server.storage_usage_report_interval_seconds` | `3600` | Seconds between the reports an open usage window makes to the [`StorageUsage` hooks](#storageusage-hook-point), at least `1`. The server refuses to start with `0`. A shorter interval lowers the delay of the reports and the usage an abrupt stop loses, and raises the rate of reports in proportion. |
 | `server.trust_unsigned_identity` | `false` | Without `[server.auth]`, take the caller's identity from an unsigned bearer token on gRPC, HTTP and QUIC. See [Unsigned identity](#unsigned-identity). The server refuses to start if it is set beside `[server.auth]`. |
 | `server.upstream_connections` | `4` | Storage connections the server opens to the [upstream](../glossary.md#upstream) of a `remote` immutable or mutable store for each identity it authenticates there as (see [Remote store mode](#remote-store-mode)), from `1` to `10`; `0` reads as `1`. The connections belong to the upstream and the identity, not to a repository: every repository the server reaches there as that identity shares them, as do its QUIC, gRPC and socket handlers. |
 
@@ -848,8 +849,45 @@ Hooks fire at these points:
 - **`BranchDelete`** — the deletion of a branch.
 - **`RepositoryCreate`** — the creation of a repository.
 - **`Obliterate`** — the obliteration of content.
+- **`Lock`** — an acquisition that grants a branch locks it didn't hold. Post-handlers only. See [Lock hook point](#lock-hook-point).
+- **`StorageUsage`** — a report of one user's storage traffic in one repository. Post-handlers only. See [StorageUsage hook point](#storageusage-hook-point).
 
 A hook's pre-handler runs before the operation, and the operation waits for it. A pre-handler still running after 1 second, or after the timeout the hook sets for itself, is cancelled and the operation fails with `UNAVAILABLE`, so the client can retry. A hook's post-handler runs after the operation succeeds, in its own task: the client doesn't wait for it, and its result doesn't reach the client. On the v1 `BranchPush`, `BranchCreate`, and `BranchDelete` RPCs, a hook sees the branch name and whether the caller is a service account.
+
+Every hook context carries the client's user agent, the name and version the client sends, exactly as the client sent it, when it is 1 to 256 bytes of printable ASCII. Any other value is treated as absent and never fails a request. On a `lore-storage/0.4` connection, over QUIC or a [container socket](#container-sockets), the user agent comes from the client's `ClientIdentify` message, and a later one replaces it. On gRPC it comes from the request's `user-agent` header, which the server reads only when a hook is registered for the request's hook point, or when it forwards a `BranchCreate`, `BranchDelete`, `RepositoryCreate` or `Lock` request to a peer. A forwarded request carries the client's user agent to the peer in its `on-behalf-of-user-agent` header, so the peer's hooks see the user agent the client sent, never the forwarding server's own. A request forwarded by a peer running an earlier release reaches the hooks without a user agent. The client chooses the value, so a hook can read it as the client's claim but not as an identity. Metric labels keep their normalized user agent.
+
+The post-handler of a `BranchPush` also sees what the push changed: the `previous_latest` and `new_latest` metadata keys hold the hash of the branch's latest revision before and after the push. The previous latest is all zeros for a push that created the branch. The new latest is the pushed revision after a plain push, and the merge revision after a fast-forward merge, so it differs from the context's revision when the server merged the push, or wrote the pushed revision again with a corrected revision number.
+
+#### Lock hook point
+
+`Lock` post-handlers run once per successful `Lock` or `AdminLock` call for each branch granted locks it didn't hold. They run on the server whose lock store acquired the locks. Locks the branch already held don't count. An acquisition that grants no new locks or fails runs no hook. The context's user is the user the locks are held for. The context carries the repository, the holder branch, the user agent, the correlation ID, and these metadata keys:
+
+| Key | Value |
+| --- | --- |
+| `lock_count` | The number of locks newly granted, in decimal. |
+| `caller` | The user ID of the caller who made the request, as `{user}` renders a caller. It differs from the user when an administrator locks on behalf of another user with `AdminLock`. |
+
+The context carries no lock keys or paths, and no revision.
+
+#### StorageUsage hook point
+
+`StorageUsage` post-handlers receive the storage traffic of a *usage window*: one authorization on a `lore-storage/0.4` connection, from its `Authorize` to the one that stops it or to the end of the connection, or one `lore.storage.v1` streaming call (`Get`, `GetResolved`, `Put`, `PutResolved`, or `Copy`). A window reports the totals it counted since its previous report once every [`server.storage_usage_report_interval_seconds`](#server-and-endpoint-settings), an hour by default, while it stays open, and once more after it ends and all its operations have finished. It sends no report that would count nothing, so a hook sums the reports of a user and repository to get their totals. The context carries the window's repository, user, correlation ID and user agent, the user agent the connection held when the window started, and no branch or revision. While no hook is registered for `StorageUsage`, the server keeps no totals.
+
+Each total is a metadata key holding a decimal number, and counts successful operations only. A leaf fragment is one without the `PayloadFragmented` flag, so its payload is data rather than a list of other fragments.
+
+| Key | Value |
+| --- | --- |
+| `storage_protocol` | `lore-storage/0.4` for an authorization on a QUIC or container socket connection, `lore.storage.v1` for a gRPC streaming call. |
+| `get_count` | Fragments served by a get or a resolved get. A get of a fragment's metadata alone counts nothing. |
+| `get_payload_bytes` | The payload size of each fragment served: the bytes the server sent the client. |
+| `get_leaf_content_bytes` | The content size of each leaf fragment served. |
+| `put_count` | Fragments stored by a put or a resolved put. |
+| `put_payload_bytes` | The payload size of each put: the bytes the client sent. |
+| `put_leaf_content_bytes` | The content size of each leaf fragment put. |
+| `leaf_put_count` | Leaf fragments put. |
+| `copy_count` | Fragments copied. A copy adds to no byte total. |
+
+Content bytes count leaves only, because a fragment list's content size spans all the content below it. Replication between servers, the `urc/0.2` QUIC protocol, and the `urc.rpc` storage service report no storage usage. A server that stops abruptly loses what each open window counted since its last report.
 
 A hook can veto an operation by returning an error, log or audit it, or trigger an external notification. The example below sketches a compliance hook that denies pushes to protected branch patterns and posts to a webhook on failure. It is illustrative — `deny_patterns`, `allowed_users`, and `webhook_url` are fields a *custom* compliance hook would define; the stock `loreserver` ships no such hook (see note below):
 
@@ -895,7 +933,7 @@ To set it up step by step, see [Run a program at Lore Server hook points](../how
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `hook_points` | array of strings | none | The hook points the entry runs at, by the names in [Hook system config](#hook-system-config): `BranchPush`, `BranchCreate`, `BranchDelete`, `RepositoryCreate`, `Obliterate`. Required, with at least one name. |
+| `hook_points` | array of strings | none | The hook points the entry runs at, by the names in [Hook system config](#hook-system-config): `BranchPush`, `BranchCreate`, `BranchDelete`, `RepositoryCreate`, `Obliterate`, `Lock`, `StorageUsage`. Required, with at least one name. |
 | `handler` | string | none | `"pre"` to run before the operation and decide whether it proceeds, or `"post"` to run after it succeeds. Required. |
 | `program` | string | none | Absolute path of the program to run. Required. |
 | `args` | array of strings | `[]` | The program's arguments, one string each, with [placeholders](#command-hook-placeholders). |
@@ -908,6 +946,7 @@ An enabled table that breaks one of these rules stops server startup with a conf
 - A value outside its range, or a missing required field.
 - An unknown hook point name, an entry that names a hook point twice, or an unknown status name.
 - `refuse_status` on a `post` entry.
+- A `pre` entry that names `Lock` or `StorageUsage`, which run no pre-handler.
 - Two entries with the same hook point and handler.
 - A `program` path that isn't absolute, doesn't exist, or isn't a file. On Linux and macOS, also one the server's user can't execute. On Windows, also a `.bat` or `.cmd` file, in any letter case and with any trailing dots or spaces in its name, because Windows runs those through `cmd.exe`, which parses the arguments again.
 - An unknown placeholder, an empty metadata key, or an unmatched brace in `args`.
@@ -924,8 +963,9 @@ A placeholder in an argument is replaced by an input of the operation. An argume
 | `{hook_point}` | The hook point's name, such as `BranchPush`. | Never |
 | `{correlation_id}` | The correlation ID the client sent with the request. | A request without one |
 | `{repository}` | The repository ID, in lowercase hexadecimal. | Never |
-| `{user}` | The caller's identity from its token, or `<unknown>` for a caller without a token. A server without `[server.auth]` or `server.trust_unsigned_identity` reads no token. | Never |
-| `{branch}` | The branch ID, in lowercase hexadecimal. | `RepositoryCreate`, `Obliterate` |
+| `{user}` | The caller's identity from its token, or `<unknown>` for a caller without a token. A server without `[server.auth]` or `server.trust_unsigned_identity` reads no token. At `Lock`, the user the locks are held for. At `StorageUsage`, the user of the usage window. | Never |
+| `{user_agent}` | The user agent the client sent, as described in [Hook system config](#hook-system-config). | A client that sent no valid user agent, and a request forwarded from a peer running an earlier release |
+| `{branch}` | The branch ID, in lowercase hexadecimal. At `Lock`, the branch that holds the locks. | `RepositoryCreate`, `Obliterate`, `StorageUsage` |
 | `{revision}` | The hash signature of the revision the push request names, in lowercase hexadecimal. | Every point but `BranchPush` |
 | `{revision_number}` | The revision number of the branch's latest revision after the push, in decimal. | Every point but `BranchPush`, and a `BranchPush` pre-handler |
 | `{metadata:<key>}` | The value of the context metadata key `<key>`. | A key the operation doesn't set |
@@ -937,10 +977,14 @@ The server sets these metadata keys:
 | `branch_name` | `BranchPush`, `BranchCreate`, and `BranchDelete` on the v1 RPCs (`lore.revision.v1.RevisionService`) | The branch's name: the name requested at `BranchCreate`, the name before deletion at `BranchDelete`, and the name in the branch's metadata at `BranchPush`. |
 | `is_service_account` | The same v1 RPCs | `true` when the caller's token marks it as a service account, `false` otherwise. |
 | `client_ip` | `BranchPush`, on both the v1 and the `urc.rpc` RPCs | The last address in the request's `x-forwarded-for` header when it parses as an IP address, or else the address of the connection. Unset when neither is known. |
+| `previous_latest` | `BranchPush` post-handler, on both the v1 and the `urc.rpc` RPCs | The hash signature of the branch's latest revision before the push, in lowercase hexadecimal, all zeros when the push created the branch. |
+| `new_latest` | The same post-handlers | The hash signature of the branch's latest revision after the push, in lowercase hexadecimal. |
+| `lock_count`, `caller` | `Lock` | See [Lock hook point](#lock-hook-point). |
+| `storage_protocol`, `get_count`, `get_payload_bytes`, `get_leaf_content_bytes`, `put_count`, `put_payload_bytes`, `put_leaf_content_bytes`, `leaf_put_count`, `copy_count` | `StorageUsage` | See [StorageUsage hook point](#storageusage-hook-point). |
 
 The `urc.rpc` RPCs set no `branch_name` or `is_service_account`, so an entry that relies on them sees empty arguments for clients that call those RPCs.
 
-When the server merges the pushed revision (`lore push --fast-forward-merge`) or writes it again, the branch's latest revision after the push has another hash signature than `{revision}`. `{revision_number}` is the number of that latest revision.
+When the server merges the pushed revision (`lore push --fast-forward-merge`) or writes it again, the branch's latest revision after the push has another hash signature than `{revision}`: `{metadata:new_latest}`. `{revision_number}` is the number of that latest revision.
 
 #### Command hook program execution
 
@@ -989,7 +1033,7 @@ Each refusal, failure, and timeout is logged at `warn` with `correlation_id`, `h
 
 #### Client-controlled values
 
-Clients choose some of the values the placeholders render: the branch name, the correlation ID, the `x-forwarded-for` header behind `client_ip` unless a proxy in front of the server sets it, and, with [`server.trust_unsigned_identity`](#unsigned-identity), the user.
+Clients choose some of the values the placeholders render: the branch name, the correlation ID, the user agent, the `x-forwarded-for` header behind `client_ip` unless a proxy in front of the server sets it, and, with [`server.trust_unsigned_identity`](#unsigned-identity), the user.
 
 > [!WARNING]
 > A value that starts with `-` can read as an option to the program. Put such values inside a `name=value` argument, such as `branch={metadata:branch_name}`, or after `--` for a program that ends its options there. When `program` is a script, quote its arguments wherever it uses them, so a shell in the script doesn't parse them. On Windows, don't run a batch file through `cmd.exe` as `program`: `cmd.exe` parses the values again as commands.

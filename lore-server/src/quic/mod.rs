@@ -406,6 +406,7 @@ pub mod tests {
                             mutable_store.clone(),
                             Arc::new(lore_telemetry::user_agent_filter::UserAgentFilter::default()),
                             crate::protocol::storage::session::SessionMap::default(),
+                            Arc::new(crate::hooks::HookDispatcher::empty()),
                         );
                         Box::new(StreamHandler::new(
                             Arc::new(v4_service),

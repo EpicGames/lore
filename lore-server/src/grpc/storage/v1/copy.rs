@@ -32,6 +32,7 @@ use tracing::debug;
 use tracing::info_span;
 
 use super::log_and_code;
+use super::open_usage_window;
 use super::record_latency;
 use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
@@ -44,6 +45,7 @@ use crate::grpc::interpret_streaming_error;
 use crate::grpc::map_message_handle_error_to_status;
 use crate::grpc::require_action;
 use crate::grpc::until_request_cancelled;
+use crate::hooks::HookDispatcher;
 use crate::protocol::storage::copy::handle_copy;
 use crate::protocol::storage::messages::LoreResponse;
 use crate::protocol::storage::messages::MessageHandleError;
@@ -146,6 +148,7 @@ pub async fn handler(
     request: Request<Streaming<storage_v1::CopyRequest>>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
+    hook_dispatcher: &Arc<HookDispatcher>,
     instrument_provider: &impl InstrumentProvider,
 ) -> Result<Response<CopyResponseStream>, Status> {
     require_action(&repository_authorizer, &request, Action::Write).await?;
@@ -155,6 +158,13 @@ pub async fn handler(
     let auth_token = get_verified_token(request.extensions()).map(|token| Arc::new(token.owned()));
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
+    let usage = open_usage_window(
+        &request,
+        hook_dispatcher,
+        destination_repository,
+        &user_id,
+        &correlation_id,
+    );
 
     let stream = request.into_inner();
 
@@ -183,6 +193,7 @@ pub async fn handler(
                     let immutable_store = immutable_store.clone();
                     let repository_authorizer = repository_authorizer.clone();
                     let tx = tx.clone();
+                    let usage = usage.clone();
                     let correlation_id = correlation_id.clone();
                     let user_id = user_id.clone();
                     let auth_token = auth_token.clone();
@@ -217,6 +228,11 @@ pub async fn handler(
 
                             let code = log_and_code(&outcome);
                             record_latency(&histogram, start, code, metric_context);
+                            if let Some(usage) = &usage
+                                && code == Code::Ok
+                            {
+                                usage.window().record_copy();
+                            }
 
                             if let Err(err) = tx.send(outcome).await {
                                 debug!(err = ?err, "Error sending copy response");

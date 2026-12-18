@@ -227,3 +227,45 @@ fn test_context_is_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<HookContext>();
 }
+
+mod user_agent {
+    use super::*;
+
+    fn with_user_agent(user_agent: &str) -> HookContext {
+        HookContext::builder()
+            .correlation_id("test")
+            .hook_point(HookPoint::Lock)
+            .repository(RepositoryId::default())
+            .user_agent(Some(user_agent))
+            .build()
+    }
+
+    #[test]
+    fn is_absent_unless_set() {
+        assert_eq!(create_test_context().user_agent(), None);
+    }
+
+    #[test]
+    fn keeps_a_valid_value_exactly() {
+        assert_eq!(
+            with_user_agent("lore-cli/1.2 (linux)").user_agent(),
+            Some("lore-cli/1.2 (linux)")
+        );
+    }
+
+    #[test]
+    fn drops_a_value_past_256_bytes() {
+        assert_eq!(with_user_agent(&"a".repeat(257)).user_agent(), None);
+        assert_eq!(
+            with_user_agent(&"a".repeat(256)).user_agent().map(str::len),
+            Some(256)
+        );
+    }
+
+    #[test]
+    fn drops_an_unprintable_or_empty_value() {
+        assert_eq!(with_user_agent("lore\ncli").user_agent(), None);
+        assert_eq!(with_user_agent("lor\u{e9}").user_agent(), None);
+        assert_eq!(with_user_agent("").user_agent(), None);
+    }
+}

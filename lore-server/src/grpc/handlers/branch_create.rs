@@ -30,6 +30,7 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::hook_error_to_status;
+use crate::grpc::hook_user_agent;
 use crate::grpc::require_action;
 use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
@@ -74,6 +75,7 @@ pub async fn handler(
     let repository_id = get_repository(request.metadata())?;
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
+    let user_agent = hook_user_agent(&request, hook_dispatcher, HookPoint::BranchCreate);
     let req = request.into_inner();
 
     let branch = BranchId::from(req.branch);
@@ -106,6 +108,7 @@ pub async fn handler(
                 .hook_point(HookPoint::BranchCreate)
                 .repository(repository_id)
                 .user(user_id)
+                .user_agent(user_agent)
                 .branch(branch)
                 .build();
 

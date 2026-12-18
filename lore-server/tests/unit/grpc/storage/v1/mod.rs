@@ -8,5 +8,6 @@ mod mutable_store;
 mod put_resolved;
 mod query;
 mod service;
+mod storage_usage;
 mod test_utils;
 mod verify;

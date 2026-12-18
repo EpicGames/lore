@@ -259,14 +259,15 @@ impl GrpcInternalServerBuilder<WantsHttp2Config> {
                 self.0.repository_authorizer,
                 self.0.immutable_store,
                 self.0.mutable_store,
-                self.0.hook_dispatcher,
+                self.0.hook_dispatcher.clone(),
                 rpc_timeout,
             ),
         ));
 
         if let Some(lock_store) = self.0.lock_store {
             router = router.add_service(ForwardedLockServiceServer::new(
-                LoreForwardedLockService::new(lock_store, self.0.notification_sender, rpc_timeout),
+                LoreForwardedLockService::new(lock_store, self.0.notification_sender, rpc_timeout)
+                    .with_hook_dispatcher(self.0.hook_dispatcher),
             ));
         }
 

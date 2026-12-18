@@ -33,7 +33,13 @@ impl StorageServiceV1 for LoreStorageService {
         &self,
         request: Request<Streaming<lore_proto::lore::model::v1::Address>>,
     ) -> Result<Response<Self::GetStream>, Status> {
-        get::handler(request, self.immutable_store().clone(), self).await
+        get::handler(
+            request,
+            self.immutable_store().clone(),
+            self.hook_dispatcher(),
+            self,
+        )
+        .await
     }
 
     type GetMetadataStream = GetResponseStream;
@@ -55,6 +61,7 @@ impl StorageServiceV1 for LoreStorageService {
             request,
             self.mutable_store().clone(),
             self.immutable_store().clone(),
+            self.hook_dispatcher(),
             self,
         )
         .await
@@ -71,6 +78,7 @@ impl StorageServiceV1 for LoreStorageService {
             self.repository_authorizer(),
             self.mutable_store().clone(),
             self.immutable_store().clone(),
+            self.hook_dispatcher(),
             self,
         )
         .await
@@ -86,6 +94,7 @@ impl StorageServiceV1 for LoreStorageService {
             request,
             self.repository_authorizer(),
             self.immutable_store().clone(),
+            self.hook_dispatcher(),
             self,
         )
         .await
@@ -108,6 +117,7 @@ impl StorageServiceV1 for LoreStorageService {
             request,
             self.immutable_store().clone(),
             self.repository_authorizer().clone(),
+            self.hook_dispatcher(),
             self,
         )
         .await

@@ -19,6 +19,7 @@ pub mod put;
 pub mod put_resolved;
 pub mod query;
 pub mod session;
+pub mod usage;
 pub mod verify;
 
 pub mod requests {

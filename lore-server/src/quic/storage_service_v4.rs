@@ -27,15 +27,19 @@ use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_authorizer::VerifiedToken;
 use crate::authnz::repository_authorizer::VerifiedTokenOwned;
 use crate::authnz::repository_authorizer::permits_with;
+use crate::hooks::HookDispatcher;
+use crate::hooks::context::STORAGE_PROTOCOL_LORE_STORAGE;
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::attribute_map::ConnectionId;
 use crate::protocol::client_identify::ClientIdentify;
+use crate::protocol::client_identify::ClientUserAgent;
 use crate::protocol::storage::authorize::AuthorizeAction;
 use crate::protocol::storage::authorize::parse_authorize;
 use crate::protocol::storage::connect::TokenVerified;
 use crate::protocol::storage::connect::connection_authorized;
 use crate::protocol::storage::copy::handle_copy;
 use crate::protocol::storage::get::handle_get;
+use crate::protocol::storage::messages::LoreResponse;
 use crate::protocol::storage::messages::MessageHandleError;
 use crate::protocol::storage::messages::MessageParseError;
 use crate::protocol::storage::messages::Response;
@@ -47,6 +51,9 @@ use crate::protocol::storage::query::handle_query;
 use crate::protocol::storage::session::SessionError;
 use crate::protocol::storage::session::SessionMap;
 use crate::protocol::storage::session::correlation_id_or_new;
+use crate::protocol::storage::usage::PutCounts;
+use crate::protocol::storage::usage::UsageWindow;
+use crate::protocol::storage::usage::UsageWindowIdentity;
 use crate::protocol::storage::verify::handle_verify;
 use crate::quic::NO_CONNECTION_ID;
 use crate::quic::NO_CORRELATION_ID;
@@ -55,6 +62,7 @@ use crate::quic::NO_USER_ID;
 use crate::quic::ProtocolErrorInfo;
 use crate::quic::QuicErrorStatus;
 use crate::quic::QuicService;
+use crate::quic::storage_service::ParsedStorageRequest;
 use crate::quic::storage_service::build_storage_protocol_request_span;
 use crate::quic::storage_service::is_internal_error;
 use crate::quic::storage_service::message_handle_error_to_label;
@@ -99,6 +107,59 @@ fn quic_error_v4(error: &MessageHandleError) -> QuicServiceError {
     }
 }
 
+/// The user a usage window names for a session's `user_id`: `<unknown>` for a session without
+/// an identity, as a gRPC call without a token names its caller.
+fn identity_or_unknown(user_id: &str) -> String {
+    if user_id.is_empty() {
+        crate::util::get_user_id_from_token_ref(None)
+    } else {
+        user_id.to_owned()
+    }
+}
+
+/// What a storage command adds to its session's usage window when it succeeds, taken from the
+/// request before the handler consumes it.
+enum Counted {
+    /// A get or a resolved get, counted from the fragment it served.
+    Get,
+    /// A put or a resolved put that stores a fragment.
+    Put(PutCounts),
+    Copy,
+    /// Anything else, a get of metadata alone among them.
+    Nothing,
+}
+
+impl Counted {
+    fn of(request: &ParsedStorageRequest) -> Self {
+        match request {
+            ParsedStorageRequest::Get(_) | ParsedStorageRequest::GetResolved(_) => Counted::Get,
+            ParsedStorageRequest::Put(put) => {
+                Counted::Put(PutCounts::of(put.fragment(), put.payload_len()))
+            }
+            ParsedStorageRequest::PutResolved(resolved) => match resolved.put() {
+                Some(put) => Counted::Put(PutCounts::of(put.fragment(), put.payload_len())),
+                None => Counted::Nothing,
+            },
+            ParsedStorageRequest::Copy(_) => Counted::Copy,
+            _ => Counted::Nothing,
+        }
+    }
+
+    fn record(self, usage: &UsageWindow, response: &LoreResponse) {
+        match (self, response) {
+            (Counted::Get, LoreResponse::Get(get)) => {
+                usage.record_get(&get.fragment, get.payload.len());
+            }
+            (Counted::Get, LoreResponse::GetResolved(get)) => {
+                usage.record_get(&get.fragment, get.payload.len());
+            }
+            (Counted::Put(put), _) => usage.record_put(put),
+            (Counted::Copy, _) => usage.record_copy(),
+            _ => {}
+        }
+    }
+}
+
 #[lore_macro::test_pub]
 pub struct StorageServiceV4 {
     token_verification: Arc<TokenVerification>,
@@ -108,10 +169,13 @@ pub struct StorageServiceV4 {
     mutable_store: Arc<dyn MutableStore>,
     session_map: Arc<SessionMap>,
     user_agent_filter: Arc<UserAgentFilter>,
+    hook_dispatcher: Arc<HookDispatcher>,
 }
 
 impl StorageServiceV4 {
-    /// A storage service for one connection, holding that connection's sessions in `session_map`.
+    /// A storage service for one connection, holding that connection's sessions in `session_map`
+    /// and dispatching their `StorageUsage` hooks through `hook_dispatcher`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         token_verification: Arc<TokenVerification>,
         repository_authorizer: Arc<dyn RepositoryAuthorizer>,
@@ -120,6 +184,7 @@ impl StorageServiceV4 {
         mutable_store: Arc<dyn MutableStore>,
         user_agent_filter: Arc<UserAgentFilter>,
         session_map: SessionMap,
+        hook_dispatcher: Arc<HookDispatcher>,
     ) -> Self {
         Self {
             token_verification,
@@ -129,6 +194,7 @@ impl StorageServiceV4 {
             mutable_store,
             session_map: Arc::new(session_map),
             user_agent_filter,
+            hook_dispatcher,
         }
     }
 
@@ -272,7 +338,24 @@ impl QuicService for StorageServiceV4 {
                 // calls run under what the stores keep for it.
                 let correlation_id = correlation_id_or_new(correlation_id);
                 let held = self.hold_correlation(&correlation_id);
-                match session_map.start(repository, correlation_id, user_id, grants, token, held) {
+                let usage = UsageWindow::open(&self.hook_dispatcher, || UsageWindowIdentity {
+                    repository,
+                    user: identity_or_unknown(&user_id),
+                    user_agent: context
+                        .get::<ClientUserAgent>()
+                        .and_then(|agent| agent.0.clone()),
+                    correlation_id: correlation_id.clone(),
+                    protocol: STORAGE_PROTOCOL_LORE_STORAGE,
+                });
+                match session_map.start(
+                    repository,
+                    correlation_id,
+                    user_id,
+                    grants,
+                    token,
+                    held,
+                    usage,
+                ) {
                     Ok((session_id, correlation_id)) => {
                         debug!(
                             session_id,
@@ -322,6 +405,7 @@ impl QuicService for StorageServiceV4 {
                 let user_id = session.user_id.clone();
                 let token = session.token.clone();
                 let authorized_sources = session.authorized_sources.clone();
+                let usage = session.usage.as_ref().map(|open| open.window().clone());
 
                 // Answered from the session's grants while they are borrowed, so
                 // the per-command check copies nothing. `Some(None)`: the
@@ -351,6 +435,8 @@ impl QuicService for StorageServiceV4 {
                         "Action not permitted".to_string(),
                     ));
                 }
+
+                let counted = usage.as_ref().map(|_| Counted::of(&parsed));
 
                 // Dispatch to standalone handler functions with explicit session context
                 let response = match parsed {
@@ -510,6 +596,9 @@ impl QuicService for StorageServiceV4 {
                     }
                 }?;
 
+                if let (Some(usage), Some(counted)) = (usage, counted) {
+                    counted.record(&usage, &response);
+                }
                 Ok(response.data())
             }
         }

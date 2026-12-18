@@ -883,6 +883,7 @@ impl QuicPublicStreamHandler {
         limits: AdmissionLimits,
         held_limits: HeldLimits,
         user_agent_filter: Arc<UserAgentFilter>,
+        hook_dispatcher: Arc<HookDispatcher>,
     ) -> Self {
         let mut service_store = ServiceStore::default();
 
@@ -935,6 +936,7 @@ impl QuicPublicStreamHandler {
                         mutable_store.clone(),
                         user_agent_filter.clone(),
                         crate::protocol::storage::session::SessionMap::default(),
+                        hook_dispatcher.clone(),
                     );
                     Box::new(
                         StreamHandler::new(Arc::new(v4_service), context, limits)
@@ -2464,7 +2466,9 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         listen_for_termination(shutdown_tx)
     });
 
-    if !is_maintenance {
+    // The storage endpoints below dispatch the `StorageUsage` hooks, so they share the dispatcher
+    // the gRPC endpoints use. A maintenance server registers no hooks.
+    let hook_dispatcher = if !is_maintenance {
         if let Some(auth) = settings.server.auth.as_ref()
             && let Some(jwt_verifier) = jwt_verifier.clone()
         {
@@ -2516,7 +2520,11 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
             .create_enabled_hooks(&settings.hooks)
             .expect("Failed to create hooks from configuration");
 
-        let hook_dispatcher = Arc::new(HookDispatcher::from_hooks_default(enabled_hooks));
+        let hook_dispatcher = Arc::new(
+            HookDispatcher::from_hooks_default(enabled_hooks).with_storage_usage_report_interval(
+                settings.server.storage_usage_report_interval(),
+            ),
+        );
         // One for the process, so that direct and forwarded calls share reads.
         let branch_list_reads = BranchListReads::new(
             settings.feature.as_ref().map_or(
@@ -2611,6 +2619,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 )
             });
         }
+        hook_dispatcher
     } else {
         let grpc_settings = settings
             .server
@@ -2633,7 +2642,8 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 launch_maintenance_grpc_server(grpc_settings, environment, shutdown_rx)
             });
         }
-    }
+        Arc::new(HookDispatcher::empty())
+    };
 
     // the public facing QUIC server. Authentication is via JWT, so the
     // verify_client_certs flag is intentionally false in every shipped
@@ -2644,6 +2654,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     {
         let held_limits = stream_held_limits(quic_settings).context("[server.quic]")?;
         lore_spawn!(endpoints, {
+            let hook_dispatcher = hook_dispatcher.clone();
             let immutable_store = immutable_store.clone();
             let mutable_store = mutable_store.clone();
             let settings = settings.clone();
@@ -2697,6 +2708,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                     limits,
                     held_limits,
                     user_agent_filter,
+                    hook_dispatcher,
                 )),
                 frequency,
                 quic_settings,
@@ -2714,6 +2726,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         let mutable_store = mutable_store.clone();
         let repository_authorizer = repository_authorizer.clone();
         let user_agent_filter = user_agent_filter.clone();
+        let hook_dispatcher = hook_dispatcher.clone();
         let shutdown_rx = _shutdown_rx.clone();
         lore_spawn!(
             endpoints,
@@ -2726,6 +2739,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 jwt_verifier,
                 repository_authorizer,
                 user_agent_filter,
+                hook_dispatcher,
                 shutdown_rx,
             )
         );

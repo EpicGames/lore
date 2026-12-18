@@ -142,6 +142,16 @@ impl Put {
         &self.address
     }
 
+    /// The fragment's metadata as the client sent it.
+    pub fn fragment(&self) -> &Fragment {
+        &self.fragment
+    }
+
+    /// The bytes of payload the client sent.
+    pub fn payload_len(&self) -> usize {
+        self.payload.as_ref().map_or(0, Bytes::len)
+    }
+
     /// Verify the caller holds the content named by the address.
     ///
     /// The payload is that proof: the hash is recomputed from it and compared to

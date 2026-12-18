@@ -13,6 +13,35 @@ pub mod query;
 pub mod service;
 pub mod verify;
 
+/// The usage window of a `lore.storage.v1` streaming call for `repository` by `user_id`. The user
+/// agent comes from `request`'s `user-agent` header. The window is `None` when no `StorageUsage`
+/// hook is registered. The request loop and each item it starts share the window, so it stays open
+/// until the call's last response is produced.
+pub(crate) fn open_usage_window<T>(
+    request: &tonic::Request<T>,
+    hook_dispatcher: &std::sync::Arc<crate::hooks::HookDispatcher>,
+    repository: lore_base::types::RepositoryId,
+    user_id: &str,
+    correlation_id: &str,
+) -> Option<std::sync::Arc<crate::protocol::storage::usage::OpenUsageWindow>> {
+    use crate::protocol::storage::usage::UsageWindow;
+    use crate::protocol::storage::usage::UsageWindowIdentity;
+
+    UsageWindow::open(hook_dispatcher, || UsageWindowIdentity {
+        repository,
+        user: user_id.to_owned(),
+        user_agent: crate::grpc::hook_user_agent(
+            request,
+            hook_dispatcher,
+            crate::hooks::HookPoint::StorageUsage,
+        )
+        .map(std::sync::Arc::from),
+        correlation_id: correlation_id.to_owned(),
+        protocol: crate::hooks::context::STORAGE_PROTOCOL_GRPC,
+    })
+    .map(std::sync::Arc::new)
+}
+
 /// Backpressure limit for streaming storage handlers — matches the QUIC public stream handler's 500 per stream × 8 streams = 4000 per connection so gRPC (single stream per connection) gets equivalent per-connection parallelism.
 pub(crate) const STREAM_PROCESS_LIMIT: usize = 4000;
 

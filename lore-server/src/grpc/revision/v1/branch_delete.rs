@@ -59,11 +59,17 @@ pub async fn handler(
     instrument_provider: &(impl InstrumentProvider + Clone + Send + 'static),
 ) -> Result<Response<BranchDeleteResponse>, Status> {
     require_action(authorizer, &request, Action::Write).await?;
+    let forwarded = forwarded_requests
+        .as_ref()
+        .filter(|forwarded_requests| forwarded_requests.rpc_flags().revision_branch_delete);
     let caller_context = CallerContext::from_original_request(&request)?;
+    let caller_context = if forwarded.is_some() {
+        caller_context.with_forwarded_user_agent(&request)
+    } else {
+        caller_context.with_hook_user_agent(&request, hook_dispatcher, HookPoint::BranchDelete)
+    };
     let req = request.into_inner();
-    if let Some(forwarded_requests) = forwarded_requests
-        && forwarded_requests.rpc_flags().revision_branch_delete
-    {
+    if let Some(forwarded_requests) = forwarded {
         forward_branch_delete(req, caller_context, forwarded_requests).await
     } else {
         branch_delete_implementation(
@@ -100,6 +106,7 @@ async fn forward_branch_delete(
 }
 
 /// This `BranchDeleteRequest` should be fulfilled by this server.
+#[allow(clippy::too_many_arguments)]
 pub async fn branch_delete_implementation(
     req: BranchDeleteRequest,
     caller_context: CallerContext,
@@ -113,6 +120,7 @@ pub async fn branch_delete_implementation(
     let user_id = caller_context.user_id;
     let is_service_account = caller_context.is_service_account;
     let correlation_id = caller_context.correlation_id;
+    let user_agent = caller_context.user_agent;
     let branch_id = BranchId::from(req.id);
 
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
@@ -137,6 +145,7 @@ pub async fn branch_delete_implementation(
                 .hook_point(HookPoint::BranchDelete)
                 .repository(repository_id)
                 .user(user_id)
+                .user_agent(user_agent)
                 .branch(branch_id)
                 .metadata(
                     METADATA_BRANCH_NAME,

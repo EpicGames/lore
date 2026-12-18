@@ -4092,3 +4092,253 @@ mod refused_names {
         .await;
     }
 }
+
+/// What the deprecated `urc.rpc` push handler gives the `BranchPush` post-handler.
+mod handler {
+    use std::future::Future;
+
+    use lore_proto::BranchPushRequest;
+    use lore_server::hooks::HookContext;
+    use lore_server::hooks::HookDispatcher;
+    use lore_server::hooks::HookPoint;
+    use lore_server::hooks::context::METADATA_NEW_LATEST;
+    use lore_server::hooks::context::METADATA_PREVIOUS_LATEST;
+    use lore_telemetry::InstrumentProvider;
+    use lore_transport::grpc::REPOSITORY_ID_KEY;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::grpc::push_protected::allow_all;
+    use crate::notification::testing::MockNotificationSender;
+    use crate::store::test_support::MovingSwapStore;
+    use crate::util::hook_recorder::context_recording_dispatcher;
+    use crate::util::hook_recorder::next_context;
+
+    struct TestInstrumentProvider;
+
+    impl InstrumentProvider for TestInstrumentProvider {
+        fn namespace(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    /// A repository with a branch, and a dispatcher whose post-hook on `BranchPush` records each
+    /// context.
+    struct Fixture {
+        repository: Arc<RepositoryContext>,
+        branch: BranchId,
+        hook_dispatcher: Arc<HookDispatcher>,
+        contexts: UnboundedReceiver<HookContext>,
+    }
+
+    /// Runs `test` on a fresh [`Fixture`], under the stores' execution context.
+    async fn with_fixture<Fut: Future<Output = ()>>(test: impl FnOnce(Fixture) -> Fut) {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("create stores");
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            let (hook_dispatcher, contexts) =
+                context_recording_dispatcher(&[HookPoint::BranchPush]);
+            test(Fixture {
+                repository,
+                branch,
+                hook_dispatcher,
+                contexts,
+            })
+            .await;
+        }))
+        .await;
+    }
+
+    impl Fixture {
+        /// This fixture uses a store that simulates a concurrent push. When a push first tries to
+        /// replace `from`, the store moves the branch's latest from `from` to `to`.
+        fn moving_latest(self, from: Hash, to: Hash) -> Self {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                self.repository.immutable_store.clone(),
+                MovingSwapStore::wrapping(self.repository.mutable_store.clone(), from, to),
+                self.repository.id,
+                allow_all_repositories(),
+            ));
+            Self { repository, ..self }
+        }
+
+        async fn revision(&self, parent_self: Hash, parent_other: Hash, number: u64) -> Hash {
+            serialize_revision(
+                &self.repository,
+                self.branch,
+                parent_self,
+                parent_other,
+                number,
+            )
+            .await
+            .revision()
+        }
+
+        /// Pushes `revision` to the branch through the handler, and returns the context the
+        /// post-hook saw.
+        async fn push(
+            &mut self,
+            revision: Hash,
+            force: bool,
+            fast_forward_merge: bool,
+        ) -> HookContext {
+            let mut request = Request::new(BranchPushRequest {
+                branch: self.branch.into(),
+                revision: revision.into(),
+                force,
+                fast_forward_merge,
+            });
+            request.metadata_mut().insert_bin(
+                REPOSITORY_ID_KEY,
+                tonic::metadata::BinaryMetadataValue::from_bytes(self.repository.id.data()),
+            );
+            request
+                .metadata_mut()
+                .insert("user-agent", MetadataValue::from_static("lore-test/1.0"));
+            let mut notification = MockNotificationSender::new();
+            notification
+                .expect_branch_pushed()
+                .returning(|_, _, _, _, _| ());
+            let response = handler(
+                request,
+                allow_all(),
+                self.repository.immutable_store.clone(),
+                None,
+                self.repository.mutable_store.clone(),
+                Arc::new(notification),
+                &self.hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+                DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &TestInstrumentProvider,
+            )
+            .await
+            .expect("push should answer");
+            assert!(response.into_inner().success, "push should succeed");
+            next_context(&mut self.contexts).await
+        }
+    }
+
+    /// The previous and new latest a context carries.
+    fn latest(ctx: &HookContext) -> (Option<String>, Option<String>) {
+        (
+            ctx.get_metadata(METADATA_PREVIOUS_LATEST)
+                .map(str::to_string),
+            ctx.get_metadata(METADATA_NEW_LATEST).map(str::to_string),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_push_that_creates_the_branch_has_a_zero_previous_latest() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+
+            let ctx = fixture.push(r1, false, false).await;
+
+            assert_eq!(
+                latest(&ctx),
+                (Some(Hash::default().to_string()), Some(r1.to_string()))
+            );
+            assert_eq!(ctx.revision(), Some(r1));
+            assert_eq!(ctx.user_agent(), Some("lore-test/1.0"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_plain_push_replaces_the_previous_latest_with_the_pushed_revision() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+            let r2 = fixture.revision(r1, Hash::default(), 2).await;
+
+            let ctx = fixture.push(r2, false, false).await;
+
+            assert_eq!(latest(&ctx), (Some(r1.to_string()), Some(r2.to_string())));
+            assert_eq!(ctx.revision_number(), Some(2));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_push_of_the_latest_leaves_it_in_place() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+
+            let ctx = fixture.push(r1, false, false).await;
+
+            assert_eq!(latest(&ctx), (Some(r1.to_string()), Some(r1.to_string())));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_push_that_finds_the_latest_moved_replaces_the_latest_it_moved_to() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+            let moved_to = fixture.revision(r1, Hash::default(), 2).await;
+            let sibling = fixture.revision(r1, r1, 2).await;
+            let mut fixture = fixture.moving_latest(r1, moved_to);
+
+            let ctx = fixture.push(sibling, true, false).await;
+
+            assert_eq!(
+                latest(&ctx),
+                (Some(moved_to.to_string()), Some(sibling.to_string()))
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_forced_push_replaces_a_latest_it_does_not_descend_from() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+            let r2 = fixture.revision(r1, Hash::default(), 2).await;
+            fixture.push(r2, false, false).await;
+            let sibling = fixture.revision(r1, r1, 2).await;
+
+            let ctx = fixture.push(sibling, true, false).await;
+
+            assert_eq!(
+                latest(&ctx),
+                (Some(r2.to_string()), Some(sibling.to_string()))
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_fast_forward_merge_has_the_merge_revision_as_new_latest() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+            let r2 = fixture.revision(r1, Hash::default(), 2).await;
+            fixture.push(r2, false, false).await;
+            let divergent = fixture.revision(r1, r1, 2).await;
+
+            let ctx = fixture.push(divergent, false, true).await;
+
+            let merged = branch::load_latest_local(fixture.repository.clone(), fixture.branch)
+                .await
+                .expect("the branch should have a latest");
+            assert_ne!(merged, divergent);
+            assert_eq!(
+                latest(&ctx),
+                (Some(r2.to_string()), Some(merged.to_string()))
+            );
+            assert_eq!(ctx.revision(), Some(divergent));
+        })
+        .await;
+    }
+}

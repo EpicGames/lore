@@ -192,6 +192,7 @@ impl Settings {
         let settings: Settings = settings.try_deserialize()?;
         validate_trace_config(&settings)?;
         validate_feature_config(&settings)?;
+        validate_server_config(&settings.server)?;
         validate_auth_config(&settings)?;
 
         // Logger isn't configured yet.
@@ -396,6 +397,17 @@ fn validate_oidc_config(
 fn validate_trace_config(settings: &Settings) -> Result<(), config::ConfigError> {
     if let Some(traces) = settings.telemetry.as_ref().and_then(|t| t.traces.as_ref()) {
         traces.validate().map_err(trace_config_error_to_config)?;
+    }
+    Ok(())
+}
+
+/// Checks the bounds of the `[server]` settings that their types cannot express.
+#[lore_macro::test_pub]
+fn validate_server_config(server: &ServerSettings) -> Result<(), config::ConfigError> {
+    if server.storage_usage_report_interval_seconds == 0 {
+        return Err(config::ConfigError::Message(
+            "server.storage_usage_report_interval_seconds must be at least 1".to_string(),
+        ));
     }
     Ok(())
 }
@@ -848,6 +860,17 @@ pub struct ServerSettings {
     /// `user_url` name.
     #[serde(default)]
     pub auth_service_client: AuthServiceClientSettings,
+    /// Seconds between the reports an open usage window makes to the `StorageUsage` hooks. At
+    /// least 1: startup refuses 0.
+    #[serde(default = "default_storage_usage_report_interval_seconds")]
+    pub storage_usage_report_interval_seconds: u64,
+}
+
+impl ServerSettings {
+    /// How often an open usage window reports to the `StorageUsage` hooks.
+    pub fn storage_usage_report_interval(&self) -> Duration {
+        Duration::from_secs(self.storage_usage_report_interval_seconds)
+    }
 }
 
 /// The machine server's Unix sockets, one per container, each carrying the storage protocol and
@@ -1083,6 +1106,10 @@ pub struct UserAgentSettings {
     pub user_agent_patterns: Vec<String>,
     #[serde(default)]
     pub unknown_user_agent_sample_rate: f64,
+}
+
+fn default_storage_usage_report_interval_seconds() -> u64 {
+    crate::hooks::dispatch::DEFAULT_STORAGE_USAGE_REPORT_INTERVAL.as_secs()
 }
 
 fn default_connection_close_timeout() -> u16 {

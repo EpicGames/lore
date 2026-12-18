@@ -8,7 +8,7 @@
 //! - Correlation ID for request tracing
 //! - Hook point that triggered the hook
 //! - Repository context
-//! - Optional user, branch, revision, and metadata
+//! - Optional user, user agent, branch, revision, and metadata
 //!
 //! The context is immutable once created. Pre hooks can reject requests via
 //! their return value, and post hooks only act asynchronously on read-only
@@ -21,6 +21,7 @@ use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 
 use crate::hooks::traits::HookPoint;
+use crate::protocol::client_identify::valid_user_agent;
 
 /// Metadata key for the target branch's name. The v1 branch push, create and
 /// delete handlers set it before their pre-handlers run.
@@ -29,6 +30,63 @@ pub const METADATA_BRANCH_NAME: &str = "branch_name";
 /// Metadata key for whether the caller is a service account, `"true"` or
 /// `"false"`. Set wherever [`METADATA_BRANCH_NAME`] is.
 pub const METADATA_IS_SERVICE_ACCOUNT: &str = "is_service_account";
+
+/// Metadata key for the hash of the branch latest a push replaced, zero when the push created the
+/// branch. Set on the `BranchPush` post-handler's context.
+pub const METADATA_PREVIOUS_LATEST: &str = "previous_latest";
+
+/// Metadata key for the hash of the branch latest a push left: the pushed revision after a plain
+/// push, the merge revision after a fast-forward merge. Set on the `BranchPush` post-handler's
+/// context. It differs from [`HookContext::revision`] when the server merged the push or wrote the
+/// pushed revision again with a corrected revision number.
+pub const METADATA_NEW_LATEST: &str = "new_latest";
+
+/// Metadata key for the number of locks an acquisition newly granted to the holder branch, in
+/// decimal. Set on every `Lock` context.
+pub const METADATA_LOCK_COUNT: &str = "lock_count";
+
+/// Metadata key for the user ID of the caller who made a lock request. Set on every `Lock`
+/// context. It differs from [`HookContext::user`], the user the locks are held for, when an
+/// administrator locks on behalf of another user.
+pub const METADATA_CALLER: &str = "caller";
+
+/// Metadata key for the protocol a usage window came from: [`STORAGE_PROTOCOL_LORE_STORAGE`] or
+/// [`STORAGE_PROTOCOL_GRPC`]. Set on every `StorageUsage` context.
+pub const METADATA_STORAGE_PROTOCOL: &str = "storage_protocol";
+
+/// The [`METADATA_STORAGE_PROTOCOL`] value of an authorization on a `lore-storage/0.4`
+/// connection, over QUIC or a Unix domain socket.
+pub const STORAGE_PROTOCOL_LORE_STORAGE: &str = "lore-storage/0.4";
+
+/// The [`METADATA_STORAGE_PROTOCOL`] value of a `lore.storage.v1` streaming call.
+pub const STORAGE_PROTOCOL_GRPC: &str = "lore.storage.v1";
+
+/// Metadata key for the fragments a usage window served by a get or a resolved get. Each
+/// `StorageUsage` total is in decimal and counts since the window's previous report.
+pub const METADATA_GET_COUNT: &str = "get_count";
+
+/// Metadata key for the payload bytes of the fragments a usage window served: what the server
+/// sent the client.
+pub const METADATA_GET_PAYLOAD_BYTES: &str = "get_payload_bytes";
+
+/// Metadata key for the content bytes of the leaf fragments a usage window served. A leaf fragment
+/// is one without the `PayloadFragmented` flag.
+pub const METADATA_GET_LEAF_CONTENT_BYTES: &str = "get_leaf_content_bytes";
+
+/// Metadata key for the fragments a usage window stored by a put or a resolved put.
+pub const METADATA_PUT_COUNT: &str = "put_count";
+
+/// Metadata key for the payload bytes of a usage window's puts: what the client sent.
+pub const METADATA_PUT_PAYLOAD_BYTES: &str = "put_payload_bytes";
+
+/// Metadata key for the content bytes of the leaf fragments a usage window put.
+pub const METADATA_PUT_LEAF_CONTENT_BYTES: &str = "put_leaf_content_bytes";
+
+/// Metadata key for the leaf fragments a usage window put.
+pub const METADATA_LEAF_PUT_COUNT: &str = "leaf_put_count";
+
+/// Metadata key for the fragments a usage window copied.
+pub const METADATA_COPY_COUNT: &str = "copy_count";
 
 /// Context data passed to hooks during execution.
 ///
@@ -41,6 +99,7 @@ pub const METADATA_IS_SERVICE_ACCOUNT: &str = "is_service_account";
 /// - `hook_point` - The extension point that triggered this hook
 /// - `repository` - The repository context for the operation
 /// - `user` - The user performing the operation (optional)
+/// - `user_agent` - The user agent the client sent (optional)
 /// - `branch` - The target branch (optional)
 /// - `revision` - The target revision (optional)
 /// - `revision_number` - The revision number (optional, set after push)
@@ -84,6 +143,7 @@ pub struct HookContext {
     hook_point: HookPoint,
     repository: RepositoryId,
     user: Option<String>,
+    user_agent: Option<String>,
     branch: Option<BranchId>,
     revision: Option<Hash>,
     revision_number: Option<u64>,
@@ -123,6 +183,14 @@ impl HookContext {
         self.user.as_deref()
     }
 
+    /// Returns the user agent the client sent to name its application and version, exactly as
+    /// sent, if it sent a valid one: 1 to 256 bytes of printable ASCII. The client chooses it, so
+    /// it is a claim, not an identity.
+    #[inline]
+    pub fn user_agent(&self) -> Option<&str> {
+        self.user_agent.as_deref()
+    }
+
     /// Returns the target branch for this operation, if set.
     #[inline]
     pub fn branch(&self) -> Option<BranchId> {
@@ -150,6 +218,12 @@ impl HookContext {
         self.revision_number = Some(revision_number);
     }
 
+    /// Adds a metadata entry, so a handler can add what the operation found to the context it
+    /// built for the pre-handlers before passing it to the post-handlers.
+    pub(crate) fn insert_metadata(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.metadata.insert(key.into(), value.into());
+    }
+
     /// Returns a specific metadata value.
     ///
     /// Returns `None` if the key doesn't exist.
@@ -172,6 +246,7 @@ impl std::fmt::Debug for HookContext {
             .field("hook_point", &self.hook_point)
             .field("repository", &self.repository)
             .field("user", &self.user)
+            .field("user_agent", &self.user_agent)
             .field("branch", &self.branch)
             .field("revision", &self.revision)
             .field("revision_number", &self.revision_number)
@@ -210,6 +285,7 @@ pub struct HookContextBuilder {
     hook_point: Option<HookPoint>,
     repository: Option<RepositoryId>,
     user: Option<String>,
+    user_agent: Option<String>,
     branch: Option<BranchId>,
     revision: Option<Hash>,
     revision_number: Option<u64>,
@@ -249,6 +325,15 @@ impl HookContextBuilder {
     /// Sets the user.
     pub fn user(mut self, user: impl Into<String>) -> Self {
         self.user = Some(user.into());
+        self
+    }
+
+    /// Sets the user agent the client sent, if any. A value that isn't 1 to 256 bytes of printable
+    /// ASCII leaves the context without one.
+    pub fn user_agent(mut self, user_agent: Option<impl Into<String>>) -> Self {
+        self.user_agent = user_agent
+            .map(Into::into)
+            .filter(|user_agent| valid_user_agent(user_agent.as_bytes()).is_some());
         self
     }
 
@@ -306,6 +391,7 @@ impl HookContextBuilder {
             hook_point,
             repository,
             user: self.user,
+            user_agent: self.user_agent,
             branch: self.branch,
             revision: self.revision,
             revision_number: self.revision_number,

@@ -100,11 +100,17 @@ use crate::hooks::context::HookContext;
 /// Extension points where hooks can be triggered.
 ///
 /// Each variant corresponds to a specific server operation where registered
-/// hooks will be executed before the operation completes.
+/// hooks will be executed. Every context carries the correlation ID and the
+/// repository, and the user agent when the client sent a valid one
+/// ([`HookContext::user_agent`]). A request a peer forwards carries the user
+/// agent its client sent.
 #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
 pub enum HookPoint {
     /// Triggered when a branch is pushed to.
-    /// Context includes: repository, branch, user, revision
+    /// Context includes: repository, branch, user, revision (the revision the
+    /// client pushed). The post-handler's context also carries the revision
+    /// number of the new branch latest, and the previous and new branch latest
+    /// as the `previous_latest` and `new_latest` metadata entries.
     BranchPush,
 
     /// Triggered when a new branch is created.
@@ -122,6 +128,21 @@ pub enum HookPoint {
     /// Triggered when data is obliterated.
     /// Context includes: repository
     Obliterate,
+
+    /// Triggered after an acquisition grants a branch locks it didn't hold,
+    /// once per acquisition and branch, on the server whose lock store took them.
+    /// Post-handlers only. Context includes: repository, branch (the holder
+    /// branch), user (the user the locks are held for), and the `lock_count`
+    /// and `caller` metadata entries. It carries no revision and no lock keys
+    /// or paths.
+    Lock,
+
+    /// Triggered with a usage window's storage totals since its previous
+    /// report, once every report interval while the window is open and once
+    /// after it ends. Post-handlers only. Context includes: repository, user,
+    /// the `storage_protocol` metadata entry and one metadata entry per total.
+    /// It carries no branch and no revision.
+    StorageUsage,
 }
 
 impl HookPoint {
@@ -133,7 +154,15 @@ impl HookPoint {
             HookPoint::BranchDelete,
             HookPoint::RepositoryCreate,
             HookPoint::Obliterate,
+            HookPoint::Lock,
+            HookPoint::StorageUsage,
         ]
+    }
+
+    /// Whether the server dispatches pre-handlers at this point. `Lock` and
+    /// `StorageUsage` dispatch post-handlers only.
+    pub fn dispatches_pre_handlers(self) -> bool {
+        !matches!(self, HookPoint::Lock | HookPoint::StorageUsage)
     }
 }
 
@@ -145,6 +174,8 @@ impl std::fmt::Display for HookPoint {
             HookPoint::BranchDelete => write!(f, "BranchDelete"),
             HookPoint::RepositoryCreate => write!(f, "RepositoryCreate"),
             HookPoint::Obliterate => write!(f, "Obliterate"),
+            HookPoint::Lock => write!(f, "Lock"),
+            HookPoint::StorageUsage => write!(f, "StorageUsage"),
         }
     }
 }

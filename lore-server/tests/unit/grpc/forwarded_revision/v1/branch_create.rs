@@ -41,6 +41,7 @@ fn make_forwarded_request(
         is_service_account: false,
         correlation_id: String::new(),
         authorization: None,
+        user_agent: None,
     }
     .to_forwarded_request(BranchCreateRequest {
         id: branch_id.into(),
@@ -185,4 +186,53 @@ mod base_branch_create_handler {
         }))
         .await;
     }
+}
+
+/// The peer's hooks see the user agent the original client sent, which the forwarding server
+/// passes on, not the forwarding server's own in the request's `user-agent` header.
+#[tokio::test]
+async fn the_hooks_see_the_original_client_user_agent() {
+    use lore_server::hooks::HookPoint;
+
+    use crate::util::hook_recorder::context_recording_dispatcher;
+    use crate::util::hook_recorder::next_context;
+
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_created()
+        .return_once(|_, _| ());
+    let notification_sender = Arc::new(notification_sender);
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let (hook_dispatcher, mut contexts) =
+            context_recording_dispatcher(&[HookPoint::BranchCreate]);
+        let mut request =
+            make_forwarded_request(repository, BranchId::from(uuid::Uuid::now_v7()), "main");
+        request.metadata_mut().insert(
+            "on-behalf-of-user-agent",
+            tonic::metadata::MetadataValue::from_static("lore-cli/1.2"),
+        );
+        request.metadata_mut().insert(
+            "user-agent",
+            tonic::metadata::MetadataValue::from_static("lore-server/9.9"),
+        );
+
+        handler(
+            request,
+            immutable_store,
+            mutable_store,
+            notification_sender,
+            &hook_dispatcher,
+            &TestInstrumentProvider {},
+        )
+        .await
+        .expect("forwarded create should succeed");
+
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.user_agent(), Some("lore-cli/1.2"));
+    }))
+    .await;
 }

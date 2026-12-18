@@ -33,6 +33,7 @@ use tracing::debug;
 use tracing::info_span;
 
 use super::log_and_code;
+use super::open_usage_window;
 use super::record_latency;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
@@ -40,9 +41,11 @@ use crate::grpc::get_user_id;
 use crate::grpc::interpret_streaming_error;
 use crate::grpc::map_message_handle_error_to_status;
 use crate::grpc::until_request_cancelled;
+use crate::hooks::HookDispatcher;
 use crate::protocol::storage::get::handle_get;
 use crate::protocol::storage::messages::LoreResponse;
 use crate::protocol::storage::messages::MessageHandleError;
+use crate::protocol::storage::usage::UsageWindow;
 use crate::telemetry::StorageProtocol;
 use crate::telemetry::Transport;
 use crate::util::setup_execution;
@@ -62,6 +65,7 @@ async fn get_item(
     correlation_id: String,
     user_id: String,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    usage: Option<&UsageWindow>,
 ) -> Result<storage_v1::GetResponse, Status> {
     let address: Address = request.map_err(interpret_streaming_error)?.into();
 
@@ -91,12 +95,17 @@ async fn get_item(
     };
 
     Ok(match outcome {
-        Ok(response) => storage_v1::GetResponse {
-            address: Some(address.into()),
-            fragment: Some(response.fragment.into()),
-            payload: response.payload,
-            status: Some(lore_proto::lore::model::v1::ItemStatus::ok()),
-        },
+        Ok(response) => {
+            if let Some(usage) = usage {
+                usage.record_get(&response.fragment, response.payload.len());
+            }
+            storage_v1::GetResponse {
+                address: Some(address.into()),
+                fragment: Some(response.fragment.into()),
+                payload: response.payload,
+                status: Some(lore_proto::lore::model::v1::ItemStatus::ok()),
+            }
+        }
         Err(status) => storage_v1::GetResponse {
             address: Some(address.into()),
             status: Some((&status).into()),
@@ -109,11 +118,19 @@ async fn get_item(
 pub async fn handler(
     request: Request<Streaming<lore_proto::lore::model::v1::Address>>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    hook_dispatcher: &Arc<HookDispatcher>,
     instrument_provider: &impl InstrumentProvider,
 ) -> Result<Response<GetResponseStream>, Status> {
     let repository = get_repository(request.metadata())?;
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
+    let usage = open_usage_window(
+        &request,
+        hook_dispatcher,
+        repository,
+        &user_id,
+        &correlation_id,
+    );
     let stream = request.into_inner();
 
     let (tx, rx) = mpsc::channel(super::STREAM_PROCESS_LIMIT);
@@ -142,6 +159,7 @@ pub async fn handler(
 
                     let immutable_store = immutable_store.clone();
                     let tx = tx.clone();
+                    let usage = usage.clone();
                     let correlation_id = correlation_id.clone();
                     let user_id = user_id.clone();
                     let histogram = histogram.clone();
@@ -168,6 +186,7 @@ pub async fn handler(
                                 correlation_id,
                                 user_id,
                                 immutable_store,
+                                usage.as_ref().map(|open| open.window().as_ref()),
                             )
                             .await;
 

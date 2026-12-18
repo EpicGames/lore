@@ -53,6 +53,7 @@ mod entry_permits {
             token,
             authorized_sources: Arc::new(DashSet::new()),
             held: Vec::new(),
+            usage: None,
         }
     }
 
@@ -140,6 +141,7 @@ fn start_assigns_session_id_from_one() {
             None,
             None,
             Vec::new(),
+            None,
         )
         .unwrap();
     assert_eq!(id, 1);
@@ -150,10 +152,26 @@ fn start_increments_session_id() {
     let map = SessionMap::default();
     let repo = random::<RepositoryId>();
     let (id1, _) = map
-        .start(repo, "corr-1".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "corr-1".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     let (id2, _) = map
-        .start(repo, "corr-2".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "corr-2".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     assert_eq!(id1, 1);
     assert_eq!(id2, 2);
@@ -164,10 +182,26 @@ fn start_always_allocates_new_id() {
     let map = SessionMap::default();
     let repo = random::<RepositoryId>();
     let (id1, _) = map
-        .start(repo, "corr-1".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "corr-1".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     let (id2, _) = map
-        .start(repo, "corr-1".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "corr-1".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     assert_ne!(id1, id2);
 }
@@ -177,10 +211,26 @@ fn start_empty_correlation_generates_uuid() {
     let map = SessionMap::default();
     let repo = random::<RepositoryId>();
     let (id1, corr1) = map
-        .start(repo, String::new(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            String::new(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     let (id2, corr2) = map
-        .start(repo, String::new(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            String::new(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     assert_ne!(id1, id2);
     assert!(!corr1.is_empty());
@@ -193,7 +243,15 @@ fn stop_removes_session() {
     let map = SessionMap::default();
     let repo = random::<RepositoryId>();
     let (id, _) = map
-        .start(repo, "corr-1".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "corr-1".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     assert!(map.get(id).is_some());
     map.stop(id).unwrap();
@@ -217,6 +275,7 @@ fn stop_already_stopped_returns_not_found() {
             None,
             None,
             Vec::new(),
+            None,
         )
         .unwrap();
     map.stop(id).unwrap();
@@ -228,11 +287,27 @@ fn start_after_stop_allocates_new_id() {
     let map = SessionMap::default();
     let repo = random::<RepositoryId>();
     let (id1, _) = map
-        .start(repo, "corr-1".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "corr-1".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     map.stop(id1).unwrap();
     let (id2, _) = map
-        .start(repo, "corr-1".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "corr-1".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     assert_ne!(id1, id2);
 }
@@ -249,6 +324,7 @@ fn get_returns_entry_with_user_id() {
             None,
             None,
             Vec::new(),
+            None,
         )
         .unwrap();
     let entry = map.get(id).unwrap();
@@ -275,6 +351,7 @@ fn concurrent_session_limit() {
             None,
             None,
             Vec::new(),
+            None,
         )
         .unwrap();
     }
@@ -285,7 +362,8 @@ fn concurrent_session_limit() {
             String::new(),
             None,
             None,
-            Vec::new()
+            Vec::new(),
+            None,
         ),
         Err(SessionError::LimitReached)
     );
@@ -305,6 +383,7 @@ fn limit_freed_by_stop() {
                 None,
                 None,
                 Vec::new(),
+                None,
             )
             .unwrap();
         ids.push(id);
@@ -316,13 +395,22 @@ fn limit_freed_by_stop() {
             String::new(),
             None,
             None,
-            Vec::new()
+            Vec::new(),
+            None,
         ),
         Err(SessionError::LimitReached)
     );
     map.stop(ids[0]).unwrap();
-    map.start(repo, "freed".into(), String::new(), None, None, Vec::new())
-        .unwrap();
+    map.start(
+        repo,
+        "freed".into(),
+        String::new(),
+        None,
+        None,
+        Vec::new(),
+        None,
+    )
+    .unwrap();
 }
 
 /// Maps sharing a counter skip zero, which names no session, as the counter wraps.
@@ -332,7 +420,15 @@ fn shared_ids_skip_zero_as_the_counter_wraps() {
     let repo = random::<RepositoryId>();
 
     let (last, _) = map
-        .start(repo, "last".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "last".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     let (wrapped, _) = map
         .start(
@@ -342,6 +438,7 @@ fn shared_ids_skip_zero_as_the_counter_wraps() {
             None,
             None,
             Vec::new(),
+            None,
         )
         .unwrap();
 
@@ -356,12 +453,28 @@ fn a_wrapped_counter_skips_an_id_still_in_use() {
     let map = SessionMap::sharing_ids(counter.clone());
     let (held, holder) = (random::<RepositoryId>(), random::<RepositoryId>());
     let (id, _) = map
-        .start(held, "held".into(), String::new(), None, None, Vec::new())
+        .start(
+            held,
+            "held".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     counter.store(id, Ordering::Relaxed);
 
     let (next, _) = map
-        .start(holder, "next".into(), String::new(), None, None, Vec::new())
+        .start(
+            holder,
+            "next".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
 
     assert_eq!(next, id + 1);
@@ -379,10 +492,26 @@ fn an_id_from_one_connection_names_no_session_on_another() {
     let repo = random::<RepositoryId>();
 
     let (issued, _) = first
-        .start(repo, "first".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "first".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
     let (other, _) = second
-        .start(repo, "second".into(), String::new(), None, None, Vec::new())
+        .start(
+            repo,
+            "second".into(),
+            String::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
         .unwrap();
 
     assert_ne!(issued, other);
@@ -399,10 +528,26 @@ fn a_session_keeps_its_holds_until_it_stops_or_its_map_drops() {
     let repo = random::<RepositoryId>();
 
     let (stopped, _) = map
-        .start(repo, "shared".into(), String::new(), None, None, hold())
+        .start(
+            repo,
+            "shared".into(),
+            String::new(),
+            None,
+            None,
+            hold(),
+            None,
+        )
         .unwrap();
-    map.start(repo, "shared".into(), String::new(), None, None, hold())
-        .unwrap();
+    map.start(
+        repo,
+        "shared".into(),
+        String::new(),
+        None,
+        None,
+        hold(),
+        None,
+    )
+    .unwrap();
     assert_eq!(Arc::strong_count(&held), 3);
 
     map.stop(stopped).unwrap();

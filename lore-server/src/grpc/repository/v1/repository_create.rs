@@ -73,18 +73,25 @@ pub async fn handler(
     let is_service_account = get_is_service_account(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
     let authorization = extract_authorization_header(&request);
-    let req = request.into_inner();
+    let forwarded = forwarded_requests
+        .as_ref()
+        .filter(|forwarded_requests| forwarded_requests.rpc_flags().repository_create);
     let caller_context = CallerContext {
         repository_id: RepositoryId::default(), // RepositoryCreate has no pre-existing repository
         user_id,
         is_service_account,
         correlation_id,
         authorization,
+        user_agent: None,
     };
+    let caller_context = if forwarded.is_some() {
+        caller_context.with_forwarded_user_agent(&request)
+    } else {
+        caller_context.with_hook_user_agent(&request, hook_dispatcher, HookPoint::RepositoryCreate)
+    };
+    let req = request.into_inner();
 
-    if let Some(forwarded_requests) = forwarded_requests
-        && forwarded_requests.rpc_flags().repository_create
-    {
+    if let Some(forwarded_requests) = forwarded {
         forward_repository_create(req, caller_context, forwarded_requests).await
     } else {
         repository_create_implementation(
@@ -121,6 +128,7 @@ async fn forward_repository_create(
 }
 
 /// This `RepositoryCreateRequest` should be fulfilled by this server.
+#[allow(clippy::too_many_arguments)]
 pub async fn repository_create_implementation(
     req: RepositoryCreateRequest,
     caller_context: CallerContext,
@@ -133,6 +141,7 @@ pub async fn repository_create_implementation(
     let user_id = caller_context.user_id;
     let correlation_id = caller_context.correlation_id;
     let authorization = caller_context.authorization;
+    let user_agent = caller_context.user_agent;
 
     let id = requested_repository_id(&req.id)?;
     let name = req.name;
@@ -162,6 +171,7 @@ pub async fn repository_create_implementation(
                 .hook_point(HookPoint::RepositoryCreate)
                 .repository(id)
                 .user(user_id)
+                .user_agent(user_agent)
                 .build();
 
             hook_dispatcher

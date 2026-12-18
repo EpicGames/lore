@@ -27,6 +27,7 @@ fn make_forwarded_request(repository: RepositoryId) -> Request<BranchListRequest
         is_service_account: false,
         correlation_id: String::new(),
         authorization: None,
+        user_agent: None,
     }
     .to_forwarded_request(BranchListRequest {
         creator: None,

@@ -147,6 +147,123 @@ mod from_forwarded_request {
         let ctx = CallerContext::from_forwarded_request(&request).unwrap();
         assert_eq!(ctx.authorization, None);
     }
+
+    /// The user agent `on-behalf-of-user-agent` gives a forwarded request from `alice`.
+    fn forwarded_user_agent(value: Option<&str>) -> Option<String> {
+        let mut request = Request::new(());
+        insert_repository(&mut request, random::<RepositoryId>());
+        request
+            .metadata_mut()
+            .insert("on-behalf-of-user-id", "alice".parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("user-agent", "lore-server/9.9".parse().unwrap());
+        if let Some(value) = value {
+            request
+                .metadata_mut()
+                .insert("on-behalf-of-user-agent", value.parse().unwrap());
+        }
+        CallerContext::from_forwarded_request(&request)
+            .unwrap()
+            .user_agent
+    }
+
+    #[test]
+    fn user_agent_is_extracted_when_present() {
+        assert_eq!(
+            forwarded_user_agent(Some("lore-cli/1.2")).as_deref(),
+            Some("lore-cli/1.2")
+        );
+    }
+
+    /// A peer that predates the header sends none, and the request's own `user-agent` header,
+    /// which names the peer's gRPC client, is not the caller's.
+    #[test]
+    fn user_agent_is_none_when_absent() {
+        assert_eq!(forwarded_user_agent(None), None);
+    }
+
+    #[test]
+    fn user_agent_is_none_when_invalid() {
+        assert_eq!(forwarded_user_agent(Some(&"a".repeat(257))), None);
+        assert_eq!(forwarded_user_agent(Some("lore\tcli")), None);
+        assert_eq!(
+            forwarded_user_agent(Some(&"a".repeat(256))).as_deref(),
+            Some("a".repeat(256).as_str())
+        );
+    }
+}
+
+mod with_hook_user_agent {
+    use lore_server::hooks::HookPoint;
+
+    use super::*;
+    use crate::util::hook_recorder::post_recording_dispatcher;
+
+    fn user_agent(hook_points: &'static [HookPoint]) -> Option<String> {
+        let (dispatcher, _received) = post_recording_dispatcher(hook_points);
+        let request = request_from_client("lore-cli/1.2");
+        CallerContext::from_original_request(&request)
+            .unwrap()
+            .with_hook_user_agent(&request, &dispatcher, HookPoint::Lock)
+            .user_agent
+    }
+
+    #[tokio::test]
+    async fn reads_the_header_when_a_hook_is_registered_for_the_point() {
+        assert_eq!(
+            user_agent(&[HookPoint::Lock]).as_deref(),
+            Some("lore-cli/1.2")
+        );
+    }
+
+    #[tokio::test]
+    async fn is_none_without_a_hook_for_the_point() {
+        assert_eq!(user_agent(&[HookPoint::BranchCreate]), None);
+    }
+
+    #[tokio::test]
+    async fn is_none_for_an_invalid_header() {
+        let (dispatcher, _received) = post_recording_dispatcher(&[HookPoint::Lock]);
+        let request = request_from_client("lore\tcli");
+        let ctx = CallerContext::from_original_request(&request)
+            .unwrap()
+            .with_hook_user_agent(&request, &dispatcher, HookPoint::Lock);
+        assert_eq!(ctx.user_agent, None);
+    }
+}
+
+mod with_forwarded_user_agent {
+    use super::*;
+
+    fn user_agent(header: &str) -> Option<String> {
+        let request = request_from_client(header);
+        CallerContext::from_original_request(&request)
+            .unwrap()
+            .with_forwarded_user_agent(&request)
+            .user_agent
+    }
+
+    #[test]
+    fn reads_the_header_without_a_local_hook() {
+        assert_eq!(user_agent("lore-cli/1.2").as_deref(), Some("lore-cli/1.2"));
+    }
+
+    #[test]
+    fn is_none_for_an_invalid_header() {
+        assert_eq!(user_agent("lore\tcli"), None);
+    }
+}
+
+/// A request as a client sends it, naming a repository and carrying `user_agent` as its
+/// `user-agent` header.
+fn request_from_client(user_agent: &str) -> Request<()> {
+    let mut request = Request::new(());
+    insert_repository(&mut request, random::<RepositoryId>());
+    request
+        .metadata_mut()
+        .insert("user-agent", user_agent.parse().unwrap());
+    request
 }
 
 mod classify_forwarded_result {
@@ -214,6 +331,7 @@ mod to_forwarded_request {
             is_service_account: false,
             correlation_id: "corr-789".into(),
             authorization: authorization.map(|s| s.to_string()),
+            user_agent: None,
         }
     }
 
@@ -280,5 +398,35 @@ mod to_forwarded_request {
             let recovered = CallerContext::from_forwarded_request(&forwarded).unwrap();
             assert_eq!(recovered.is_service_account, is_service_account);
         }
+    }
+
+    #[test]
+    fn round_trip_preserves_user_agent() {
+        let ctx = CallerContext {
+            user_agent: Some("lore-cli/1.2 (linux)".into()),
+            ..make_context(random::<RepositoryId>(), None)
+        };
+
+        let forwarded = ctx.to_forwarded_request(()).unwrap();
+        let recovered = CallerContext::from_forwarded_request(&forwarded).unwrap();
+        assert_eq!(
+            recovered.user_agent.as_deref(),
+            Some("lore-cli/1.2 (linux)")
+        );
+    }
+
+    #[test]
+    fn user_agent_is_absent_when_none() {
+        let ctx = make_context(random::<RepositoryId>(), None);
+
+        let forwarded = ctx.to_forwarded_request(()).unwrap();
+        assert!(
+            forwarded
+                .metadata()
+                .get("on-behalf-of-user-agent")
+                .is_none()
+        );
+        let recovered = CallerContext::from_forwarded_request(&forwarded).unwrap();
+        assert_eq!(recovered.user_agent, None);
     }
 }

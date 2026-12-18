@@ -9,6 +9,10 @@
 # - BranchDelete: The deletion of a branch
 # - RepositoryCreate: The creation of a repository
 # - Obliterate: The obliteration of content
+# - Lock: An acquisition that grants a branch new locks (post-handlers only)
+# - StorageUsage: A report of one user's storage traffic in one repository,
+#   every server.storage_usage_report_interval_seconds and when the traffic
+#   ends (post-handlers only)
 #
 # A hook's pre-handler runs before the operation, which waits for it and
 # fails when it refuses. A hook's post-handler runs after the operation
@@ -35,7 +39,8 @@
 # environment and reads standard input from the null device.
 #
 # Placeholders in `args`: {hook_point}, {correlation_id}, {repository},
-# {user}, {branch}, {revision}, {revision_number}, {metadata:<key>}.
+# {user}, {user_agent}, {branch}, {revision}, {revision_number},
+# {metadata:<key>}.
 # Write {{ and }} for literal braces. An input the operation doesn't
 # provide renders as an empty string.
 #

@@ -16,4 +16,5 @@ mod put;
 mod put_resolved;
 mod query;
 mod session;
+mod usage;
 mod verify;

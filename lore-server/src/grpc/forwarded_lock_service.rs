@@ -24,6 +24,7 @@ use super::lock_service::status_implementation;
 use super::lock_service::unlock_implementation;
 use super::timeout_grpc;
 use crate::grpc::forwarded_requests::CallerContext;
+use crate::hooks::HookDispatcher;
 
 /// Serves the lock RPCs a peer forwards on behalf of its client, from this server's lock store.
 #[derive(Clone)]
@@ -31,6 +32,7 @@ pub struct LoreForwardedLockService {
     lock_store: Arc<dyn LockStore>,
     notification: Arc<dyn NotificationSender>,
     rpc_timeout: Duration,
+    hook_dispatcher: Arc<HookDispatcher>,
 }
 
 impl LoreForwardedLockService {
@@ -43,7 +45,15 @@ impl LoreForwardedLockService {
             lock_store,
             notification,
             rpc_timeout,
+            hook_dispatcher: Arc::new(HookDispatcher::empty()),
         }
+    }
+
+    /// Dispatches the `Lock` hooks of the locks this server's store takes through
+    /// `hook_dispatcher`, instead of a dispatcher without hooks.
+    pub fn with_hook_dispatcher(mut self, hook_dispatcher: Arc<HookDispatcher>) -> Self {
+        self.hook_dispatcher = hook_dispatcher;
+        self
     }
 }
 
@@ -61,12 +71,14 @@ pub async fn query_handler(
 }
 
 /// Handler that takes a `Lock` request forwarded on from a peer's `LockService`,
-/// which has already authorized the caller, and locks on the caller's behalf.
+/// which has already authorized the caller, and locks on the caller's behalf. This
+/// server's store takes the locks, so this server dispatches their `Lock` hooks.
 #[tracing::instrument(name = "ForwardedLock::Lock::Handler", skip_all)]
 pub async fn lock_handler(
     request: Request<LockRequest>,
     lock_store: &dyn LockStore,
     notification: &dyn NotificationSender,
+    hook_dispatcher: &HookDispatcher,
 ) -> Result<Response<LockResponse>, Status> {
     let caller_context = CallerContext::from_forwarded_request(&request)?;
 
@@ -75,6 +87,7 @@ pub async fn lock_handler(
         caller_context,
         lock_store,
         notification,
+        hook_dispatcher,
     )
     .await
 }
@@ -133,6 +146,7 @@ impl ForwardedLockService for LoreForwardedLockService {
                 request,
                 self.lock_store.as_ref(),
                 self.notification.as_ref(),
+                &self.hook_dispatcher,
             ),
         )
         .await

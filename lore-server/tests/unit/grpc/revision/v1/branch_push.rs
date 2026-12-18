@@ -1643,3 +1643,231 @@ mod handler {
         .await;
     }
 }
+
+/// The previous and new branch latest, and the user agent, the `BranchPush` post-handler sees.
+mod push_outcome {
+    use std::future::Future;
+
+    use lore_server::hooks::HookContext;
+    use lore_server::hooks::HookPoint;
+    use lore_server::hooks::context::METADATA_NEW_LATEST;
+    use lore_server::hooks::context::METADATA_PREVIOUS_LATEST;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::util::hook_recorder::context_recording_dispatcher;
+    use crate::util::hook_recorder::next_context;
+
+    /// A repository with a `main` branch, and a dispatcher whose post-hook on `BranchPush` records
+    /// each context.
+    struct Fixture {
+        repository: RepositoryId,
+        repository_context: Arc<RepositoryContext>,
+        main: BranchId,
+        hook_dispatcher: Arc<HookDispatcher>,
+        contexts: UnboundedReceiver<HookContext>,
+    }
+
+    /// Runs `test` on a fresh [`Fixture`], under the stores' execution context.
+    async fn with_fixture<Fut: Future<Output = ()>>(test: impl FnOnce(Fixture) -> Fut) {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                repository,
+                allow_all_repositories(),
+            ));
+            let main = create_root_branch(&repository_context, "main").await;
+            let (hook_dispatcher, contexts) =
+                context_recording_dispatcher(&[HookPoint::BranchPush]);
+            test(Fixture {
+                repository,
+                repository_context,
+                main,
+                hook_dispatcher,
+                contexts,
+            })
+            .await;
+        }))
+        .await;
+    }
+
+    impl Fixture {
+        /// Pushes as `request` says, and returns the context the post-hook saw.
+        async fn push(&mut self, request: Request<BranchPushRequest>) -> HookContext {
+            let mut notification_sender = MockNotificationSender::new();
+            notification_sender
+                .expect_branch_pushed()
+                .returning(|_, _, _, _, _| ());
+            handler(
+                request,
+                allow_all(),
+                self.repository_context.immutable_store.clone(),
+                None,
+                self.repository_context.mutable_store.clone(),
+                Arc::new(notification_sender),
+                &self.hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &TestInstrumentProvider {},
+            )
+            .await
+            .expect("push should succeed");
+            next_context(&mut self.contexts).await
+        }
+
+        fn request(
+            &self,
+            revision: Hash,
+            force: bool,
+            fast_forward_merge: bool,
+        ) -> Request<BranchPushRequest> {
+            make_request(
+                self.repository,
+                self.main,
+                revision,
+                force,
+                fast_forward_merge,
+            )
+        }
+
+        async fn revision(&self, parent_self: Hash, parent_other: Hash, number: u64) -> Hash {
+            build_state_revision(&self.repository_context, parent_self, parent_other, number).await
+        }
+    }
+
+    /// The previous and new latest a context carries.
+    fn latest(ctx: &HookContext) -> (Option<&str>, Option<&str>) {
+        (
+            ctx.get_metadata(METADATA_PREVIOUS_LATEST),
+            ctx.get_metadata(METADATA_NEW_LATEST),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_push_that_creates_the_branch_has_a_zero_previous_latest() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+
+            let ctx = fixture.push(fixture.request(r1, false, false)).await;
+
+            let zero = Hash::default().to_string();
+            assert_eq!(
+                latest(&ctx),
+                (Some(zero.as_str()), Some(r1.to_string().as_str()))
+            );
+            assert_eq!(ctx.revision(), Some(r1));
+            assert_eq!(ctx.revision_number(), Some(1));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_plain_push_replaces_the_previous_latest_with_the_pushed_revision() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(fixture.request(r1, false, false)).await;
+            let r2 = fixture.revision(r1, Hash::default(), 2).await;
+
+            let ctx = fixture.push(fixture.request(r2, false, false)).await;
+
+            assert_eq!(
+                latest(&ctx),
+                (Some(r1.to_string().as_str()), Some(r2.to_string().as_str()))
+            );
+            assert_eq!(ctx.revision(), Some(r2));
+            assert_eq!(ctx.revision_number(), Some(2));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_forced_push_replaces_a_latest_it_does_not_descend_from() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(fixture.request(r1, false, false)).await;
+            let r2 = fixture.revision(r1, Hash::default(), 2).await;
+            fixture.push(fixture.request(r2, false, false)).await;
+            // Rooted at r1 while main is at r2; `parent_other` tells it apart from r2.
+            let sibling = fixture.revision(r1, r1, 2).await;
+
+            let ctx = fixture.push(fixture.request(sibling, true, false)).await;
+
+            assert_eq!(
+                latest(&ctx),
+                (
+                    Some(r2.to_string().as_str()),
+                    Some(sibling.to_string().as_str())
+                )
+            );
+            assert_eq!(ctx.revision(), Some(sibling));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_fast_forward_merge_has_the_merge_revision_as_new_latest() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(fixture.request(r1, false, false)).await;
+            let r2 = fixture.revision(r1, Hash::default(), 2).await;
+            fixture.push(fixture.request(r2, false, false)).await;
+            let divergent = fixture.revision(r1, r1, 2).await;
+
+            let ctx = fixture.push(fixture.request(divergent, false, true)).await;
+
+            let merged =
+                branch::load_latest_local(fixture.repository_context.clone(), fixture.main)
+                    .await
+                    .expect("main should have a latest");
+            assert_ne!(merged, divergent);
+            assert_eq!(
+                latest(&ctx),
+                (
+                    Some(r2.to_string().as_str()),
+                    Some(merged.to_string().as_str())
+                )
+            );
+            assert_eq!(ctx.revision(), Some(divergent));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_contexts_carry_the_user_agent_header() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            let mut request = fixture.request(r1, false, false);
+            request.metadata_mut().insert(
+                "user-agent",
+                "lore-cli/1.2 (linux)".parse().expect("a header value"),
+            );
+
+            let ctx = fixture.push(request).await;
+
+            assert_eq!(ctx.user_agent(), Some("lore-cli/1.2 (linux)"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_user_agent_header_past_the_limit_is_absent() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            let mut request = fixture.request(r1, false, false);
+            request.metadata_mut().insert(
+                "user-agent",
+                "a".repeat(257).parse().expect("a header value"),
+            );
+
+            let ctx = fixture.push(request).await;
+
+            assert_eq!(ctx.user_agent(), None);
+        })
+        .await;
+    }
+}

@@ -32,6 +32,7 @@ use tracing::debug;
 use tracing::info_span;
 
 use super::log_and_code;
+use super::open_usage_window;
 use super::record_latency;
 use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
@@ -42,9 +43,12 @@ use crate::grpc::interpret_streaming_error;
 use crate::grpc::map_message_handle_error_to_status;
 use crate::grpc::require_action;
 use crate::grpc::until_request_cancelled;
+use crate::hooks::HookDispatcher;
 use crate::protocol::storage::messages::LoreResponse;
 use crate::protocol::storage::put::UnvalidatedPut;
 use crate::protocol::storage::put::handle_put;
+use crate::protocol::storage::usage::PutCounts;
+use crate::protocol::storage::usage::UsageWindow;
 use crate::telemetry::StorageProtocol;
 use crate::telemetry::Transport;
 use crate::util::setup_execution;
@@ -64,6 +68,7 @@ async fn put_item(
     correlation_id: String,
     user_id: String,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    usage: Option<&UsageWindow>,
 ) -> Result<storage_v1::PutResponse, Status> {
     let request = request.map_err(interpret_streaming_error)?;
     let address: Address = request
@@ -85,7 +90,12 @@ async fn put_item(
                     match handle_put(&put, repository, correlation_id, user_id, immutable_store)
                         .await
                     {
-                        Ok(LoreResponse::Put(_)) => Ok(()),
+                        Ok(LoreResponse::Put(_)) => {
+                            if let Some(usage) = usage {
+                                usage.record_put(PutCounts::of(put.fragment(), put.payload_len()));
+                            }
+                            Ok(())
+                        }
                         Ok(_) => Err(Status::internal(
                             "Put handler returned the wrong response type",
                         )),
@@ -114,12 +124,20 @@ pub async fn handler(
     request: Request<Streaming<storage_v1::PutRequest>>,
     authorizer: &Arc<dyn RepositoryAuthorizer>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    hook_dispatcher: &Arc<HookDispatcher>,
     instrument_provider: &impl InstrumentProvider,
 ) -> Result<Response<PutResponseStream>, Status> {
     require_action(authorizer, &request, Action::Write).await?;
     let repository = get_repository(request.metadata())?;
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
+    let usage = open_usage_window(
+        &request,
+        hook_dispatcher,
+        repository,
+        &user_id,
+        &correlation_id,
+    );
 
     let stream = request.into_inner();
 
@@ -149,6 +167,7 @@ pub async fn handler(
 
                     let immutable_store = immutable_store.clone();
                     let tx = tx.clone();
+                    let usage = usage.clone();
                     let correlation_id = correlation_id.clone();
                     let user_id = user_id.clone();
                     let histogram = histogram.clone();
@@ -169,9 +188,15 @@ pub async fn handler(
                             let start = Instant::now();
                             let metric_context = create_operation_context_attribute("put");
 
-                            let outcome =
-                                put_item(req, repository, correlation_id, user_id, immutable_store)
-                                    .await;
+                            let outcome = put_item(
+                                req,
+                                repository,
+                                correlation_id,
+                                user_id,
+                                immutable_store,
+                                usage.as_ref().map(|open| open.window().as_ref()),
+                            )
+                            .await;
 
                             let code = log_and_code(&outcome);
                             record_latency(&histogram, start, code, metric_context);

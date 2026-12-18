@@ -48,6 +48,9 @@ pub enum LockQuery {
 pub trait LockStore: Send + Sync {
     /// Acquire locks for all of the requested resources. If any resource cannot be locked the
     /// entire operation will fail.
+    ///
+    /// Returns the locks this call newly granted: a resource whose lock `owner_id` already holds
+    /// is left out.
     async fn lock_resources(
         &self,
         owner_id: &str,

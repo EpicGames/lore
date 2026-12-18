@@ -74,7 +74,7 @@ mod client_identify {
 
         let request = ParsedReplicationStoreRequest::ClientIdentify(ClientIdentifyHandler {
             message: ClientIdentify {
-                user_agent: Some("my-client/1.0".to_string()),
+                user_agent: Some(Arc::from("my-client/1.0")),
                 is_trusted: true,
             },
         });
@@ -97,7 +97,7 @@ mod client_identify {
         let context = Arc::new(AttributeMap::default());
         let request = ParsedReplicationStoreRequest::ClientIdentify(ClientIdentifyHandler {
             message: ClientIdentify {
-                user_agent: Some("my-client/1.0".to_string()),
+                user_agent: Some(Arc::from("my-client/1.0")),
                 is_trusted: true,
             },
         });

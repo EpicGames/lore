@@ -32,6 +32,10 @@ use crate::grpc::forwarded_requests::revision_service::GrpcForwardedRevisionServ
 use crate::grpc::get_is_service_account;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
+use crate::grpc::hook_user_agent;
+use crate::grpc::metadata_user_agent;
+use crate::hooks::HookDispatcher;
+use crate::hooks::HookPoint;
 use crate::settings::GrpcInternalClientSettings;
 use crate::tls::load_client_tls;
 
@@ -41,6 +45,7 @@ pub type ForwardedRequestResult<T> = Result<Result<Response<T>, Status>, Interna
 const ON_BEHALF_OF_USER_ID_FIELD: &str = "on-behalf-of-user-id";
 const ON_BEHALF_OF_AUTHORIZATION_FIELD: &str = "on-behalf-of-authorization";
 const ON_BEHALF_OF_SERVICE_ACCOUNT_FIELD: &str = "on-behalf-of-service-account";
+const ON_BEHALF_OF_USER_AGENT_FIELD: &str = "on-behalf-of-user-agent";
 
 /// Classify what a forwarded call returned.
 ///
@@ -78,11 +83,18 @@ pub struct CallerContext {
     pub is_service_account: bool,
     pub correlation_id: String,
     pub authorization: Option<String>,
+    /// The user agent of the end user's client, for the hook contexts the RPC builds. `None` when
+    /// the client sent no valid user agent
+    /// ([`valid_user_agent`](crate::protocol::client_identify::valid_user_agent)), or when the
+    /// server that first received the RPC did not capture it.
+    pub user_agent: Option<String>,
 }
 
 impl CallerContext {
-    /// Create the caller context from this original request. Call this function
-    /// from the server that is the first one to receive an RPC from an end user client
+    /// Creates the caller context from the original request. Call this function on the first
+    /// server to receive an RPC from an end user's client. It doesn't capture the user agent. For
+    /// an RPC that a hook may observe, [`Self::with_hook_user_agent`] and
+    /// [`Self::with_forwarded_user_agent`] capture it.
     pub fn from_original_request<T>(request: &Request<T>) -> Result<Self, Status> {
         Ok(Self {
             repository_id: get_repository(request.metadata())?,
@@ -98,11 +110,31 @@ impl CallerContext {
                         .map_err(|_err| Status::internal("invalid `authorization` header"))
                 })
                 .transpose()?,
+            user_agent: None,
         })
     }
 
-    /// Wraps `body` in a `Request` and stamps the caller's identity into the
-    /// metadata so the receiving server can reconstruct this context via
+    /// Sets the user agent from the original `request`'s `user-agent` header when a hook is
+    /// registered for `point` on this server. Otherwise it reads no header.
+    pub fn with_hook_user_agent<T>(
+        mut self,
+        request: &Request<T>,
+        hook_dispatcher: &HookDispatcher,
+        point: HookPoint,
+    ) -> Self {
+        self.user_agent = hook_user_agent(request, hook_dispatcher, point);
+        self
+    }
+
+    /// Sets the user agent from the original `request`'s `user-agent` header, for an RPC a peer
+    /// fulfils: this server can't see whether the peer's hooks observe it.
+    pub fn with_forwarded_user_agent<T>(mut self, request: &Request<T>) -> Self {
+        self.user_agent = metadata_user_agent(request.metadata(), "user-agent");
+        self
+    }
+
+    /// Wraps `body` in a `Request` and stamps the caller's identity and user agent
+    /// into the metadata so the receiving server can reconstruct this context via
     /// [`Self::from_forwarded_request`].
     pub fn to_forwarded_request<T>(&self, body: T) -> Result<Request<T>, Status> {
         let mut request = Request::new(body);
@@ -133,6 +165,13 @@ impl CallerContext {
             request
                 .metadata_mut()
                 .insert(ON_BEHALF_OF_AUTHORIZATION_FIELD, value);
+        }
+        if let Some(user_agent) = &self.user_agent
+            && let Ok(value) = user_agent.parse()
+        {
+            request
+                .metadata_mut()
+                .insert(ON_BEHALF_OF_USER_AGENT_FIELD, value);
         }
         Ok(request)
     }
@@ -168,6 +207,8 @@ impl CallerContext {
                     })
                 })
                 .transpose()?,
+            // Absent from a peer that predates the field.
+            user_agent: metadata_user_agent(request.metadata(), ON_BEHALF_OF_USER_AGENT_FIELD),
         })
     }
 }

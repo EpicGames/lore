@@ -32,6 +32,7 @@ use lore_server::auth::jwt::AuthorizationToken;
 use lore_server::auth::jwt::JwtVerifier;
 use lore_server::auth::jwt::ResourcePermission;
 use lore_server::authnz::repository_authorizer::AuthClientAuthorizer;
+use lore_server::hooks::HookDispatcher;
 use lore_server::settings::UdsSettings;
 use lore_server::uds::bind_sockets;
 use lore_server::uds::launch_uds_server;
@@ -346,6 +347,7 @@ async fn serve(
             crate::util::test_support::auth_channel("https://auth.invalid"),
         )),
         Arc::new(UserAgentFilter::default()),
+        Arc::new(HookDispatcher::empty()),
         shutdown,
     )
     .await

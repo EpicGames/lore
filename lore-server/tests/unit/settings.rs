@@ -3168,3 +3168,49 @@ mod load {
         assert_ne!(without, with);
     }
 }
+
+mod storage_usage_report_interval_seconds {
+    use super::*;
+
+    /// Loads the settings from the built-in defaults and `local` as `local.toml`, with no
+    /// `LORE__` variable in the environment.
+    fn load(local: &str) -> Result<Settings, config::ConfigError> {
+        let config = lore_base::test_util::TempDir::new("lore-server-usage-interval-");
+        fs::write(config.path().join("local.toml"), local).expect("the local config is written");
+        temp_env::with_vars(Vec::<(String, Option<&str>)>::new(), || {
+            let unset: Vec<(String, Option<&str>)> = std::env::vars()
+                .map(|(name, _)| name)
+                .filter(|name| name.starts_with("LORE__"))
+                .chain(["LORE_PLATFORM_REGION".to_string()])
+                .map(|name| (name, None))
+                .collect();
+            temp_env::with_vars(unset, || {
+                Settings::load(config.path().to_str(), None).map(|(settings, _)| settings)
+            })
+        })
+    }
+
+    #[test]
+    fn defaults_to_an_hour() {
+        let settings = load("").expect("the settings load");
+
+        assert_eq!(settings.server.storage_usage_report_interval_seconds, 3600);
+        assert_eq!(
+            settings.server.storage_usage_report_interval(),
+            std::time::Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn keeps_a_configured_interval() {
+        let settings =
+            load("[server]\nstorage_usage_report_interval_seconds = 1").expect("the settings load");
+
+        assert_eq!(settings.server.storage_usage_report_interval_seconds, 1);
+    }
+
+    #[test]
+    fn refuses_zero() {
+        assert!(load("[server]\nstorage_usage_report_interval_seconds = 0").is_err());
+    }
+}

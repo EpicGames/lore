@@ -73,6 +73,7 @@ use crate::auth::jwt::TokenVerification;
 use crate::authnz::repository_authorizer::AuthorizerSelection;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_authorizer::select_repository_authorizer;
+use crate::hooks::HookDispatcher;
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::storage::session::SessionMap;
 use crate::quic::ProtocolErrorInfo;
@@ -114,6 +115,7 @@ struct Shared {
     token_verification: Arc<TokenVerification>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     user_agent_filter: Arc<UserAgentFilter>,
+    hook_dispatcher: Arc<HookDispatcher>,
     limits: Limits,
     max_connections: usize,
     handler_timeout: Duration,
@@ -131,6 +133,7 @@ impl Shared {
             self.mutable_store.clone(),
             self.user_agent_filter.clone(),
             SessionMap::sharing_ids(SESSION_IDS.clone()),
+            self.hook_dispatcher.clone(),
         )
     }
 }
@@ -231,6 +234,7 @@ pub async fn launch_uds_server(
     jwt_verifier: JwtVerifier,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     user_agent_filter: Arc<UserAgentFilter>,
+    hook_dispatcher: Arc<HookDispatcher>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let Bound { listeners, forward } = bound;
@@ -241,6 +245,7 @@ pub async fn launch_uds_server(
         token_verification: Arc::new(TokenVerification::Verify(jwt_verifier)),
         repository_authorizer,
         user_agent_filter,
+        hook_dispatcher,
         limits: Limits {
             credits: (settings.credits as usize).clamp(1, MAX_CREDITS),
             credit_bytes: (settings.credit_bytes as usize).max(2 * MAX_MESSAGE),

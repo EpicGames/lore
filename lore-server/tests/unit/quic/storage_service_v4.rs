@@ -8,6 +8,7 @@ use lore_server::auth::jwt::TokenVerification;
 use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
 use lore_server::authnz::repository_authorizer::VerifiedToken;
+use lore_server::hooks::HookDispatcher;
 use lore_server::protocol::attribute_map::AttributeMap;
 use lore_server::protocol::storage::messages::MessageHandleError;
 use lore_server::protocol::storage::session::MAX_CONCURRENT_SESSIONS;
@@ -27,6 +28,18 @@ fn make_service(
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
 ) -> StorageServiceV4 {
+    make_service_dispatching_to(
+        immutable_store,
+        mutable_store,
+        Arc::new(HookDispatcher::empty()),
+    )
+}
+
+fn make_service_dispatching_to(
+    immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    hook_dispatcher: Arc<HookDispatcher>,
+) -> StorageServiceV4 {
     StorageServiceV4::new(
         Arc::new(TokenVerification::Ignore),
         Arc::new(lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer),
@@ -35,6 +48,7 @@ fn make_service(
         mutable_store,
         Arc::new(UserAgentFilter::default()),
         SessionMap::default(),
+        hook_dispatcher,
     )
 }
 
@@ -82,7 +96,7 @@ async fn parse_client_identify_stores_value() {
     let ParsedStorageRequestV4::ClientIdentify(ci) = parsed else {
         panic!("wrong variant");
     };
-    assert_eq!(ci.user_agent, Some("my-client/1.0".to_string()));
+    assert_eq!(ci.user_agent.as_deref(), Some("my-client/1.0"));
 }
 
 #[tokio::test]
@@ -92,7 +106,7 @@ async fn run_request_handler_client_identify_returns_empty_ok() {
     let service = make_service(immutable_store, mutable_store);
 
     let ci = lore_server::protocol::client_identify::ClientIdentify {
-        user_agent: Some("my-client/1.0".to_string()),
+        user_agent: Some(Arc::from("my-client/1.0")),
         is_trusted: false,
     };
 
@@ -289,6 +303,7 @@ mod authorized_session {
             mutable_store,
             Arc::new(UserAgentFilter::default()),
             SessionMap::default(),
+            Arc::new(HookDispatcher::empty()),
         )
     }
 
@@ -523,6 +538,7 @@ mod authorized_session {
             mutable_store,
             Arc::new(UserAgentFilter::default()),
             SessionMap::default(),
+            Arc::new(HookDispatcher::empty()),
         );
 
         let token = signed_token(&[&format!("urc-{repo_b}")], &["read", "write"]);
@@ -584,6 +600,7 @@ mod authorized_session {
                 mutable_store,
                 Arc::new(UserAgentFilter::default()),
                 SessionMap::default(),
+                Arc::new(HookDispatcher::empty()),
             );
             let err = start_session(&service, repository, &token)
                 .await
@@ -708,6 +725,7 @@ async fn session_start_trusting_unsigned_identity_names_the_caller_without_a_tok
         mutable_store,
         Arc::new(UserAgentFilter::default()),
         SessionMap::default(),
+        Arc::new(HookDispatcher::empty()),
     );
     let start = |auth_token: Vec<u8>| {
         service.run_request_handler(
@@ -743,4 +761,320 @@ async fn session_start_trusting_unsigned_identity_names_the_caller_without_a_tok
         .await
         .expect_err("a malformed token is refused");
     assert!(matches!(error, MessageHandleError::AuthorizationFailure(_)));
+}
+
+/// The `StorageUsage` reports of a session: one usage window per authorization.
+mod storage_usage {
+    use std::time::Duration;
+
+    use lore_base::types::Address;
+    use lore_revision::fragment;
+    use lore_server::hooks::HookContext;
+    use lore_server::hooks::context::*;
+    use lore_server::protocol::client_identify::ClientIdentify;
+    use lore_server::protocol::storage::put::UnvalidatedPut;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use zerocopy::IntoBytes;
+
+    use super::*;
+    use crate::util::hook_recorder::next_context;
+    use crate::util::hook_recorder::usage_recording_dispatcher;
+
+    async fn service() -> (StorageServiceV4, UnboundedReceiver<HookContext>) {
+        let (immutable_store, mutable_store, _exec) =
+            test_store_create().await.expect("Failed to create stores");
+        let (dispatcher, contexts) = usage_recording_dispatcher(Duration::from_secs(3600));
+        (
+            make_service_dispatching_to(immutable_store, mutable_store, dispatcher),
+            contexts,
+        )
+    }
+
+    async fn run(
+        service: &StorageServiceV4,
+        context: &Arc<AttributeMap>,
+        request: ParsedStorageRequestV4,
+    ) -> Result<Vec<Bytes>, MessageHandleError> {
+        service.run_request_handler(context.clone(), request).await
+    }
+
+    async fn identify(service: &StorageServiceV4, context: &Arc<AttributeMap>, user_agent: &str) {
+        let message = ClientIdentify::parse(Bytes::copy_from_slice(user_agent.as_bytes()), false)
+            .expect("ClientIdentify parses");
+        run(
+            service,
+            context,
+            ParsedStorageRequestV4::ClientIdentify(message),
+        )
+        .await
+        .expect("ClientIdentify succeeds");
+    }
+
+    async fn authorize(
+        service: &StorageServiceV4,
+        context: &Arc<AttributeMap>,
+        repository: lore_revision::lore::RepositoryId,
+    ) -> u32 {
+        let response = run(
+            service,
+            context,
+            ParsedStorageRequestV4::AuthorizeStart {
+                repository,
+                correlation_id: "corr".to_string(),
+                auth_token: Vec::new(),
+            },
+        )
+        .await
+        .expect("Authorize succeeds");
+        u32::from_le_bytes(response[0][..4].try_into().unwrap())
+    }
+
+    fn command(session_id: u32, command: Command, payload: Bytes) -> ParsedStorageRequestV4 {
+        ParsedStorageRequestV4::StorageCommand {
+            session_id,
+            opcode: command as u8,
+            payload,
+        }
+    }
+
+    /// Puts a random leaf fragment, then gets it, gets its metadata, copies it to another context
+    /// of `repository`, and fails to get an absent one. Returns the fragment's payload size and
+    /// content size.
+    async fn transfer(
+        service: &StorageServiceV4,
+        context: &Arc<AttributeMap>,
+        session_id: u32,
+        repository: lore_revision::lore::RepositoryId,
+    ) -> (usize, u64) {
+        let (fragment, address, payload) = fragment::generate_random();
+        let put = UnvalidatedPut {
+            address,
+            fragment,
+            payload: Some(payload.clone()),
+        }
+        .validate()
+        .expect("a valid put");
+        run(
+            service,
+            context,
+            command(session_id, Command::Put, put.to_bytes()),
+        )
+        .await
+        .expect("the put succeeds");
+        let address_bytes = Bytes::copy_from_slice(address.as_bytes());
+        run(
+            service,
+            context,
+            command(session_id, Command::Get, address_bytes.clone()),
+        )
+        .await
+        .expect("the get succeeds");
+        run(
+            service,
+            context,
+            command(session_id, Command::GetMetadata, address_bytes),
+        )
+        .await
+        .expect("the metadata get succeeds");
+        let mut copy = bytes::BytesMut::new();
+        copy.extend_from_slice(repository.as_bytes());
+        copy.extend_from_slice(address.hash.as_bytes());
+        copy.extend_from_slice(address.context.as_bytes());
+        copy.extend_from_slice(random::<lore_base::types::Context>().as_bytes());
+        run(
+            service,
+            context,
+            command(session_id, Command::Copy, copy.freeze()),
+        )
+        .await
+        .expect("the copy succeeds");
+        let absent = Bytes::copy_from_slice(random::<Address>().as_bytes());
+        run(service, context, command(session_id, Command::Get, absent))
+            .await
+            .expect_err("an absent fragment fails");
+        (payload.len(), fragment.size_content)
+    }
+
+    #[tokio::test]
+    async fn an_authorization_reports_its_successful_operations_when_it_stops() {
+        let (service, mut contexts) = service().await;
+        let context: Arc<AttributeMap> = AttributeMap::default().into();
+        let repository = random::<lore_revision::lore::RepositoryId>();
+        identify(&service, &context, "lore-test/1.0").await;
+        let session_id = authorize(&service, &context, repository).await;
+
+        let (payload_len, content_size) =
+            transfer(&service, &context, session_id, repository).await;
+        run(
+            &service,
+            &context,
+            ParsedStorageRequestV4::AuthorizeStop { session_id },
+        )
+        .await
+        .expect("the stop succeeds");
+
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.repository(), repository);
+        assert_eq!(ctx.correlation_id(), "corr");
+        assert_eq!(ctx.user_agent(), Some("lore-test/1.0"));
+        assert_eq!(
+            ctx.get_metadata(METADATA_STORAGE_PROTOCOL),
+            Some(STORAGE_PROTOCOL_LORE_STORAGE)
+        );
+        let payload = payload_len.to_string();
+        let content = content_size.to_string();
+        // The metadata get and the failed get count nothing.
+        assert_eq!(ctx.get_metadata(METADATA_GET_COUNT), Some("1"));
+        assert_eq!(
+            ctx.get_metadata(METADATA_GET_PAYLOAD_BYTES),
+            Some(payload.as_str())
+        );
+        assert_eq!(
+            ctx.get_metadata(METADATA_GET_LEAF_CONTENT_BYTES),
+            Some(content.as_str())
+        );
+        assert_eq!(ctx.get_metadata(METADATA_PUT_COUNT), Some("1"));
+        assert_eq!(
+            ctx.get_metadata(METADATA_PUT_PAYLOAD_BYTES),
+            Some(payload.as_str())
+        );
+        assert_eq!(
+            ctx.get_metadata(METADATA_PUT_LEAF_CONTENT_BYTES),
+            Some(content.as_str())
+        );
+        assert_eq!(ctx.get_metadata(METADATA_LEAF_PUT_COUNT), Some("1"));
+        assert_eq!(ctx.get_metadata(METADATA_COPY_COUNT), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn resolved_puts_and_gets_count_as_puts_and_gets() {
+        let (service, mut contexts) = service().await;
+        let context: Arc<AttributeMap> = AttributeMap::default().into();
+        let repository = random::<lore_revision::lore::RepositoryId>();
+        let session_id = authorize(&service, &context, repository).await;
+        let (fragment, address, payload) = fragment::generate_random();
+        let key = random::<lore_base::types::Hash>();
+
+        let mut publish = bytes::BytesMut::new();
+        publish.extend_from_slice(key.as_bytes());
+        publish.extend_from_slice(address.as_bytes());
+        publish.extend_from_slice(fragment.as_bytes());
+        publish.extend_from_slice(&payload);
+        run(
+            &service,
+            &context,
+            command(session_id, Command::PutResolved, publish.freeze()),
+        )
+        .await
+        .expect("the resolved put succeeds");
+        let mut resolve = bytes::BytesMut::new();
+        resolve.extend_from_slice(key.as_bytes());
+        resolve.extend_from_slice(address.context.as_bytes());
+        resolve.extend_from_slice(&0u32.to_le_bytes());
+        run(
+            &service,
+            &context,
+            command(session_id, Command::GetResolved, resolve.freeze()),
+        )
+        .await
+        .expect("the resolved get succeeds");
+        let mut delete = bytes::BytesMut::new();
+        delete.extend_from_slice(key.as_bytes());
+        delete.extend_from_slice(Address::default().as_bytes());
+        delete.extend_from_slice(lore_base::types::Fragment::default().as_bytes());
+        run(
+            &service,
+            &context,
+            command(session_id, Command::PutResolved, delete.freeze()),
+        )
+        .await
+        .expect("the resolved delete succeeds");
+        run(
+            &service,
+            &context,
+            ParsedStorageRequestV4::AuthorizeStop { session_id },
+        )
+        .await
+        .expect("the stop succeeds");
+
+        let ctx = next_context(&mut contexts).await;
+        let payload_len = payload.len().to_string();
+        // The resolved delete stores no fragment, so it counts nothing.
+        assert_eq!(ctx.get_metadata(METADATA_PUT_COUNT), Some("1"));
+        assert_eq!(
+            ctx.get_metadata(METADATA_PUT_PAYLOAD_BYTES),
+            Some(payload_len.as_str())
+        );
+        assert_eq!(ctx.get_metadata(METADATA_LEAF_PUT_COUNT), Some("1"));
+        assert_eq!(ctx.get_metadata(METADATA_GET_COUNT), Some("1"));
+        assert_eq!(
+            ctx.get_metadata(METADATA_GET_PAYLOAD_BYTES),
+            Some(payload_len.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_window_keeps_the_user_agent_it_started_with() {
+        let (service, mut contexts) = service().await;
+        let context: Arc<AttributeMap> = AttributeMap::default().into();
+        identify(&service, &context, "first/1.0").await;
+        let (first_repository, second_repository) = (random(), random());
+        let first = authorize(&service, &context, first_repository).await;
+        identify(&service, &context, "second/2.0").await;
+        let second = authorize(&service, &context, second_repository).await;
+        transfer(&service, &context, first, first_repository).await;
+        transfer(&service, &context, second, second_repository).await;
+
+        run(
+            &service,
+            &context,
+            ParsedStorageRequestV4::AuthorizeStop { session_id: first },
+        )
+        .await
+        .expect("the stop succeeds");
+        assert_eq!(
+            next_context(&mut contexts).await.user_agent(),
+            Some("first/1.0")
+        );
+        run(
+            &service,
+            &context,
+            ParsedStorageRequestV4::AuthorizeStop { session_id: second },
+        )
+        .await
+        .expect("the stop succeeds");
+        assert_eq!(
+            next_context(&mut contexts).await.user_agent(),
+            Some("second/2.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_connection_ends_its_windows() {
+        let (service, mut contexts) = service().await;
+        let context: Arc<AttributeMap> = AttributeMap::default().into();
+        let repository = random();
+        let session_id = authorize(&service, &context, repository).await;
+        transfer(&service, &context, session_id, repository).await;
+
+        drop(service);
+
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.user_agent(), None);
+        assert_eq!(ctx.user(), Some("<unknown>"));
+        assert_eq!(ctx.get_metadata(METADATA_PUT_COUNT), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn keeps_no_window_without_a_storage_usage_hook() {
+        let (immutable_store, mutable_store, _exec) =
+            test_store_create().await.expect("Failed to create stores");
+        let service = make_service(immutable_store, mutable_store);
+        let context: Arc<AttributeMap> = AttributeMap::default().into();
+
+        let session_id = authorize(&service, &context, random()).await;
+
+        let session = service.session_map.get(session_id).expect("the session");
+        assert!(session.usage.is_none());
+    }
 }

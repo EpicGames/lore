@@ -64,6 +64,7 @@ fn make_forwarded_request(
         is_service_account: false,
         correlation_id: String::new(),
         authorization,
+        user_agent: None,
     }
     .to_forwarded_request(RepositoryGetRequest { query: Some(query) })
     .expect("CallerContext::to_forwarded_request failed in test")

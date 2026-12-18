@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +9,7 @@ use lore_base::error::InvalidArguments;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchId;
 use lore_base::types::Hash;
+use lore_base::types::LockData;
 use lore_base::types::LockResource;
 use lore_proto::LockService;
 use lore_proto::lock::AdminLockRequest;
@@ -45,8 +47,14 @@ use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::check_request_cancelled;
 use crate::grpc::forwarded_requests::CallerContext;
 use crate::grpc::forwarded_requests::ForwardedRequests;
+use crate::grpc::hook_user_agent;
 use crate::grpc::no_repository_access_status;
 use crate::grpc::require_action;
+use crate::hooks::HookContext;
+use crate::hooks::HookDispatcher;
+use crate::hooks::HookPoint;
+use crate::hooks::context::METADATA_CALLER;
+use crate::hooks::context::METADATA_LOCK_COUNT;
 use crate::util::setup_execution;
 
 #[derive(Clone)]
@@ -173,13 +181,14 @@ fn check_resources(
     Ok(())
 }
 
-/// Locks resources for the caller in this server's own lock store, and
-/// announces the new locks.
+/// Locks resources for the caller in this server's own lock store, announces the new locks, and
+/// dispatches the `Lock` post-handlers for them.
 pub async fn lock_implementation(
     request: LockRequest,
     caller_context: CallerContext,
     lock_store: &dyn LockStore,
     notification: &dyn NotificationSender,
+    hook_dispatcher: &HookDispatcher,
 ) -> Result<Response<LockResponse>, Status> {
     if request.resources.is_empty() {
         return Ok(Response::new(LockResponse { locks: vec![] }));
@@ -187,6 +196,12 @@ pub async fn lock_implementation(
 
     check_resources(lock_store, &request.resources)?;
 
+    let hook = LockHook::new(
+        hook_dispatcher,
+        &caller_context.correlation_id,
+        &caller_context.user_id,
+        caller_context.user_agent,
+    );
     let execution = setup_execution(
         module_path!(),
         caller_context.correlation_id,
@@ -198,6 +213,7 @@ pub async fn lock_implementation(
             lock_as_user(
                 lock_store,
                 notification,
+                hook,
                 caller_context.repository_id,
                 request.resources,
                 &caller_context.user_id,
@@ -355,9 +371,65 @@ async fn forward_unlock(
     Ok(response)
 }
 
+/// Where a lock acquisition reports to the `Lock` post-handlers, and who asked for it.
+struct LockHook<'a> {
+    dispatcher: &'a HookDispatcher,
+    correlation_id: String,
+    /// The user ID of the caller who made the request, [`METADATA_CALLER`].
+    caller: String,
+    user_agent: Option<String>,
+}
+
+impl<'a> LockHook<'a> {
+    /// The hook for an acquisition, or `None` when no `Lock` post-handler is registered.
+    /// Acquisitions that no hook observes require no copying.
+    fn new(
+        dispatcher: &'a HookDispatcher,
+        correlation_id: &str,
+        caller: &str,
+        user_agent: Option<String>,
+    ) -> Option<Self> {
+        dispatcher.has_hooks(HookPoint::Lock).then(|| Self {
+            dispatcher,
+            correlation_id: correlation_id.to_owned(),
+            caller: caller.to_owned(),
+            user_agent,
+        })
+    }
+
+    /// Dispatches the `Lock` post-handlers for the locks an acquisition newly granted
+    /// `owner_id`, once for each branch they are on. An acquisition that granted none dispatches
+    /// nothing.
+    fn granted(self, repository: RepositoryId, owner_id: &str, locks: &[LockData]) {
+        let mut counts = BTreeMap::<BranchId, usize>::new();
+        for lock in locks {
+            *counts.entry(lock.resource.branch).or_default() += 1;
+        }
+        for (branch, count) in counts {
+            let ctx = HookContext::builder()
+                .correlation_id(self.correlation_id.as_str())
+                .hook_point(HookPoint::Lock)
+                .repository(repository)
+                .user(owner_id)
+                .user_agent(self.user_agent.as_deref())
+                .branch(branch)
+                .metadata(METADATA_LOCK_COUNT, count.to_string())
+                .metadata(METADATA_CALLER, self.caller.as_str())
+                .build();
+            self.dispatcher.spawn_post(HookPoint::Lock, ctx);
+        }
+    }
+}
+
+/// Locks `resources` for `owner_id`, reports them to `hook`, and announces the new locks.
+///
+/// The lock store returns only newly granted locks, excluding those `owner_id` already held
+/// ([`LockStore::lock_resources`]). The hook and notification therefore count only newly granted
+/// locks.
 async fn lock_as_user(
     lock_store: &dyn LockStore,
     notification: &dyn NotificationSender,
+    hook: Option<LockHook<'_>>,
     repository: RepositoryId,
     resources: Vec<lore_proto::lock::Resource>,
     owner_id: &str,
@@ -373,6 +445,11 @@ async fn lock_as_user(
         .lock_resources(owner_id, repository, &lock_resources)
         .await
         .map_err(handle_lock_error)?;
+
+    // Reported before the notification's await: a request cancelled there keeps its locks.
+    if let Some(hook) = hook {
+        hook.granted(repository, owner_id, &locks);
+    }
 
     // TODO: UCS-13626 move branch out of individual resources into the main message
     // All resources are on the same branch and the lock call has to be made with at least 1 resource
@@ -408,6 +485,7 @@ pub struct LoreLockService {
     authorizer: Arc<dyn RepositoryAuthorizer>,
     forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
     rpc_timeout: Duration,
+    hook_dispatcher: Arc<HookDispatcher>,
 
     instrument_provider: LoreLockServiceInstrumentProvider,
     locking_histogram: Histogram<u64>,
@@ -430,6 +508,7 @@ impl LoreLockService {
             authorizer,
             forwarded_requests,
             rpc_timeout,
+            hook_dispatcher: Arc::new(HookDispatcher::empty()),
             locking_histogram: instrument_provider.length_histogram(
                 "locking.request.resources.length",
                 vec![1., 5., 10., 25., 50., 75., 100., 200.],
@@ -443,6 +522,15 @@ impl LoreLockService {
             ),
             instrument_provider,
         }
+    }
+}
+
+impl LoreLockService {
+    /// Dispatches the `Lock` hooks through `hook_dispatcher`, instead of a dispatcher without
+    /// hooks.
+    pub fn with_hook_dispatcher(mut self, hook_dispatcher: Arc<HookDispatcher>) -> Self {
+        self.hook_dispatcher = hook_dispatcher;
+        self
     }
 }
 
@@ -476,7 +564,16 @@ impl LoreLockService {
         request: Request<LockRequest>,
     ) -> Result<Response<LockResponse>, Status> {
         require_action(&self.authorizer, &request, Action::Write).await?;
+        let forwarded = self
+            .forwarded_requests
+            .as_ref()
+            .filter(|forwarded_requests| forwarded_requests.rpc_flags().lock_lock);
         let caller_context = CallerContext::from_original_request(&request)?;
+        let caller_context = if forwarded.is_some() {
+            caller_context.with_forwarded_user_agent(&request)
+        } else {
+            caller_context.with_hook_user_agent(&request, &self.hook_dispatcher, HookPoint::Lock)
+        };
         let lock_request = request.into_inner();
 
         self.locking_histogram.record(
@@ -491,9 +588,7 @@ impl LoreLockService {
             return Ok(Response::new(LockResponse { locks: vec![] }));
         }
 
-        if let Some(forwarded_requests) = &self.forwarded_requests
-            && forwarded_requests.rpc_flags().lock_lock
-        {
+        if let Some(forwarded_requests) = forwarded {
             check_resources(self.lock_store.as_ref(), &lock_request.resources)?;
             forward_lock(lock_request, caller_context, forwarded_requests).await
         } else {
@@ -502,6 +597,7 @@ impl LoreLockService {
                 caller_context,
                 self.lock_store.as_ref(),
                 self.notification.as_ref(),
+                &self.hook_dispatcher,
             )
             .await
         }
@@ -618,6 +714,7 @@ impl LoreLockService {
         }
 
         let user_id = get_user_id(request.extensions());
+        let user_agent = hook_user_agent(&request, &self.hook_dispatcher, HookPoint::Lock);
         let lock_request = request.into_inner();
 
         self.locking_histogram.record(
@@ -636,6 +733,7 @@ impl LoreLockService {
         let resources = lock_request.resources;
         let owner = lock_request.owner;
 
+        let hook = LockHook::new(&self.hook_dispatcher, &correlation_id, &user_id, user_agent);
         let execution = setup_execution(module_path!(), correlation_id, user_id.clone());
 
         LORE_CONTEXT
@@ -643,6 +741,7 @@ impl LoreLockService {
                 lock_as_user(
                     self.lock_store.as_ref(),
                     self.notification.as_ref(),
+                    hook,
                     repository,
                     resources,
                     &owner,

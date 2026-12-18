@@ -227,6 +227,7 @@ enum Piece {
     CorrelationId,
     Repository,
     User,
+    UserAgent,
     Branch,
     Revision,
     RevisionNumber,
@@ -491,6 +492,13 @@ fn parse_entry(entry: EntrySettings) -> Result<(Vec<HookPoint>, Handler, Program
     {
         return Err(format!("hook_points names {point} twice"));
     }
+    if entry.handler == Handler::Pre
+        && let Some(point) = points.iter().find(|point| !point.dispatches_pre_handlers())
+    {
+        return Err(format!(
+            "{point} dispatches no pre-handler, so a pre entry cannot name it"
+        ));
+    }
     if !TIMEOUT_MS_RANGE.contains(&entry.timeout_ms) {
         return Err(format!(
             "timeout_ms must be from {} to {}",
@@ -647,7 +655,9 @@ fn template_capacity(pieces: &[Piece]) -> usize {
             Piece::Repository | Piece::Branch => 32,
             Piece::Revision => 64,
             Piece::RevisionNumber => 20,
-            Piece::CorrelationId | Piece::User | Piece::Metadata(_) => UNBOUNDED_FIELD_CAPACITY,
+            Piece::CorrelationId | Piece::User | Piece::UserAgent | Piece::Metadata(_) => {
+                UNBOUNDED_FIELD_CAPACITY
+            }
         })
         .sum()
 }
@@ -658,6 +668,7 @@ fn parse_placeholder(name: &str) -> Option<Piece> {
         "correlation_id" => Piece::CorrelationId,
         "repository" => Piece::Repository,
         "user" => Piece::User,
+        "user_agent" => Piece::UserAgent,
         "branch" => Piece::Branch,
         "revision" => Piece::Revision,
         "revision_number" => Piece::RevisionNumber,
@@ -680,6 +691,7 @@ fn render(pieces: &[Piece], ctx: &HookContext, out: &mut String) {
             Piece::CorrelationId => out.push_str(ctx.correlation_id()),
             Piece::Repository => out.push_str(to_hex_str(ctx.repository().data(), &mut [0; 32])),
             Piece::User => out.push_str(ctx.user().unwrap_or_default()),
+            Piece::UserAgent => out.push_str(ctx.user_agent().unwrap_or_default()),
             Piece::Branch => {
                 if let Some(branch) = ctx.branch() {
                     out.push_str(to_hex_str(branch.data(), &mut [0; 32]));

@@ -14,6 +14,7 @@ fn forwarded<T>(repository: RepositoryId, body: T) -> Request<T> {
         is_service_account: false,
         correlation_id: String::new(),
         authorization: None,
+        user_agent: None,
     }
     .to_forwarded_request(body)
     .expect("CallerContext::to_forwarded_request failed in test")
@@ -121,6 +122,7 @@ mod lock_handler {
     use lore_base::types::LockData;
     use lore_proto::lock::LockRequest;
     use lore_server::grpc::forwarded_lock_service::lock_handler;
+    use lore_server::hooks::HookDispatcher;
     use rand::random;
     use tonic::Code;
 
@@ -164,6 +166,7 @@ mod lock_handler {
             ),
             &lock_store,
             &notification,
+            &HookDispatcher::empty(),
         )
         .await
         .expect("forwarded lock should succeed");
@@ -177,6 +180,89 @@ mod lock_handler {
         assert_eq!(owners, vec!["alice".to_string()]);
     }
 
+    /// The peer, whose store takes the locks, dispatches their `Lock` hooks with the user agent
+    /// of the original client, not that of the forwarding server's gRPC client.
+    #[tokio::test]
+    async fn the_peer_dispatches_the_lock_hooks() {
+        use lore_server::hooks::HookPoint;
+        use lore_server::hooks::context::METADATA_CALLER;
+        use lore_server::hooks::context::METADATA_LOCK_COUNT;
+
+        use crate::util::hook_recorder::context_recording_dispatcher;
+        use crate::util::hook_recorder::next_context;
+
+        let repository = random::<RepositoryId>();
+        let lock_store = lore_server::lock::store::LocalLockStore::default();
+        let (hook_dispatcher, mut contexts) = context_recording_dispatcher(&[HookPoint::Lock]);
+
+        let mut request = CallerContext {
+            repository_id: repository,
+            user_id: "alice".into(),
+            is_service_account: false,
+            correlation_id: String::new(),
+            authorization: None,
+            user_agent: Some("lore-cli/1.2".into()),
+        }
+        .to_forwarded_request(LockRequest {
+            resources: one_resource(),
+        })
+        .expect("CallerContext::to_forwarded_request failed in test");
+        request.metadata_mut().insert(
+            "user-agent",
+            tonic::metadata::MetadataValue::from_static("lore-server/9.9"),
+        );
+
+        lock_handler(
+            request,
+            &lock_store,
+            &lore_server::notification::local::NotificationSender::default(),
+            &hook_dispatcher,
+        )
+        .await
+        .expect("forwarded lock should succeed");
+
+        let ctx = next_context(&mut contexts).await;
+        assert_eq!(ctx.repository(), repository);
+        assert_eq!(ctx.user(), Some("alice"));
+        assert_eq!(ctx.get_metadata(METADATA_CALLER), Some("alice"));
+        assert_eq!(ctx.get_metadata(METADATA_LOCK_COUNT), Some("1"));
+        assert_eq!(ctx.user_agent(), Some("lore-cli/1.2"));
+    }
+
+    /// A forwarded request from a peer that sends no user agent reaches the hooks without one,
+    /// even though the request's own `user-agent` header names the peer's gRPC client.
+    #[tokio::test]
+    async fn peer_hooks_ignore_the_forwarded_request_user_agent_header() {
+        use lore_server::hooks::HookPoint;
+
+        use crate::util::hook_recorder::context_recording_dispatcher;
+        use crate::util::hook_recorder::next_context;
+
+        let lock_store = lore_server::lock::store::LocalLockStore::default();
+        let (hook_dispatcher, mut contexts) = context_recording_dispatcher(&[HookPoint::Lock]);
+        let mut request = forwarded(
+            random::<RepositoryId>(),
+            LockRequest {
+                resources: one_resource(),
+            },
+        );
+        request.metadata_mut().insert(
+            "user-agent",
+            tonic::metadata::MetadataValue::from_static("lore-server/9.9"),
+        );
+
+        lock_handler(
+            request,
+            &lock_store,
+            &lore_server::notification::local::NotificationSender::default(),
+            &hook_dispatcher,
+        )
+        .await
+        .expect("forwarded lock should succeed");
+
+        assert_eq!(next_context(&mut contexts).await.user_agent(), None);
+    }
+
     /// The peer refuses a lock its own store cannot take, whatever the forwarding server checked.
     #[tokio::test]
     async fn a_lock_past_the_store_limit_is_refused() {
@@ -186,6 +272,7 @@ mod lock_handler {
             forwarded(random::<RepositoryId>(), LockRequest { resources }),
             &with_limit(Some(2)),
             &MockNotificationSender::new(),
+            &HookDispatcher::empty(),
         )
         .await
         .expect_err("a lock past the store's limit should fail");

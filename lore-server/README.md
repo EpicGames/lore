@@ -158,6 +158,8 @@ Hooks run custom logic at points in the server's lifecycle.
 | `BranchDelete` | The deletion of a branch |
 | `RepositoryCreate` | The creation of a repository |
 | `Obliterate` | The obliteration of content |
+| `Lock` | An acquisition that grants a branch new locks (post-handlers only) |
+| `StorageUsage` | A report of one user's storage traffic in one repository (post-handlers only) |
 
 A hook's pre-handler runs before the operation and can refuse it. Its post-handler runs after the operation succeeds, without delaying the response.
 

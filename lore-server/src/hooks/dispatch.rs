@@ -90,6 +90,10 @@ pub const DEFAULT_PRE_HANDLER_TIMEOUT: Duration = Duration::from_secs(1);
 /// Default timeout for post-handler execution.
 pub const DEFAULT_POST_HANDLER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How often an open usage window reports to the `StorageUsage` post-handlers by default: an hour,
+/// the default of `server.storage_usage_report_interval_seconds`.
+pub const DEFAULT_STORAGE_USAGE_REPORT_INTERVAL: Duration = Duration::from_secs(3600);
+
 /// Dispatcher for executing hooks at specific hook points.
 ///
 /// The dispatcher maintains a mapping from hook points to hooks and handles:
@@ -114,6 +118,9 @@ pub struct HookDispatcher {
 
     /// Timeout for post-handler execution (per task).
     post_handler_timeout: Duration,
+
+    /// How often an open usage window reports to the `StorageUsage` post-handlers.
+    storage_usage_report_interval: Duration,
 }
 
 impl HookDispatcher {
@@ -152,7 +159,15 @@ impl HookDispatcher {
             hooks_by_point,
             pre_handler_timeout,
             post_handler_timeout,
+            storage_usage_report_interval: DEFAULT_STORAGE_USAGE_REPORT_INTERVAL,
         }
+    }
+
+    /// Sets how often an open usage window reports to the `StorageUsage` post-handlers, by
+    /// default [`DEFAULT_STORAGE_USAGE_REPORT_INTERVAL`].
+    pub fn with_storage_usage_report_interval(mut self, interval: Duration) -> Self {
+        self.storage_usage_report_interval = interval;
+        self
     }
 
     /// Creates a new dispatcher with the given hooks and default timeouts.
@@ -174,6 +189,7 @@ impl HookDispatcher {
             hooks_by_point: HashMap::new(),
             pre_handler_timeout: DEFAULT_PRE_HANDLER_TIMEOUT,
             post_handler_timeout: DEFAULT_POST_HANDLER_TIMEOUT,
+            storage_usage_report_interval: DEFAULT_STORAGE_USAGE_REPORT_INTERVAL,
         }
     }
 
@@ -202,6 +218,11 @@ impl HookDispatcher {
     /// Returns the configured timeout for post-handler execution.
     pub fn post_handler_timeout(&self) -> Duration {
         self.post_handler_timeout
+    }
+
+    /// Returns how often an open usage window reports to the `StorageUsage` post-handlers.
+    pub fn storage_usage_report_interval(&self) -> Duration {
+        self.storage_usage_report_interval
     }
 
     /// Dispatches pre-handlers for all enabled hooks, awaiting each in turn.
@@ -597,6 +618,10 @@ impl std::fmt::Debug for HookDispatcher {
             .field("hooks_by_point", &hooks_info)
             .field("pre_handler_timeout", &self.pre_handler_timeout)
             .field("post_handler_timeout", &self.post_handler_timeout)
+            .field(
+                "storage_usage_report_interval",
+                &self.storage_usage_report_interval,
+            )
             .finish()
     }
 }

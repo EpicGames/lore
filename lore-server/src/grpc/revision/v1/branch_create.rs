@@ -86,11 +86,17 @@ pub async fn handler(
     instrument_provider: &(impl InstrumentProvider + Clone + Send + 'static),
 ) -> Result<Response<BranchCreateResponse>, Status> {
     require_action(authorizer, &request, Action::Write).await?;
+    let forwarded = forwarded_requests
+        .as_ref()
+        .filter(|forwarded_requests| forwarded_requests.rpc_flags().revision_branch_create);
     let caller_context = CallerContext::from_original_request(&request)?;
+    let caller_context = if forwarded.is_some() {
+        caller_context.with_forwarded_user_agent(&request)
+    } else {
+        caller_context.with_hook_user_agent(&request, hook_dispatcher, HookPoint::BranchCreate)
+    };
     let req = request.into_inner();
-    if let Some(forwarded_requests) = forwarded_requests
-        && forwarded_requests.rpc_flags().revision_branch_create
-    {
+    if let Some(forwarded_requests) = forwarded {
         forward_branch_create(req, caller_context, forwarded_requests).await
     } else {
         branch_create_implementation(
@@ -127,6 +133,7 @@ async fn forward_branch_create(
 }
 
 /// This `BranchCreateRequest` should be fulfilled by this server.
+#[allow(clippy::too_many_arguments)]
 pub async fn branch_create_implementation(
     req: BranchCreateRequest,
     context: CallerContext,
@@ -170,6 +177,7 @@ pub async fn branch_create_implementation(
                 .hook_point(HookPoint::BranchCreate)
                 .repository(context.repository_id)
                 .user(&context.user_id)
+                .user_agent(context.user_agent.as_deref())
                 .branch(branch)
                 .metadata(METADATA_BRANCH_NAME, &name)
                 .metadata(

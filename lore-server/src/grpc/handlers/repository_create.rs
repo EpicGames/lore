@@ -35,6 +35,7 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
 use crate::grpc::hook_error_to_status;
+use crate::grpc::hook_user_agent;
 use crate::grpc::none_or_status;
 use crate::grpc::requested_repository_id;
 use crate::grpc::warn_error_to_status;
@@ -54,6 +55,7 @@ pub async fn handler(
 ) -> Result<Response<RepositoryCreateResponse>, Status> {
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
+    let user_agent = hook_user_agent(&request, hook_dispatcher, HookPoint::RepositoryCreate);
     let authorization = extract_authorization_header(&request);
     let req = request.into_inner();
 
@@ -76,6 +78,7 @@ pub async fn handler(
                 .hook_point(HookPoint::RepositoryCreate)
                 .repository(id)
                 .user(user_id)
+                .user_agent(user_agent)
                 .build();
 
             hook_dispatcher

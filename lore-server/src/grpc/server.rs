@@ -818,7 +818,8 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             self.0.local_store.clone(),
             self.0.mutable_store.clone(),
             repository_authorizer.clone(),
-        );
+        )
+        .with_hook_dispatcher(self.0.hook_dispatcher.clone());
         let revision_svc = ServiceBuilder::new().service(LoreRevisionService::new(
             self.0.immutable_store.clone(),
             self.0.local_tier.clone(),
@@ -878,6 +879,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
                 self.0.forwarded_requests.clone(),
                 rpc_timeout,
             )
+            .with_hook_dispatcher(self.0.hook_dispatcher.clone())
         });
 
         let notification_service = self.0.notification_service;

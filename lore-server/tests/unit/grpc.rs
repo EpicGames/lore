@@ -998,3 +998,54 @@ async fn repository_creator_reads_the_creator_key_alone() {
         })
         .await;
 }
+
+mod hook_user_agent {
+    use lore_server::grpc::hook_user_agent;
+    use lore_server::hooks::HookPoint;
+    use tonic::metadata::MetadataValue;
+
+    use crate::util::hook_recorder::post_recording_dispatcher;
+
+    fn request_with(user_agent: MetadataValue<tonic::metadata::Ascii>) -> tonic::Request<()> {
+        let mut request = tonic::Request::new(());
+        request.metadata_mut().insert("user-agent", user_agent);
+        request
+    }
+
+    #[tokio::test]
+    async fn reads_the_header_when_a_hook_is_registered_for_the_point() {
+        let (dispatcher, _received) = post_recording_dispatcher(&[HookPoint::Lock]);
+        let request = request_with(MetadataValue::from_static("lore-cli/1.2"));
+
+        assert_eq!(
+            hook_user_agent(&request, &dispatcher, HookPoint::Lock).as_deref(),
+            Some("lore-cli/1.2")
+        );
+    }
+
+    #[tokio::test]
+    async fn is_absent_without_a_hook_for_the_point() {
+        let (dispatcher, _received) = post_recording_dispatcher(&[HookPoint::BranchCreate]);
+        let request = request_with(MetadataValue::from_static("lore-cli/1.2"));
+
+        assert_eq!(
+            hook_user_agent(&request, &dispatcher, HookPoint::Lock),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn is_absent_for_an_invalid_header_or_none() {
+        let (dispatcher, _received) = post_recording_dispatcher(&[HookPoint::Lock]);
+        let long = "a".repeat(257);
+        let long = request_with(long.parse().expect("a header value"));
+        let tab = request_with(MetadataValue::from_static("lore\tcli"));
+
+        assert_eq!(hook_user_agent(&long, &dispatcher, HookPoint::Lock), None);
+        assert_eq!(hook_user_agent(&tab, &dispatcher, HookPoint::Lock), None);
+        assert_eq!(
+            hook_user_agent(&tonic::Request::new(()), &dispatcher, HookPoint::Lock),
+            None
+        );
+    }
+}

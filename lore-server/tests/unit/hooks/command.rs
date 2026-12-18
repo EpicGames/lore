@@ -775,6 +775,13 @@ fn startup_refuses_an_unknown_hook_point() {
 }
 
 #[test]
+fn startup_refuses_a_pre_entry_at_a_point_without_pre_handlers() {
+    for points in [&["Lock"][..], &["StorageUsage"], &["BranchPush", "Lock"]] {
+        assert_refused(&entry(points, "pre", &[] as &[&str], ""));
+    }
+}
+
+#[test]
 fn startup_refuses_an_unknown_handler() {
     assert_refused(&entry_with("handler = \"during\""));
 }
@@ -1317,4 +1324,94 @@ mod runs_counter {
             ]
         );
     }
+}
+
+/// A post entry at `Lock` and `StorageUsage` renders the user agent and their metadata keys.
+#[tokio::test]
+async fn post_entries_at_lock_and_storage_usage_render_their_inputs() {
+    use lore_server::hooks::context::*;
+
+    let dir = TempDir::new("command-hook-usage-");
+    let out = dir.child("args");
+    let args = [
+        "{hook_point}",
+        "{user}",
+        "{user_agent}",
+        "{metadata:lock_count}",
+        "{metadata:caller}",
+        "{metadata:storage_protocol}",
+        "{metadata:get_count}",
+    ];
+    let hook = create_ok(&entry(
+        &["Lock", "StorageUsage"],
+        "post",
+        &record_args(&out, &args),
+        "",
+    ));
+    assert_eq!(
+        as_set(hook.hook_points()),
+        as_set(&[HookPoint::Lock, HookPoint::StorageUsage])
+    );
+    let base = |point| {
+        HookContext::builder()
+            .correlation_id(CORRELATION_ID)
+            .hook_point(point)
+            .repository(RepositoryId::from(REPOSITORY))
+            .user(USER)
+            .user_agent(Some("lore-cli/1.2 (linux)"))
+    };
+
+    let lock = base(HookPoint::Lock)
+        .branch(BranchId::from(BRANCH))
+        .metadata(METADATA_LOCK_COUNT, "3")
+        .metadata(METADATA_CALLER, "admin@example.com")
+        .build();
+    hook.post_handler(&lock).await.expect("the program exits 0");
+    assert_eq!(
+        recorded(&out),
+        [
+            "Lock",
+            USER,
+            "lore-cli/1.2 (linux)",
+            "3",
+            "admin@example.com",
+            "",
+            ""
+        ]
+    );
+
+    let usage = base(HookPoint::StorageUsage)
+        .metadata(METADATA_STORAGE_PROTOCOL, STORAGE_PROTOCOL_GRPC)
+        .metadata(METADATA_GET_COUNT, "12")
+        .build();
+    hook.post_handler(&usage)
+        .await
+        .expect("the program exits 0");
+    assert_eq!(
+        recorded(&out),
+        [
+            "StorageUsage",
+            USER,
+            "lore-cli/1.2 (linux)",
+            "",
+            "",
+            "lore.storage.v1",
+            "12"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_absent_user_agent_renders_as_an_empty_argument() {
+    let dir = TempDir::new("command-hook-no-user-agent-");
+    let out = dir.child("args");
+    let hook = create_ok(&entry(
+        &["BranchPush"],
+        "pre",
+        &record_args(&out, &["a{user_agent}b", "{user_agent}"]),
+        "",
+    ));
+    let ctx = Inputs::bare(HookPoint::BranchPush, "BranchPush").context();
+    hook.pre_handler(&ctx).await.expect("the program exits 0");
+    assert_eq!(recorded(&out), ["ab", ""]);
 }

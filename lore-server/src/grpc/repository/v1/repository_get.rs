@@ -65,6 +65,7 @@ pub async fn handler(
         is_service_account: get_is_service_account(request.extensions()),
         correlation_id: extract_correlation_id(&request).unwrap_or_default(),
         authorization: extract_authorization_header(&request),
+        user_agent: None,
     };
     let (_, extensions, req) = request.into_parts();
 
