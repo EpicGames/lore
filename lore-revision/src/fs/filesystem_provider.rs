@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use lore_base::error::Cancelled;
 use lore_base::error::FileNotFound;
 use lore_base::error::InvalidArguments;
 use lore_base::error::InvalidPath;
@@ -68,6 +69,7 @@ use crate::util::path::RelativePath;
 
 #[error_set]
 pub enum FsError {
+    Cancelled,
     FileNotFound,
     InvalidArguments,
     InvalidPath,

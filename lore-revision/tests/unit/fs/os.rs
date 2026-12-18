@@ -19,9 +19,11 @@ use lore_revision::infer::ConflictMarkers;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFileMode;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::runtime::Cancellation;
 use lore_revision::util::path::RelativePath;
 
 use crate::fs::filesystem_provider::setup_test_execution;
+use crate::helper::cancellable_test_execution;
 use crate::helper::case_insensitive;
 use crate::repository::test_helpers::file_node;
 use crate::repository::test_helpers::store_fragment;
@@ -1718,6 +1720,39 @@ async fn a_node_written_below_a_file_fails() {
             }
         })
         .await;
+}
+
+/// A read of a node's content that a cancel of the call stops between its fragments fails the
+/// node's write as `Cancelled`.
+#[tokio::test]
+async fn a_node_whose_read_is_cancelled_fails_its_write_as_cancelled() {
+    let dir = temp_dir();
+    let (repository, node) = LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let repository = working_tree_repository(dir.path()).await;
+            let content: Vec<u8> = (0..40 * 1024).map(|index| (index % 251) as u8).collect();
+            let node = stored_node(&repository, &content, true, false).await;
+            (repository, node)
+        })
+        .await;
+    let cancellation = Cancellation::new();
+    cancellation.cancel();
+
+    let error = LORE_CONTEXT
+        .scope(cancellable_test_execution(cancellation), async {
+            let operation = repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("beginning an operation over the working tree");
+            operation
+                .write_node(repository.clone(), &node, &relative("file"))
+                .await
+        })
+        .await
+        .expect_err("the cancel stops the read");
+
+    assert!(error.is_cancelled(), "{error}");
 }
 
 /// A node without the executable bit clears it from the file it overwrites, whose mode the

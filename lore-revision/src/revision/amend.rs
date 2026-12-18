@@ -8,6 +8,7 @@ use crate::branch;
 use crate::commit::LoreRevisionCommitRevisionEventData;
 use crate::commit::clear_commit_intent;
 use crate::commit::complete_interrupted_commit;
+use crate::commit::observed_latest;
 use crate::commit::store_branch_latest_and_make_current;
 use crate::errors::*;
 use crate::event;
@@ -147,9 +148,9 @@ pub(crate) async fn amend_revision(
         .await
         .forward::<AmendRevisionError>("Failed to serialize revision state")?;
 
-    let branch_previous = branch::load_latest(repository.clone(), current_branch)
-        .await
-        .unwrap_or_default();
+    let branch_previous =
+        observed_latest(branch::load_latest_local(repository.clone(), current_branch).await)
+            .forward::<AmendRevisionError>("reading the branch latest")?;
     store_branch_latest_and_make_current(
         repository.clone(),
         branch_previous,

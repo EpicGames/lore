@@ -795,9 +795,8 @@ async fn commit_staged_with_layers(
     // This is placed before expensive commit work (fragmenting, rehashing) so
     // the user gets a fast failure. The mutable store filesystem lock ensures
     // atomicity regardless of check placement.
-    let branch_latest = branch::load_latest(repository.clone(), current_branch)
-        .await
-        .unwrap_or_default();
+    let branch_latest =
+        observed_latest(branch::load_latest_local(repository.clone(), current_branch).await)?;
     if !globals.force() && !branch_latest.is_zero() && branch_latest != current_revision {
         return Err(BranchAdvanced::SYNC.into());
     }
@@ -1172,9 +1171,9 @@ async fn commit_layer_only(
         .state_current
         .branch(layer_state.repository.clone())
         .await;
-    let layer_branch_latest = branch::load_latest(layer_state.repository.clone(), layer_branch)
-        .await
-        .unwrap_or_default();
+    let layer_branch_latest = observed_latest(
+        branch::load_latest_local(layer_state.repository.clone(), layer_branch).await,
+    )?;
     if !globals.force() && !layer_branch_latest.is_zero() && layer_branch_latest != layer.current {
         return Err(BranchAdvanced::SYNC.into());
     }
@@ -1226,20 +1225,23 @@ async fn commit_layer_only(
         .await;
 
     if !globals.dry_run() {
-        let layer_previous =
-            branch::load_latest(layer_state.repository.clone(), parent_current_branch)
-                .await
-                .unwrap_or_default();
-        if let Err(err) = branch::store_latest(
-            layer_state.repository.clone(),
-            parent_current_branch,
-            layer_previous,
-            layer_signature,
-            BranchLatestStatus::Divergent,
-        )
-        .await
-        .forward::<CommitError>("Failed to store layer branch latest")
-        {
+        let stored = async {
+            let layer_previous = observed_latest(
+                branch::load_latest_local(layer_state.repository.clone(), parent_current_branch)
+                    .await,
+            )?;
+            branch::store_latest(
+                layer_state.repository.clone(),
+                parent_current_branch,
+                layer_previous,
+                layer_signature,
+                BranchLatestStatus::Divergent,
+            )
+            .await
+            .forward::<CommitError>("Failed to store layer branch latest")
+        }
+        .await;
+        if let Err(err) = stored {
             link_commits.roll_back().await;
             return Err(err);
         }
@@ -2282,6 +2284,22 @@ async fn commit_staged_revision(
         link_commits.roll_back().await;
     }
     committed
+}
+
+/// The latest of a branch a commit replaces, from `read`, the read of it: zero where the store
+/// holds no latest of the branch (`BranchNotFound`), as for a branch with no revision yet. Any
+/// other failure of the read, a cancel of the call included, fails the commit with its kind rather
+/// than reading as zero.
+///
+/// Takes the read rather than making it, so each caller awaits the read in its own future.
+pub(crate) fn observed_latest(
+    read: Result<Hash, branch::BranchError>,
+) -> Result<Hash, CommitError> {
+    match read {
+        Ok(latest) => Ok(latest),
+        Err(error) if error.is_branch_not_found() => Ok(Hash::default()),
+        Err(error) => Err(error).forward::<CommitError>("reading the branch's latest revision"),
+    }
 }
 
 /// Publish `signature` as `branch`'s tip and anchor it as the current revision.
@@ -7360,17 +7378,17 @@ fn link_branch_base(state: &State, based_on: BasedOn) -> Hash {
 /// The latest of `branch` a commit of `state`, a linked repository's staged state, replaces,
 /// checked before anything is written: a branch moved on from the revision the state was staged
 /// on since the parent pinned it fails the commit as advanced. A merge holds either of its
-/// parents, so either may be the latest. A branch with no latest here, and a forced commit, take
-/// the latest as it is, and so does a latest behind them ([`latest_behind_or_advanced`]).
+/// parents, so either may be the latest. A branch with no latest here ([`observed_latest`]), and a
+/// forced commit, take the latest as it is, and so does a latest behind them
+/// ([`latest_behind_or_advanced`]).
+#[lore_macro::test_pub]
 async fn latest_to_replace(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
     state: &State,
     mount: &RelativePath,
 ) -> Result<Hash, CommitError> {
-    let latest = branch::load_latest(repository.clone(), branch)
-        .await
-        .unwrap_or_default();
+    let latest = observed_latest(branch::load_latest_local(repository.clone(), branch).await)?;
     let bases: SmallVec<[Hash; 2]> = if state.is_merge() {
         SmallVec::from_buf([state.parent_self(), state.parent_other()])
     } else {
@@ -7386,13 +7404,14 @@ async fn latest_to_replace(
 }
 
 /// `latest`, the latest of `branch` here, where it is on the history of one of `bases`, the
-/// revisions a commit through the link at `mount` builds on ([`branch::is_on_history_of`]): what a
-/// sync that could not advance the latest onto the pin leaves. Otherwise the refusal, naming the
-/// mount, the pin and `latest`, with its remedy: a move of the link onto `latest` where `latest`
-/// holds the pin, followed by a merge of the branch, which brings in the pin, where neither holds
-/// the other. Either refuses changes
-/// staged under the mount, so the remedy unstages them first. Boxed by its caller as the cold
-/// path: most commits replace a base itself.
+/// revisions a commit through the link at `mount` builds on
+/// ([`branch::is_on_history_unless_cancelled`]): what a sync that could not advance the latest
+/// onto the pin leaves. Otherwise the refusal, naming the mount, the pin and `latest`, with its
+/// remedy: a move of the link onto `latest` where `latest` holds the pin, followed by a merge of
+/// the branch, which brings in the pin, where neither holds the other. Either refuses changes
+/// staged under the mount, so the remedy unstages them first. A cancel of the call while it walks
+/// the history fails it with `Cancelled`. Boxed by its caller as the cold path: most commits
+/// replace a base itself.
 #[lore_macro::test_pub]
 async fn latest_behind_or_advanced(
     repository: &Arc<RepositoryContext>,
@@ -7402,7 +7421,10 @@ async fn latest_behind_or_advanced(
     latest: Hash,
 ) -> Result<Hash, CommitError> {
     for base in bases {
-        if branch::is_on_history_of(repository, latest, *base).await {
+        if branch::is_on_history_unless_cancelled(repository, latest, *base)
+            .await
+            .forward::<CommitError>("reading the history of the link's pin")?
+        {
             return Ok(latest);
         }
     }
@@ -7415,7 +7437,10 @@ async fn latest_behind_or_advanced(
         .into(),
     });
     const UNSTAGE: &str = "unstage the changes with `lore file unstage .`, run";
-    if branch::is_on_history_of(repository, pin, latest).await {
+    if branch::is_on_history_unless_cancelled(repository, pin, latest)
+        .await
+        .forward::<CommitError>("reading the history of the link's branch")?
+    {
         advanced.push_context(format!(
             "{UNSTAGE} `lore link update {mount} --pin {latest}`, then stage them again and \
              commit; a commit with `--force` instead commits over {latest}, which drops its \
@@ -7519,9 +7544,7 @@ async fn commit_link(
     let link_previous = if state.revision_number() == 0 {
         latest_to_replace(&repository, branch, &state, &roots[0].0).await?
     } else {
-        branch::load_latest(repository.clone(), branch)
-            .await
-            .unwrap_or_default()
+        observed_latest(branch::load_latest_local(repository.clone(), branch).await)?
     };
     let link_divergent = branch::load_latest_divergent(repository.clone(), branch)
         .await
@@ -9660,15 +9683,8 @@ pub async fn commit_in_memory_revision(
         .await
         .map_err(InMemoryCommitFailure::rejected)?;
 
-    let observed_tip = match branch::load_latest(repository.clone(), branch).await {
-        Ok(tip) => tip,
-        Err(error) if error.is_branch_not_found() => Hash::default(),
-        Err(error) => {
-            return Err(error)
-                .forward::<CommitError>("Failed to read the branch's latest revision")
-                .map_err(InMemoryCommitFailure::rejected);
-        }
-    };
+    let observed_tip = observed_latest(branch::load_latest(repository.clone(), branch).await)
+        .map_err(InMemoryCommitFailure::rejected)?;
     if !observed_tip.is_zero() && observed_tip != parent_self {
         lore_debug!(
             "Branch {branch} is at {observed_tip}, not at the loaded revision {parent_self}"

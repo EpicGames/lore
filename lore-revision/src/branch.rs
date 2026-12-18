@@ -1480,21 +1480,41 @@ pub fn store_synced_latest(
 }
 
 /// Whether `latest` is `revision` or on its history, so `revision` holds every revision `latest`
-/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`.
-pub async fn is_on_history_of(
+/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`, a cancel
+/// of the call included.
+pub fn is_on_history_of(
     repository: &Arc<RepositoryContext>,
     latest: Hash,
     revision: Hash,
-) -> bool {
+) -> impl Future<Output = bool> + '_ {
+    futures::FutureExt::map(
+        is_on_history_unless_cancelled(repository, latest, revision),
+        |on_history| on_history.unwrap_or(false),
+    )
+}
+
+/// Whether `latest` is `revision` or on its history, so `revision` holds every revision `latest`
+/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`. A cancel
+/// of the call that stops the walk fails it with `Cancelled`, so that the cancel is not read as an
+/// answer.
+pub(crate) async fn is_on_history_unless_cancelled(
+    repository: &Arc<RepositoryContext>,
+    latest: Hash,
+    revision: Hash,
+) -> Result<bool, BranchError> {
     if latest == revision {
-        return true;
+        return Ok(true);
     }
-    find::try_is_on_recent_history(repository, revision, latest)
-        .await
-        .unwrap_or_else(|err| {
+    match find::try_is_on_recent_history(repository, revision, latest).await {
+        Ok(on_history) => Ok(on_history),
+        Err(err) if err.is_cancelled() => {
+            Err(err).forward::<BranchError>("walking the history of a revision")
+        }
+        Err(err) => {
             lore_debug!("{latest} not found on the history of {revision}: {err}");
-            false
-        })
+            Ok(false)
+        }
+    }
 }
 
 /// Records `revision`, a revision the remote holds on `branch`, as the branch's local latest in
@@ -4086,18 +4106,19 @@ async fn holds_remotely(
 
 /// The metadata of `branch` for a link `holder` holds that follows it: `holder`'s, or, where
 /// `holder` is a linked repository that can't give it, the instance root's. `None` where neither
-/// holds it.
+/// holds it. A cancel of the call while it reads `holder`'s fails it, rather than reading the
+/// root's in its place.
 async fn followed_metadata(
     holder: &Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<Option<Metadata>, BranchError> {
     let read = metadata(holder.clone(), branch).await;
-    let read = match read {
-        Err(_) if holder.id != holder.root_id() => {
+    let read =
+        if holder.id != holder.root_id() && read.as_ref().is_err_and(|err| !err.is_cancelled()) {
             metadata(holder.to_link_context(holder.root_id()).await, branch).await
-        }
-        read => read,
-    };
+        } else {
+            read
+        };
     absent_unless_refused::<_, _, BranchError>(read, "loading the branch metadata")
 }
 

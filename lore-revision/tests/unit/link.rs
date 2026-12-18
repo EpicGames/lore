@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use lore_base::error::Cancelled;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::BranchId;
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_revision::branch;
 use lore_revision::change::FileAction;
 use lore_revision::change::NodeChange;
 use lore_revision::change::NodeChangeState;
@@ -29,12 +31,17 @@ use lore_revision::state::NodeMapping;
 use lore_revision::state::State;
 use lore_revision::state::allow_all_repositories;
 use lore_revision::util::path::RelativePath;
+use lore_storage::StoreError;
 use lore_storage::hash::hash_string;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
 
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
+use crate::helper::RepositoryContextCreationArgsExt;
 use crate::helper::TempDir;
 use crate::helper::committed_repository;
+use crate::helper::default_repository_creation_args;
 use crate::helper::in_memory;
 use crate::helper::in_memory::Linked;
 use crate::helper::in_memory::add;
@@ -3199,6 +3206,86 @@ async fn commit_staged(
         lore_revision::commit::CommitOptions::new("Commit".to_string()),
     )
     .await
+}
+
+/// A commit through a link whose staged pin is a committed revision of the linked repository, as a
+/// link update leaves it, fails with the failure of its read of the link's branch latest, here
+/// `Cancelled`, and leaves the current anchor as it was.
+#[tokio::test]
+async fn a_failed_read_of_the_branch_latest_of_a_repinned_link_fails_the_commit() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (instance, tempdir) = committed_repository("", &[]).await;
+            let linked = RepositoryId::from(uuid::Uuid::now_v7());
+            let first = linked_revision(&instance, linked).await;
+            let second =
+                linked_revision_storing(&instance, linked, &[("m.txt", Linked::File(b"m"))]).await;
+            stage_mounts(&instance, &[("a", linked, first)]).await;
+            commit_staged(&instance).await.expect("committing the link");
+            let (committed, instance_branch) =
+                lore_revision::instance::load_current_anchor_boxed(&instance)
+                    .await
+                    .expect("loading the current anchor");
+            let staged = State::deserialize(instance.clone(), committed)
+                .await
+                .expect("reading the committed state");
+            let node = staged
+                .find_node_link(instance.clone(), "a")
+                .await
+                .expect("finding the link")
+                .node;
+            repin_link_node(
+                &staged,
+                instance.clone(),
+                linked,
+                BranchId::default(),
+                second,
+                node,
+                NodeFlags::StagedModify,
+            )
+            .await
+            .expect("moving the link's pin");
+            staged.reparent_onto(committed);
+            store_staged(&instance, &staged).await;
+            let (key, _) =
+                branch::mutable_key(instance.salt(), branch::LATEST, linked, instance_branch);
+            let cancelling = HookedStore::wrap(
+                instance
+                    .try_mutable_store_arc()
+                    .expect("a writable repository"),
+                move |call, loaded, _| match call {
+                    StoreCall::Load if loaded == key => Err(StoreError::from(Cancelled)),
+                    _ => Ok(()),
+                },
+                None,
+            );
+            let over = Arc::new(
+                RepositoryContext::new(
+                    default_repository_creation_args(instance.immutable_store(), cancelling)
+                        .with_path(tempdir.path())
+                        .with_id(instance.id)
+                        .with_instance_id(instance.instance_id),
+                )
+                .with_write_token(
+                    instance
+                        .try_write_token()
+                        .expect("The repository was opened for writing")
+                        .share(),
+                ),
+            );
+
+            let recommitted = commit_staged(&over).await;
+
+            assert!(
+                recommitted.as_ref().is_err_and(|err| err.is_cancelled()),
+                "{recommitted:?}"
+            );
+            let (current, _) = lore_revision::instance::load_current_anchor_boxed(&instance)
+                .await
+                .expect("loading the current anchor");
+            assert_eq!(current, committed);
+        })
+        .await;
 }
 
 /// The local node of each row of the link registry of `revision`.

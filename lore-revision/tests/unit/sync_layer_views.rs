@@ -10,6 +10,8 @@
 //!
 //! A reset leaves a mount to the layer in the same way: the instance's walk deletes what its
 //! revision lacks around a mount and nothing inside it, and puts no file in place of one.
+//!
+//! The fixture also serves the commit of the layer alone, which reads the layer's branch latest.
 
 #![allow(clippy::disallowed_methods)] // Test fixture writes; not subject to repository write-token discipline.
 
@@ -19,6 +21,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use lore_base::error::Cancelled;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
 use lore_base::types::BranchPoint;
@@ -26,6 +29,8 @@ use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::change::FileAction;
+use lore_revision::commit;
+use lore_revision::commit::CommitOptions;
 use lore_revision::file::reset;
 use lore_revision::file::reset::ResetError;
 use lore_revision::file::reset::ResetMergeSide;
@@ -48,6 +53,9 @@ use lore_revision::revision::sync::SyncError;
 use lore_revision::revision::sync::SyncOptions;
 use lore_revision::state::LayerMountInfo;
 use lore_revision::state::State;
+use lore_storage::StoreError;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
 use serde::Serialize;
 
 use crate::helper::*;
@@ -62,6 +70,7 @@ const SOURCE_DROPPED: &str = "drop/dropped.txt";
 /// The file staged in the layer repository, which a layer holding staged content pins. Below
 /// the layer's root, since that is the staged state the guard has to reach into.
 const SOURCE_STAGED: &str = "drop/staged.txt";
+const STAGED_CONTENT: &[u8] = b"staged in the layer repository";
 /// The mounted spelling of the same files, which is what every view here is asked about.
 const MOUNTED_KEPT: &str = "mount/kept.txt";
 const MOUNTED_DROPPED_DIRECTORY: &str = "mount/drop";
@@ -312,7 +321,7 @@ impl Fixture {
     /// layer pins while it holds staged content.
     async fn stage_in_source(&self) -> Hash {
         let path = self.source.path.join(SOURCE_STAGED);
-        test_file_write(path.as_path(), b"staged in the layer repository");
+        test_file_write(path.as_path(), STAGED_CONTENT);
         lore_revision::file::stage::stage(
             self.source.repository.clone(),
             &self.source.write_token,
@@ -327,6 +336,18 @@ impl Fixture {
             .expect("Failed to load the layer repository staged anchor")
             .filter(|revision| !revision.is_zero())
             .expect("A staged file anchors a staged state")
+    }
+
+    /// Stages a file in the layer repository and pins the staged state in the layer set, with the
+    /// mount holding the layer's files and the staged one, as a commit of the layer alone reads it.
+    async fn stage_in_layer(&self) {
+        let staged = self.stage_in_source().await;
+        self.write_layer_config(staged).await;
+        self.materialize_mount();
+        test_file_write(
+            self.working(self.mount).join(SOURCE_STAGED).as_path(),
+            STAGED_CONTENT,
+        );
     }
 
     /// Writes the mount's files into the working tree, as a view admitting them leaves it.
@@ -2120,6 +2141,93 @@ async fn a_reset_puts_a_file_back_where_the_mount_below_is_absent() {
                 fixture.working_file(BRANCH_DIRECTORY).as_deref(),
                 Some(SECOND_CONTENT),
                 "the reset puts the file back in place of the directory"
+            );
+        }))
+        .await
+        .expect("Test task failed");
+}
+
+/// A commit of the layer alone whose read of the layer's branch latest fails, here with
+/// `Cancelled`, returns that failure with that latest and the layer's pin as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_the_layer_whose_branch_latest_read_fails_commits_nothing() {
+    assert_a_failed_latest_read_stops_the_layer_commit(|layer, _| layer).await;
+}
+
+/// A commit of the layer alone whose read of the latest its revision replaces, the layer
+/// repository's latest of the instance's branch, fails, here with `Cancelled`, returns that failure
+/// with that latest and the layer's pin as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_the_layer_whose_read_of_the_latest_it_replaces_fails_commits_nothing() {
+    assert_a_failed_latest_read_stops_the_layer_commit(|_, instance| instance).await;
+}
+
+/// Commits the layer alone with each load of the layer repository's latest of the branch `read`
+/// picks, of the layer's branch and the instance's, failing with `Cancelled`, and asserts the
+/// commit returns that failure with that latest and the layer's pin as they were.
+async fn assert_a_failed_latest_read_stops_the_layer_commit(
+    read: fn(BranchId, BranchId) -> BranchId,
+) {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let cancelled = Arc::new(Mutex::new(None));
+    let watched = cancelled.clone();
+    let mutable_store: Arc<dyn lore_storage::MutableStore> = HookedStore::wrap(
+        mutable_store,
+        move |call, key, _| match call {
+            StoreCall::Load if *watched.lock().expect("the watched key") == Some(key) => {
+                Err(StoreError::from(Cancelled))
+            }
+            _ => Ok(()),
+        },
+        None,
+    );
+
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let fixture = Fixture::create(immutable_store, mutable_store).await;
+            fixture.stage_in_layer().await;
+            let layer = fixture.layer().await;
+            let source = fixture.source.repository.clone();
+            let layer_branch = State::deserialize(source.clone(), layer.current)
+                .await
+                .expect("Failed to load the layer's revision")
+                .branch(source.clone())
+                .await;
+            let (_, instance_branch) =
+                lore_revision::instance::load_current_anchor_boxed(&fixture.instance.repository)
+                    .await
+                    .expect("Failed to load current anchor");
+            let branch = read(layer_branch, instance_branch);
+            let latest = branch::load_latest(source.clone(), branch)
+                .await
+                .expect("Failed to read the layer repository's branch latest");
+            let (key, _) = branch::mutable_key(source.salt(), branch::LATEST, source.id, branch);
+            *cancelled.lock().expect("the watched key") = Some(key);
+
+            let committed = commit::commit_boxed(
+                fixture.instance.repository.clone(),
+                &fixture.instance.write_token,
+                CommitOptions {
+                    layer: Some(fixture.mount.to_string()),
+                    ..CommitOptions::new(String::from("Layer"))
+                },
+            )
+            .await;
+            *cancelled.lock().expect("the watched key") = None;
+
+            let error = committed.expect_err("The read of the branch latest fails");
+            assert!(error.is_cancelled(), "{error}");
+            assert_eq!(
+                branch::load_latest(source.clone(), branch)
+                    .await
+                    .expect("Failed to read the layer repository's branch latest"),
+                latest
+            );
+            let pinned = fixture.layer().await;
+            assert_eq!(
+                (pinned.current, pinned.staged),
+                (layer.current, layer.staged)
             );
         }))
         .await

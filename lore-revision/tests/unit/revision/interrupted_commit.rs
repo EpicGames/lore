@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use lore_base::error::Cancelled;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
 use lore_revision::branch;
@@ -424,7 +425,7 @@ async fn a_branch_latest_that_cannot_be_read_keeps_the_intent() {
             let (parent, read, committed) = commit_change(&instance).await;
             cut_short(&instance, committed, parent, read).await;
             let keys = Keys::of(&instance);
-            let committing = failing_load_of(&instance, keys.latest.0);
+            let committing = failing_load_of(&instance, keys.latest.0, unreadable);
 
             commit::commit_boxed(
                 committing,
@@ -864,7 +865,7 @@ async fn a_current_anchor_that_cannot_be_read_keeps_the_intent() {
             let (parent, read, committed) = commit_change(&instance).await;
             cut_short(&instance, committed, parent, read).await;
             let keys = Keys::of(&instance);
-            let committing = failing_load_of(&instance, keys.current.0);
+            let committing = failing_load_of(&instance, keys.current.0, unreadable);
 
             commit::commit_boxed(
                 committing,
@@ -891,7 +892,7 @@ async fn a_staged_anchor_that_cannot_be_read_keeps_the_intent() {
             let (parent, read, committed) = commit_change(&instance).await;
             cut_short(&instance, committed, parent, read).await;
             let keys = Keys::of(&instance);
-            let committing = failing_load_of(&instance, keys.staged.0);
+            let committing = failing_load_of(&instance, keys.staged.0, unreadable);
 
             commit::commit_boxed(
                 committing,
@@ -923,7 +924,7 @@ async fn a_current_branch_that_cannot_be_read_keeps_the_intent() {
                 ANCHOR_CURRENT_BRANCH,
                 repository.instance_id,
             );
-            let committing = failing_load_of(&instance, branch_key);
+            let committing = failing_load_of(&instance, branch_key, unreadable);
 
             commit::commit_boxed(
                 committing,
@@ -948,7 +949,7 @@ async fn an_intent_that_cannot_be_read_fails_the_commit() {
             write(&instance, "a.txt", "changed");
             stage(&instance, &instance.path).await;
             let keys = Keys::of(&instance);
-            let committing = failing_load_of(&instance, keys.intent.0);
+            let committing = failing_load_of(&instance, keys.intent.0, unreadable);
 
             commit::commit_boxed(
                 committing,
@@ -959,6 +960,60 @@ async fn an_intent_that_cannot_be_read_fails_the_commit() {
             .expect_err("The commit intent cannot be read");
         },
     )
+    .await;
+}
+
+/// A commit whose read of the branch latest fails, here with `Cancelled`, returns that failure with
+/// the intent, the branch latest and the anchors as they were.
+#[tokio::test]
+async fn a_commit_whose_branch_latest_read_fails_publishes_nothing() {
+    run("commit-failed-latest", &TREE, |instance| async move {
+        let parent = current(&instance).await;
+        write(&instance, "a.txt", "changed");
+        stage(&instance, &instance.path).await;
+        let staged_before = staged(&instance).await;
+        let keys = Keys::of(&instance);
+        let committing = failing_load_of(&instance, keys.latest.0, cancelled);
+
+        let error = commit::commit_boxed(
+            committing,
+            &instance.write_token,
+            CommitOptions::new(String::from("Second")),
+        )
+        .await
+        .expect_err("The read of the branch latest fails");
+        assert!(error.is_cancelled(), "{error}");
+        assert_eq!(intent(&instance).await, Hash::default());
+        assert_eq!(latest(&instance).await, parent);
+        assert_eq!(current(&instance).await, parent);
+        assert_eq!(staged(&instance).await, staged_before);
+    })
+    .await;
+}
+
+/// An amend whose read of the branch latest fails, here with `Cancelled`, returns that failure with
+/// the intent, the branch latest and the current anchor as they were.
+#[tokio::test]
+async fn an_amend_whose_branch_latest_read_fails_publishes_nothing() {
+    run("amend-failed-latest", &TREE, |instance| async move {
+        let parent = current(&instance).await;
+        let keys = Keys::of(&instance);
+        let amending = failing_load_of(&instance, keys.latest.0, cancelled);
+
+        let error = amend_revision_boxed(
+            amending,
+            &instance.write_token,
+            AmendRevisionOptions {
+                message: Some(String::from("Amended")),
+            },
+        )
+        .await
+        .expect_err("The read of the branch latest fails");
+        assert!(error.is_cancelled(), "{error}");
+        assert_eq!(intent(&instance).await, Hash::default());
+        assert_eq!(latest(&instance).await, parent);
+        assert_eq!(current(&instance).await, parent);
+    })
     .await;
 }
 
@@ -1109,18 +1164,31 @@ async fn over_store(
     (log, over(instance, store))
 }
 
-/// A context of `instance`'s repository over a store whose loads of `key` fail, as a store that
-/// cannot read it fails them.
-fn failing_load_of(instance: &Instance, key: Hash) -> Arc<RepositoryContext> {
+/// A context of `instance`'s repository over a store whose loads of `key` fail with `failure`.
+fn failing_load_of(
+    instance: &Instance,
+    key: Hash,
+    failure: fn() -> StoreError,
+) -> Arc<RepositoryContext> {
     let store = HookedStore::wrap(
         base_store(instance),
         move |call, loaded, _| match call {
-            StoreCall::Load if loaded == key => Err(StoreError::internal("The key cannot be read")),
+            StoreCall::Load if loaded == key => Err(failure()),
             _ => Ok(()),
         },
         None,
     );
     over(instance, store)
+}
+
+/// The failure of a store that cannot read a key.
+fn unreadable() -> StoreError {
+    StoreError::internal("The key cannot be read")
+}
+
+/// The failure of a read that a cancel of the call stops.
+fn cancelled() -> StoreError {
+    StoreError::from(Cancelled)
 }
 
 /// A commit has its intent on disk before it swaps the branch latest, its branch latest on disk

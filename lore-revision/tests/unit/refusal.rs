@@ -74,6 +74,9 @@ use lore_revision::revision::restore::RestoreOptions;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
 use lore_revision::util::path::RelativePath;
+use lore_storage::StoreError;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
 use lore_transport::BranchListResponse;
 use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
@@ -904,6 +907,54 @@ async fn a_commit_through_a_link_makes_the_followed_branch_and_a_failed_one_take
             .await
             .expect_err("the branch was taken back");
         assert!(taken_back.is_branch_not_found(), "{taken_back}");
+    }))
+    .await;
+}
+
+/// A read of the followed branch's metadata in the linked repository holding the link that a
+/// cancel of the call stops fails the making of the branch, and makes no branch from the instance
+/// root's metadata.
+#[tokio::test]
+async fn a_cancelled_read_of_the_holders_branch_makes_no_followed_branch() {
+    Box::pin(with_execution(async {
+        let (root, tempdir) = committed_repository("", &[]).await;
+        let (pin, branch) = lore_revision::instance::load_current_anchor_boxed(&root)
+            .await
+            .expect("loading the current anchor");
+        let holder_id = RepositoryId::from(uuid::Uuid::now_v7());
+        let (holder_metadata, _) =
+            branch::mutable_key(root.salt(), branch::METADATA, holder_id, branch);
+        let cancelling = HookedStore::wrap(
+            root.try_mutable_store_arc().expect("a writable repository"),
+            move |call, key, _| match call {
+                StoreCall::Load if key == holder_metadata => Err(StoreError::from(Cancelled)),
+                _ => Ok(()),
+            },
+            None,
+        );
+        let over = Arc::new(RepositoryContext::new(
+            default_repository_creation_args(root.immutable_store(), cancelling)
+                .with_path(tempdir.path())
+                .with_id(root.id)
+                .with_instance_id(root.instance_id),
+        ));
+        let holder = over.to_link_context(holder_id).await;
+        let linked = context_with_remote(
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            RemoteState::Offline,
+        )
+        .await;
+
+        let made = branch::make_followed_branch(&holder, &linked, branch, pin).await;
+
+        assert!(
+            made.as_ref().is_err_and(|err| err.is_cancelled()),
+            "{made:?}"
+        );
+        let absent = branch::metadata_local(linked.clone(), branch)
+            .await
+            .expect_err("no branch was made in the linked repository");
+        assert!(absent.is_branch_not_found(), "{absent}");
     }))
     .await;
 }
