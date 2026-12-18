@@ -45,7 +45,6 @@ use tokio::sync::RwLock;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio::try_join;
 use zerocopy::Immutable;
 
 use crate::branch;
@@ -6799,7 +6798,9 @@ async fn find_revision_in_history_line(
 /// oldest revision has the higher number, or both at equal numbers. `Ok(None)`
 /// means a line ended, or reached the cap, before the lines met. A line whose
 /// revision numbers do not decrease fails the search, as does a batch that fails
-/// to load, as [`find::batch_load_history`] describes.
+/// to load, as [`find::batch_load_history`] describes. The two lines' loads run
+/// to their end before a failure of either is returned, as each can be writing
+/// the states it read to the local store.
 #[lore_macro::test_pub]
 async fn find_common_revision_in_history_lines(
     repository: Arc<RepositoryContext>,
@@ -6810,10 +6811,11 @@ async fn find_common_revision_in_history_lines(
 
     // Both lines are fetched at once. Each is a round trip when the history is not
     // cached, and neither depends on the other.
-    let (mut self_line, mut other_line) = try_join!(
+    let (self_line, other_line) = join!(
         load_history_line(repository.clone(), self_revision),
         load_history_line(repository.clone(), other_revision)
-    )?;
+    );
+    let (mut self_line, mut other_line) = (self_line?, other_line?);
 
     let mut self_ended = false;
     let mut other_ended = false;
@@ -6859,7 +6861,7 @@ async fn find_common_revision_in_history_lines(
         }
 
         // Two round trips that need not wait on each other, where both lines wait.
-        try_join!(
+        let (self_batch, other_batch) = join!(
             async {
                 if self_waits {
                     self_ended =
@@ -6874,7 +6876,9 @@ async fn find_common_revision_in_history_lines(
                 }
                 Ok::<_, BranchError>(())
             }
-        )?;
+        );
+        self_batch?;
+        other_batch?;
     }
 }
 

@@ -512,7 +512,134 @@ async fn history_line_diverges_from_a_line_sharing_no_revision() {
 }
 
 mod find_common_revision_in_history_lines {
+    use lore_revision::runtime::Cancellation;
+
     use super::*;
+    use crate::helper::cancellable_test_execution;
+    use crate::paged_remote::CountingStore;
+    use crate::paged_remote::PagedRemote;
+    use crate::paged_remote::RemoteRevision;
+    use crate::paged_remote::branch_metadata;
+    use crate::paged_remote::client_on;
+    use crate::paged_remote::counted_client_stores;
+    use crate::paged_remote::remote_line;
+    use crate::paged_remote::signature_of;
+    use crate::paged_remote::span;
+    use crate::paged_remote::stored_locally;
+
+    /// A line whose load fails, here at a cancel of the call, lets the other line's load write
+    /// the states it read to the local store before the search fails, rather than cutting the
+    /// writes short.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_line_lets_the_other_line_write_the_states_it_read() {
+        let call = Cancellation::new();
+        LORE_CONTEXT
+            .scope(cancellable_test_execution(call.clone()), async {
+                let (stores, counting) = counted_client_stores().await;
+                let failing =
+                    remote_line(100, branch_metadata(&stores, BranchId::from([3; 16])).await).await;
+                let read =
+                    remote_line(100, branch_metadata(&stores, BranchId::from([4; 16])).await).await;
+                let remote = Arc::new(
+                    PagedRemote::new(BranchId::from([4; 16]), read[99].signature)
+                        .holding(&read)
+                        .page(
+                            signature_of(&read, 100),
+                            span(&read, 100, 1),
+                            Hash::default(),
+                        )
+                        .cancelling(signature_of(&failing, 100), call.clone()),
+                );
+                let client = client_on(&stores, remote);
+                counting.hold_puts_of([read[99].signature]);
+
+                assert_the_read_line_is_stored_before_the_search_fails(
+                    client, &counting, &call, &failing, &read,
+                )
+                .await;
+            })
+            .await;
+    }
+
+    /// A line whose next batch fails, here at a cancel of the call, lets the other line's next
+    /// batch write the states it read to the local store before the search fails.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_next_batch_lets_the_other_line_write_the_states_it_read() {
+        let call = Cancellation::new();
+        LORE_CONTEXT
+            .scope(cancellable_test_execution(call.clone()), async {
+                let (stores, counting) = counted_client_stores().await;
+                let failing =
+                    remote_line(150, branch_metadata(&stores, BranchId::from([5; 16])).await).await;
+                let read =
+                    remote_line(150, branch_metadata(&stores, BranchId::from([6; 16])).await).await;
+                let remote = Arc::new(
+                    PagedRemote::new(BranchId::from([6; 16]), read[149].signature)
+                        .holding(&read)
+                        .holding(&failing)
+                        .page(
+                            signature_of(&read, 150),
+                            span(&read, 150, 51),
+                            Hash::default(),
+                        )
+                        .page(signature_of(&read, 50), span(&read, 50, 1), Hash::default())
+                        .page(
+                            signature_of(&failing, 150),
+                            span(&failing, 150, 51),
+                            Hash::default(),
+                        )
+                        .cancelling(signature_of(&failing, 50), call.clone()),
+                );
+                let client = client_on(&stores, remote);
+                counting.hold_puts_of([read[49].signature]);
+
+                assert_the_read_line_is_stored_before_the_search_fails(
+                    client, &counting, &call, &failing, &read,
+                )
+                .await;
+            })
+            .await;
+    }
+
+    /// Searches from the heads of `failing` and `read`, where a cancel of `call` ends a page
+    /// request of `failing` and `counting` holds a write of a state of `read` until both have
+    /// happened, and asserts that the search fails as cancelled after every state of `read` is
+    /// stored, with no held write cut short.
+    async fn assert_the_read_line_is_stored_before_the_search_fails(
+        client: Arc<RepositoryContext>,
+        counting: &CountingStore,
+        call: &Cancellation,
+        failing: &[RemoteRevision],
+        read: &[RemoteRevision],
+    ) {
+        let head = |line: &[RemoteRevision]| line.last().expect("a line has a head").signature;
+        let mut search = std::pin::pin!(find_common_revision_in_history_lines(
+            client.clone(),
+            head(failing),
+            head(read),
+        ));
+        let searched = tokio::time::timeout(Duration::from_secs(10), async move {
+            tokio::select! {
+                biased;
+                searched = &mut search => searched,
+                () = async {
+                    counting.put_held().await;
+                    call.cancelled().await;
+                } => {
+                    counting.release_puts();
+                    search.await
+                }
+            }
+        })
+        .await
+        .expect("the search ends within ten seconds");
+
+        let error = searched.expect_err("the cancelled line fails the search");
+        assert!(error.is_cancelled(), "{error:?}");
+        assert_eq!(counting.puts_cut(), 0, "no write of the other line is cut");
+        let line: Vec<Hash> = read.iter().map(|revision| revision.signature).collect();
+        assert_eq!(stored_locally(&client, &line).await, vec![true; line.len()]);
+    }
 
     /// Two lines that split under a shared parent meet again at that parent.
     #[tokio::test]
