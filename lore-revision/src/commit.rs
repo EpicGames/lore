@@ -7577,8 +7577,11 @@ async fn commit_link(
             }
 
             // A merge commits as a revision of its own even where it changed nothing, so that
-            // the merged branch is recorded as its second parent.
-            if delta.read().count::<NodeDelta>() == 0 && !state.is_merge() {
+            // the merged branch is recorded as its second parent. A committed state, merge or
+            // not, is already recorded and commits nothing.
+            if delta.read().count::<NodeDelta>() == 0
+                && (state.revision_number() != 0 || !state.is_merge())
+            {
                 lore_debug!("Link is unchanged, skipping rehash");
                 return Ok(None);
             }
