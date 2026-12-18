@@ -71,6 +71,7 @@ where
 {
     tokio::spawn(future)
 }
+
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// A directory of the test's own for a socket, and the socket's path in it.
@@ -949,7 +950,8 @@ async fn a_session_stopped_during_its_reopen_is_stopped_on_the_server() {
     };
     reopening.answer_with(Bytes::copy_from_slice(&9u32.to_le_bytes()));
 
-    // The command the reopen served may reach the server before the stop does.
+    // The command the reopen served may reach the server before the stop does, after it, or not at
+    // all.
     let stop = loop {
         let request = server.next().await;
         if request.header.cmd == Command::Authorize as u8 {
@@ -962,7 +964,29 @@ async fn a_session_stopped_during_its_reopen_is_stopped_on_the_server() {
     assert_eq!(&stop.body[..], &[1]);
     stop.answer(b"");
     timeout(PATIENCE, stopping).await.unwrap().unwrap().unwrap();
-    timeout(PATIENCE, storing).await.unwrap().unwrap().ok();
+    answer_until(&mut server, 9, storing).await.ok();
+}
+
+/// The outcome of `task`, answering every request on the session `server_id` names until it ends.
+/// A request on any other session fails the test.
+async fn answer_until<T>(
+    server: &mut ScriptedServer,
+    server_id: u32,
+    mut task: tokio::task::JoinHandle<T>,
+) -> T {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        tokio::select! {
+            biased;
+            outcome = tokio::time::timeout_at(deadline, &mut task) => {
+                return outcome.expect("the task ends").unwrap();
+            }
+            request = server.next() => {
+                assert_eq!(request.header.session_id, server_id);
+                request.answer(b"");
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
