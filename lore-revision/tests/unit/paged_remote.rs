@@ -78,7 +78,7 @@ struct Page {
 /// `deleted` answers that its branch is deleted. It records each name a branch query asks for, and
 /// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
 /// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
-/// create names.
+/// create names. A remote [`Self::recording`] records each list asked of it.
 pub(crate) struct PagedRemote {
     branch: BranchId,
     latest: Hash,
@@ -103,6 +103,7 @@ pub(crate) struct PagedRemote {
     listed_anchors: std::sync::Mutex<Vec<Anchor>>,
     created_scopes: std::sync::Mutex<Vec<Option<lore_revision::scope::ScopeId>>>,
     assigned: Option<lore_revision::scope::ScopeId>,
+    requests: Option<Arc<Requests>>,
 }
 
 /// A list left unanswered by a [`PagedRemote`]. When dropped, counts the list as ended and signals
@@ -113,6 +114,83 @@ impl Drop for Abandoned<'_> {
     fn drop(&mut self) {
         self.0.unanswered.fetch_sub(1, Ordering::SeqCst);
         self.0.abandoned.notify_one();
+    }
+}
+
+/// How long a remote recording its requests in [`Requests`] takes to answer each.
+pub(crate) const REQUEST_DELAY: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A request to a remote: a revision list from an anchor, or a get of an address from its storage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Request {
+    List(Anchor),
+    Get(Address),
+}
+
+/// The requests made to the remotes sharing it, in the order they started, each with its depth: one
+/// more than the deepest request that ended before it started, so that the deepest request counts
+/// the round trips waited for one after another.
+#[derive(Default)]
+pub(crate) struct Requests {
+    log: Mutex<Vec<Logged>>,
+}
+
+struct Logged {
+    request: Request,
+    in_flight: bool,
+    depth: usize,
+}
+
+/// A request a [`Requests`] records as in flight until dropped.
+pub(crate) struct InFlight<'a> {
+    requests: &'a Requests,
+    index: usize,
+}
+
+impl Requests {
+    /// Records `request` as started, and in flight until the answer is dropped.
+    pub(crate) fn start(&self, request: Request) -> InFlight<'_> {
+        let mut log = self.log.lock().expect("the request log's lock");
+        let depth = 1 + log
+            .iter()
+            .filter(|logged| !logged.in_flight)
+            .map(|logged| logged.depth)
+            .max()
+            .unwrap_or(0);
+        log.push(Logged {
+            request,
+            in_flight: true,
+            depth,
+        });
+        InFlight {
+            requests: self,
+            index: log.len() - 1,
+        }
+    }
+
+    /// Whether `request` was recorded and has ended.
+    pub(crate) fn ended(&self, request: Request) -> bool {
+        self.log
+            .lock()
+            .expect("the request log's lock")
+            .iter()
+            .any(|logged| logged.request == request && !logged.in_flight)
+    }
+
+    /// The requests recorded, in the order they started, each with its depth.
+    pub(crate) fn recorded(&self) -> Vec<(Request, usize)> {
+        self.log
+            .lock()
+            .expect("the request log's lock")
+            .iter()
+            .map(|logged| (logged.request, logged.depth))
+            .collect()
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.requests.log.lock().expect("the request log's lock")[self.index].in_flight = false;
     }
 }
 
@@ -143,11 +221,22 @@ pub(crate) async fn remote_revision_in(
     parent: Hash,
     metadata: Hash,
 ) -> RemoteRevision {
+    remote_merge_in(scratch, number, [parent, Hash::default()], metadata).await
+}
+
+/// [`remote_revision_in`] with `parents` as its self parent and its other parent.
+pub(crate) async fn remote_merge_in(
+    scratch: &Arc<RepositoryContext>,
+    number: u64,
+    [parent, other]: [Hash; 2],
+    metadata: Hash,
+) -> RemoteRevision {
     let token = scratch
         .try_write_token()
         .expect("a null context carries a write token");
     let state = lore_revision::state::State::new();
     state.set_parent_self(parent);
+    state.set_parent_other(other);
     state.set_revision_number(number);
     state.set_metadata_hash(metadata);
     let signature = state
@@ -203,21 +292,11 @@ pub(crate) async fn served_line(
     count: u64,
     marked: u64,
 ) -> (Vec<RemoteRevision>, Vec<Hash>) {
-    static LINES: AtomicUsize = AtomicUsize::new(0);
-    let line_id = LINES.fetch_add(1, Ordering::Relaxed) as u64;
+    let line_id = next_line();
     let mut line: Vec<RemoteRevision> = Vec::with_capacity(count as usize);
     let mut metadata = Vec::with_capacity(count as usize);
     for number in 1..=count {
-        let mut written = Metadata::new();
-        written
-            .set_u64("line", line_id)
-            .expect("the metadata holds the line");
-        written
-            .set_branch(branch)
-            .expect("the metadata holds the branch");
-        written
-            .set_u64("number", number)
-            .expect("the metadata holds the number");
+        let mut written = numbered_metadata(branch, line_id, number);
         if number == marked {
             written
                 .set_string(MARK, "marked")
@@ -232,6 +311,28 @@ pub(crate) async fn served_line(
         metadata.push(hash);
     }
     (line, metadata)
+}
+
+/// A number no other line of a test of this binary takes, for [`numbered_metadata`].
+pub(crate) fn next_line() -> u64 {
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    LINES.fetch_add(1, Ordering::Relaxed) as u64
+}
+
+/// Metadata naming `branch`, the line `line` from [`next_line`], and `number`, so that it is unlike
+/// the metadata of any other revision of the line or of another line.
+pub(crate) fn numbered_metadata(branch: BranchId, line: u64, number: u64) -> Metadata {
+    let mut metadata = Metadata::new();
+    metadata
+        .set_u64("line", line)
+        .expect("the metadata holds the line");
+    metadata
+        .set_branch(branch)
+        .expect("the metadata holds the branch");
+    metadata
+        .set_u64("number", number)
+        .expect("the metadata holds the number");
+    metadata
 }
 
 /// A remote holding `line` of [`served_line`] at its newest revision, listing each revision with
@@ -562,7 +663,15 @@ impl PagedRemote {
             listed_anchors: std::sync::Mutex::default(),
             created_scopes: std::sync::Mutex::default(),
             assigned: None,
+            requests: None,
         }
+    }
+
+    /// Record each revision list in `requests`, and answer it after [`REQUEST_DELAY`], as a remote
+    /// some way off answers.
+    pub(crate) fn recording(mut self, requests: Arc<Requests>) -> Self {
+        self.requests = Some(requests);
+        self
     }
 
     /// Hold the branch's metadata at `metadata`.
@@ -1457,6 +1566,14 @@ impl Revision for PagedRemote {
             .lock()
             .expect("the listed anchors' lock")
             .push(anchor);
+        let _in_flight = match &self.requests {
+            Some(requests) => {
+                let in_flight = requests.start(Request::List(anchor));
+                tokio::time::sleep(REQUEST_DELAY).await;
+                Some(in_flight)
+            }
+            None => None,
+        };
         if let Some((_, call)) = self
             .cancels
             .iter()

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::collections::HashSet;
+use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
@@ -36,6 +38,7 @@ use crate::fs::filesystem_provider::FilesystemDiffTree;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::with_read_operation;
+use crate::immutable;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
@@ -45,6 +48,7 @@ use crate::link::LinkedState;
 use crate::link::settle_linked_staged_state;
 use crate::link::shares_mounted_node;
 use crate::link::sharing_mounts;
+use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -59,6 +63,7 @@ use crate::node::NodeID;
 use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
+use crate::runtime::CancellationCheck;
 use crate::state;
 use crate::state::Clear;
 use crate::state::HeldNode;
@@ -2279,70 +2284,13 @@ pub(crate) async fn status(
         .map_or_default(|parent| parent.revision);
 
     let revision_merged_parent_branch = if options.sync_point {
-        if branch_point.is_zero() {
-            Hash::default()
-        } else {
-            let mut search_point = state_current.revision();
-
-            // Repeatedly search for a revision that's the result of a merge and then
-            // check if the merged revision was coming from the parent branch.
-            loop {
-                let Ok(signature) = find::find_revision(
-                    repository.clone(),
-                    current_branch,
-                    search_point,
-                    0,
-                    false,
-                    None,
-                    |state, _metadata| {
-                        let is_branch_point = state.revision() == branch_point;
-                        let is_merge = !state.parent_other().is_zero();
-
-                        if is_merge || is_branch_point {
-                            find::FindMatchResult::Match
-                        } else {
-                            find::FindMatchResult::Continue
-                        }
-                    },
-                )
-                .await
-                else {
-                    break Hash::default();
-                };
-
-                if signature == branch_point {
-                    lore_debug!(
-                        "Found branch point {} as last merged in from parent branch",
-                        signature
-                    );
-                    break signature;
-                }
-
-                let branch_state = state::State::deserialize(repository.clone(), signature)
-                    .await
-                    .forward::<StatusError>("deserializing branch state")?;
-                let parent_state =
-                    state::State::deserialize(repository.clone(), branch_state.parent_other())
-                        .await
-                        .forward::<StatusError>("deserializing parent state")?;
-                let parent_state_metadata =
-                    Metadata::deserialize(repository.clone(), parent_state.metadata_hash())
-                        .await
-                        .forward::<StatusError>("deserializing parent metadata")?;
-                let parent_state_branch = parent_state_metadata
-                    .get_branch()
-                    .forward::<StatusError>("reading parent branch from metadata")?;
-                if parent_state_branch == branch_parent {
-                    lore_debug!(
-                        "Found revision {} as last merged in from parent branch",
-                        parent_state.revision()
-                    );
-                    break parent_state.revision();
-                }
-
-                search_point = branch_state.parent_self();
-            }
-        }
+        last_merged_from_parent(
+            &repository,
+            state_current.revision(),
+            branch_point,
+            branch_parent,
+        )
+        .await?
     } else {
         Hash::default()
     };
@@ -2634,4 +2582,262 @@ pub fn status_boxed(
     options: StatusOptions,
 ) -> crate::BoxFuture<'static, Result<(), StatusError>> {
     Box::pin(status(repository, paths, options))
+}
+
+/// The revision of the parent branch last merged into the line from `start` back through first
+/// parents: the other parent of the newest merge on the line whose other parent's metadata names
+/// `parent_branch`, or `branch_point` where the walk reaches it first. Zero, for none found, where
+/// `branch_point` or `start` is zero, which walks nothing, where the line ends or a revision of the
+/// line cannot be read before a merge answers, and where the search is cancelled before a merge
+/// answers. A failed read of a merged-in revision or its metadata fails the search where no newer
+/// merge answers it.
+///
+/// The line is read with one [`find::LinePager`], so the pages it requests ahead run on past each
+/// merge, while the merged-in revisions are read, as [`merged_from_parent_on_line`] describes.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
+#[allow(clippy::manual_async_fn)]
+fn last_merged_from_parent(
+    repository: &Arc<RepositoryContext>,
+    start: Hash,
+    branch_point: Hash,
+    parent_branch: BranchId,
+) -> impl Future<Output = Result<Hash, StatusError>> + '_ {
+    async move {
+        if branch_point.is_zero() || start.is_zero() {
+            return Ok(Hash::default());
+        }
+        let mut pager: find::LinePager =
+            find::LinePager::new(repository.clone(), find::lines_ahead());
+        let found =
+            merged_from_parent_on_line(repository, &mut pager, start, branch_point, parent_branch)
+                .await;
+        pager.finish().await;
+        found
+    }
+}
+
+/// The walk of [`last_merged_from_parent`] from `start`, each revision of the line read with
+/// `pager`, while the revisions merged in at the merges it passed are read. A read starts as soon
+/// as the walk passes a merge where none is in flight; the merges passed while one is form the
+/// next batch, read once it completes, and the walk waits for it where [`MERGED_BATCH_LIMIT`] are
+/// gathered. The batches are checked in line order, and the walk stops once one answers, or where
+/// it reaches the branch point, the line ends or a revision of the line cannot be read, after
+/// which the merges gathered are read. A step of the walk and a read in flight each run to their
+/// end. A cancel the walk sees stops it and starts no read, and the search answers what the read
+/// in flight answers, or zero where it answers nothing; a read that sees a cancel before it reads
+/// answers zero.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn merged_from_parent_on_line<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    pager: &'a mut find::LinePager,
+    start: Hash,
+    branch_point: Hash,
+    parent_branch: BranchId,
+) -> impl Future<Output = Result<Hash, StatusError>> + 'a {
+    async move {
+        let cancellation = CancellationCheck::current();
+        let mut gathering = MergedBatch::default();
+        let mut idle = MergedBatch::default();
+        let mut in_flight = None;
+        let mut revision = start;
+        let mut below = u64::MAX;
+        let mut end = Hash::default();
+        loop {
+            if in_flight.is_none() {
+                in_flight = read_gathered(
+                    &mut gathering,
+                    &mut idle,
+                    repository,
+                    parent_branch,
+                    &cancellation,
+                );
+            }
+            if revision.is_zero() || gathering.merged.len() >= MERGED_BATCH_LIMIT {
+                let Some(read) = in_flight.take() else {
+                    break;
+                };
+                let (batch, read) = read.await;
+                idle = batch;
+                if let Some(answer) = read.transpose() {
+                    return answer;
+                }
+                continue;
+            }
+            if cancellation.check().is_err() {
+                if let Some(read) = in_flight
+                    && let Some(answer) = read.await.1.transpose()
+                {
+                    return answer;
+                }
+                return Ok(Hash::default());
+            }
+            let walker = &mut *pager;
+            let mut step = pin!(async move {
+                walker.advance(below, 0).await;
+                walker.read_state(revision, 0).await
+            });
+            let stepped = loop {
+                let Some(read) = in_flight.as_mut() else {
+                    break step.as_mut().await;
+                };
+                tokio::select! {
+                    biased;
+                    (batch, read) = read => {
+                        idle = batch;
+                        if let Some(answer) = read.transpose() {
+                            let _ = step.as_mut().await;
+                            return answer;
+                        }
+                        in_flight = read_gathered(
+                            &mut gathering,
+                            &mut idle,
+                            repository,
+                            parent_branch,
+                            &cancellation,
+                        );
+                    }
+                    stepped = step.as_mut() => break stepped,
+                }
+            };
+            let Ok(state) = stepped else {
+                revision = Hash::default();
+                continue;
+            };
+            if revision == branch_point {
+                end = revision;
+                revision = Hash::default();
+                continue;
+            }
+            if !state.parent_other().is_zero() {
+                gathering.merged.push(state.parent_other());
+            }
+            below = state.revision_number();
+            revision = state.parent_self();
+        }
+        if end == branch_point {
+            lore_debug!("Found branch point {end} as last merged in from parent branch");
+        }
+        Ok(end)
+    }
+}
+
+/// The read of the merges `gathering` holds, where it holds any, as [`MergedBatch::read`] reads
+/// them: `gathering` takes the buffers of `idle`, and the read answers with its batch emptied, for
+/// `idle` to take. A read runs once for each batch and waits on the remote, a cold path beside the
+/// walk of [`merged_from_parent_on_line`], so its future is boxed.
+fn read_gathered<'a>(
+    gathering: &mut MergedBatch,
+    idle: &mut MergedBatch,
+    repository: &'a Arc<RepositoryContext>,
+    parent_branch: BranchId,
+    cancellation: &'a CancellationCheck,
+) -> Option<Pin<Box<impl Future<Output = MergedRead> + Send + use<'a>>>> {
+    if gathering.merged.is_empty() {
+        return None;
+    }
+    let mut batch = std::mem::replace(gathering, std::mem::take(idle));
+    Some(Box::pin(async move {
+        let read = batch.read(repository, parent_branch, cancellation).await;
+        batch.merged.clear();
+        batch.metadata.clear();
+        (batch, read)
+    }))
+}
+
+/// What the read of a [`MergedBatch`] answers, as [`read_gathered`] reads it: the batch emptied,
+/// and what [`MergedBatch::read`] answers.
+type MergedRead = (MergedBatch, Result<Option<Hash>, StatusError>);
+
+/// The most merged-in revisions a [`MergedBatch`] reads at once.
+#[lore_macro::test_pub]
+const MERGED_BATCH_LIMIT: usize = 64;
+
+/// The other parents of merges a walk of [`last_merged_from_parent`] has passed, newest first,
+/// read together. A batch of one is read as a single state and metadata read. A batch of more
+/// caches the states of its revisions with one [`immutable::cache`], and the metadata they name
+/// as [`cache_batch`] caches it; an offline or local-only call caches neither.
+#[derive(Default)]
+struct MergedBatch {
+    merged: Vec<Hash>,
+    /// The metadata hashes of the states of `merged` read, in `merged` order.
+    metadata: Vec<Hash>,
+}
+
+impl MergedBatch {
+    /// Reads the revisions gathered, and answers the newest whose metadata names `parent_branch`,
+    /// as reading them one at a time in line order would: a read that fails fails the batch only
+    /// where no newer revision answers. Answers zero, which ends the search, where `cancellation`
+    /// reports the call cancelled before the states or the metadata are read.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn read<'a>(
+        &'a mut self,
+        repository: &'a Arc<RepositoryContext>,
+        parent_branch: BranchId,
+        cancellation: &'a CancellationCheck,
+    ) -> impl Future<Output = Result<Option<Hash>, StatusError>> + Send + 'a {
+        async move {
+            if cancellation.check().is_err() {
+                return Ok(Some(Hash::default()));
+            }
+            if self.merged.len() > 1 && !execution_context().globals().offline_or_local() {
+                let addresses = self
+                    .merged
+                    .iter()
+                    .map(|merged| Address::zero_context_hash(*merged))
+                    .collect();
+                let _ = immutable::cache(repository.clone(), addresses, false).await;
+            }
+            let mut failed = None;
+            for merged in &self.merged {
+                match State::deserialize(repository.clone(), *merged).await {
+                    Ok(state) => self.metadata.push(state.metadata_hash()),
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                }
+            }
+            if cancellation.check().is_err() {
+                return Ok(Some(Hash::default()));
+            }
+            cache_batch(repository, &self.metadata).await;
+            for (merged, metadata) in self.merged.iter().zip(&self.metadata) {
+                let metadata = Metadata::deserialize(repository.clone(), *metadata)
+                    .await
+                    .forward::<StatusError>("deserializing parent metadata")?;
+                if metadata
+                    .get_branch()
+                    .forward::<StatusError>("reading parent branch from metadata")?
+                    == parent_branch
+                {
+                    lore_debug!("Found revision {merged} as last merged in from parent branch");
+                    return Ok(Some(*merged));
+                }
+            }
+            if let Some(err) = failed {
+                return Err(err).forward::<StatusError>("deserializing parent state");
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Caches the metadata blobs `hashes` name, where there are more than one, with one
+/// [`immutable::cache`], which also caches the fragments of a fragmented blob, and whose gets in
+/// flight the connection's cache get permits bound. A failed cache leaves each blob to be read on
+/// its own. An offline or local-only call caches nothing.
+async fn cache_batch(repository: &Arc<RepositoryContext>, hashes: &[Hash]) {
+    if hashes.len() > 1 && !execution_context().globals().offline_or_local() {
+        let addresses = hashes
+            .iter()
+            .map(|hash| Address::zero_context_hash(*hash))
+            .collect();
+        let _ = immutable::cache(repository.clone(), addresses, true).await;
+    }
 }

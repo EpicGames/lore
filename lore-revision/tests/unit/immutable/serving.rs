@@ -40,8 +40,9 @@ use super::session_tests::under_execution_context;
 /// `NotFound`; the refusal of the credentials it answers every get, verify and mutable load
 /// with; the switch that, while on, has it answer every get with an error, as a remote that
 /// stopped or fails; the error it answers the first get of each content with; the delay it
-/// answers each get after, counted as in flight; and the permits each get takes one of before it
-/// is answered, counted as in flight while it waits.
+/// answers each get after, counted as in flight; the permits each get takes one of before it is
+/// answered, counted as in flight while it waits; and the log of requests that records each get
+/// while it is in flight.
 #[derive(Default)]
 pub(crate) struct Serving {
     pub(super) tampered: Option<Address>,
@@ -59,6 +60,7 @@ pub(crate) struct Serving {
     pub(super) fails_first: Option<ProtocolError>,
     pub(super) delay: Option<std::time::Duration>,
     pub(super) permits: Option<Arc<tokio::sync::Semaphore>>,
+    pub(super) requests: Option<Arc<crate::paged_remote::Requests>>,
 }
 
 impl Serving {
@@ -74,6 +76,16 @@ impl Serving {
     pub(crate) fn refusing(refusal: ProtocolError) -> Self {
         Self {
             refusal: Some(refusal),
+            ..Self::default()
+        }
+    }
+
+    /// Serving everything, each get after [`crate::paged_remote::REQUEST_DELAY`] and recorded in
+    /// `requests`.
+    pub(crate) fn recording(requests: Arc<crate::paged_remote::Requests>) -> Self {
+        Self {
+            delay: Some(crate::paged_remote::REQUEST_DELAY),
+            requests: Some(requests),
             ..Self::default()
         }
     }
@@ -113,10 +125,13 @@ impl Serving {
     /// Serving everything, holding the first get of the content `hash` until `released` is
     /// notified.
     pub(crate) fn holding(hash: Hash, released: Arc<tokio::sync::Notify>) -> Self {
-        Self {
-            hold: Some((hash, released)),
-            ..Self::default()
-        }
+        Self::default().held(hash, released)
+    }
+
+    /// `self`, holding the first get of the content `hash` until `released` is notified.
+    pub(crate) fn held(mut self, hash: Hash, released: Arc<tokio::sync::Notify>) -> Self {
+        self.hold = Some((hash, released));
+        self
     }
 }
 
@@ -212,6 +227,11 @@ impl lore_transport::Storage for ServingStorage {
         }
         let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(in_flight, Ordering::SeqCst);
+        let _recorded = self
+            .serving
+            .requests
+            .as_deref()
+            .map(|requests| requests.start(crate::paged_remote::Request::Get(*address)));
         if let Some(gate) = &self.serving.gate {
             gate.wait().await;
         }
