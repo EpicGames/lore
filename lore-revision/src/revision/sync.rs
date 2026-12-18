@@ -22,6 +22,7 @@ use crate::filter;
 use crate::filter::FilterInstance;
 use crate::filter::FilterMode;
 use crate::find;
+use crate::find::FindError;
 use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::InstanceOperation;
@@ -52,6 +53,7 @@ use crate::revision::ResolveSearchLocation;
 use crate::state;
 use crate::state::RecordedModifiedTimes;
 use crate::state::State;
+use crate::state::StateError;
 use crate::util::path::RelativePath;
 use crate::util::serde::u8_as_bool;
 
@@ -452,14 +454,22 @@ fn remote_answers_for(branch: &SyncBranchLatest) -> bool {
 
 /// The revision the remote numbers `revision_number` on `branch`: it reads the remote latest of
 /// `branch` and the remote's revision list at the number, and walks the line from the remote latest
-/// where the list doesn't answer. Zero where the remote numbers none, and `None` where a request
-/// fails.
+/// where the list doesn't answer. Zero where the remote numbers none, `None` where a request fails,
+/// and `Cancelled` where the lookup ends `Cancelled`.
 fn remote_numbered(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     revision_number: u64,
-) -> impl Future<Output = Option<Hash>> {
-    super::resolve_revision_number(repository, branch, revision_number, true, false).map(Result::ok)
+) -> impl Future<Output = Result<Option<Hash>, SyncError>> {
+    super::resolve_revision_number(repository, branch, revision_number, true, false).map(
+        |numbered| {
+            absent_unless::<_, _, SyncError>(
+                numbered,
+                StateError::is_cancelled,
+                "asking the remote for the revision by number",
+            )
+        },
+    )
 }
 
 /// Whether the branch latest advances to `revision`, numbered `revision_number` on the
@@ -484,28 +494,30 @@ fn remote_numbered(
 /// A divergent branch keeps the latest it has, the remote's tip included: divergence is
 /// what says the branch holds revisions the remote does not, and only a sync given no
 /// revision carries those, by merging.
+///
+/// A lookup of the remote that ends `Cancelled` fails it with `Cancelled`.
 async fn revision_advances_branch_latest(
     repository: Arc<RepositoryContext>,
     revision: Hash,
     revision_number: u64,
     branch: &SyncBranchLatest,
-) -> bool {
+) -> Result<bool, SyncError> {
     if branch.diverged || !remote_answers_for(branch) {
-        return false;
+        return Ok(false);
     }
 
     if !branch.local_latest.is_zero() {
         let Ok(state_latest) = State::deserialize(repository.clone(), branch.local_latest).await
         else {
-            return false;
+            return Ok(false);
         };
         if revision_number <= state_latest.revision_number() {
-            return false;
+            return Ok(false);
         }
     }
 
-    revision == branch.remote_latest
-        || remote_numbered(repository, branch.anchor, revision_number).await == Some(revision)
+    Ok(revision == branch.remote_latest
+        || remote_numbered(repository, branch.anchor, revision_number).await? == Some(revision))
 }
 
 /// What a sync records for the latest of the branch it syncs.
@@ -535,7 +547,8 @@ enum LatestRecord {
 /// confirms it only where the remote answers for the branch ([`remote_answers_for`]), and confirms
 /// a revision below the remote latest by asking the remote for its number ([`remote_numbered`]). A
 /// sync given no revision asks nothing more. A branch point isn't confirmed: it is taken on the
-/// branch the branch being synced was created from.
+/// branch the branch being synced was created from. A lookup of the remote that ends `Cancelled`
+/// fails it with `Cancelled`.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[lore_macro::test_pub]
@@ -546,33 +559,33 @@ fn branch_latest_record(
     revision_number: u64,
     requested: bool,
     branch: SyncBranchLatest,
-) -> impl Future<Output = LatestRecord> {
+) -> impl Future<Output = Result<LatestRecord, SyncError>> {
     async move {
         if !branch.diverged {
             let advances = requested
                 && revision_advances_branch_latest(repository, revision, revision_number, &branch)
-                    .await;
-            return if advances {
+                    .await?;
+            return Ok(if advances {
                 LatestRecord::Advanced
             } else {
                 LatestRecord::Unchanged
-            };
+            });
         }
         if revision != branch.local_latest
             || branch.remote_latest.is_zero()
             || (requested && !remote_answers_for(&branch))
         {
-            return LatestRecord::Unchanged;
+            return Ok(LatestRecord::Unchanged);
         }
         if revision == branch.remote_latest {
-            return LatestRecord::InSync;
+            return Ok(LatestRecord::InSync);
         }
         if requested
-            && remote_numbered(repository, branch.anchor, revision_number).await == Some(revision)
+            && remote_numbered(repository, branch.anchor, revision_number).await? == Some(revision)
         {
-            return LatestRecord::Convergent;
+            return Ok(LatestRecord::Convergent);
         }
-        LatestRecord::Unchanged
+        Ok(LatestRecord::Unchanged)
     }
 }
 
@@ -727,7 +740,9 @@ pub(crate) async fn sync(
         authorized: remote_authorized,
         unauthenticated: remote_unauthenticated,
         ..
-    } = branch::resolve_remote_latest(&repository, anchor_branch).await;
+    } = branch::resolve_remote_latest(&repository, anchor_branch)
+        .await
+        .map_err(SyncError::Cancelled)?;
     let remote_latest = remote_latest.unwrap_or_default();
     lore_debug!("Remote latest revision is {remote_latest}");
 
@@ -894,7 +909,7 @@ pub(crate) async fn sync(
             anchor: anchor_branch,
         },
     )
-    .await;
+    .await?;
     if matches!(record, LatestRecord::Advanced) {
         location = LoreBranchLocation::Remote;
     }
@@ -956,7 +971,7 @@ pub(crate) async fn sync(
         if options.revision.is_none()
             && location == LoreBranchLocation::Remote
             && local_latest_diverged
-            && !matches!(
+            && absent_unless::<_, _, SyncError>(
                 find::try_is_on_history(
                     repository.clone(),
                     state_target.revision(),
@@ -965,8 +980,9 @@ pub(crate) async fn sync(
                     None,
                 )
                 .await,
-                Ok(true)
-            )
+                FindError::is_cancelled,
+                "walking the history from the target revision to the current one",
+            )? != Some(true)
         {
             if view_change {
                 // The merge realizes its result under one view and leaves it staged, so the view

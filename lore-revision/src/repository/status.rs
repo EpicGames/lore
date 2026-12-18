@@ -2267,7 +2267,9 @@ pub(crate) async fn status(
     } = if execution_context().globals().local() {
         branch::RemoteLatest::default()
     } else {
-        branch::resolve_remote_latest(&repository, branch.id).await
+        branch::resolve_remote_latest(&repository, branch.id)
+            .await
+            .map_err(StatusError::Cancelled)?
     };
 
     let remote_state = if let Some(remote_latest) = remote_latest {

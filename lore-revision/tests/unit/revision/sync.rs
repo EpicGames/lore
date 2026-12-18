@@ -6,15 +6,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lore_base::test_util::TempDir;
+use lore_base::types::BranchId;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
 use lore_revision::fs::os::OsFilesystem;
 use lore_revision::repository::MERGE_ARTIFACT_SUFFIXES;
 use lore_revision::repository::MINE_SUFFIX;
+use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::sync::*;
+use lore_revision::state::State;
 use lore_revision::util::path::RelativePath;
 
 use crate::fs::filesystem_provider::TestFilesystemProvider;
+use crate::helper::TestRepository;
+use crate::paged_remote::PagedRemote;
 
 /// An operation rooted at `root`, which is what the helpers name their paths against.
 async fn os_operation(root: &Path) -> Arc<InstanceOperationImpl> {
@@ -246,6 +251,84 @@ async fn a_sync_that_cannot_begin_its_operation_leaves_the_repository_unheld() {
         .await;
 }
 
+/// An instance whose branch holds a commit of each file `files` names, in order, and a repository
+/// context over it that reaches the remote `remote` builds from the branch and the commits' states,
+/// as `(instance, context, branch, commits)`. Called in a `LORE_CONTEXT` scope.
+async fn instance_over_remote(
+    files: &[&str],
+    remote: impl AsyncFnOnce(BranchId, &[Arc<State>]) -> PagedRemote,
+) -> (
+    TestRepository,
+    Arc<RepositoryContext>,
+    BranchId,
+    Vec<Arc<State>>,
+) {
+    use lore_revision::instance::load_current_anchor_boxed;
+    use lore_revision::lore::RepositoryId;
+    use lore_transport::Connection;
+
+    use crate::fs::filesystem_provider::test_store_create;
+    use crate::helper::RepositoryContextCreationArgsExt;
+    use crate::helper::default_repository_creation_args;
+    use crate::helper::test_commit_tree;
+    use crate::helper::test_file_write;
+    use crate::helper::test_repository_create;
+
+    let (immutable, mutable, _) = test_store_create().await.expect("creating the stores");
+    let instance = test_repository_create(
+        immutable.clone(),
+        mutable.clone(),
+        RepositoryId::from(uuid::Uuid::now_v7()),
+    )
+    .await;
+    let mut commits = Vec::with_capacity(files.len());
+    for file in files {
+        test_file_write(&instance.path.join(format!("{file}.txt")), file.as_bytes());
+        commits.push(test_commit_tree(&instance, file).await);
+    }
+    let (_, branch) = load_current_anchor_boxed(&instance.repository)
+        .await
+        .expect("reading the current anchor");
+    let connection = Connection::detached_revision(
+        Vec::new(),
+        Ok(()),
+        instance.repository.id,
+        Arc::new(remote(branch, &commits).await),
+    );
+    let repository = Arc::new(
+        RepositoryContext::new(
+            default_repository_creation_args(immutable, mutable)
+                .with_path(&instance.path)
+                .with_id(instance.repository.id)
+                .with_instance_id(instance.repository.instance_id)
+                .with_remote(Ok(connection)),
+        )
+        .with_write_token(instance.write_token.share()),
+    );
+    (instance, repository, branch, commits)
+}
+
+/// The first check that the history walk of `lore-revision/src/find.rs` makes while `run` runs.
+/// `run` is given the execution of a call whose checks a sweep counts.
+async fn first_walk_check<T: std::fmt::Debug>(
+    run: impl AsyncFnOnce(Arc<lore_revision::interface::ExecutionContext>) -> T,
+) -> &'static std::panic::Location<'static> {
+    use lore_base::cancellation::test_util;
+    use lore_revision::runtime::Cancellation;
+
+    use crate::helper::cancellable_test_execution;
+
+    let counted = Cancellation::new();
+    let counting = test_util::start_sweep(&counted, 0);
+    let ran = run(cancellable_test_execution(counted)).await;
+    test_util::end_sweep(&counting);
+    counting
+        .sites()
+        .into_iter()
+        .find(|site| Path::new(site.file()).ends_with("lore-revision/src/find.rs"))
+        .unwrap_or_else(|| panic!("no walk checked: {ran:?}, {:?}", counting.sites()))
+}
+
 /// The walk a sync runs between the remote's latest revision of the branch and the local one.
 mod branch_point {
     use std::time::Duration;
@@ -253,26 +336,16 @@ mod branch_point {
     use bytes::Bytes;
     use lore_base::error::NotAuthorized;
     use lore_base::runtime::LORE_CONTEXT;
-    use lore_base::types::BranchId;
     use lore_base::types::Hash;
     use lore_revision::branch;
-    use lore_revision::instance::load_current_anchor_boxed;
     use lore_revision::lore::RepositoryId;
-    use lore_revision::repository::RepositoryContext;
-    use lore_revision::state::State;
-    use lore_transport::Connection;
     use lore_transport::ProtocolError;
     use zerocopy::IntoBytes;
 
     use super::*;
     use crate::fs::filesystem_provider::test_store_create;
-    use crate::helper::RepositoryContextCreationArgsExt;
-    use crate::helper::default_repository_creation_args;
-    use crate::helper::test_commit_tree;
-    use crate::helper::test_file_write;
     use crate::helper::test_repository_create;
     use crate::paged_remote::Anchor;
-    use crate::paged_remote::PagedRemote;
     use crate::paged_remote::RemoteRevision;
     use crate::paged_remote::remote_revision;
 
@@ -286,46 +359,35 @@ mod branch_point {
         options: impl FnOnce(Hash) -> SyncOptions,
         read: impl AsyncFnOnce(Arc<RepositoryContext>, BranchId, Hash) -> T,
     ) -> (Result<(), SyncError>, T) {
-        let (immutable, mutable, execution) =
-            test_store_create().await.expect("creating the stores");
+        sync_in(
+            crate::helper::setup_test_execution(),
+            async move |branch, local: &State| remote(branch, local),
+            options,
+            read,
+        )
+        .await
+    }
+
+    /// [`sync_from`] run in `execution`, with a remote `remote` builds asynchronously.
+    pub(super) async fn sync_in<T>(
+        execution: Arc<lore_revision::interface::ExecutionContext>,
+        remote: impl AsyncFnOnce(BranchId, &State) -> PagedRemote,
+        options: impl FnOnce(Hash) -> SyncOptions,
+        read: impl AsyncFnOnce(Arc<RepositoryContext>, BranchId, Hash) -> T,
+    ) -> (Result<(), SyncError>, T) {
         LORE_CONTEXT
             .scope(execution, async move {
-                let instance = test_repository_create(
-                    immutable.clone(),
-                    mutable.clone(),
-                    RepositoryId::from(uuid::Uuid::now_v7()),
-                )
-                .await;
-                test_file_write(&instance.path.join("local.txt"), b"local");
-                let local = test_commit_tree(&instance, "Local").await;
-                let (_, branch) = load_current_anchor_boxed(&instance.repository)
-                    .await
-                    .expect("reading the current anchor");
-                let connection = Connection::detached_revision(
-                    Vec::new(),
-                    Ok(()),
-                    instance.repository.id,
-                    Arc::new(remote(branch, &local)),
-                );
-                let repository = Arc::new(
-                    RepositoryContext::new(
-                        default_repository_creation_args(immutable, mutable)
-                            .with_path(&instance.path)
-                            .with_id(instance.repository.id)
-                            .with_instance_id(instance.repository.instance_id)
-                            .with_remote(Ok(connection)),
-                    )
-                    .with_write_token(instance.write_token.share()),
-                );
-                let synced = sync_boxed(
-                    repository.clone(),
-                    &instance.write_token,
-                    options(local.revision()),
-                );
+                let (instance, repository, branch, commits) =
+                    instance_over_remote(&["local"], async move |branch, commits| {
+                        remote(branch, &commits[0]).await
+                    })
+                    .await;
+                let local = commits[0].revision();
+                let synced = sync_boxed(repository.clone(), &instance.write_token, options(local));
                 let synced = tokio::time::timeout(Duration::from_secs(5), synced)
                     .await
                     .expect("the sync ends within five seconds");
-                (synced, read(repository, branch, local.revision()).await)
+                (synced, read(repository, branch, local).await)
             })
             .await
     }
@@ -471,12 +533,317 @@ mod branch_point {
 
                 assert_eq!(
                     (
-                        matches!(on_anchor, LatestRecord::InSync),
-                        matches!(on_feature, LatestRecord::Unchanged),
+                        matches!(on_anchor, Ok(LatestRecord::InSync)),
+                        matches!(on_feature, Ok(LatestRecord::Unchanged)),
                     ),
                     (true, true)
                 );
             })
             .await;
+    }
+}
+
+/// A sync whose read of the remote, or whose walk of the history, is cancelled reports `Cancelled`.
+mod cancelled_reads {
+    use bytes::Bytes;
+    use lore_base::cancellation::test_util;
+    use lore_base::error::Cancelled;
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_base::types::Hash;
+    use lore_revision::branch;
+    use lore_revision::branch::BranchLatestStatus;
+    use lore_revision::runtime::Cancellation;
+    use lore_transport::ProtocolError;
+    use zerocopy::IntoBytes;
+
+    use super::branch_point::sync_in;
+    use super::*;
+    use crate::helper::cancellable_test_execution;
+    use crate::helper::setup_test_execution;
+    use crate::paged_remote::Anchor;
+    use crate::paged_remote::RemoteRevision;
+    use crate::paged_remote::remote_revision;
+
+    /// What a page item carries for `local`: its signature and its state.
+    fn held(local: &State) -> RemoteRevision {
+        RemoteRevision {
+            signature: local.revision(),
+            state: Bytes::copy_from_slice(local.state_data().as_bytes()),
+        }
+    }
+
+    /// A remote holding `local`, the local commit of `branch`, and above it the remote latest,
+    /// numbered one higher with `local` as its parent, listed on one page from the latest down.
+    async fn descended_from_local(branch: BranchId, local: &State) -> PagedRemote {
+        let next = remote_revision(
+            local.revision_number() + 1,
+            local.revision(),
+            Hash::default(),
+        )
+        .await;
+        PagedRemote::new(branch, next.signature)
+            .holding([&next, &held(local)])
+            .page(
+                Anchor::Signature(next.signature),
+                vec![
+                    (local.revision_number() + 1, next.signature),
+                    (local.revision_number(), local.revision()),
+                ],
+                Hash::default(),
+            )
+    }
+
+    /// A sync given no revision, at its branch's latest, whose query of the remote latest answers
+    /// `Cancelled` reports `Cancelled`, with the trace of the remote's answer.
+    #[tokio::test]
+    async fn a_sync_whose_remote_latest_query_is_cancelled_reports_cancelled() {
+        let (synced, ()) = sync_in(
+            setup_test_execution(),
+            async |branch, local: &State| {
+                PagedRemote::new(branch, local.revision()).refusing(ProtocolError::from(Cancelled))
+            },
+            |_| SyncOptions::default(),
+            async |_, _, _| (),
+        )
+        .await;
+
+        assert!(
+            matches!(&synced, Err(SyncError::Cancelled(cancelled)) if cancelled
+                .trace()
+                .locations()
+                .iter()
+                .any(|at| Path::new(at.file).ends_with("tests/unit/revision/sync.rs"))),
+            "{synced:?}"
+        );
+    }
+
+    /// A sync given the divergent local latest, below the remote latest, whose call is cancelled
+    /// as it asks the remote for the revision by number reports `Cancelled` and leaves the latest
+    /// divergent.
+    #[tokio::test]
+    async fn a_sync_whose_remote_number_lookup_is_cancelled_reports_cancelled() {
+        let call = Cancellation::new();
+        let cancelling = call.clone();
+        let (synced, divergent) = sync_in(
+            cancellable_test_execution(call),
+            async move |branch, local: &State| {
+                PagedRemote::new(branch, Hash::from([0xB0; 32]))
+                    .holding([&held(local)])
+                    .cancelling(Anchor::Number(local.revision_number()), cancelling)
+            },
+            |local| SyncOptions {
+                revision: Some(local.to_string()),
+                ..Default::default()
+            },
+            async |repository, branch, _| {
+                branch::load_latest_divergent(repository, branch)
+                    .await
+                    .expect("reading the latest status")
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(synced, Err(SyncError::Cancelled(_))) && divergent,
+            "{synced:?}, divergent {divergent}"
+        );
+    }
+
+    /// A sync given the current revision, numbered above the convergent local latest and not the
+    /// remote latest, whose call is cancelled as it asks the remote for the revision by number
+    /// reports `Cancelled` and leaves the latest where it was.
+    #[tokio::test]
+    async fn a_sync_whose_number_lookup_to_advance_the_latest_is_cancelled_reports_cancelled() {
+        let call = Cancellation::new();
+        let cancelling = call.clone();
+        LORE_CONTEXT
+            .scope(cancellable_test_execution(call), async move {
+                let (instance, repository, branch, commits) =
+                    instance_over_remote(&["first", "second"], async move |branch, commits| {
+                        PagedRemote::new(branch, Hash::from([0xB0; 32]))
+                            .cancelling(Anchor::Number(commits[1].revision_number()), cancelling)
+                    })
+                    .await;
+                let (first, second) = (commits[0].revision(), commits[1].revision());
+                branch::store_latest(
+                    instance.repository.clone(),
+                    branch,
+                    second,
+                    first,
+                    BranchLatestStatus::Convergent,
+                )
+                .await
+                .expect("moving the latest back");
+
+                let synced = sync_boxed(
+                    repository.clone(),
+                    &instance.write_token,
+                    SyncOptions {
+                        revision: Some(second.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                let latest = branch::load_latest(repository, branch)
+                    .await
+                    .expect("reading the latest");
+
+                assert!(
+                    matches!(synced, Err(SyncError::Cancelled(_))) && latest == first,
+                    "{synced:?}, latest {latest}"
+                );
+            })
+            .await;
+    }
+
+    /// A sync given no revision, of a divergent local latest the remote latest descends from, whose
+    /// call is cancelled at the walk that checks the remote latest descends from the current
+    /// revision reports `Cancelled` and makes no check after it.
+    #[tokio::test]
+    async fn a_sync_whose_history_walk_is_cancelled_starts_no_merge() {
+        let stop = first_walk_check(async |execution| {
+            sync_in(
+                execution,
+                descended_from_local,
+                |_| SyncOptions::default(),
+                async |_, _, _| (),
+            )
+            .await
+        })
+        .await;
+
+        let call = Cancellation::new();
+        let stopping = test_util::start_sweep_at(&call, stop);
+        let (synced, ()) = sync_in(
+            cancellable_test_execution(call),
+            descended_from_local,
+            |_| SyncOptions::default(),
+            async |_, _, _| (),
+        )
+        .await;
+        test_util::end_sweep(&stopping);
+        let sites = stopping.sites();
+        let after = sites
+            .iter()
+            .position(|site| *site == stop)
+            .map_or(sites.len(), |at| sites.len() - at - 1);
+
+        assert!(
+            matches!(synced, Err(SyncError::Cancelled(_))) && after == 0,
+            "{synced:?}, {after} checks after the stop: {sites:?}"
+        );
+    }
+}
+
+/// A branch switch whose read of the remote, or whose walk of the history, that picks the revision
+/// it lands on is cancelled reports `Cancelled`.
+mod cancelled_switch_reads {
+    use lore_base::cancellation::test_util;
+    use lore_base::error::Cancelled;
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_base::types::Hash;
+    use lore_revision::branch;
+    use lore_revision::branch::BranchLatestStatus;
+    use lore_revision::interface::ExecutionContext;
+    use lore_revision::interface::LoreBranchLocation;
+    use lore_revision::repository;
+    use lore_revision::repository::BranchSwitchOptions;
+    use lore_revision::repository::RepositoryError;
+    use lore_revision::runtime::Cancellation;
+    use lore_transport::ProtocolError;
+
+    use super::*;
+    use crate::helper::cancellable_test_execution;
+    use crate::helper::setup_test_execution;
+
+    /// The target that a switch resolves, run in `execution`. The instance's branch holds two
+    /// commits, and its local latest is moved back to the first. `remote` builds the remote from
+    /// that branch and the second commit, and the switch is to the branch the remote holds.
+    async fn switch_target_in(
+        execution: Arc<ExecutionContext>,
+        remote: impl FnOnce(BranchId, Hash) -> PagedRemote,
+    ) -> Result<(Hash, Hash, LoreBranchLocation, Hash), RepositoryError> {
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let mut target = BranchId::default();
+                let (instance, repository, branch, commits) =
+                    instance_over_remote(&["first", "second"], async |branch, commits| {
+                        let remote = remote(branch, commits[1].revision());
+                        target = remote.branch();
+                        remote
+                    })
+                    .await;
+                branch::store_latest(
+                    instance.repository.clone(),
+                    branch,
+                    commits[1].revision(),
+                    commits[0].revision(),
+                    BranchLatestStatus::Divergent,
+                )
+                .await
+                .expect("moving the latest back");
+                repository::branch_switch_target(
+                    &repository,
+                    &instance.write_token,
+                    target,
+                    "main",
+                    Hash::default(),
+                    &BranchSwitchOptions::default(),
+                )
+                .await
+            })
+            .await
+    }
+
+    /// A switch whose query of the remote latest answers `Cancelled` reports `Cancelled`.
+    /// Undisturbed, it lands on the remote latest.
+    #[tokio::test]
+    async fn a_switch_target_whose_remote_query_is_cancelled_reports_cancelled() {
+        let undisturbed = switch_target_in(setup_test_execution(), PagedRemote::new).await;
+        let refused = switch_target_in(setup_test_execution(), |branch, latest| {
+            PagedRemote::new(branch, latest).refusing(ProtocolError::from(Cancelled))
+        })
+        .await;
+
+        assert!(
+            matches!(undisturbed, Ok((_, _, LoreBranchLocation::Remote, _)))
+                && matches!(refused, Err(RepositoryError::Cancelled(_))),
+            "{undisturbed:?}; {refused:?}"
+        );
+    }
+
+    /// A switch whose call is cancelled at the walk that checks the remote latest descends from
+    /// the local one reports `Cancelled`.
+    #[tokio::test]
+    async fn a_switch_target_whose_history_walk_is_cancelled_reports_cancelled() {
+        let stop =
+            first_walk_check(async |execution| switch_target_in(execution, PagedRemote::new).await)
+                .await;
+
+        let call = Cancellation::new();
+        let stopping = test_util::start_sweep_at(&call, stop);
+        let target = switch_target_in(cancellable_test_execution(call), PagedRemote::new).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(target, Err(RepositoryError::Cancelled(_))),
+            "{target:?}"
+        );
+    }
+
+    /// A switch to a branch the instance holds no record of, whose read of the branch from the
+    /// remote for its local latest answers `Cancelled`, reports `Cancelled`.
+    #[tokio::test]
+    async fn a_switch_target_whose_local_latest_read_is_cancelled_reports_cancelled() {
+        let target = switch_target_in(setup_test_execution(), |_, latest| {
+            PagedRemote::new(BranchId::from([0x5A; 16]), latest)
+                .refusing_first(ProtocolError::from(Cancelled))
+        })
+        .await;
+
+        assert!(
+            matches!(target, Err(RepositoryError::Cancelled(_))),
+            "{target:?}"
+        );
     }
 }

@@ -1012,7 +1012,9 @@ async fn a_remote_latest_query_reports_a_refused_login() {
         ];
         for (name, remote, expected) in cases {
             let context = context_with_remote(repository, remote).await;
-            let remote = resolve_remote_latest(&context, BranchId::from([1; 16])).await;
+            let remote = resolve_remote_latest(&context, BranchId::from([1; 16]))
+                .await
+                .expect(name);
             assert_eq!(remote, expected, "{name}");
         }
     }))

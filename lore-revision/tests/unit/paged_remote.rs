@@ -74,8 +74,9 @@ struct Page {
 /// list for an anchor registered as failing fails, a list for an anchor registered as cancelling
 /// cancels its call and fails as cancelled, and a list for an anchor registered as stalling is
 /// never answered. A page item carries the state of a revision the remote holds, and no state
-/// otherwise. A remote with a `refusal` answers every branch query with it, and one built
-/// `deleted` answers that its branch is deleted. It records each name a branch query asks for, and
+/// otherwise. A remote with a `refusal` answers every branch query with it, one with a
+/// `first_refusal` answers its first branch query with it, and one built `deleted` answers that
+/// its branch is deleted. It records each name a branch query asks for, and
 /// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
 /// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
 /// create names. A remote [`Self::recording`] records each list asked of it.
@@ -99,6 +100,7 @@ pub(crate) struct PagedRemote {
     listed_metadata: Vec<(Hash, Hash)>,
     lists: AtomicUsize,
     refusal: Option<ProtocolError>,
+    first_refusal: std::sync::Mutex<Option<ProtocolError>>,
     queried_names: std::sync::Mutex<Vec<String>>,
     listed_anchors: std::sync::Mutex<Vec<Anchor>>,
     created_scopes: std::sync::Mutex<Vec<Option<lore_revision::scope::ScopeId>>>,
@@ -659,6 +661,7 @@ impl PagedRemote {
             listed_metadata: Vec::new(),
             lists: AtomicUsize::new(0),
             refusal: None,
+            first_refusal: std::sync::Mutex::default(),
             queried_names: std::sync::Mutex::default(),
             listed_anchors: std::sync::Mutex::default(),
             created_scopes: std::sync::Mutex::default(),
@@ -696,6 +699,17 @@ impl PagedRemote {
     pub(crate) fn refusing(mut self, refusal: ProtocolError) -> Self {
         self.refusal = Some(refusal);
         self
+    }
+
+    /// Answer the first branch query with `refusal`.
+    pub(crate) fn refusing_first(mut self, refusal: ProtocolError) -> Self {
+        self.first_refusal = std::sync::Mutex::new(Some(refusal));
+        self
+    }
+
+    /// The branch the remote holds.
+    pub(crate) fn branch(&self) -> BranchId {
+        self.branch
     }
 
     /// Answer `anchor` with `items`, newest first, and `older` as the cursor to the page
@@ -1520,6 +1534,14 @@ impl Revision for PagedRemote {
             branch.is_none_or(|branch| branch == self.branch),
             "the remote's branch is queried by its id or by a name: got {branch:?}"
         );
+        if let Some(refusal) = self
+            .first_refusal
+            .lock()
+            .expect("the first refusal's lock")
+            .take()
+        {
+            return Err(refusal);
+        }
         Ok(BranchQueryResponse {
             id: self.branch,
             latest: self.latest,

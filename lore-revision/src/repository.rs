@@ -54,6 +54,7 @@ use crate::event;
 use crate::filter;
 use crate::filter::Filter;
 use crate::find;
+use crate::find::FindError;
 use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::fs::mount_manager::MountRecord;
@@ -5093,6 +5094,10 @@ pub async fn branch_switch(
 ///
 /// A function of its own because its locals live across several awaits: kept in
 /// [`branch_switch`] they would take space in its future while the layers switch as well.
+///
+/// A read of the remote, or a walk of the history between the two latests, that ends `Cancelled`
+/// fails it with `Cancelled`.
+#[lore_macro::test_pub]
 async fn branch_switch_target(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -5134,9 +5139,11 @@ async fn branch_switch_target(
         signature
     );
 
-    let local_head = branch::load_latest(repository.clone(), branch_id)
-        .await
-        .ok();
+    let local_head = absent_unless::<_, _, RepositoryError>(
+        branch::load_latest(repository.clone(), branch_id).await,
+        branch::BranchError::is_cancelled,
+        "reading the local latest revision",
+    )?;
 
     let remote_branch = if options.local {
         lore_debug!("Using local latest revision");
@@ -5148,17 +5155,16 @@ async fn branch_switch_target(
                 match branch::load_remote(remote, repository.id, branch_id).await {
                     Ok(remote_head) => Some(remote_head),
                     Err(err) if err.is_branch_not_found() => None,
+                    Err(err) if local_head.is_some() && !err.is_cancelled() => {
+                        lore_debug!(
+                            "Failed to load remote branch latest revision, falling back to local: {err}"
+                        );
+                        None
+                    }
                     Err(err) => {
-                        if local_head.is_some() {
-                            lore_debug!(
-                                "Failed to load remote branch latest revision, falling back to local: {err}"
-                            );
-                            None
-                        } else {
-                            return Err(err).forward::<RepositoryError>(
-                                "Failed to load remote branch latest revision",
-                            );
-                        }
+                        return Err(err).forward::<RepositoryError>(
+                            "Failed to load remote branch latest revision",
+                        );
                     }
                 }
             }
@@ -5211,7 +5217,7 @@ async fn branch_switch_target(
                             remote_state.revision_number(),
                             local_state.revision_number()
                         );
-                        if matches!(
+                        if absent_unless::<_, _, RepositoryError>(
                             find::try_is_on_history(
                                 repository.clone(),
                                 remote_head,
@@ -5220,8 +5226,10 @@ async fn branch_switch_target(
                                 None,
                             )
                             .await,
-                            Ok(true)
-                        ) {
+                            FindError::is_cancelled,
+                            "walking the history from the remote latest to the local one",
+                        )? == Some(true)
+                        {
                             lore_debug!("Branch is coherent, sync to remote LATEST");
                             (
                                 remote_head,

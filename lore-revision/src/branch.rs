@@ -1225,23 +1225,24 @@ pub(crate) struct RemoteLatest {
 }
 
 /// The remote's latest revision for a branch. A failure to reach the remote or to query it is
-/// reported in the result, never returned, so a remote that can't answer never fails a local
-/// read; transport connect timeouts bound the wait.
+/// reported in the returned [`RemoteLatest`], so a remote that can't answer never fails a local
+/// read; transport connect timeouts bound the wait. A branch query that ends `Cancelled` fails it
+/// with `Cancelled`.
 #[lore_macro::test_pub]
 pub(crate) async fn resolve_remote_latest(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
-) -> RemoteLatest {
+) -> Result<RemoteLatest, Traced<Cancelled>> {
     let remote = match repository.remote().await {
         Ok(remote) => remote,
-        Err(err) if err.is_no_remote() => return RemoteLatest::default(),
+        Err(err) if err.is_no_remote() => return Ok(RemoteLatest::default()),
         Err(err) => {
             lore_debug!("Remote connection failed: {err}");
-            return RemoteLatest {
+            return Ok(RemoteLatest {
                 configured: true,
                 unauthenticated: err.is_not_authenticated(),
                 ..RemoteLatest::default()
-            };
+            });
         }
     };
 
@@ -1249,18 +1250,21 @@ pub(crate) async fn resolve_remote_latest(
         match load_remote(remote, repository.id, branch).await {
             Ok(status) => (Some(status.latest), true, false),
             Err(err) if err.is_branch_not_found() => (None, true, false),
+            Err(err) if err.is_cancelled() => {
+                return Err(Cancelled.chain_err_from(err, "querying the remote branch"));
+            }
             Err(err) => {
                 lore_debug!("Remote branch query failed: {err}");
                 (None, false, err.is_not_authenticated())
             }
         };
-    RemoteLatest {
+    Ok(RemoteLatest {
         latest,
         configured: true,
         connected: true,
         authorized,
         unauthenticated,
-    }
+    })
 }
 
 /// The latest revision of `branch` in the local store, or zero where the branch has metadata but no

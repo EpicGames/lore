@@ -16,7 +16,9 @@ fn disconnected() -> ProtocolError {
 async fn offline_remote_resolves_to_unavailable() {
     let ctx = context_with_state(RemoteState::Offline).await;
 
-    let result = resolve_remote_latest(&ctx, BranchId::default()).await;
+    let result = resolve_remote_latest(&ctx, BranchId::default())
+        .await
+        .expect("the call is not cancelled");
 
     assert_eq!(
         result,
@@ -29,7 +31,9 @@ async fn offline_remote_resolves_to_unavailable() {
 async fn failed_remote_resolves_to_unavailable() {
     let ctx = context_with_state(RemoteState::Failed(disconnected())).await;
 
-    let result = resolve_remote_latest(&ctx, BranchId::default()).await;
+    let result = resolve_remote_latest(&ctx, BranchId::default())
+        .await
+        .expect("the call is not cancelled");
 
     assert_eq!(
         result,
