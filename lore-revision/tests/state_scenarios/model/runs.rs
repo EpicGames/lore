@@ -283,7 +283,7 @@ fn served_changes_beside_a_settle_replay_to_the_state() {
         landed,
         "a served change of 'b' landed in the settle's window"
     );
-    // A created file renamed over a revision's file took its path over (H20): a modified file's
+    // A created file renamed over a revision's file took its path over: a modified file's
     // `Word` in the section of its move over a holder.
     let took_over = runs.iter().any(|run| {
         let replacing: BTreeSet<(u64, u64, NodeID)> = run
@@ -315,7 +315,7 @@ fn served_changes_beside_a_settle_replay_to_the_state() {
             "no claim answered {claimed}"
         );
     }
-    // A settle that cleared a directory, which the checkpoint held to its committed one (C11c).
+    // A settle that cleared a directory, which the checkpoint held to its committed one.
     assert!(
         (runs.iter().flat_map(|run| &run.calls)).any(|call| {
             std::ptr::eq(call.kind, &crate::harness::catalogue::SETTLE)

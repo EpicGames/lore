@@ -2553,7 +2553,7 @@ where
 /// CREATE's flags in these tests.
 const CREATE_FLAGS: u32 = (libc::O_CREAT | libc::O_RDWR) as u32;
 
-/// H11: an attach landing in a directory while its RMDIR's emptiness walk passes over it keeps the
+/// An attach landing in a directory while its RMDIR's emptiness walk passes over it keeps the
 /// directory: the chain the walk read before it began no longer holds, so the RMDIR checks again,
 /// on the worker and with fetching alike, before any detach or host step, finds the entry and
 /// answers `ENOTEMPTY`. The directories are the revision's, with no host directory, so the host
@@ -2901,7 +2901,7 @@ async fn an_rmdir_whose_detach_is_refused_checks_again() {
         .await;
 }
 
-/// H11: a CREATE whose attach lands in a directory between an RMDIR's emptiness check and its
+/// A CREATE whose attach lands in a directory between an RMDIR's emptiness check and its
 /// detach keeps the directory: the detach finds the chain changed since the check read it, so the
 /// RMDIR checks again, finds the new entry and answers `ENOTEMPTY`, the entry kept in the State and
 /// on the host, and the host directory the CREATE made again with the directory's mode.
@@ -2982,7 +2982,7 @@ async fn a_create_landing_inside_an_rmdir_keeps_the_directory() {
         .await;
 }
 
-/// H11: a CREATE in a directory an RMDIR removes, landing between the RMDIR's removal of the host
+/// A CREATE in a directory an RMDIR removes, landing between the RMDIR's removal of the host
 /// directory and its detach, makes the host directory again for its entry; once its attach finds
 /// the directory gone, it removes the entry and the directory, so no host directory is left for
 /// the next mount to take as the user's.
@@ -2991,14 +2991,14 @@ async fn a_create_losing_to_an_rmdir_removes_the_host_directory_it_made() {
     creates_losing_to_an_rmdir(1, false, false).await;
 }
 
-/// H11: a CREATE in the worker's form losing to an RMDIR, which reads the State only in memory,
+/// A CREATE in the worker's form losing to an RMDIR, which reads the State only in memory,
 /// removes the host directory it made as the fetching form does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_create_on_the_worker_losing_to_an_rmdir_removes_the_host_directory_it_made() {
     creates_losing_to_an_rmdir(1, true, false).await;
 }
 
-/// H11: a CREATE and a MKDIR losing to one RMDIR, the first making the host directory again and
+/// A CREATE and a MKDIR losing to one RMDIR, the first making the host directory again and
 /// the second finding it made: whichever removes its entry last removes the directory too. The
 /// CREATE runs in the worker's form.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -3006,7 +3006,7 @@ async fn two_creates_losing_to_an_rmdir_leave_no_host_directory() {
     creates_losing_to_an_rmdir(2, true, false).await;
 }
 
-/// H11: a CREATE losing to an RMDIR while a request moving a node to the directory's name claims
+/// A CREATE losing to an RMDIR while a request moving a node to the directory's name claims
 /// it removes its entry and keeps the host directory, which may be the one that request moved
 /// there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3014,7 +3014,7 @@ async fn a_create_losing_to_an_rmdir_keeps_the_host_directory_a_claim_holds() {
     creates_losing_to_an_rmdir(1, false, true).await;
 }
 
-/// H11: a CREATE in a directory a RENAME replaces, its entry made in the renamed directory's host
+/// A CREATE in a directory a RENAME replaces, its entry made in the renamed directory's host
 /// directory, which the rename has moved there, and its attach failing once the rename replaced
 /// the directory, removes its entry and keeps the host directory, which the renamed directory now
 /// owns: the State holds the place, whether or not any inode for the renamed directory is still
@@ -23049,7 +23049,7 @@ async fn an_unlink_landing_while_a_commit_settles_its_directory_keeps_it_dirty()
         .await;
 }
 
-/// H15: a removal from a directory between the commit's read and its settle. The committed
+/// A removal from a directory between the commit's read and its settle. The committed
 /// directory holds the removed file and the State does not, so the settle keeps the directory
 /// dirty and status reports the removal: an UNLINK reports a deletion, a RENAME away a deletion
 /// and an add.
@@ -23448,7 +23448,7 @@ async fn a_respell_of_a_clean_directory_during_a_commit_stays_reported() {
         .await;
 }
 
-/// H19: a directory renamed away during a commit's upload, and an empty one renamed onto its
+/// A directory renamed away during a commit's upload, and an empty one renamed onto its
 /// path. The settle finds the empty directory at the committed path, whose children are not the
 /// committed ones, so it keeps it dirty: status reports the file moved, not duplicated.
 #[tokio::test(flavor = "multi_thread")]
@@ -23495,7 +23495,7 @@ async fn a_directory_renamed_onto_a_committed_path_during_a_commit_stays_dirty()
         .await;
 }
 
-/// H19: two directories holding the same names swapped during a commit's upload. Each now stands
+/// Two directories holding the same names swapped during a commit's upload. Each now stands
 /// at the other's committed path with its own content, so each settle finds its children's
 /// content not the committed directory's and keeps it dirty: status reports both files changed.
 #[tokio::test(flavor = "multi_thread")]
@@ -23542,7 +23542,7 @@ async fn two_directories_swapped_during_a_commit_stay_dirty() {
         .await;
 }
 
-/// H25: two directories holding the same names swapped during a commit's upload, their files
+/// Two directories holding the same names swapped during a commit's upload, their files
 /// forgotten before the read and looked up again after the swap, so each file's read path now
 /// holds the other node's inode. A flip turns an inode only where it stands for the node it
 /// flips, so neither file takes the other's committed content: each serves its own bytes from
@@ -23652,7 +23652,7 @@ async fn a_commit_settles_every_directory_above_a_stored_file() {
         .await;
 }
 
-/// H20: an empty directory and nested empty ones a commit adds are handed to its settle, which
+/// An empty directory and nested empty ones a commit adds are handed to its settle, which
 /// settles them clean and lets their host directories go. An RMDIR after the commit's operation
 /// ended then records each deletion, so a remount keeps them deleted.
 #[tokio::test(flavor = "multi_thread")]
@@ -23706,7 +23706,7 @@ async fn empty_directories_a_commit_adds_are_settled_and_their_removals_recorded
         .await;
 }
 
-/// H20: an empty directory added and staged, then removed before the commit, when no commit
+/// An empty directory added and staged, then removed before the commit, when no commit
 /// reads content: the RMDIR of an added directory records nothing, and the commit leaves the
 /// directory out, as the working tree no longer holds it, handing its settle nothing of it: no
 /// deletion is recorded, nothing is changed past the commit, and a remount holds no `e`.
@@ -23739,7 +23739,7 @@ async fn an_added_directory_removed_between_the_stage_and_the_commit_is_left_out
         .await;
 }
 
-/// H20: [`an_added_directory_removed_between_the_stage_and_the_commit_is_left_out`] with the
+/// [`an_added_directory_removed_between_the_stage_and_the_commit_is_left_out`] with the
 /// commit's reconcile refused, as a commit dropped before its settle: the directory left out is
 /// recorded nowhere. The settle stays owed, so the UNLINK of a file the commit stored, still
 /// marked added as no settle reached it, records its deletion, and a remount holds neither.
@@ -23968,7 +23968,7 @@ async fn a_node_renamed_over_a_tracked_one_records_its_removal() {
     }
 }
 
-/// H20: an UNLINK or RENAME away of a file a commit added, landing during the commit and
+/// An UNLINK or RENAME away of a file a commit added, landing during the commit and
 /// deciding whether to record only after the commit's settle completed and released its debt.
 /// The removal sampled the debt before its State step, so it records the deletion: its line
 /// follows the one the settle's rewrite kept for the file it found gone.
@@ -24073,7 +24073,7 @@ async fn a_removal_racing_the_release_of_a_commits_settle_records_its_deletion()
     }
 }
 
-/// H20: an added directory a file is created in during the commit: its settle keeps it dirty,
+/// An added directory a file is created in during the commit: its settle keeps it dirty,
 /// and it no longer counts as added, so once the files go its RMDIR records the deletion and a
 /// remount keeps it deleted.
 #[tokio::test(flavor = "multi_thread")]
@@ -24112,7 +24112,7 @@ async fn a_directory_its_settle_kept_dirty_records_its_removal() {
         .await;
 }
 
-/// H20: an added empty directory staged, then replaced by a file of its name before the commit:
+/// An added empty directory staged, then replaced by a file of its name before the commit:
 /// the commit leaves the directory out, as the working tree holds a file at its path, and hands
 /// its settle nothing of it, so no deletion is recorded. The file is left as it stands, added,
 /// which a forced sync must not delete; a remount serves it.
@@ -24162,7 +24162,7 @@ async fn a_staged_directory_path_now_holding_a_file_leaves_the_directory_out_and
         .await;
 }
 
-/// H20: a commit stopped after its settles, before its deletion-list rewrite, as one cancelled
+/// A commit stopped after its settles, before its deletion-list rewrite, as one cancelled
 /// there: the empty directory it settled keeps its host directory, which only the rewrite lets
 /// go. The settle stays owed, so an added file's UNLINK afterwards records its deletion.
 #[tokio::test(flavor = "multi_thread")]
@@ -24198,7 +24198,7 @@ async fn a_commit_stopped_before_its_rewrite_keeps_its_host_directories_and_its_
         .await;
 }
 
-/// H20: an RMDIR and an MKDIR at the path of an empty directory a commit settled, landing after
+/// An RMDIR and an MKDIR at the path of an empty directory a commit settled, landing after
 /// its settles and before its host directories go: the deferred removal finds another node at
 /// the path and leaves the new directory's host directory alone, whether or not an inode is live
 /// there when it comes.

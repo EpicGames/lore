@@ -3,9 +3,10 @@
 //! The checks and guards the scheduling hooks carry, each driven one call at a time: the tests
 //! link a lore-revision built with the hooks; an add, a build and a staged move trust their
 //! caller's name hash, which the hooks check; the C API's staged changes dropped inside their
-//! climbs note an unfinished change where they marked a directory (C12), and climb nothing in a
-//! directory already staged and dirty; a staged change refused, or whose node moved, between its
-//! climb and its change; and a staged move making a cycle ends with an error.
+//! climbs note an unfinished change where they marked a directory (the contract's Cancellation),
+//! and climb nothing in a directory already staged and dirty; a staged change refused, or whose
+//! node moved, between its climb and its change; and a staged move making a cycle ends with an
+//! error.
 
 use crate::harness::catalogue::ops::file;
 
@@ -355,7 +356,7 @@ async fn mark(tree: &crate::harness::fixtures::Tree, path: &str) {
 
 /// A C API add dropped while it marks its parent's ancestors, past the parent and short of its
 /// parent's parent, notes an unfinished change and has published nothing: the parent is marked
-/// before the node publishes (H8).
+/// before the node publishes, so a dropped add leaves no published node below an unmarked parent.
 #[tokio::test]
 async fn a_staged_add_dropped_inside_its_climb_notes_it() {
     crate::in_context(async {
@@ -622,7 +623,8 @@ async fn a_restore_of_a_node_moved_meanwhile_restores_it_under_its_new_parent() 
 
 /// A C API delete's mark of a level dropped while it marks the node's ancestors, past the parent
 /// and short of its parent's parent, notes an unfinished change and leaves the node unmarked: the
-/// parent is marked before the node (H8). One under the root marks the node and notes nothing.
+/// parent is marked before the node, so a dropped change leaves no changed node below an unmarked
+/// parent. One under the root marks the node and notes nothing.
 #[tokio::test]
 async fn a_level_mark_dropped_inside_its_climb_notes_it() {
     crate::in_context(async {

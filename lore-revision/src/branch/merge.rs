@@ -5993,7 +5993,9 @@ async fn graft_copy_file_metadata(
 /// Point an existing staged node at source's content, in place.
 ///
 /// An overwrite keeps the node's ID, slot and sibling position, and does not
-/// take the single-permit slot allocator that `node_add` holds.
+/// take the single-permit slot allocator that `node_add` holds. A link overwritten by a link takes
+/// the source's whole pin, its node in the linked State included, so no pin is written without its
+/// `child`.
 #[lore_macro::test_pub]
 async fn graft_overwrite_node(
     repository: Arc<RepositoryContext>,
@@ -6007,8 +6009,6 @@ async fn graft_overwrite_node(
         .block(repository.clone(), block_index)
         .await
         .forward::<MergeError>("loading graft overwrite block")?;
-    // A link overwritten by a link takes the source's whole pin, its node in the linked State
-    // included (H17); any other node the source's content.
     let (place, link, resized) = {
         let staged = block.node(node_index);
         (

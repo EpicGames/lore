@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H4: an edit landing while a save writes a block it has registered losing that registration: a
-//! save clearing every block it writes leaves an edit that found its block dirty already, and
-//! registered nothing, in no save, and the next save answers the old signature; file-metadata
-//! blocks the same. A save reading the tree's unused head at its start and writing it back at its
-//! end writes over any grab's change meanwhile. Each scenario runs an edit beside a save, every
-//! interleaving of their steps, and checks that a save after both holds what the State holds.
-//! What each catches:
+//! An edit lost to a save: an edit landing while a save writes a block it has registered losing
+//! that registration: a save clearing every block it writes leaves an edit that found its block
+//! dirty already, and registered nothing, in no save, and the next save answers the old signature;
+//! file-metadata blocks the same. A save reading the tree's unused head at its start and writing it
+//! back at its end writes over any grab's change meanwhile. Each scenario runs an edit beside a
+//! save, every interleaving of their steps, and checks that a save after both holds what the State
+//! holds. What each catches:
 //! - the attach, metadata and add scenarios, an edit's lost registration; the add, a head written
 //!   back over the save's, or the tree's node-block list updated from a copy read before its
 //!   write, and its file-metadata variant that list's file-metadata counterpart so updated;
@@ -226,7 +226,7 @@ fn an_attach_beside_a_save_goes_into_the_next_save() {
     let raced = Arc::new(AtomicUsize::new(0));
     let seen = raced.clone();
     let scenario = Scenario::<Context> {
-        name: "h4: an attach beside a save",
+        name: "an attach beside a save",
         setup: Box::new(|| Box::pin(async { Context::new(Tree::new(&["d/f"]).await) })),
         ops: vec![
             Box::new(|c: Arc<Context>| {
@@ -282,7 +282,7 @@ fn a_file_metadata_write_beside_a_save_goes_into_the_next_save() {
     let raced = Arc::new(AtomicUsize::new(0));
     let seen = raced.clone();
     let scenario = Scenario::<Context> {
-        name: "h4: a file metadata write beside a save",
+        name: "a file metadata write beside a save",
         setup: Box::new(move || {
             Box::pin(async move {
                 let tree = Tree::new(&["d/f", "d/g"]).await;
@@ -333,7 +333,7 @@ fn a_file_metadata_write_beside_a_save_goes_into_the_next_save() {
 /// holds the create.
 #[test]
 fn an_add_beside_a_save_keeps_the_unused_head_it_set() {
-    explore(add_beside_a_save("h4: an add beside a save", false));
+    explore(add_beside_a_save("an add beside a save", false));
 }
 
 /// [`an_add_beside_a_save_keeps_the_unused_head_it_set`] with a file metadata block for the save
@@ -342,7 +342,7 @@ fn an_add_beside_a_save_keeps_the_unused_head_it_set() {
 #[test]
 fn an_add_beside_a_save_writing_file_metadata_keeps_the_unused_head_it_set() {
     explore(add_beside_a_save(
-        "h4: an add beside a save writing file metadata",
+        "an add beside a save writing file metadata",
         true,
     ));
 }
@@ -409,7 +409,7 @@ fn a_slot_freed_in_a_full_block_beside_a_save_stays_reachable() {
     let raced = Arc::new(AtomicUsize::new(0));
     let seen = raced.clone();
     let scenario = Scenario::<Context> {
-        name: "h4: a discard in a full block beside a save",
+        name: "a discard in a full block beside a save",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree = Tree::spread(&["d/"], "fill", &["e/"]).await;
@@ -493,7 +493,7 @@ fn a_create_beside_a_save_threading_a_block_keeps_both_on_the_unused_chain() {
     let moved = Arc::new(AtomicUsize::new(0));
     let seen = moved.clone();
     let scenario = Scenario::<Context> {
-        name: "h4: a create beside a save threading a block",
+        name: "a create beside a save threading a block",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree = Tree::spread(&["d/"], "fill", &["e/"]).await;
@@ -565,10 +565,7 @@ fn a_create_beside_a_save_threading_a_block_keeps_both_on_the_unused_chain() {
 /// head.
 #[test]
 fn a_slot_freed_in_the_full_head_beside_a_save_threading_leaves_it_the_head() {
-    explore_head_beside_a_save(
-        "h4: a discard in the full head beside a save threading",
-        true,
-    );
+    explore_head_beside_a_save("a discard in the full head beside a save threading", true);
 }
 
 /// [`a_slot_freed_in_the_full_head_beside_a_save_threading_leaves_it_the_head`] with the head
@@ -578,7 +575,7 @@ fn a_slot_freed_in_the_full_head_beside_a_save_threading_leaves_it_the_head() {
 #[test]
 fn a_slot_freed_in_a_clean_full_head_beside_a_save_threading_goes_into_that_save() {
     explore_head_beside_a_save(
-        "h4: a discard in a clean full head beside a save threading",
+        "a discard in a clean full head beside a save threading",
         false,
     );
 }
@@ -666,7 +663,7 @@ fn a_build_beside_a_save_goes_into_the_next_save_whole() {
     let raced = Arc::new(AtomicUsize::new(0));
     let seen = raced.clone();
     let scenario = Scenario::<Context> {
-        name: "h4: a build beside a save",
+        name: "a build beside a save",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree = Tree::spread(&["p/"], "fill", &[]).await;
@@ -742,7 +739,7 @@ fn a_save_dropped_part_way_leaves_its_changes_to_the_next() {
     let dropped = Arc::new(AtomicUsize::new(0));
     let seen = dropped.clone();
     let scenario = Scenario::<Context> {
-        name: "h4: a save dropped part way",
+        name: "a save dropped part way",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree = Tree::spread(&["d/"], "fill", &["e/"]).await;
@@ -805,7 +802,7 @@ fn a_save_dropped_after_linking_a_clean_head_leaves_it_registered() {
     let linked = Arc::new(AtomicUsize::new(0));
     let seen = linked.clone();
     let scenario = Scenario::<Context> {
-        name: "h4: a save dropped after linking a clean head",
+        name: "a save dropped after linking a clean head",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree = Tree::spread(&["d/"], "fill", &["e/"]).await;

@@ -87,7 +87,7 @@ const SWAP: &[&str] = &[
 ];
 
 /// What the contract runs alone on its State: a save, the walks' discards once their walks drain,
-/// the pre-serving composition, which ends in `mark_served`, and the sweeps (C15).
+/// the pre-serving composition, which ends in `mark_served`, and the sweeps.
 const SOLO: &[&str] = &[
     "State::serialize",
     "WalkDiscards::apply",
@@ -252,7 +252,7 @@ fn a_kind_is_dropped_part_way_only_where_its_caller_drops_it() {
 
 /// Solo and writer-exclusive kinds are the contract's, and each is an exclusive claim's writer but
 /// the served sweep, which a VFS provider runs where it paused its requests, settles and swaps
-/// (C15).
+/// (the contract's Sweeps).
 #[test]
 fn a_kind_runs_apart_only_where_the_contract_runs_it_apart() {
     for kind in KINDS {

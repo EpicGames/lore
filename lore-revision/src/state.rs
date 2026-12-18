@@ -1188,7 +1188,7 @@ impl StateNodeChildrenIterator {
     }
 
     /// An iterator over `parent_node_id`'s children, with the parent's record, read with the
-    /// head the walk begins at and its change count (H10), for a caller that inspects the
+    /// head the walk begins at and its change count, for a caller that inspects the
     /// parent too; [`Self::new`] reads them the same way, keeping only the walk. A walk begun
     /// at the head of a record read earlier, its count read fresh, would miss what was prepended
     /// between. `parent_node_id` names a directory: there is no empty walk for an invalid id, as
@@ -1404,7 +1404,7 @@ pub struct State {
     /// How many times a sweep's scan or a pending drain freed a slot
     /// ([`Self::node_sweep_detached`], [`Self::node_free_pending`]): a chain mark, lookup index
     /// entry or absence proof records it when taken, and answers stale once it moved, as a freed
-    /// slot may have been taken again since (C15).
+    /// slot may have been taken again since (the contract's Sweeps).
     reclaims: AtomicU32,
     /// How many children a hierarchy walk left out as moved since it collected them
     /// ([`Self::walk_moves`])
@@ -1913,7 +1913,7 @@ struct StateRuntime {
     rehash_node_names: bool,
     /// The node blocks a sweep scans, a bit per block index: every block loaded or registered
     /// since the last sweep, every block noted and not in memory then, and every block registered
-    /// then, which may flag itself again before a save releases it (C15).
+    /// then, which may flag itself again before a save releases it.
     unswept: Vec<u64>,
 }
 
@@ -2095,9 +2095,9 @@ impl ChainMark {
     /// Whether the directory's count stands where the mark and the holder's own prepends
     /// ([`Self::count_own_prepend`]) put it, with no sweep of `state`, the mark's State, freeing a
     /// slot since: every child ahead of the mark's head is then one the holder prepended, since
-    /// every other change linking a child into a chain a listing reaches is counted (C5). The mark
-    /// holds its block, so the block stays the one `state` holds at its index, and the count read
-    /// is the directory's. Two Acquire loads, no lock.
+    /// every other change linking a child into a chain a listing reaches is counted (the contract's
+    /// Counts and logs). The mark holds its block, so the block stays the one `state` holds at its
+    /// index, and the count read is the directory's. Two Acquire loads, no lock.
     pub fn unchanged(&self, state: &State) -> bool {
         self.reclaims == state.reclaims()
             && self.block.chain_changes(Node::index(self.parent)) == self.changes
@@ -2305,7 +2305,7 @@ impl State {
     /// A C API delete checks a subtree for a tracked node below an added directory only while it
     /// is set, and then walks every directory of it. Neither rests on the staged marks of the
     /// directories above an added node, which a climb that failed or was dropped leaves incomplete
-    /// (C12): unset, no subtree can hold one whatever those marks.
+    /// (the contract's Cancellation): unset, no subtree can hold one whatever those marks.
     pub fn may_hold_tracked_below_added(&self) -> bool {
         self.tracked_below_added.load(Ordering::Relaxed)
     }
@@ -2959,7 +2959,7 @@ impl State {
 
     /// Threads each block of `block_dirty` that freed a slot while full, which no grab reaches
     /// until then, onto the tree's unused chain right behind its head, under the unused permit,
-    /// so no retire or push moves the head meanwhile, and none is written over (H4).
+    /// so no retire or push moves the head meanwhile, and none is written over.
     ///
     /// The head never moves for it: grabs take only the head's slots, so a block behind the head
     /// never fills, and a full head never ends up behind another block, where no grab retires it
@@ -2979,7 +2979,7 @@ impl State {
     /// that block, once a discard or a slot's release freed one and a save threaded it behind the
     /// new head: the block, full on the chain, frees a slot later and is threaded again. The
     /// grab's head read has to span a retire, a free and a save; no save runs beside writers
-    /// (the Serialize tier is exclusive), so it is latent, as H4 is. Closing it would take every
+    /// (Persistence), so it is latent, as an edit lost to a save is. Closing it would take every
     /// grab re-checking, under its block's lock, that the block is still the head, a cost on the
     /// grab's fast path a latent race does not justify.
     ///
@@ -3228,7 +3228,7 @@ impl State {
     /// `serialize` returns the previous signature having written none of the edits.
     ///
     /// A block an edit marked since the save took its image stays dirty: that edit found it
-    /// dirty already and registered nothing, so only this keeps it in a save (H4). The dirty
+    /// dirty already and registered nothing, so only this keeps it in a save. The dirty
     /// flag is then the membership test, so the registrations are filtered on it: a block
     /// still dirty was either registered while this call ran or edited since its image, and
     /// either way it still needs writing. The State, its flag cleared when its data was
@@ -5019,9 +5019,10 @@ impl State {
 
     /// Registers `block`, which turned dirty, for the next save, and marks the State dirty with
     /// it: a save of a State not dirty writes nothing, so a block registered under a clean State
-    /// would go into no save (C14). A block registered already, as its registered bit says, is
-    /// not registered twice, and takes no runtime lock. Only the State's own code registers a node
-    /// block: every writer outside it goes through the node operations, which do.
+    /// would go into no save (the contract's Persistence). A block registered already, as its
+    /// registered bit says, is not registered twice, and takes no runtime lock. Only the State's
+    /// own code registers a node block: every writer outside it goes through the node operations,
+    /// which do.
     pub(in crate::state) fn block_modified(&self, block: Arc<NodeBlock>, index: usize) {
         if block.claim_registration() {
             lore_trace!("Node block {index} marked dirty");
@@ -5318,10 +5319,10 @@ impl State {
     /// directory's count moved by [`REATTACH_CHANGES`], read at the walk's end, so a
     /// reattach during the walk counts: since the mark, for a walk stopping at the
     /// mark's head, as a reattach puts a node at the head, the mark's head among
-    /// them, in front of children prepended since (H9); since the walk's start, for
-    /// a walk covering the whole chain, where only a restart can pass over a node. A
+    /// them, in front of children prepended since; since the walk's start, for a
+    /// walk covering the whole chain, where only a restart can pass over a node. A
     /// mark of another State's directory is stale, as is one of a node no longer a
-    /// directory, and one taken before a sweep freed a slot (C15).
+    /// directory, and one taken before a sweep freed a slot (the contract's Sweeps).
     pub async fn find_subnode_added_since(
         &self,
         repository: Arc<RepositoryContext>,
@@ -15770,7 +15771,7 @@ pub mod test_util {
         }
 
         /// Whether node block `index` is noted for the next sweep ([`StateRuntime::unswept`]),
-        /// which scans a noted block in memory whose flag is set (C15). For tests.
+        /// which scans a noted block in memory whose flag is set. For tests.
         pub fn block_noted_unswept(&self, index: usize) -> bool {
             super::block_bit(&self.runtime_read().unswept, index)
         }

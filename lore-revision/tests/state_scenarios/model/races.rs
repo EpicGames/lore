@@ -247,7 +247,7 @@ fn a_staged_add_races_the_pending_marks_below_its_root() {
     );
 }
 
-/// Climb first (H8) on a clean directory below another: a delete level and a staged add into its
+/// Climb first on a clean directory below another: a delete level and a staged add into its
 /// parent each climb it, and its parent, before their change, whichever goes first.
 #[test]
 fn a_delete_level_and_an_add_into_its_directory_each_climb_first() {
@@ -286,7 +286,7 @@ fn a_delete_level_and_an_add_into_its_directory_each_climb_first() {
     assert_eq!(climbed, [true, true], "each climbed 'p' first in some run");
 }
 
-/// Climb first (H8) where a staged move takes a modify's file out of its directory between the
+/// Climb first where a staged move takes a modify's file out of its directory between the
 /// modify's climb and its change: the modify climbs again from where its file went.
 #[test]
 fn a_modify_and_a_move_of_its_file_each_climb_first() {

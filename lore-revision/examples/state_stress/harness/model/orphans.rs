@@ -7,9 +7,9 @@
 //! - Below a root detached as it stood (`IfEmpty`, `IfUnchanged`, a replaced holder), a node that
 //!   joined after the detach: the nodes already below stay out, as the emptiness checks skip some
 //!   children.
-//! - Below an `IfClean` root, which closure makes clean with its whole subtree, a dirty node (H7).
-//!   The action bits alone are no dirt: a staged node carries them, and the detach reads the dirty
-//!   bit alone.
+//! - Below an `IfClean` root, which closure makes clean with its whole subtree, a dirty node (the
+//!   hazard A mark stopping short). The action bits alone are no dirt: a staged node carries them,
+//!   and the detach reads the dirty bit alone.
 //! - On a served State, a node that joined below any detached root after the detach, whatever its
 //!   words; below a root detached before the model started, any node that joined since.
 //! - Below an unserved `Always` or `At` root, none: a pending root is detached `At`, and a staged

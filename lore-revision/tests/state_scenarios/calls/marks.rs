@@ -4,12 +4,13 @@
 //! makes them, explored beside the changes that decide what a search since the mark answers: a
 //! create of the name searched for, before the search or within the listing; a move out of the
 //! directory, of a child behind the mark's head or of the head itself, or within a search; a
-//! create and then a reposition of the listing's head (H9); a rename in place changing a name's
-//! hash; a trusted move out at a listing's block crossing, and into another directory, read there;
-//! and the task's own adds, counted in the mark. Each run replays through the model, which holds
-//! each answer to the directory as the mark and the read's interval found it. The trees of one
-//! block build `d/g` after `d/f`, so `g` heads `d`'s chain, as the scenarios moving a child behind
-//! the head assert; the trees whose chain crosses blocks are headed by `d/y`.
+//! create and then a reposition of the listing's head (the hazard A search missing a moved node); a
+//! rename in place changing a name's hash; a trusted move out at a listing's block crossing, and
+//! into another directory, read there; and the task's own adds, counted in the mark. Each run
+//! replays through the model, which holds each answer to the directory as the mark and the read's
+//! interval found it. The trees of one block build `d/g` after `d/f`, so `g` heads `d`'s chain, as
+//! the scenarios moving a child behind the head assert; the trees whose chain crosses blocks are
+//! headed by `d/y`.
 
 use lore_revision::node::NodeID;
 use lore_revision::state::node::hooks;
@@ -395,10 +396,11 @@ fn a_search_since_a_mark_stopping_at_its_head_reads_the_count_at_its_walks_end()
 }
 
 /// A search since a mark of `d/` for `n` beside a served create of `d/n` and then a reposition of
-/// `d/g`, the listing's head, in `d` (H9): the reposition puts `g` back in front of `n`, so a walk
-/// stopping at the mark's head misses `n`, and the search answers stale where both landed between
-/// the listing's head read and the search's end, never none while `n` stands there, as the model
-/// holds it. Every schedule: five preemptions a run reach them all.
+/// `d/g`, the listing's head, in `d` (the hazard A search missing a moved node): the reposition
+/// puts `g` back in front of `n`, so a walk stopping at the mark's head misses `n`, and the search
+/// answers stale where both landed between the listing's head read and the search's end, never none
+/// while `n` stands there, as the model holds it. Every schedule: five preemptions a run reach them
+/// all.
 #[test]
 fn a_search_since_a_mark_beside_a_reposition_of_its_head_is_stale() {
     let runs = marks_beside(

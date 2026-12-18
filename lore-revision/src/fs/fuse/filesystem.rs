@@ -489,11 +489,12 @@ pub enum WriteStep {
 /// ([`FuseFilesystem::begin_commit_read`]), counted until dropped.
 pub(crate) struct CommitReading(Arc<FuseFilesystem>);
 
-/// A commit's settle owed from before its revision may become current (H20): while it stands,
-/// [`FuseFilesystem::commit_reading`] answers true, so a removal or rename away of an added node
-/// records its deletion, the node possibly committed. Only a settle that completed with no error
-/// releases it ([`Self::release`]); dropped otherwise, as by a cancelled or failed commit, it
-/// leaves the count raised for the rest of the mount, so removals keep recording.
+/// A commit's settle owed from before its revision may become current (the hazard A committed
+/// directory left dirty): while it stands, [`FuseFilesystem::commit_reading`] answers true, so a
+/// removal or rename away of an added node records its deletion, the node possibly committed. Only
+/// a settle that completed with no error releases it ([`Self::release`]); dropped otherwise, as by
+/// a cancelled or failed commit, it leaves the count raised for the rest of the mount, so removals
+/// keep recording.
 #[lore_macro::test_pub]
 pub(crate) struct SettleOwed {
     filesystem: Arc<FuseFilesystem>,

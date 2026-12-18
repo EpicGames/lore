@@ -151,7 +151,7 @@ pub enum NameChange<'a> {
 }
 
 /// The State's moves permit ([`State::moves_permit`]). While one is held, no other holder moves
-/// a directory to another parent or moves through [`State::node_move_staged`] (C10).
+/// a directory to another parent or moves through [`State::node_move_staged`].
 pub struct MovesPermit<'a> {
     _permit: tokio::sync::SemaphorePermit<'a>,
     /// The State whose permit this is, which [`State::node_move_staged`] compares with its own.
@@ -253,7 +253,7 @@ impl State {
     ///    its length bound or the table full, and a destination inside the node's own subtree,
     ///    walked here unless `walked`.
     /// 2. The directory the node leaves, then the destination, each with its ancestors, marked
-    ///    staged and dirty (H8): a commit descends into and rehashes both whatever happens next.
+    ///    staged and dirty: a commit descends into and rehashes both whatever happens next.
     ///    Neither where it is the root, whose flags no mark changes. A directory left that is dirty
     ///    in its own right is marked dirty alone ([`left_mark`]), and the commit stages it.
     /// 3. The move itself, [`Self::node_move`]'s section: the name stored, the node detached,
@@ -268,11 +268,11 @@ impl State {
     /// change ([`Self::note_unfinished_change`]), under which the C API commit counts only nodes
     /// carrying an action as staged, so the marks it left commit nothing of their own. Dropped
     /// between steps 3 and 4, the subtree lacks its staged-move marks: its content commits as it
-    /// is, and its file history lacks the move (C12); and a directory a reattach moved the node out
-    /// of meanwhile stays unmarked, which no C API caller reaches, as no unserved reattach runs
-    /// beside one. A caller that says it walked where it did not can move a directory into its own
-    /// subtree: step 4 then answers an internal error for the cycle the move made, the subtree cut
-    /// off from the root, with no unfinished change noted.
+    /// is, and its file history lacks the move (Cancellation); and a directory a reattach moved the
+    /// node out of meanwhile stays unmarked, which no C API caller reaches, as no unserved reattach
+    /// runs beside one. A caller that says it walked where it did not can move a directory into its
+    /// own subtree: step 4 then answers an internal error for the cycle the move made, the subtree
+    /// cut off from the root, with no unfinished change noted.
     ///
     /// **A name a child of the destination already holds is not rejected here.** Like
     /// [`Self::node_add`], this is always-move rather than move-if-vacant, and the check
@@ -284,15 +284,16 @@ impl State {
     /// # Concurrency
     ///
     /// The caller holds the moves permit, `permit` ([`Self::moves_permit`]), across its whole
-    /// batch, its checks included, so no other mover interleaves with it and step 1 stays true
-    /// (C10); adds and changes in place under the same shared claim may run alongside, but for a C
+    /// batch, its checks included, so no other mover interleaves with it and step 1 stays true;
+    /// adds and changes in place under the same shared claim may run alongside, but for a C
     /// API restore of a node below an added directory, which waits for the permit. A C API delete
     /// holds the permit for its whole batch too, so moves and deletes apply one after the other
-    /// (H18). No clear runs alongside: one between a mark and the move could clean a directory the
-    /// move then fills, which the clear's contract excludes (C9). A node not staged for addition
-    /// moving into a directory staged for addition is noted as the destination is checked, before
-    /// any mark ([`Self::note_tracked_below_added`]), under the permit, which a C API delete reads
-    /// it under; a move refused after leaves the note, which costs a delete's check a walk.
+    /// (The moves permit). No clear runs alongside: one between a mark and the move could clean a
+    /// directory the move then fills, which the clause Unserved writers excludes. A node not staged
+    /// for addition moving into a directory staged for addition is noted as the destination is
+    /// checked, before any mark ([`Self::note_tracked_below_added`]), under the permit, which a C
+    /// API delete reads it under; a move refused after leaves the note, which costs a delete's
+    /// check a walk.
     pub async fn node_move_staged(
         self: &Arc<Self>,
         repository: Arc<RepositoryContext>,
@@ -471,11 +472,10 @@ impl State {
         Ok(())
     }
 
-    /// The State's moves permit, waiting for it: held, no other holder moves a directory to
-    /// another parent or moves through [`Self::node_move_staged`] (C10). A
-    /// C API move or delete takes it once for its whole batch, after its shared claim (C13), and
-    /// a C API add once per restore of a node below an added directory ([`Self::node_restore`]),
-    /// its call holding the shared claim.
+    /// The State's moves permit, waiting for it: held, no other holder moves a directory to another
+    /// parent or moves through [`Self::node_move_staged`]. A C API move or delete takes it once for
+    /// its whole batch, after its shared claim (Locks), and a C API add once per restore of a node
+    /// below an added directory ([`Self::node_restore`]), its call holding the shared claim.
     pub async fn moves_permit(&self) -> Result<MovesPermit<'_>, StateError> {
         // Taking the permit orders its holders, so the scheduler must not reorder two takes.
         #[cfg(feature = "state-hooks")]
@@ -533,7 +533,7 @@ impl State {
     }
 
     /// Moves `node_id` under `new_parent`, its name as `name` says, in one critical section
-    /// over the blocks of both parents, the node and its predecessor (H1): the node leaves its
+    /// over the blocks of both parents, the node and its predecessor: the node leaves its
     /// chain, takes its new parent and name, and is prepended to the new chain, so it is never
     /// in no chain and never in two. Its own staged and dirty flags take `own` there, as
     /// [`Self::node_mark`] marks its target with a forced mark: the merge flags kept, a conflict's
@@ -548,11 +548,12 @@ impl State {
     ///
     /// Nothing is checked: the caller resolved the move where no other task changes what it
     /// resolved, the node, both its parents and the new parent's ancestors, as a merge's grafts of
-    /// disjoint subtrees running side by side leave each other's, so it rules out a directory
-    /// going into its own subtree. A name a child of `new_parent` already holds is not refused, as
+    /// disjoint subtrees running side by side leave each other's, so it rules out a directory going
+    /// into its own subtree. A name a child of `new_parent` already holds is not refused, as
     /// [`Self::node_move_staged`] says. A node that left its parent before the section is followed
     /// to where it went. A node its old parent's chain never reaches, every attempt, is a broken
-    /// hierarchy (H5): nothing is written. Answers the parent the node left.
+    /// hierarchy (the hazard A move from a stale parent): nothing is written. Answers the parent
+    /// the node left.
     pub async fn node_move(
         &self,
         repository: Arc<RepositoryContext>,
@@ -1000,6 +1001,12 @@ impl State {
     /// ([`Self::find_subnode_since`]). With `LOCAL_ONLY`, the served tier moves a directory to
     /// another name only where it holds local content ([`ServedNodes::node_reattach_local`]); a
     /// constant, so no future of another copy holds it.
+    ///
+    /// A served move of an added node over one the revision holds takes that path over: the mover
+    /// stops counting as added, so its later removal records the path deleted (the hazard A
+    /// committed directory left dirty). Under `state-hooks`, a recorded run moves a served State's
+    /// nodes by the served tier's rules, as the model judges them; a test of its own may move a
+    /// served State's node through the unserved tier.
     pub(in crate::state) async fn reattach<T: Tier, const LOCAL_ONLY: bool>(
         &self,
         repository: Arc<RepositoryContext>,
@@ -1009,8 +1016,6 @@ impl State {
         replacing: Option<NodeID>,
         absent: Option<&Absent>,
     ) -> Result<Reattached, StateError> {
-        // A recorded run's served State moves by the served tier's rules, as the model judges
-        // them (H20); a test of its own may move a served State's node through the unserved one.
         #[cfg(feature = "state-hooks")]
         assert!(
             T::SERVED || !self.is_served() || !log::recording(),
@@ -1346,9 +1351,6 @@ impl State {
                                 record.flags &= !NodeFlags::DirtyBits;
                                 record.flags |= NodeFlags::Dirty;
                             }
-                            // A served move of an added node over one the revision holds takes
-                            // that path over: the mover no longer counts as added, so its later
-                            // removal records the path deleted (H20).
                             if T::SERVED && !holder_added && record.is_dirty_add() {
                                 record.flags &= !NodeFlags::ActionBits.bits();
                                 if record.is_file() {

@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H22 and H14: a swap's copy of a directory publishing the directory, clean, then adding the
-//! nodes below it one by one. A swap dropped during that fill leaves a published, clean, partial
-//! directory (H22), and a served create of a name the fill is about to add duplicates it (H14). A
-//! swap builds the copy out of every chain and publishes it whole (`SwapNodes::node_attach_tree`).
-//! The first two scenarios check the hazards; the others race the copy against an RMDIR of the
-//! directory it copies into, a served create of its name or of another, and a served rename onto
-//! its name, each below a listed directory or not, the copy dropped or not, and check that the name
-//! is made once and that a copy losing it frees what it built.
+//! A partial clean copy and a copy published unfilled: a swap's copy of a directory publishing the
+//! directory, clean, then adding the nodes below it one by one. A swap dropped during that fill
+//! leaves a published, clean, partial directory, and a served create of a name the fill is about to
+//! add duplicates it. A swap builds the copy out of every chain and publishes it whole
+//! (`SwapNodes::node_attach_tree`). The first two scenarios check the hazards; the others race the
+//! copy against an RMDIR of the directory it copies into, a served create of its name or of
+//! another, and a served rename onto its name, each below a listed directory or not, the copy
+//! dropped or not, and check that the name is made once and that a copy losing it frees what it
+//! built.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -35,7 +36,7 @@ static LANDED: AtomicUsize = AtomicUsize::new(0);
 /// stands, it holds both files.
 #[test]
 fn a_swap_copy_dropped_at_every_point_publishes_its_directory_whole() {
-    let name = "h22: a swap's copy dropped at every point";
+    let name = "a swap's copy dropped at every point";
     let scenario = Scenario::<Tree> {
         name,
         setup: Box::new(|| {
@@ -96,7 +97,7 @@ fn a_swap_copy_dropped_at_every_point_publishes_its_directory_whole() {
 /// as a request does: `f` is created once, by one of them.
 #[test]
 fn a_swap_copy_and_a_create_of_a_name_it_holds_make_it_once() {
-    let name = "h14: a swap's copy against a create of a name it holds";
+    let name = "a swap's copy against a create of a name it holds";
     let scenario = Scenario::<Tree> {
         name,
         setup: Box::new(|| {
@@ -210,7 +211,7 @@ static RMDIR_REFUSALS: AtomicUsize = AtomicUsize::new(0);
 /// stands whole, and a copy that finds `d` gone at its publish frees what it built.
 #[test]
 fn an_rmdir_and_a_swap_copy_of_a_directory_into_it() {
-    let name = "h22: an RMDIR and a swap's copy of a directory into its directory";
+    let name = "an RMDIR and a swap's copy of a directory into its directory";
     let scenario = Scenario::<Racing> {
         name,
         setup: Box::new(|| Box::pin(Racing::new(&["keep", "p/d/"]))),
@@ -271,7 +272,7 @@ static LOST: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// copy that loses it, at its lookup, taking no slot, or at its publish, frees what it built.
 #[test]
 fn a_swap_copy_against_a_create_of_its_name() {
-    let name = "h22: a swap's copy against a create of its name";
+    let name = "a swap's copy against a create of its name";
     racing_creates(name, "d", |c, report| {
         let (_, d) = report.at("p/d").expect("p/d stands");
         match c.copied() {
@@ -305,7 +306,7 @@ static RETRIED: AtomicUsize = AtomicUsize::new(0);
 /// copy looks its name up again is the unit tests'; the create's own retries count here too.)
 #[test]
 fn a_swap_copy_against_a_create_of_another_name() {
-    let name = "h22: a swap's copy against a create of another name";
+    let name = "a swap's copy against a create of another name";
     racing_creates(name, "x", |c, report| {
         assert_eq!(c.copied(), Some(true), "the copy lands");
         assert!(report.at("p/d/f").is_some() && report.at("p/x").is_some());
@@ -443,7 +444,7 @@ static LOST_LISTED: AtomicUsize = AtomicUsize::new(0);
 /// name held in `p`'s log.
 #[test]
 fn a_swap_copy_against_a_create_of_its_name_in_a_listed_directory() {
-    let name = "h22: a swap's copy against a create of its name, listed";
+    let name = "a swap's copy against a create of its name, listed";
     racing_creates_in(
         name,
         (Racer::Create("d"), Listed::Yes, Dropped::No),
@@ -466,7 +467,7 @@ fn a_swap_copy_against_a_create_of_its_name_in_a_listed_directory() {
 /// name up again is the unit tests'; the create's own retries count here too.)
 #[test]
 fn a_swap_copy_against_a_create_of_another_name_in_a_listed_directory() {
-    let name = "h22: a swap's copy against a create of another name, listed";
+    let name = "a swap's copy against a create of another name, listed";
     racing_creates_in(
         name,
         (Racer::Create("x"), Listed::Yes, Dropped::No),
@@ -482,7 +483,7 @@ fn a_swap_copy_against_a_create_of_another_name_in_a_listed_directory() {
 /// freed yet is detached, none typed below a slot it freed, which the invariants check.
 #[test]
 fn a_swap_copy_dropped_while_it_frees_what_it_built() {
-    let name = "h22: a swap's copy dropped while it frees what it built";
+    let name = "a swap's copy dropped while it frees what it built";
     racing_creates_in(
         name,
         (Racer::Create("d"), Listed::No, Dropped::Yes),
@@ -536,10 +537,7 @@ fn racing_a_rename_onto(name: &'static str, listed: Listed) {
 /// [`racing_a_rename_onto`] below an unlisted `p`, the copy's publish checking `p`'s count.
 #[test]
 fn a_swap_copy_against_a_rename_onto_its_name() {
-    racing_a_rename_onto(
-        "h22: a swap's copy against a rename onto its name",
-        Listed::No,
-    );
+    racing_a_rename_onto("a swap's copy against a rename onto its name", Listed::No);
 }
 
 /// [`racing_a_rename_onto`] below a listed `p`, the copy's publish checking `p`'s log, which the
@@ -547,7 +545,7 @@ fn a_swap_copy_against_a_rename_onto_its_name() {
 #[test]
 fn a_swap_copy_against_a_rename_onto_its_name_in_a_listed_directory() {
     racing_a_rename_onto(
-        "h22: a swap's copy against a rename onto its name, listed",
+        "a swap's copy against a rename onto its name, listed",
         Listed::Yes,
     );
 }

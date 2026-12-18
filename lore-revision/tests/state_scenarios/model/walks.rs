@@ -6,8 +6,8 @@
 //! caller's filter, with the record, the name's hash and the name read for it at some `seq`; every
 //! node in the directory its caller kept throughout yielded, but one a `Move` within it
 //! repositioned behind a walk that may repeat, which with no counted change of the directory is
-//! every node of the chain at the head read (C6). A listing reports no repeat but drops any, so it
-//! yields none twice and may have walked as one that may repeat.
+//! every node of the chain at the head read (the contract's Walks). A listing reports no repeat but
+//! drops any, so it yields none twice and may have walked as one that may repeat.
 
 use lore_revision::node::Node;
 use lore_revision::node::NodeExtFlags;
@@ -251,7 +251,7 @@ fn a_walk_yields_every_node_in_the_directory_from_its_head_read() {
         THROUGHOUT,
     );
     // Published after the walk's call began and before its head read; with no counted change
-    // after, the chain at the head read (C6).
+    // after, the chain at the head read.
     let read = [published(2), head(5, 1)].concat();
     caught(
         &replayed_with(&made, &read, vec![walk(&made, (1, 7), &[G, F], false)]),

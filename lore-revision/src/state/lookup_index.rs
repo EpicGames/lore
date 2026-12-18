@@ -1156,6 +1156,11 @@ impl State {
         }
     }
 
+    /// Indexes the children of `parent` from one walk of its chain, where it holds at least
+    /// `INDEX_STEP_THRESHOLD` and at most `cap` children and neither its chain log nor the reclaim
+    /// count moved meanwhile; notes it too wide above `cap`. The walk starts from the parent record, chain-change count
+    /// and log sequence read under one lock, so its head and count are read together (the
+    /// contract's Walks).
     async fn build_lookup_index_inner(
         &self,
         index: &LookupIndex,
@@ -1171,8 +1176,6 @@ impl State {
         let reclaims = self.reclaims();
         let parent_index = Node::index(parent);
         let _ = block.watch_chain(parent_index, None);
-        // Read the parent record, chain-change count, and installed log sequence under one lock so
-        // `ChainWalk` obeys C6 (head and `chain_changes` read together).
         let (parent_node, changes, Some(log_seq)) = block.node_with_chain_log(parent_index) else {
             return Ok(());
         };

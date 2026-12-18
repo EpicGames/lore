@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Tests for the C API tier: the delete's marks and its pending queue with the commit's drain,
-//! and the add, modify and restore that refuse what a delete took under their locks (H18).
+//! Tests for the C API tier: the delete's marks and its pending queue with the commit's drain, and
+//! the add, modify and restore that refuse what a delete took under their locks (the hazard A
+//! delete freeing under a shared claim).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -284,7 +285,7 @@ async fn a_pending_discard_notes_the_link_nodes_it_marks() {
 }
 
 /// A pending discard registers each block its marks turn dirty, so a save writes them: here
-/// block 1, loaded clean and held in memory (C14).
+/// block 1, loaded clean and held in memory.
 #[tokio::test]
 async fn a_pending_discard_registers_the_clean_blocks_it_marks() {
     with_state(|repository, written| async move {

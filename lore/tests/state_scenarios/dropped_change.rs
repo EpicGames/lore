@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H8, the move half: a C API move dropped between its move and its marks leaving a directory it
-//! changed unstaged, which a commit neither descends into nor rehashes. Dropped before the mark of
-//! the directory the node joined, the moved node stands dirty under a clean directory and a commit
-//! finds nothing staged; dropped before the mark of the one it left, a commit keeps that
-//! directory's old hash, the moved node still under it by that hash. Each scenario drops a move at
-//! every point it parks at, then commits; the one beside an add pins that a dropped move undoes no
-//! mark, and the one under the root that a move marking nothing notes nothing. The trees are one
-//! level deep, so no drop lands inside a mark's climb: a climb dropped midway leaves a dirty
-//! directory under a clean one (C12).
+//! A dropped add or change, the move half: a C API move dropped between its move and its marks
+//! leaving a directory it changed unstaged, which a commit neither descends into nor rehashes.
+//! Dropped before the mark of the directory the node joined, the moved node stands dirty under a
+//! clean directory and a commit finds nothing staged; dropped before the mark of the one it left, a
+//! commit keeps that directory's old hash, the moved node still under it by that hash. Each
+//! scenario drops a move at every point it parks at, then commits; the one beside an add pins that
+//! a dropped move undoes no mark, and the one under the root that a move marking nothing notes
+//! nothing. The trees are one level deep, so no drop lands inside a mark's climb: a climb dropped
+//! midway leaves a dirty directory under a clean one (the contract's Cancellation).
 //!
 //! The change half: a C API add, modify or delete dropped between the write of its node and the
 //! climb from its parent leaving the node staged and dirty under a clean directory, which a commit
@@ -330,7 +330,7 @@ fn dropped_then_committed(step: Move) {
 #[test]
 fn a_move_dropped_at_every_point_commits_the_tree_it_left() {
     dropped_then_committed(Move {
-        name: "h8: a move dropped at every point, then a commit",
+        name: "a move dropped at every point, then a commit",
         paths: &["p/", "p/x", "p/y", "q/", "q/z"],
         modified: None,
         added: None,
@@ -346,7 +346,7 @@ fn a_move_dropped_at_every_point_commits_the_tree_it_left() {
 #[test]
 fn a_rename_dropped_at_every_point_commits_the_tree_it_left() {
     dropped_then_committed(Move {
-        name: "h8: a rename dropped at every point, then a commit",
+        name: "a rename dropped at every point, then a commit",
         paths: &["p/", "p/x", "p/y", "q/", "q/z"],
         modified: None,
         added: None,
@@ -359,12 +359,12 @@ fn a_rename_dropped_at_every_point_commits_the_tree_it_left() {
 }
 
 /// A move of directory `p/d` into `q`, whose subtree is marked after the move: dropped between,
-/// the file below keeps no staged move, which its history then lacks (C12), and the hashes are
-/// still the tree's.
+/// the file below keeps no staged move, which its history then lacks (the contract's Cancellation),
+/// and the hashes are still the tree's.
 #[test]
 fn a_directory_move_dropped_at_every_point_commits_the_tree_it_left() {
     dropped_then_committed(Move {
-        name: "h8: a directory move dropped at every point, then a commit",
+        name: "a directory move dropped at every point, then a commit",
         paths: &["p/", "p/d/", "p/d/f", "p/y", "q/", "q/z"],
         modified: None,
         added: None,
@@ -381,7 +381,7 @@ fn a_directory_move_dropped_at_every_point_commits_the_tree_it_left() {
 #[test]
 fn a_move_dropped_at_every_point_beside_a_change_commits_the_tree() {
     dropped_then_committed(Move {
-        name: "h8: a move dropped at every point beside a change, then a commit",
+        name: "a move dropped at every point beside a change, then a commit",
         paths: &["p/", "p/x", "p/y", "q/", "q/z"],
         modified: Some("q/z"),
         added: None,
@@ -399,7 +399,7 @@ fn a_move_dropped_at_every_point_beside_a_change_commits_the_tree() {
 #[test]
 fn a_move_dropped_beside_an_add_into_its_destination_commits_both() {
     dropped_then_committed(Move {
-        name: "h8: a move dropped at every point beside an add, then a commit",
+        name: "a move dropped at every point beside an add, then a commit",
         paths: &["p/", "p/x", "p/y", "q/", "q/z"],
         modified: None,
         added: Some("w"),
@@ -416,7 +416,7 @@ fn a_move_dropped_beside_an_add_into_its_destination_commits_both() {
 #[test]
 fn a_rename_under_the_root_dropped_at_every_point_notes_nothing() {
     dropped_then_committed(Move {
-        name: "h8: a rename under the root dropped at every point, then a commit",
+        name: "a rename under the root dropped at every point, then a commit",
         paths: &["x", "y"],
         modified: None,
         added: None,
@@ -625,7 +625,7 @@ fn change_dropped_then_committed(step: Changed) {
 #[test]
 fn an_add_dropped_at_every_point_commits_the_tree() {
     change_dropped_then_committed(Changed {
-        name: "h8: an add dropped at every point, then a commit",
+        name: "an add dropped at every point, then a commit",
         paths: &["p/", "p/x", "q/", "q/z"],
         directory: "q",
         change: Change::Add("w"),
@@ -636,7 +636,7 @@ fn an_add_dropped_at_every_point_commits_the_tree() {
 #[test]
 fn a_modify_dropped_at_every_point_commits_the_tree() {
     change_dropped_then_committed(Changed {
-        name: "h8: a modify dropped at every point, then a commit",
+        name: "a modify dropped at every point, then a commit",
         paths: &["p/", "p/x", "q/", "q/z"],
         directory: "q",
         change: Change::Modify("q/z"),
@@ -648,7 +648,7 @@ fn a_modify_dropped_at_every_point_commits_the_tree() {
 #[test]
 fn a_delete_dropped_at_every_point_commits_the_tree() {
     change_dropped_then_committed(Changed {
-        name: "h8: a delete dropped at every point, then a commit",
+        name: "a delete dropped at every point, then a commit",
         paths: &["p/", "p/x", "q/", "q/z"],
         directory: "q",
         change: Change::Delete("q/z"),
@@ -660,7 +660,7 @@ fn a_delete_dropped_at_every_point_commits_the_tree() {
 #[test]
 fn a_restore_dropped_at_every_point_commits_the_tree() {
     change_dropped_then_committed(Changed {
-        name: "h8: a restore dropped at every point, then a commit",
+        name: "a restore dropped at every point, then a commit",
         paths: &["p/", "p/x", "q/", "q/z"],
         directory: "q",
         change: Change::Restore("q/z"),
@@ -672,7 +672,7 @@ fn a_restore_dropped_at_every_point_commits_the_tree() {
 #[test]
 fn an_add_under_the_root_dropped_at_every_point_notes_nothing() {
     change_dropped_then_committed(Changed {
-        name: "h8: an add under the root dropped at every point, then a commit",
+        name: "an add under the root dropped at every point, then a commit",
         paths: &["p/", "p/x"],
         directory: "",
         change: Change::Add("w"),

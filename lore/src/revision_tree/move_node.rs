@@ -741,7 +741,7 @@ async fn apply_plan(
 /// chain, or one node, apply one after the other. Adds and modifications under their own
 /// calls may run alongside, but for a restore of a node below an added directory, which waits
 /// for the permit. A delete holds the permit for its whole batch too, so moves and deletes
-/// apply one after the other (H18). A commit cannot interleave at all: it claims the
+/// apply one after the other. A commit cannot interleave at all: it claims the
 /// handle exclusively, and a move holds a shared claim for its whole batch.
 ///
 /// A cancel stops the call while it waits for a commit on the handle, while it waits for the moves

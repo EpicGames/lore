@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! The C API delete's pending queue: added subtrees a delete detaches under a shared claim, kept
-//! whole until the C API commit frees them under its exclusive claim (H18).
+//! whole until the C API commit frees them under its exclusive claim, so no slot is freed while
+//! adds, modifications and moves run under the shared claim (the hazard A delete freeing under a
+//! shared claim).
 
 use std::sync::Arc;
 
@@ -162,7 +164,7 @@ impl State {
     /// the marking never reached, no sweep would free. The walk holds every block it read, so
     /// the frees, which follow it in the same poll, load nothing: an error, or the drain dropped,
     /// before them frees nothing and leaves the queue as it was. The frees move the State's
-    /// reclaim count in their poll (C15). The C API commit drains it after its last refusal and
+    /// reclaim count in their poll (Sweeps). The C API commit drains it after its last refusal and
     /// before its snapshot, so a refused commit frees nothing.
     pub async fn node_free_pending(
         &self,

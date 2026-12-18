@@ -59,7 +59,7 @@ pub enum AttachOutcome {
 /// (`fs::fuse::listing::Listing::lookup_to_attach`). An attach or a reattach handed one
 /// checks the patches from `at` on under its write locks in place of finding the name by walking
 /// the chain. It records the State's reclaim count: once a sweep freed a slot, a patch since `at`
-/// may name a node freed and taken again, so the proof speaks of nothing (C15).
+/// may name a node freed and taken again, so the proof speaks of nothing (Sweeps).
 #[derive(Clone)]
 pub struct Absent {
     at: u32,
@@ -294,12 +294,13 @@ pub struct Built {
 static BUILDS: AtomicU32 = AtomicU32::new(0);
 
 /// A copy of a subtree that a swap builds out of every chain and publishes whole
-/// ([`SwapNodes::node_attach_tree`]), so that no request reaches it, or adds to it, before it
-/// holds every node (H14, H22). Its root stays `Discarded`, in no chain, until
-/// [`Self::publish`]; the nodes below it go into the chains of the build's own directories, which
-/// nothing else reaches. A build dropped unpublished, as a cancelled swap drops it, leaves its
-/// slots to the next sweep: the root `Discarded`, in no chain, and the nodes below hanging from it
-/// (C12, C15).
+/// ([`SwapNodes::node_attach_tree`]), so that no request reaches it, or adds to it, before it holds
+/// every node: no create duplicates a name the copy is about to add, and no dropped swap leaves a
+/// clean partial directory (the hazards A copy published unfilled and A partial clean copy). Its
+/// root stays `Discarded`, in no chain, until [`Self::publish`]; the nodes below it go into the
+/// chains of the build's own directories, which nothing else reaches. A build dropped unpublished,
+/// as a cancelled swap drops it, leaves its slots to the next sweep: the root `Discarded`, in no
+/// chain, and the nodes below hanging from it (Cancellation, Sweeps).
 pub struct TreeBuild<'s> {
     state: &'s State,
     repository: Arc<RepositoryContext>,
@@ -557,12 +558,13 @@ impl<'s> TreeBuild<'s> {
     }
 
     /// Frees every node of the build: none was ever published, so no chain any request reaches
-    /// or any other change holds is touched (C3). Every node is first cut loose, `Discarded` with
-    /// its `child` and `sibling` cleared, with no await between, so an abandon dropped while it
-    /// frees leaves detached slots whose chains reach none it freed, which a later grab may reuse
-    /// (C1). Where a block of the build cannot be read, nothing is freed: the build is left whole
-    /// for the next sweep, as one dropped unpublished is (C12, C15). Not an `async fn`, which would
-    /// hold a second copy of the build.
+    /// or any other change holds is touched (Slots). Every node is first cut loose, `Discarded`
+    /// with its `child` and `sibling` cleared, with no await between, so an abandon dropped while
+    /// it frees leaves detached slots whose chains reach none it freed, which a later grab may
+    /// reuse (One chain). The next sweep frees those slots: their blocks were flagged at their
+    /// grabs, and no sweep runs while a build is held. Where a block of the build cannot be read,
+    /// nothing is freed: the build is left whole for the next sweep, as one dropped unpublished is
+    /// (Cancellation, Sweeps). Not an `async fn`, which would hold a second copy of the build.
     #[allow(clippy::manual_async_fn)]
     pub fn abandon(self) -> impl Future<Output = ()> + Send + 's {
         async move {
@@ -605,9 +607,6 @@ impl<'s> TreeBuild<'s> {
                     record.flags |= NodeFlags::Discarded.bits();
                     record.child = 0;
                     record.sibling = 0;
-                    // Each node is a slot of its own now, freed below or, where the abandon is
-                    // dropped first, by the next sweep: its block was flagged at the slot's grab,
-                    // and no sweep runs while a build is held (C15).
                     writer.mark_dirty()
                 };
                 if dirtied {
@@ -626,11 +625,11 @@ impl<'s> TreeBuild<'s> {
 }
 
 /// Puts `node_id`, in flight, at the head of the chain of `into`, a directory of a build no request
-/// reaches, and clears its `Discarded` (C2), under the write locks of both blocks, taken in
+/// reaches, and clears its `Discarded` (Publishing), under the write locks of both blocks, taken in
 /// ascending index, one where they share a block; answers false, writing nothing, where `into` is
 /// not a directory. Nothing reads a build's chain counts or logs before it is published, so the
 /// change is neither counted nor logged. A block is registered, and the State marked, only where
-/// the write turned it dirty: one already dirty was, when it turned dirty (C14).
+/// the write turned it dirty: one already dirty was, when it turned dirty (Persistence).
 fn publish_private(
     state: &State,
     (into, into_block): (NodeID, &Arc<NodeBlock>),
@@ -807,14 +806,16 @@ impl State {
     }
 
     /// Adds `node` under `parent` as [`Self::node_add`] does, staged and dirty added, for the C
-    /// API's add (H18): the node publishes with `StagedAdd` and `DirtyAdd` already in its record,
-    /// and the publish is refused under the parent's lock where the parent is `Discarded`, as
+    /// API's add: the node publishes with `StagedAdd` and `DirtyAdd` already in its record, and the
+    /// publish is refused under the parent's lock where the parent is `Discarded`, as
     /// [`NodeNotFound`], or staged for deletion, as [`InvalidArguments`]. Before the publish, the
     /// parent and its ancestors take the base `Staged` and `Dirty` bits, each up to the first
-    /// holding it (H8): none where the parent holds both already, as its ancestors do too, or a
-    /// climb that set them is on its way up. A detached directory ends the climb, and the publish
-    /// then decides. An add that fails or is dropped after the climb began and before the publish
-    /// notes an unfinished change ([`Self::note_unfinished_change`]), as the C API move does.
+    /// holding it, so a dropped add leaves no node below a directory a commit does not descend into
+    /// (the hazard A dropped add or change): none where the parent holds both already, as its
+    /// ancestors do too, or a climb that set them is on its way up. A detached directory ends the
+    /// climb, and the publish then decides. An add that fails or is dropped after the climb began
+    /// and before the publish notes an unfinished change ([`Self::note_unfinished_change`]), as the
+    /// C API move does.
     pub fn node_add_staged<'a>(
         &'a self,
         repository: Arc<RepositoryContext>,
@@ -825,8 +826,9 @@ impl State {
         self.add_child::<true>(repository, parent, node, name)
     }
 
-    /// The body of [`Self::node_add`], and with `STAGED` of [`Self::node_add_staged`]. Not an
-    /// `async fn`, which would hold a second copy of its arguments.
+    /// The body of [`Self::node_add`], and with `STAGED` of [`Self::node_add_staged`], which marks
+    /// the parent and its ancestors before the publish. Not an `async fn`, which would hold a
+    /// second copy of its arguments.
     #[allow(clippy::manual_async_fn)]
     fn add_child<'a, const STAGED: bool>(
         &'a self,
@@ -857,8 +859,6 @@ impl State {
                     "cannot add a child to a discarded node",
                 ));
             }
-            // The parent and its ancestors are marked before the publish (H8), so an add dropped
-            // between leaves no node below a directory the commit does not descend into.
             let climbs = STAGED && parent != ROOT_NODE && !holds_base_marks(parent_flags);
             let unfinished = Adding::<STAGED>::armed_if(climbs, self);
             if climbs
@@ -1440,7 +1440,7 @@ fn refuses_child(flags: u16) -> bool {
 }
 
 /// Refuses `node` where it is not a clean copy: a swap's copies are clean, which is what exempts
-/// them from the served chain rule (C11c).
+/// them from the served chain rule.
 fn check_clean_copy(node: &Node) -> Result<(), StateError> {
     if node.flags & NodeFlags::DirtyBits.bits() != 0 || node.ext_flags != 0 {
         return Err(StateError::from(InvalidArguments {

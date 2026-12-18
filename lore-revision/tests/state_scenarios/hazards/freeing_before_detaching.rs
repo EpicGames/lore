@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H6: a discard freeing a directory's children before it detaches the directory, so an error in
-//! between leaves the directory attached over freed slots. A discard detaches its root first, and
-//! frees a directory only after its children, so an error part way leaks a detached subtree and
-//! never leaves a live node over a freed slot; a commit's free loads every block below its
-//! detached roots before it frees anything. Each test runs a discard on a State loaded afresh,
-//! whose store fails every read once the blocks the test names are in memory: the two of
-//! `apply_pending_discards` check the hazard, and the commit's pins its free's order. The C API
-//! delete's pending queue keeps a detached subtree whole through the same failures until a drain
-//! frees it.
+//! Freeing before detaching: a discard freeing a directory's children before it detaches the
+//! directory, so an error in between leaves the directory attached over freed slots. A discard
+//! detaches its root first, and frees a directory only after its children, so an error part way
+//! leaks a detached subtree and never leaves a live node over a freed slot; a commit's free loads
+//! every block below its detached roots before it frees anything. Each test runs a discard on a
+//! State loaded afresh, whose store fails every read once the blocks the test names are in memory:
+//! the two of `apply_pending_discards` check the hazard, and the commit's pins its free's order.
+//! The C API delete's pending queue keeps a detached subtree whole through the same failures until
+//! a drain frees it.
 
 use lore_revision::state::WalkDiscards;
 
@@ -276,7 +276,7 @@ fn a_drain_dropped_while_it_loads_leaves_the_queue() {
     let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = dropped.clone();
     let scenario = Scenario::<Tree> {
-        name: "h6: a drain dropped while it loads",
+        name: "a drain dropped while it loads",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree =

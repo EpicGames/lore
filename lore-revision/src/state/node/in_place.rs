@@ -377,9 +377,9 @@ impl State {
     }
 
     /// Drops live node `node_id`'s own `flags`, held in `block`, whatever its kind, a directory's
-    /// included, and nothing above it, for a caller keeping dirty closure itself (C9), beside
-    /// which no task frees, recycles or moves the node. A directory's dirty flags go whatever its
-    /// children hold, which no served change may do, the settle's clear excepted
+    /// included, and nothing above it, for a caller keeping dirty closure itself (Unserved
+    /// writers), beside which no task frees, recycles or moves the node. A directory's dirty flags
+    /// go whatever its children hold, which no served change may do, the settle's clear excepted
     /// ([`ServedNodes::node_clear`]). Answers whether a flag changed, the block then recorded
     /// changed; a Discarded node changes nothing.
     ///

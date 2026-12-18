@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The stage's call of the sweep of detached slots (C15): a stage frees, before it saves, a slot
+//! The stage's call of the sweep of detached slots: a stage frees, before it saves, a slot
 //! a dropped add left in flight, taken from its block's free list and never published, in the
 //! staged State an earlier session saved. Without the call the slot stays taken. The fixtures
 //! serve the commits' calls too.

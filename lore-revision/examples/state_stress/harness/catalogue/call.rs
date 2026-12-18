@@ -92,7 +92,7 @@ pub enum FailedRead {
 }
 
 impl Outcome {
-    /// Whether the call stopped part way, dropped or failed, leaving what its records tell (C12).
+    /// Whether the call stopped part way, dropped or failed, leaving what its records tell.
     pub fn left_part_way(&self) -> bool {
         matches!(self, Self::Dropped | Self::Failed(_))
     }
@@ -167,8 +167,8 @@ impl Lookup {
 /// began at, each node it yielded, in order, what it reported of its repeats, the live children it
 /// passed over for a name it could not read, and its caller's filter. Held to the model from its
 /// read of the directory's head, the call's first `Head` of `dir` from `from` on, to the call's end
-/// (C6); or, `over` a link, to the revision of a pin the link held; or, `over` a node that takes no
-/// children, to none.
+/// (the contract's Walks); or, `over` a link, to the revision of a pin the link held; or, `over` a
+/// node that takes no children, to none.
 #[derive(Clone, Debug)]
 pub struct Walk {
     pub dir: NodeID,

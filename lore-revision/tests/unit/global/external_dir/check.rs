@@ -473,7 +473,7 @@ fn a_target_in_a_directory_an_extended_acl_opens_is_refused() {
     assert!(refuses_target(fixture.check(&shared.join("moved"))));
 }
 
-/// D20: the root renames where both paths have one volume ID and, on Linux, one mount ID, or on
+/// The root renames where both paths have one volume ID and, on Linux, one mount ID, or on
 /// macOS and Windows one mount point, and copies otherwise.
 #[test]
 fn a_move_renames_on_one_volume_and_mount_and_copies_otherwise() {
@@ -565,7 +565,7 @@ fn free_space_must_cover_the_root_without_write_staging() {
     ));
 }
 
-/// D13: the configured executable is probed for the command, unless it is the binary the
+/// The configured executable is probed for the command, unless it is the binary the
 /// service restarts from, and with none configured nothing is probed.
 #[test]
 fn the_configured_executable_is_probed_for_the_command() {

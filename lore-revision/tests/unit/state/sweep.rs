@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Tests for the sweep of detached slots (C15): what it frees and what it never follows, the flags
+//! Tests for the sweep of detached slots: what it frees and what it never follows, the flags
 //! that bring a block to it, what the served sweep keeps, and the reclaim count that makes older
 //! marks and absences stale.
 

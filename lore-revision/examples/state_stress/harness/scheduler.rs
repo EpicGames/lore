@@ -198,7 +198,7 @@ impl hooks::Scheduler for Gate {
 
     /// On the run's one thread a block's lock found held has a holder suspended at an await that
     /// is no scheduling point (one parked at a point fails `park`'s assertion first), which
-    /// nothing can resume while the taker blocks: a deadlock, reported as the bug it is (C13).
+    /// nothing can resume while the taker blocks: a deadlock, reported as the bug it is.
     fn contended(&self, contention: &hooks::Contention) {
         panic!(
             "task {:?} found {:?} held, taking it {:?}: holders {:?}",

@@ -114,9 +114,10 @@ bitflagsops!(NodeBlockFlags, u32);
 /// The state they described belongs to this process, not to the block, so it is
 /// held as plain fields on [`NodeBlockRuntimeData`] instead, or, for a repack a
 /// freed slot deferred, not held at all: a repack keeps every name but a free
-/// slot's (C3). Nothing writes these bits any more; they stay declared so their
-/// values are not given a stored meaning by a later change, and so a block from
-/// a store written before the split can be cleared of them on the way in.
+/// slot's (the contract's Slots). Nothing writes these bits any more; they stay
+/// declared so their values are not given a stored meaning by a later change,
+/// and so a block from a store written before the split can be cleared of them
+/// on the way in.
 ///
 /// Keeping them out of [`NodeBlockData`] is what lets `State::serialize` write a
 /// block straight from its lock: with nothing to clear first, it no longer has
@@ -1468,8 +1469,9 @@ struct NodeBlockRuntimeData {
     /// until a save threads the block onto the chain; or the chain's head, or a block full again,
     /// whose mark the save spends.
     first_unused_node: bool,
-    /// The block's edit sequence, bumped by every [`NodeBlockWriter::mark_dirty`]: a save
-    /// records it with the image it writes, and keeps the block dirty where it moved since (H4).
+    /// The block's edit sequence, bumped by every [`NodeBlockWriter::mark_dirty`]: a save records
+    /// it with the image it writes, and keeps the block dirty where it moved since, so no edit is
+    /// lost to a save.
     edits: u64,
     /// The edit sequence of the image the last save took ([`NodeBlockSaving::image`]),
     /// compared once the save is done; in memory only.
@@ -1478,7 +1480,7 @@ struct NodeBlockRuntimeData {
     /// allocation, until one is listed. Never shrinks, nor does a log's ring (Limitations, Chain
     /// logs, in `state::node`).
     chain_logs: Box<[ChainLogSlot]>,
-    /// The block may hold a detached slot, for the next sweep to scan it (C15): set where a slot
+    /// The block may hold a detached slot, for the next sweep to scan it: set where a slot
     /// in it turns detached or is taken, and on a block loaded from the store, which may hold
     /// slots an earlier session left; in memory only.
     unswept: bool,
@@ -1629,8 +1631,7 @@ mod probe {
     }
 
     /// An owned guard's hold, which may close on another thread. Unless it is a save's, it is
-    /// counted in the open owned holds of the task that took it, which may not park holding one
-    /// (C13).
+    /// counted in the open owned holds of the task that took it, which may not park holding one.
     pub(super) struct OwnedHold {
         slots: Arc<Slots>,
         slot: usize,
@@ -1801,7 +1802,8 @@ pub struct NodeBlock {
     listing_pins: AtomicU64,
     /// Whether the State holds this block registered for its next save
     /// ([`Self::claim_registration`]): set by the registration that pushes it, cleared by the
-    /// save's release under the block's read lock where the block reads clean (C14).
+    /// save's release under the block's read lock where the block reads clean (the contract's
+    /// Persistence).
     registered: AtomicBool,
     /// Under `state-hooks`, what names the block to the scheduler, and who holds its lock.
     #[cfg(feature = "state-hooks")]
@@ -2114,7 +2116,7 @@ mod words {
 
 /// Under `state-hooks`, the node blocks this thread holds a guard of, by install index, so a
 /// guard taken out of order panics before it can deadlock: blocks lock in ascending index, each
-/// once (C13). An owned reader, which may be released on another thread, is not tracked.
+/// once. An owned reader, which may be released on another thread, is not tracked.
 #[cfg(feature = "state-hooks")]
 mod lock_order {
     use std::cell::RefCell;
@@ -2188,7 +2190,7 @@ mod lock_order {
 }
 
 /// Under `state-hooks`, the node block guards this thread holds, which a task may not hold at a
-/// scheduling point (C13). Owned guards are not among them.
+/// scheduling point. Owned guards are not among them.
 #[cfg(feature = "state-hooks")]
 pub(crate) fn block_guards_held() -> usize {
     lock_order::held()
@@ -2241,7 +2243,7 @@ impl NodeBlockOwnedReader {
 
 /// A save's hold on a node block from its name table's write to its image, so the image's
 /// records name only what the table it points at holds: an edit landing between the two would
-/// store a name the table lacks, under an edit sequence the image records (H4). An upgradable
+/// store a name the table lacks, under an edit sequence the image records. An upgradable
 /// read, held across the table's write as an [`NodeBlockOwnedReader`] would be: it shuts out
 /// writers, not readers.
 pub struct NodeBlockSaving {
@@ -2654,7 +2656,7 @@ impl NodeBlock {
     }
 
     /// Clears the block's dirty flag once a save wrote the image [`NodeBlockSaving::image`]
-    /// took, unless an edit marked the block since, which keeps it dirty for the next save (H4),
+    /// took, unless an edit marked the block since, which keeps it dirty for the next save,
     /// or it freed a slot while full, which keeps it registered until a save threads it onto
     /// the unused chain: the mark is in memory only, and a clean block may be dropped.
     pub(in crate::state) fn release_saved(&self) {
@@ -3659,7 +3661,7 @@ impl NodeBlockWriter<'_> {
     }
 
     /// The bytes of the name of the node at `node_index`, read through this guard: a holder of
-    /// the block's write lock never takes a [`NodeNameLock`] on it, which would deadlock (C13).
+    /// the block's write lock never takes a [`NodeNameLock`] on it, which would deadlock.
     /// Unvalidated, for a comparison; `None` where the name table does not hold them, as when
     /// it is not loaded.
     pub(crate) fn node_name_bytes(&self, node_index: usize) -> Option<&[u8]> {
@@ -3693,7 +3695,7 @@ impl NodeBlockWriter<'_> {
     }
 
     /// Flags the block for the next sweep: a slot in it turned detached, or was taken and is in
-    /// flight until its publish (C15).
+    /// flight until its publish.
     #[inline]
     pub fn mark_unswept(&mut self) {
         self.lock.unswept = true;
@@ -4568,8 +4570,9 @@ mod test_util {
     impl NodeBlockWriter<'_> {
         /// Rewrites the name table, where a name appended to it flagged a repack, with the names of
         /// every slot but the free ones, those on the block's free list. A Discarded slot off the
-        /// list keeps its name: a detached record keeps it for its life (C3), and a slot an attach
-        /// holds is Discarded from its grab to its publish (H8), its name already stored.
+        /// list keeps its name: a detached record keeps it for its life (the contract's Slots), and
+        /// a slot an attach holds is Discarded from its grab to its publish, its name already
+        /// stored.
         pub fn node_name_repack(&mut self) {
             if self.lock.wants_repack() {
                 self.lock.repack_names();

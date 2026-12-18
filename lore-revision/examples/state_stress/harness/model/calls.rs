@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! The model's rules that need a record's call ([`Call::holds`]): the served chain rule by entry
-//! point, climb first (H8) for the staged changes, the pre-test (H2) per attempt of a served
-//! conditional detach, the moves permit (C10), the call's own or its batch's, which a task the
-//! call's was spawned from holds, and the served reattach's `added` answer. A record
-//! no call holds, as in a model replayed without its run's calls ([`Model::replay_called`]), is
-//! judged by the rules that need none: a pre-test's answer, the permit taken once at a time, and a
-//! directory's reattach across parents inside a permit.
+//! point, climb first for the staged changes (against the hazard A dropped add or change), the
+//! pre-test per attempt of a served conditional detach (against the hazard A mark before a refused
+//! detach), the moves permit, the call's own or its batch's, which a task the call's was spawned
+//! from holds, and the served reattach's `added` answer. A record no call holds, as in a model
+//! replayed without its run's calls ([`Model::replay_called`]), is judged by the rules that need
+//! none: a pre-test's answer, the permit taken once at a time, and a directory's reattach across
+//! parents inside a permit.
 //!
 //! [`Model::replay_called`]: super::Model::replay_called
 
@@ -104,13 +105,13 @@ pub(super) struct Held<'a> {
 struct Rules {
     /// It changes its State through a `ServedNodes` entry point, under the served chain rule.
     served: bool,
-    /// A staged change, which climbs first (H8).
+    /// A staged change, which climbs first.
     staged: bool,
-    /// A detach, a served conditional one pre-testing each attempt (H2).
+    /// A detach, a served conditional one pre-testing each attempt.
     detaches: bool,
     /// Its done answer is an unlink of its target: a detach, the C API delete's pend.
     unlinks: bool,
-    /// It holds the moves permit across its own steps, or its batch holds it across them (C10).
+    /// It holds the moves permit across its own steps, or its batch holds it across them.
     permitted: bool,
 }
 
@@ -143,7 +144,7 @@ pub(super) struct Kept {
     pre_test: Option<PreTested>,
 }
 
-/// What a staged change's climb did, for climb first (H8).
+/// What a staged change's climb did, for climb first.
 #[derive(Clone, Debug, Default)]
 struct Climb {
     /// The nodes its marks wrote before its change, and those of them it gave `Staged`, whose
@@ -508,10 +509,10 @@ impl Replay<'_> {
         }
     }
 
-    /// Climb first (H8): a staged change's marks of the directories it changes below and their
-    /// ancestors precede its change, its guard armed, and a directory not holding its base marks
-    /// from the call's begin to the change was marked by it. Its change is its publish, move or
-    /// rename, or its modify's or delete level's `Word`.
+    /// Climb first, against the hazard A dropped add or change: a staged change's marks of the
+    /// directories it changes below and their ancestors precede its change, its guard armed, and a
+    /// directory not holding its base marks from the call's begin to the change was marked by it.
+    /// Its change is its publish, move or rename, or its modify's or delete level's `Word`.
     fn climb(&mut self, begin: u64, climb: &mut Climb) {
         match (&self.record.effect, &climb.changed) {
             (&Effect::Arm(arm), Some((node, from, _))) => {
@@ -543,7 +544,7 @@ impl Replay<'_> {
                     let task = self.record.task;
                     if self.state.armed.get(&task).copied().unwrap_or(0) == 0 {
                         self.fail(format!(
-                            "a staged change's climb marked {node} with no guard armed (H8)"
+                            "a staged change's climb marked {node} with no guard armed"
                         ));
                     }
                     if !climb.marked.contains(&node) {
@@ -552,7 +553,7 @@ impl Replay<'_> {
                 }
                 Some((_, _, above)) if above.contains(&node) && !climb.later.contains(&node) => {
                     self.fail(format!(
-                        "a staged change's climb marked {node} after its change (H8)"
+                        "a staged change's climb marked {node} after its change"
                     ));
                 }
                 Some(_) => {}
@@ -597,14 +598,13 @@ impl Replay<'_> {
                 });
                 if let Some((level, parent)) = stopped {
                     self.fail(format!(
-                        "a staged change's climb stopped at {level}, below {parent} lacking Staged \
-                         (H8)"
+                        "a staged change's climb stopped at {level}, below {parent} lacking Staged"
                     ));
                 }
                 for parent in [left_skipped, joined_skipped].into_iter().flatten() {
                     self.fail(format!(
                         "a staged change of {node} skipped its climb at {parent}, lacking its base \
-                         marks since the call began (H8)"
+                         marks since the call began"
                     ));
                 }
                 let mut above = Vec::new();
@@ -661,9 +661,10 @@ impl Replay<'_> {
         })
     }
 
-    /// The pre-test (H2), per attempt: no `Word` on the parent before an attempt's pre-test, as each
-    /// attempt tests before it marks, and none after one that refused, as the detach then ends. An
-    /// attempt ends where the detach goes round again, as its arms tell.
+    /// The pre-test per attempt, against the hazard A mark before a refused detach: no `Word` on
+    /// the parent before an attempt's pre-test, as each attempt tests before it marks, and none
+    /// after one that refused, as the detach then ends. An attempt ends where the detach goes round
+    /// again, as its arms tell.
     fn pre_test_order(&mut self, kept: &mut Kept) {
         match self.record.effect {
             Effect::PreTest { node, refused, .. } => {
@@ -672,7 +673,7 @@ impl Replay<'_> {
                 };
                 if kept.written.contains(&parent) {
                     self.fail(format!(
-                        "a conditional detach of {node} wrote {parent} before its pre-test (H2)"
+                        "a conditional detach of {node} wrote {parent} before its pre-test"
                     ));
                 }
                 kept.written.clear();
@@ -689,7 +690,7 @@ impl Replay<'_> {
                 None if !kept.written.contains(&node) => kept.written.push(node),
                 Some(tested) if tested.refused && tested.parent == node => {
                     self.fail(format!(
-                        "a conditional detach wrote {node} after its pre-test refused (H2)"
+                        "a conditional detach wrote {node} after its pre-test refused"
                     ));
                 }
                 _ => {}
@@ -767,7 +768,7 @@ impl Replay<'_> {
     }
 
     /// The moves permit taken, by the record's task, or about to be released: one holder at a time
-    /// on a State (C10), released by the call that took it.
+    /// on a State (the contract's moves permit), released by the call that took it.
     pub(super) fn permit(&mut self, taken: bool, call: Option<u64>) {
         match (taken, self.state.permit) {
             (true, None) => {
@@ -776,19 +777,19 @@ impl Replay<'_> {
                     task: self.record.task,
                 });
             }
-            (true, Some(holder)) => self.fail(format!(
-                "the moves permit taken while {holder:?} holds it (C10)"
-            )),
+            (true, Some(holder)) => {
+                self.fail(format!("the moves permit taken while {holder:?} holds it"));
+            }
             (false, Some(holder)) if holder.call == call => self.state.permit = None,
             (false, held) => self.fail(format!(
-                "the moves permit released by {call:?}, where {held:?} holds it (C10)"
+                "the moves permit released by {call:?}, where {held:?} holds it"
             )),
         }
     }
 
     /// A record of a kind holding the moves permit across its own steps, inside its own, or inside
     /// its batch's: one taken by its own task, in whose call's window it runs, or by a task its own
-    /// was spawned from, up `spawns` (C10), as a C API delete's levels and detaches run in its
+    /// was spawned from, up `spawns`, as a C API delete's levels and detaches run in its
     /// batch's task or in futures it spawns, under the permit it holds.
     fn within_permit(&mut self, call: &Call, spawns: &[Spawn]) {
         let inside = self.state.permit.is_some_and(|permit| {
@@ -799,14 +800,14 @@ impl Replay<'_> {
         });
         if !inside {
             self.fail(format!(
-                "a record of '{}' outside its own moves permit or its batch's (C10)",
+                "a record of '{}' outside its own moves permit or its batch's",
                 call.kind.name
             ));
         }
     }
 
     /// A reattach of a directory across parents, inside a moves permit: its call's own, where a
-    /// call holds the move (C10). Every tier's reattach takes one for it.
+    /// call holds the move. Every tier's reattach takes one for it.
     fn reattach_permitted(
         &mut self,
         node: NodeID,
@@ -826,7 +827,7 @@ impl Replay<'_> {
         };
         if !inside {
             self.fail(format!(
-                "a reattach of directory {node} from {from} to {to} outside its moves permit (C10)"
+                "a reattach of directory {node} from {from} to {to} outside its moves permit"
             ));
         }
     }

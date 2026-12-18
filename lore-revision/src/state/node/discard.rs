@@ -112,7 +112,8 @@ impl DiscardCounts {
 /// What a discard's detach leaves of the node it detaches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Remains {
-    /// Marked `Discarded`, its child and type kept for the frees below it.
+    /// Marked `Discarded`, its child and type kept for the frees below it, and flagged for the next
+    /// sweep, which frees it where the discard fails before it does.
     Marked,
     /// Freed, as a node with nothing below it to free is.
     Freed,
@@ -213,8 +214,6 @@ async fn detach_exclusive(
             },
         );
         match then {
-            // Detached, and freed below unless the discard fails first, which leaves it to the
-            // next sweep (C15).
             Remains::Marked => {
                 writer.node(node_index).flags |= NodeFlags::Discarded.bits();
                 writer.mark_unswept();
@@ -335,7 +334,7 @@ fn free_node(
 }
 
 /// Discards the subtree at `root` under an exclusive claim, with no parent marked: detaches
-/// `root` first, marking it `Discarded` (H6), then frees its subtree, each directory after its
+/// `root` first, marking it `Discarded`, then frees its subtree, each directory after its
 /// own children, a task per directory, and `root` last. An error part way leaves a detached
 /// subtree partly freed, never a live node over a freed slot. A root already `Discarded` is
 /// skipped. Links are leaves: their child belongs to the linked State.
@@ -410,7 +409,7 @@ fn take_unfreed(
 /// as their tasks start on that block. A chain that breaks, meets a `Discarded` node or reaches a
 /// block that fails to load ends this directory's walk; that, or a task that fails, makes it
 /// answer the first error once every task is joined, which leaves `directory` itself unfreed for
-/// the next sweep (C15). A block that fails to load leaves the chain from its node on unfreed, and
+/// the next sweep. A block that fails to load leaves the chain from its node on unfreed, and
 /// `directory` takes that node as its head, as the slots freed before it continue the free list now.
 fn free_below(
     state: Arc<State>,
@@ -633,7 +632,7 @@ where
 
 /// Frees, under an exclusive claim, `roots` and the nodes below them a walk collected
 /// ([`node_discard_walk`]), with no parent marked. Each root, listed with flags of the caller's, is
-/// detached first and `on_root` told it with those flags: a directory marked `Discarded` (H6), the
+/// detached first and `on_root` told it with those flags: a directory marked `Discarded`, the
 /// rest freed, having nothing below them. Then every block a collected node or a directory root
 /// lies in is loaded, so a load error frees nothing below a root, and those nodes are freed a
 /// block at a time, under one write lock each, skipping a slot already free (`discard_node` has

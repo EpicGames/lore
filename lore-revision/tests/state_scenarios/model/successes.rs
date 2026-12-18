@@ -882,17 +882,17 @@ fn over_holder(
 #[test]
 fn a_served_move_over_a_holder_takes_its_path_over() {
     let modified: fn(u16) -> u16 = |flags| (flags & !ACTIONS) | DIRTY_MODIFY;
-    // An added file over a holder the revision holds no longer counts as added (H20), which a
+    // An added file over a holder the revision holds no longer counts as added, which a
     // move that writes no `Word` leaves undone.
     let (made, records) = over_holder(DIRTY_ADD, 0, Some(modified));
     holds(&made, &records);
     let (made, records) = over_holder(DIRTY_ADD, 0, None);
-    wrong(&made, &records, "H20");
+    wrong(&made, &records, "where it moves to take");
     // Over an added holder, or as no added mover, the actions stay.
     let (made, records) = over_holder(DIRTY_ADD, DIRTY_ADD, None);
     holds(&made, &records);
     let (made, records) = over_holder(DIRTY_ADD, DIRTY_ADD, Some(modified));
-    wrong(&made, &records, "H20");
+    wrong(&made, &records, "where it moves to take");
     let (made, records) = over_holder(DIRTY | DIRTY_MODIFY, 0, None);
     holds(&made, &records);
     // A directory moved clean takes `Dirty` alone, across parents under the moves permit.
@@ -911,7 +911,7 @@ fn a_served_move_over_a_holder_takes_its_path_over() {
     let (made, records) = moved_directory(true);
     holds(&made, &records);
     let (made, records) = moved_directory(false);
-    wrong(&made, &records, "H20");
+    wrong(&made, &records, "where it moves to take");
 }
 
 #[test]

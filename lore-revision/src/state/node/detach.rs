@@ -124,7 +124,7 @@ pub enum Detach<'a> {
     /// Only where the node has no child.
     IfEmpty,
     /// Only where the directory's chain took no change since it was read, as RMDIR's emptiness
-    /// check read it (H11).
+    /// check read it, so a create or a swap attaching below meanwhile refuses it.
     IfUnchanged(&'a IfUnchanged),
 }
 
@@ -174,7 +174,7 @@ impl Detach<'_> {
 
     /// Whether this condition refuses the detach of `node`, the record of `node_id`, whose block
     /// is `block`. Tested on the copy each attempt reads before any mark, so a refused detach
-    /// marks no parent (H2), and again on the record under the locks, which decides.
+    /// marks no parent, and again on the record under the locks, which decides.
     #[inline]
     fn refuses(self, node: &Node, block: &Arc<NodeBlock>, node_id: NodeID) -> bool {
         match self {
@@ -298,7 +298,7 @@ impl State {
     /// tier marks it only where the parent record the walk read fails the served chain rule's
     /// pre-test, and a section the rule refuses under the locks walks again; the swap and discard
     /// tiers mark nothing. A conditional detach tests its condition on the record each attempt
-    /// reads before any mark, so one it refuses there marks no parent (H2), and again under the
+    /// reads before any mark, so one it refuses there marks no parent, and again under the
     /// locks, which decides. The root and an invalid id are refused as not detachable, and a detach
     /// under a detached parent is [`NodeNotFound`], as the unserved mark before it finds.
     ///
@@ -522,13 +522,13 @@ impl State {
     /// allows, decided under the block write locks the detach takes; answers whether it detached.
     ///
     /// The parent, and each of its ancestors not yet dirty, is marked `Dirty` first, keeping its
-    /// action and extension flags, unless `when` refuses on the record read before the mark.
-    /// Then, under the write locks of the parent's block, the predecessor's and the node's, the
-    /// predecessor that reached the node is pointed at the node's own `sibling` and the node is marked
-    /// `Discarded`. The node keeps its record, its `sibling` and its slot until a sweep frees it
-    /// where nothing else runs on the State (C15), so a reader that copied its predecessor before
-    /// the change walks on through it to the rest of the chain, and no add meanwhile is handed its
-    /// slot.
+    /// action and extension flags, unless `when` refuses on the record read before the mark. Then,
+    /// under the write locks of the parent's block, the predecessor's and the node's, the
+    /// predecessor that reached the node is pointed at the node's own `sibling` and the node is
+    /// marked `Discarded`. The node keeps its record, its `sibling` and its slot until a sweep
+    /// frees it where nothing else runs on the State (Sweeps), so a reader that copied its
+    /// predecessor before the change walks on through it to the rest of the chain, and no add
+    /// meanwhile is handed its slot.
     ///
     /// A node already detached is reported as [`NodeNotFound`]. A node a concurrent reattach
     /// moves first is detached from where it went, unless `when` is [`Detach::At`] its old place.

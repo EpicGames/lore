@@ -18,23 +18,23 @@
 //! level refused, made with that record among the call's own; whatever it answered, each node it
 //! passed over as taken gone at some `seq` from where it found it, and each find it looked up held
 //! from where it began: a node found carrying the name at some `seq`, a miss where no one node
-//! carried it throughout, either node of a replacing reattach counting (C7); each walk of a
-//! directory's children it made held to the directory from its head read, C6 among its rules, no
-//! node yielded twice unless it said it may repeat; and each read by a listing's `ChainMark` held
-//! to the marked listing it names, from the listing's head read: a node a search found carrying the
-//! name, a miss over the nodes that joined since, and, under the gate, over a count moved past the
-//! mark's while its head stood, a stale search, a reattach and a change found by the count, a
-//! reattach not found and a chain found unchanged, under the gate, by it as the read began, a read
-//! by the mark of the call's own marked listing so within its own interval, by the prepends the
-//! call counted by then; each name read held to its one name record, a comparison
-//! by it, and a path read to its walk up its parents and the names it read; and each has-children
-//! read held to its directory from its listing's head read: a child found carrying the flags a
-//! node of the directory at some `seq` since, carrying them then or later, none found a violation
-//! where a child carried them there throughout, unless a move within the directory repositioned it
-//! since; and each dirty-paths collection held to what it named, one hop at a time from its root,
-//! each dirty link it named to the paths the revision of the pin it read holds below it, and to its
-//! root from its head read: no node left out that stood in place, named and dirty below dirty
-//! directories throughout, nor a path below such a dirty link.
+//! carried it throughout, either node of a replacing reattach counting (the contract's Replacing);
+//! each walk of a directory's children it made held to the directory from its head read, the
+//! contract's Walks among its rules, no node yielded twice unless it said it may repeat; and each
+//! read by a listing's `ChainMark` held to the marked listing it names, from the listing's head
+//! read: a node a search found carrying the name, a miss over the nodes that joined since, and,
+//! under the gate, over a count moved past the mark's while its head stood, a stale search, a
+//! reattach and a change found by the count, a reattach not found and a chain found unchanged,
+//! under the gate, by it as the read began, a read by the mark of the call's own marked listing so
+//! within its own interval, by the prepends the call counted by then; each name read held to its
+//! one name record, a comparison by it, and a path read to its walk up its parents and the names it
+//! read; and each has-children read held to its directory from its listing's head read: a child
+//! found carrying the flags a node of the directory at some `seq` since, carrying them then or
+//! later, none found a violation where a child carried them there throughout, unless a move within
+//! the directory repositioned it since; and each dirty-paths collection held to what it named, one
+//! hop at a time from its root, each dirty link it named to the paths the revision of the pin it
+//! read holds below it, and to its root from its head read: no node left out that stood in place,
+//! named and dirty below dirty directories throughout, nor a path below such a dirty link.
 
 use std::collections::BTreeMap;
 
@@ -481,7 +481,7 @@ pub(super) enum Claim {
     Inside { node: NodeID, to: NodeID },
     /// No node carried the hash `name` in `dir` at every read so far: seen once the nodes that
     /// carried it at the first read, kept in the claim's reach, each stopped carrying it, the node
-    /// a replacing reattach put there carrying on for the one it replaced (C7).
+    /// a replacing reattach put there carrying on for the one it replaced.
     Missed { dir: NodeID, name: u64 },
     /// What the call's walk, by its index, claims by `check`.
     Walked { walk: usize, check: WalkCheck },
@@ -501,7 +501,7 @@ pub(super) enum Claim {
     /// where it is read from or at no read.
     Unmoved { dir: NodeID, base: u32 },
     /// The directory's count at `base`, its listing's mark's count with the prepends its holder
-    /// counted: no other change linked a child into the chain since the mark (C5). As a count only
+    /// counted: no other change linked a child into the chain since the mark. As a count only
     /// grows, read so where it is read from or at no read. No sweep runs beside a reads' call,
     /// sweeps running between bursts, so the mark's reclaim count stands throughout.
     Unchanged { dir: NodeID, base: u32 },
@@ -631,8 +631,9 @@ pub(super) enum WalkCheck {
     /// It yielded every node in the directory that its caller kept throughout that span, but one a
     /// `Move` within the directory repositioned after its head read, whose `seq` it carries, where
     /// the walk may have repeated. Where no counted change of the directory followed its head read,
-    /// no node joined, left or moved, so this is C6: every node of the chain then, not `Discarded`,
-    /// its caller kept throughout, unless a record since marked it `Discarded` in place.
+    /// no node joined, left or moved, so this is the contract's Walks: every node of the chain
+    /// then, not `Discarded`, its caller kept throughout, unless a record since marked it
+    /// `Discarded` in place.
     Throughout(u64),
     /// Over a link, it yielded the children, as a set, that a load of the revision a pin the link
     /// held at some `seq` of its call names holds below the node the pin exposes, kept by its
@@ -2180,7 +2181,7 @@ fn repeated(walk: &Walk) -> Option<NodeID> {
 /// Whether no node `counts` carried the hash `name` in `dir` at every read so far, `reach` keeping
 /// the nodes carrying it since the first read, an empty reach being the first read: seen once each
 /// stopped carrying it, the node a replacing reattach put there carrying on for the one it
-/// replaced (C7).
+/// replaced.
 fn missed(
     state: &StateModel,
     (dir, name): (NodeID, u64),

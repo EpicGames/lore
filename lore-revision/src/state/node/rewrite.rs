@@ -56,7 +56,7 @@ pub enum Rewrite {
     /// A node staged for deletion taken back, its staged flags and delete action dropped, with the
     /// content its kind carries: a file all of it, a link its mode and address, a directory its
     /// mode alone. Refused where its parent is `Discarded` or staged for deletion, tested under
-    /// the parent's lock (H18).
+    /// the parent's lock, so a restore and a delete of the parent land in some order.
     Restore,
 }
 
@@ -490,14 +490,14 @@ impl State {
     /// modified in the same write, then its ancestors staged and dirty: it is in the revision the
     /// State was loaded from, so what is staged is a change to it. Only the node named is
     /// restored; its children stay staged for deletion until each is. Unlike the C API's other
-    /// changes, the climb comes after the write (H8): the delete that staged the node marked its
+    /// changes, the climb comes after the write: the delete that staged the node marked its
     /// parent and their ancestors, before the node where through the C API, so a restore dropped
     /// between finds them staged and leaves no change below an unstaged directory.
     ///
     /// Refused as [`InvalidArguments`]: an invalid id, a node not staged for deletion or
     /// `Discarded`, and a node whose parent is `Discarded` or staged for deletion, tested under
     /// the parent's read lock and the node's write lock, so a restore and a delete of the parent
-    /// land in some order (H18). A node below an added directory, where a tracked node stands
+    /// land in some order. A node below an added directory, where a tracked node stands
     /// only once a move put it there, is restored under the State's moves permit, which a C API
     /// delete holds from its check of an added subtree to its detach, so a caller must not hold
     /// the permit itself: tokio's semaphore is not reentrant. A parent a delete detached since
@@ -553,7 +553,7 @@ impl State {
     /// dirty flags of an edit in the same write, staged and dirty modified, or added or moved still
     /// where the file is staged so ([`State::staged_edit_flags`]). Before the rewrite, its parent
     /// and their ancestors are marked staged and dirty with the base bits, each up to the first
-    /// holding them (H8), and a modify that fails or is dropped after the climb began and before
+    /// holding them, and a modify that fails or is dropped after the climb began and before
     /// the rewrite notes an unfinished change ([`Self::note_unfinished_change`]), but under the
     /// root, whose climb only dirties block 0; a file another task moved meanwhile climbs from its
     /// new parent after. Refused as [`State::node_rewrite`] refuses a [`Rewrite::Plain`], a node
@@ -635,7 +635,7 @@ impl State {
     /// [`Rewrite::Restore`] of `node` under its block's write lock and its parent's read lock, and
     /// with `mark` it takes `mark` in the same section: refused where the parent is `Discarded` or
     /// staged for deletion, so a restore and a delete of its parent land in some order, the
-    /// delete then reaching the node restored (H18). Answers the parent. A node that moved
+    /// delete then reaching the node restored. Answers the parent. A node that moved
     /// meanwhile is followed. Unless `ordered`, its caller holding the moves permit or running
     /// where no C API delete does, a node below an added directory is not restored but answered
     /// [`Restored::AddedParent`]: a delete of the added subtree checks it whole before it detaches
@@ -722,7 +722,7 @@ impl State {
     /// before the mark is reached through that head; one after it is refused, as a C API add
     /// refuses a parent staged for deletion ([`Self::node_add_staged`]). Before the node, the
     /// parent and its ancestors take the base `Staged` and `Dirty` bits where the parent, not the
-    /// root, lacks them (H8), climbed with no lock held and the node then marked in a second
+    /// root, lacks them, climbed with no lock held and the node then marked in a second
     /// section; a climb that fails answers its error with the node unmarked, and a delete that
     /// fails or is dropped after the climb began and before the node's mark notes an unfinished
     /// change ([`Self::note_unfinished_change`]). A level below a node this delete marked finds

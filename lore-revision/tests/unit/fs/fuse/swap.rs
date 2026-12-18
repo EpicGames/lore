@@ -5128,7 +5128,8 @@ async fn a_first_publish_shares_the_pinned_charge_with_the_empty_mount_cache() {
 }
 
 /// A copy that fails once its top node attached published it whole: the nodes below went in
-/// before it was published (H22). The next swap to the target leaves it so.
+/// before it was published, so no partial directory is published clean. The next swap to the
+/// target leaves it so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_that_failed_after_its_attach_published_its_directory_whole() {
     swapping(&[("a.txt", b"one")], async |s: Swapping| {
@@ -5186,7 +5187,7 @@ async fn writable(
 /// A MKDIR of `d` landing as a swap copies the target's `d`, before the copy looks its name up,
 /// keeps the user's directory, and the target's files go into it: the copy finds the name taken
 /// and fills the directory in, so no file of the target's `d` is left out of the State that now
-/// stands at the target (H23).
+/// stands at the target.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mkdir_landing_in_a_copy_of_its_name_takes_the_targets_files() {
     a_mkdir_landing_in_a_copy_at(SwapPhase::Copy).await;
@@ -6792,8 +6793,7 @@ async fn a_create_landing_in_a_copy_of_its_file_keeps_the_users_file() {
 
 /// An UNLINK of the last file of a directory an earlier apply left unsettled, and an RMDIR of the
 /// directory, landing as a re-placement refills the file: the refill finds the file gone and the
-/// directory with it, the user's deletion, and the swap completes with the directory deleted
-/// (H11).
+/// directory with it, the user's deletion, and the swap completes with the directory deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_rmdir_landing_while_a_re_placement_refills_its_directory_leaves_it_deleted() {
     Box::pin(swapping(&[("a.txt", b"one")], async |s: Swapping| {
@@ -6861,7 +6861,7 @@ async fn an_rmdir_landing_while_a_re_placement_refills_its_directory_leaves_it_d
 
 /// An RMDIR of a directory a sync restored, landing before the sync restores a sibling below
 /// the directory's parent, which it removes too: the restore of the sibling finds its parent
-/// gone, the user's deletion, and the sync completes with both deleted (H11). The sync keeps no
+/// gone, the user's deletion, and the sync completes with both deleted. The sync keeps no
 /// local change, so it restores the files the target changes that the user deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_rmdir_landing_between_two_restores_below_one_directory_leaves_it_deleted() {
@@ -6925,7 +6925,7 @@ async fn an_rmdir_landing_between_two_restores_below_one_directory_leaves_it_del
 
 /// An RMDIR of the directory a swap copies a directory into, landing while the copy fills, before
 /// it publishes: the publish finds its parent gone, the user's deletion, the copy is freed, and
-/// the swap completes with the directory deleted (H11).
+/// the swap completes with the directory deleted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_rmdir_of_a_copys_parent_landing_while_it_fills_leaves_the_parent_deleted() {
     Box::pin(swapping(

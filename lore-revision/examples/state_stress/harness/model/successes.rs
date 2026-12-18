@@ -9,7 +9,7 @@
 //! clear. A served mark writes a live node below a live parent, an unserved mark's dirty half no
 //! Discarded node. A settle's clear clears only where the pending clear its own first phase set is
 //! still in force and its directory's count unchanged since. A served move of an added node over a
-//! holder the revision holds takes the holder's path over, its actions no longer an add's (H20), as
+//! holder the revision holds takes the holder's path over, its actions no longer an add's, as
 //! its word holds once its section ends: the product writes no `Word` where the bits stay.
 //!
 //! Each rule reads the model before the record is applied, which is what the section read under
@@ -17,7 +17,7 @@
 //! is the exception there too, sound only under the exclusive claim.
 //!
 //! A name checked free is unique in its directory on a served State, whose names are unique by
-//! hash (C8), and on an unserved one for a publish after a lookup's unchanged count. An unserved
+//! hash, and on an unserved one for a publish after a lookup's unchanged count. An unserved
 //! State's adds may duplicate a name, which a walk taking the mover's own name as free, or a log
 //! whose newest patch of the name is a duplicate's detach, does not see.
 
@@ -37,7 +37,7 @@ use super::StateModel;
 use super::split;
 
 /// The flags a node's word must keep or take as its section writes them, here the action and
-/// dirty bits of a served move's mover (H20).
+/// dirty bits of a served move's mover (the hazard A committed directory left dirty).
 const MOVED_BITS: u16 = NodeFlags::ActionBits.bits() | NodeFlags::Dirty.bits();
 
 /// A served move's mover and the action and dirty bits its word must hold once its section ends,
@@ -58,7 +58,7 @@ impl MovedBits {
         (held != self.bits).then(|| {
             format!(
                 "a served move of {} left its actions and dirty bits {held:#x}, where it moves to \
-                 take {:#x} (H20)",
+                 take {:#x}",
                 self.mover, self.bits
             )
         })
@@ -95,7 +95,7 @@ impl Replay<'_> {
     /// A publish of `node` below `parent`, as `check` checked it against `expected`: the parent
     /// live, for a C API add not staged for deletion, and a directory where the check tests it;
     /// a lookup's count, unchanged, and the name it found free still free. A served name is
-    /// unique whatever the check (C8).
+    /// unique whatever the check (the contract's Unique names on a served State).
     pub(super) fn published_on(
         &mut self,
         (node, parent): (NodeID, NodeID),
@@ -125,7 +125,7 @@ impl Replay<'_> {
     /// A move of `mover` into `to`, as `check` checked it against `expected`, before the model
     /// applies it: a mover not Discarded; a checked move's `to` a live directory, and the count
     /// it compared unchanged. Whether its name is unique in `to` but for the mover: a served
-    /// one's (C8).
+    /// one's.
     pub(super) fn moving(
         &mut self,
         mover: NodeID,
@@ -162,7 +162,7 @@ impl Replay<'_> {
     /// Under a served move of `mover` over `holder`, the action and dirty bits the mover's word
     /// must hold once the section ends, as the reattach writes them: a directory moved clean
     /// takes `Dirty` alone; an added mover over a holder carrying no add takes the holder's path
-    /// over, a file's action a modify, a directory's none (H20); otherwise its bits stay.
+    /// over, a file's action a modify, a directory's none; otherwise its bits stay.
     pub(super) fn moved_bits(&mut self, mover: NodeID, holder: Option<NodeID>) {
         if !self.state.served {
             return;
@@ -194,7 +194,7 @@ impl Replay<'_> {
 
     /// An unlink of `node` from `parent`, `how` it was decided against `expected`, before the
     /// model applies it: a detach below a parent not Discarded, as each detach tests; an `IfClean`
-    /// one of a clean node, or data is lost (H16, H22); `IfUnchanged`, the node's count; `At`, its
+    /// one of a clean node, or data is lost; `IfUnchanged`, the node's count; `At`, its
     /// place; `IfEmpty`, no child.
     pub(super) fn unlinking(
         &mut self,
@@ -235,7 +235,7 @@ impl Replay<'_> {
 
     /// A `Word` of `node` in `section`, `was` its word in force, `is` the one written, before the
     /// model applies it: the node each section's condition admits, and the root's flags kept by
-    /// every section but a test's own edit, as no mark changes them (C11c). A pending clear dropped
+    /// every section but a test's own edit, as no mark changes them. A pending clear dropped
     /// outside a settle's last phase ends every settle of the node in flight.
     pub(super) fn writing(
         &mut self,
@@ -247,7 +247,7 @@ impl Replay<'_> {
         let edit = section == Section::Unlabelled && self.admit_unlabelled;
         if node == ROOT_NODE && was.flags != is.flags && !edit {
             self.fail(format!(
-                "{section:?} changed the root's flags from {:#x} to {:#x} (C11c)",
+                "{section:?} changed the root's flags from {:#x} to {:#x} (Served closure)",
                 was.flags, is.flags
             ));
         }

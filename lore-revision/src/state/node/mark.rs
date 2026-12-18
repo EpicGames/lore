@@ -94,7 +94,7 @@ struct ColdPasses {
 /// Notes an unfinished change on its State where dropped armed ([`State::note_unfinished_change`]):
 /// armed by a C API change before it marks the directories above its node, and disarmed once its
 /// node changed, so a change that fails or is dropped between leaves a note of the directories it
-/// staged with no change below them (H8).
+/// staged with no change below them (the hazard A dropped add or change).
 pub(in crate::state) struct UnfinishedChange<'a>(Option<&'a State>);
 
 /// Under `state-hooks`, the log's record of a served mark's level refused on `read`, the word of
@@ -168,7 +168,7 @@ fn hook_guard(state: &State, event: log::GuardEvent) {
 /// Whether a directory holding `flags` holds both base bits a C API change's climb sets, as its
 /// ancestors then do too, or a climb that set them is on its way up: a climb from it stops there.
 /// A climb that failed midway, on a block it could not load, leaves its levels below marked and
-/// those above not (C12).
+/// those above not (Cancellation).
 #[inline]
 pub(in crate::state) fn holds_base_marks(flags: u16) -> bool {
     let marked = (NodeFlags::Staged | NodeFlags::Dirty).bits();
@@ -556,7 +556,7 @@ impl State {
 
 impl<'s> ServedNodes<'s> {
     /// Marks directory `node` `Dirty` with its ancestors, top-down, as the served chain rule
-    /// requires (C11a): a directory already dirty keeps its action and extension flags, and one
+    /// requires: a directory already dirty keeps its action and extension flags, and one
     /// that is not takes the base `Dirty` bit alone.
     ///
     /// Each level is marked under its parent's block lock and its own, and only where the parent
@@ -623,8 +623,8 @@ impl<'s> ServedNodes<'s> {
 /// moves a node out of a Discarded directory, so for a Discarded `ancestor`, read before, each
 /// link read top-down still held when the next was read: the target was in a detached subtree
 /// when its own link was read. (A non-Discarded directory inside a detached subtree may still
-/// lose a child to a served reattach where it admits one, which H11's windows can leave
-/// possible; the answer is then a spurious `NodeNotFound`, never a lost change.)
+/// lose a child to a served reattach where it admits one, which an emptiness check outside the
+/// lock can leave possible; the answer is then a spurious `NodeNotFound`, never a lost change.)
 fn hangs_from(path: &[(NodeID, Arc<NodeBlock>)], ancestor: NodeID) -> bool {
     let mut above = ancestor;
     path.iter().rev().all(|(node, block)| {

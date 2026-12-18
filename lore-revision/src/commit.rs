@@ -6227,7 +6227,7 @@ async fn reject_links_left_out(
 /// `subnodes_to_discard`, each with its flags, recording each deletion in the delta as `base` says
 /// ([`unrecorded_deletions`]): a root under the flags it is listed with, and a node below one as a
 /// deletion whatever change it is listed with ([`deleted_flags`]). Each root is detached before
-/// anything below it is freed (H6).
+/// anything below it is freed, so an error part way never leaves a live node over a freed slot.
 ///
 /// Refuses what [`reject_unsettled_discard`] refuses, named by its working-tree path below one of
 /// `walk_roots`, the nodes the walks start at, each with its working-tree path
@@ -7454,6 +7454,15 @@ async fn make_followed_branch(
     Ok(())
 }
 
+/// Commits the staged changes of the linked repository `repository` below its mount, the first of
+/// `roots`, as a revision on `branch`, the parent branch of every link nested below it, and returns
+/// the revision with the mount's node. A link that changed nothing and is no merge makes no
+/// revision and returns the revision `state` is based on.
+///
+/// Its fragments go through a tracker of its own, made like `parent_tracker`, which it drains once
+/// the commit's work ends, whether that failed or not; an error of the work comes before an error
+/// of the drain. It sends `RevisionCommitRevision` only once the drain and, outside a dry run, the
+/// store of the branch's latest have succeeded.
 #[allow(clippy::too_many_arguments)]
 async fn commit_link(
     operation: Arc<InstanceOperationImpl>,
@@ -7473,11 +7482,6 @@ async fn commit_link(
     ),
     link_commits: Arc<LinkCommits>,
 ) -> Result<(Hash, NodeID), CommitError> {
-    // Per-link tracker: a linked sub-repo is a logically independent commit
-    // and must carry its own durability gate. If we reused the parent's
-    // tracker, the sub-repo's RevisionCommitRevision would fire before the
-    // parent drained — RevisionCommitRevision must only be emitted after
-    // tracker.await_all succeeds AND the branch pointer is updated.
     let link_tracker = Arc::new(parent_tracker.new_like());
 
     let Some(&(_, node_id)) = roots.first() else {
@@ -7533,12 +7537,6 @@ async fn commit_link(
         let stats = stats.clone();
         let link_modified_times = link_modified_times.clone();
         async move {
-            // A linked sub-repo becomes its own `parent_branch` for everything
-            // it recurses into — nested operations must anchor against the
-            // link's branch, not the outer repo's. Per-link messages are keyed
-            // by full mount path, so a nested link (e.g. `vendor/b/vendor/c`)
-            // still receives its `--link-message`; it falls back to the main
-            // message when no entry matches.
             let (walk, file_rx) = CommitWalk::new(
                 false,
                 operation.clone(),
@@ -7645,8 +7643,6 @@ async fn commit_link(
 
     let signature_opt = match work_result {
         Ok(sig_opt) => {
-            // Work succeeded; drain errors now take priority — they mean a
-            // fragment the work path already acknowledged failed to land.
             drain_result
                 .forward::<CommitError>("Background fragment upload task failed during commit")?;
             sig_opt
@@ -7654,17 +7650,11 @@ async fn commit_link(
         Err(e) => return Err(e),
     };
 
-    // Unchanged link: no new revision, no event to emit. Return early with the committed revision
-    // the pinned state is based on, which is the pin itself unless the state holds dirty markers
-    // alone.
     let signature = match signature_opt {
         Some(sig) => sig,
         None => return Ok((state.committed_revision(), node_id)),
     };
 
-    // For linked repos, RevisionCommitRevision emission is strictly after
-    // (a) the per-link tracker drain succeeded and (b) branch::store_latest
-    // succeeded — both gated by the `?` above.
     event::LoreEvent::RevisionCommitRevision(LoreRevisionCommitRevisionEventData {
         repository: repository.id,
         branch,

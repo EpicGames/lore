@@ -544,7 +544,7 @@ async fn a_served_detach_dirties_its_directory_first() {
     .await;
 }
 
-/// H2 and H11: an RMDIR's detach goes ahead only while the directory's chain holds what its
+/// An RMDIR's detach goes ahead only while the directory's chain holds what its
 /// emptiness check read, compared under the directory's lock. One refused, as a change that marks
 /// nothing (a swap's) moved the chain, marks nothing either: the directory above stays clean.
 #[tokio::test]

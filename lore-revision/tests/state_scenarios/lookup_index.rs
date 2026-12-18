@@ -207,10 +207,10 @@ fn index_build_racing_create_and_rename_stays_consistent() {
     );
 }
 
-/// An indexed lookup racing a replacing reattach always sees one of the two holders (C7) and
-/// settles on the mover once the reattach finishes.
+/// An indexed lookup racing a replacing reattach always sees one of the two holders (the contract's
+/// Replacing) and settles on the mover once the reattach finishes.
 #[test]
-fn indexed_find_beside_replacing_reattach_obeys_c7() {
+fn indexed_find_beside_replacing_reattach_sees_a_holder() {
     crate::explored(
         Scenario {
             name: "lookup_index: find beside replacing reattach",
@@ -235,7 +235,7 @@ fn indexed_find_beside_replacing_reattach_obeys_c7() {
                     Box::pin(async move {
                         let found = ops::find(&c.tree, c.dir, "f02")
                             .await
-                            .expect("f02 must be held throughout replacing reattach (C7)");
+                            .expect("f02 must be held throughout replacing reattach");
                         assert!(found == c.tree.id("d/f02") || found == c.tree.id("e/mover"));
                     })
                 }),

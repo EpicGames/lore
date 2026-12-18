@@ -149,8 +149,8 @@ impl<'a> BlockLocks<'a> {
     }
 
     /// Flags `node_id`, just detached from its chain, `Discarded`, and its block for the next
-    /// sweep, which frees it once nothing retains it (C15); writes nothing where its block is not
-    /// held.
+    /// sweep, which frees it once nothing retains it (Sweeps); writes nothing where its block is
+    /// not held.
     #[inline]
     pub(in crate::state) fn flag_detached(&mut self, node_id: NodeID) {
         let Some(held) = self.entry(node_id) else {
@@ -309,8 +309,8 @@ impl<'a> BlockLocks<'a> {
 
     /// Marks each block written to dirty, drops every lock, then registers the blocks that
     /// became dirty with `state`, which marks it dirty: a block dirty already was registered,
-    /// and the State marked, when it turned dirty (C14). One registration per block: a batch
-    /// under one runtime lock measured 10 to 26 instructions more per change, in steady state
+    /// and the State marked, when it turned dirty (Persistence). One registration per block: a
+    /// batch under one runtime lock measured 10 to 26 instructions more per change, in steady state
     /// too, for a saving only where two blocks turn dirty in one release.
     pub(in crate::state) fn release(self, state: &State) {
         let Self {
@@ -332,9 +332,9 @@ impl<'a> BlockLocks<'a> {
     }
 }
 
-/// Whether `parent`, its record read from `block`, admits a served change below it (C11a):
-/// not `Discarded`, and dirty with no clear pending, the root counting as dirty and never
-/// pending. Under the parent's block lock this decides; on a copy read without it, it is the
+/// Whether `parent`, its record read from `block`, admits a served change below it by the served
+/// chain rule: not `Discarded`, and dirty with no clear pending, the root counting as dirty and
+/// never pending. Under the parent's block lock this decides; on a copy read without it, it is the
 /// pre-test.
 #[inline]
 pub(in crate::state) fn admits_served_change(
@@ -393,7 +393,7 @@ impl ParentRead {
 /// always admits a served change. Taken in ascending block index, so it orders with
 /// [`BlockLocks`] and never waits on it in a cycle. Released as [`BlockLocks`] releases: the
 /// node's block, where written, is marked dirty under its guard, and registered, with the State
-/// marked, only after every guard is dropped (C13).
+/// marked, only after every guard is dropped (Locks).
 pub(in crate::state) struct PairLock<'a> {
     parent: NodeID,
     child: NodeID,
@@ -514,8 +514,8 @@ pub(in crate::state) fn prepend_locked(
 }
 
 /// Publishes the node `node_id`, in flight since its grab, at the head of `parent`'s chain:
-/// clears the `Discarded` it carried (C2, H8), prepends it, and counts and logs the change, both
-/// blocks locked and checked by the caller.
+/// clears the `Discarded` it carried (Publishing), prepends it, and counts and logs the change,
+/// both blocks locked and checked by the caller.
 #[inline]
 pub(in crate::state) fn publish_locked(
     locks: &mut BlockLocks<'_>,

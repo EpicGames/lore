@@ -24,11 +24,11 @@ use crate::state::node::hooks::log;
 use crate::state::node::mark::Ext;
 use crate::state::node::mark::Mark;
 
-/// A settle's pending clear of a directory (C11a), from the first phase of its clear
-/// ([`ServedNodes::node_clear`]) on: a served change below the directory refuses while it stands,
-/// and marks the directory again, which drops it, so the last phase clears only where no change
-/// landed below meanwhile. The root, which every served change admits and no mark dirties, is
-/// kept by its chain count alone. Dropped unfinished, as by a settle that is cancelled or fails,
+/// A settle's pending clear of a directory (the served chain rule), from the first phase of its
+/// clear ([`ServedNodes::node_clear`]) on: a served change below the directory refuses while it
+/// stands, and marks the directory again, which drops it, so the last phase clears only where no
+/// change landed below meanwhile. The root, which every served change admits and no mark dirties,
+/// is kept by its chain count alone. Dropped unfinished, as by a settle that is cancelled or fails,
 /// it drops the pending clear. One settle of a directory runs at a time: the commit's and the
 /// swap's settles are serialized, and share the one bit.
 struct PendingClear<'a> {
@@ -116,19 +116,20 @@ pub enum ClearOutcome {
 }
 
 impl<'s> ServedNodes<'s> {
-    /// A settle's clear of served directory `dir` (C11b), in three phases, where `clear.against`
-    /// is a directory not flagged `Discarded`; otherwise [`ClearOutcome::Kept`], changing nothing. First, under its
-    /// write lock: a directory no longer live at `clear.place` is [`ClearOutcome::Moved`];
-    /// otherwise its action bits go, whatever the outcome (H20), its clear is marked pending and
-    /// its chain count read. Then its children are compared with those of `clear.against`, by
-    /// name hash, kind, content hash and file mode, as a multiset: every child clean, none with
-    /// local content, each matching one of the other directory's. Then `before_clear` runs, and,
-    /// under the write lock again, the directory takes the other directory's address and size,
-    /// clean, only where the comparison held, the pending clear survived, the count is unchanged
-    /// and the directory still stands at its place carrying `clear.spelled`'s name. A served
-    /// change below meanwhile refuses and marks the directory again, which drops the pending
-    /// clear; the root, which every served change admits, is kept by its count alone. Dropped
-    /// midway, the pending clear goes and the directory stays dirty.
+    /// A settle's clear of served directory `dir`, in three phases (the clear's phases), where
+    /// `clear.against` is a directory not flagged `Discarded`; otherwise [`ClearOutcome::Kept`],
+    /// changing nothing. First, under its write lock: a directory no longer live at `clear.place`
+    /// is [`ClearOutcome::Moved`]; otherwise its action bits go, whatever the outcome, so removing
+    /// it later is recorded (the hazard A committed directory left dirty), its clear is marked
+    /// pending and its chain count read. Then its children are compared with those of
+    /// `clear.against`, by name hash, kind, content hash and file mode, as a multiset: every child
+    /// clean, none with local content, each matching one of the other directory's. Then
+    /// `before_clear` runs, and, under the write lock again, the directory takes the other
+    /// directory's address and size, clean, only where the comparison held, the pending clear
+    /// survived, the count is unchanged and the directory still stands at its place carrying
+    /// `clear.spelled`'s name. A served change below meanwhile refuses and marks the directory
+    /// again, which drops the pending clear; the root, which every served change admits, is kept by
+    /// its count alone. Dropped midway, the pending clear goes and the directory stays dirty.
     ///
     /// Not an `async fn`, which would hold a second copy of its arguments.
     #[allow(clippy::manual_async_fn)]

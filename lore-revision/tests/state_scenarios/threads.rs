@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT
 //! Changes on a multi-thread runtime whose workers yield at random scheduling points
 //! ([`chaos`]): served and swap changes, and saves between bursts of checked creates, discards,
-//! detaches and file metadata sets, each followed by a quiescent reclaim (C15), a provider's or the
-//! sweep before a save. The steps between the points, such as the levels of a served mark's
-//! descent or a save's update of its tree, interleave here as threads run them, the yields widening
-//! the windows between them.
+//! detaches and file metadata sets, each followed by a quiescent reclaim (the contract's Sweeps), a
+//! provider's or the sweep before a save. The steps between the points, such as the levels of a
+//! served mark's descent or a save's update of its tree, interleave here as threads run them, the
+//! yields widening the windows between them.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -546,8 +546,8 @@ struct Saved {
 /// grab, and a save holds every node the State does. Each task changes its own directory alone,
 /// and one task frees the filler's files, so no slot a discard frees is one a concurrent task
 /// still reaches (the exclusive tier's frees). Tasks set file metadata on their files too, so
-/// saves write file metadata blocks and update the tree's list of them. Edits during a save are
-/// the H4 scenarios'.
+/// saves write file metadata blocks and update the tree's list of them. The scenarios in
+/// `hazards::edit_lost_to_save` cover edits during a save.
 #[test]
 fn saves_between_bursts_of_creates_and_discards_keep_the_unused_chain_and_every_node() {
     let (runtime, chaos) = chaos::runtime(8, 4, 0x5a7e);

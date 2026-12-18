@@ -2430,7 +2430,7 @@ async fn rewrites_of_one_file_on_threads_leave_one_writers_whole_content() {
     .await;
 }
 
-/// H2: a detach its condition refuses marks no parent. In a clean tree, an `IfEmpty` detach of a
+/// A detach its condition refuses marks no parent. In a clean tree, an `IfEmpty` detach of a
 /// directory holding children and an `At` detach of a file named in another directory or under
 /// another name each answer false and leave every directory above clean.
 #[tokio::test]

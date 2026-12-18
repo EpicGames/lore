@@ -988,8 +988,9 @@ async fn unstage_directory(
 /// Clears the staged flags of `starting_parent`, and of each directory above it, while it holds
 /// no staged child. Without `discard_emptied`, it stops at a staged add, which it leaves staged;
 /// with it, it clears the dirty flags too, where no dirty child keeps them, and queues on it each
-/// added directory it leaves with no change flag, counted as discarded. Returns whether it cleared
-/// `starting_parent`.
+/// added directory it leaves with no change flag, counted as discarded. So a file dirtied beside
+/// the discarded add stays dirty, as does every directory above it; a directory not dirty holds no
+/// dirty child, so its children are not listed. Returns whether it cleared `starting_parent`.
 async fn unstage_parent_chain(
     repository: Arc<RepositoryContext>,
     state_staged: Arc<State>,
@@ -1031,9 +1032,6 @@ async fn unstage_parent_chain(
             break;
         }
 
-        // An added link's unstage takes the directory's dirty flags too, but where a dirty child
-        // keeps them (C9): a file dirtied beside the link stays dirty, and so does every
-        // directory above it. A directory not dirty holds no dirty child, so it is not listed.
         let keeps_dirty = discard_emptied.is_none()
             || (dirty
                 && state_staged

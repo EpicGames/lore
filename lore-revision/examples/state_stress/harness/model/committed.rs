@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! What C11c's second half holds a served State to, beside its closure: each clean directory's
-//! children are its committed directory's, but along a swap's changed paths from its apply until
-//! its settle. The model notes those paths as it replays a swap's records, by their calls; the
-//! context names the committed State its served States settle against ([`Committed`]); the
-//! checkpoint compares the two walks (`invariants::committed_children`).
+//! What the contract's Served closure holds a served State to beside its dirty closure: each clean
+//! directory's children are its committed directory's, but along a swap's changed paths from its
+//! apply until its settle. The model notes those paths as it replays a swap's records, by their
+//! calls; the context names the committed State its served States settle against ([`Committed`]);
+//! the checkpoint compares the two walks (`invariants::committed_children`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

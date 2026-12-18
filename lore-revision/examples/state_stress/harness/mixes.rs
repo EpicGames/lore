@@ -162,7 +162,8 @@ pub enum Op {
     /// A served create, then the served removal of the file made.
     ServedCreateRemove(&'static str),
     /// A served create of a file in a directory, then its rename over the file at the path given,
-    /// one the revision holds, whose path it takes over (H20).
+    /// one the revision holds, whose path it takes over (the hazard A committed directory left
+    /// dirty).
     ServedCreateReplacing(&'static str, &'static str),
     /// A served rename of a file to a free name in a directory.
     ServedRename(&'static str, &'static str),
@@ -1357,7 +1358,7 @@ pub fn drain(tree: Arc<Tree>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
 
 /// The quiescent reclaim, at a point between bursts of operations where nothing runs, as a stage
 /// or a commit sweeps before its save and a VFS provider where it pauses its requests, settles and
-/// swaps (C15): on a served State the provider's sweep, retaining a set drawn from `seed` of the
+/// swaps: on a served State the provider's sweep, retaining a set drawn from `seed` of the
 /// nodes neither live nor free in blocks in memory, as the kernel still references some; on
 /// another the sweep, its drain first. What it freed.
 pub async fn reclaim(tree: &Tree, seed: u64) -> DiscardCounts {

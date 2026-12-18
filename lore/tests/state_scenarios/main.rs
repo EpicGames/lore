@@ -8,8 +8,8 @@
 //! --test state_scenarios`.
 
 mod capi;
-mod h18;
-mod h8;
+mod delete_under_shared_claim;
+mod dropped_change;
 #[allow(
     dead_code,
     unused_imports,

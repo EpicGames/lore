@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The closure exceptions narrowed to what a dropped or failed call left (C12): the (dirty node,
-//! clean directory) pairs its own records formed, a future it spawned's included, kept while they
-//! stand; the rest of closure checked on the model; and the tasks dropped outside every call, which
-//! excuse closure on the whole State.
+//! The closure exceptions narrowed to what a dropped or failed call left (the contract's
+//! Cancellation): the (dirty node, clean directory) pairs its own records formed, a future it
+//! spawned's included, kept while they stand; the rest of closure checked on the model; and the
+//! tasks dropped outside every call, which excuse closure on the whole State.
 
 use std::collections::BTreeSet;
 

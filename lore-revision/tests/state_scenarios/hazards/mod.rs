@@ -1,18 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! A scenario for each of these hazards from the node module's list (`lore_revision::state::node`).
-//! Other scenarios and unit tests that pin a hazard cite it by number; H19 and H25, which a VFS
-//! provider closes, have none.
+//! Scenarios of hazards in the node module's list (`lore_revision::state::node`), each module named
+//! after the hazard it covers. Other scenarios and unit tests that pin a hazard cite it by name; the
+//! hazards a VFS provider closes, a settle by path and a flip through another node's inode, have no
+//! module here.
 
-mod h1;
-mod h13;
-mod h21;
-mod h22;
-mod h4;
-mod h6;
-mod h7;
-mod h8;
-mod h9;
+mod clear_with_nothing_held;
+mod dropped_attach;
+mod edit_lost_to_save;
+mod freeing_before_detaching;
+mod mark_stopping_short;
+mod move_in_no_chain;
+mod partial_clean_copy;
+mod search_missing_moved_node;
+mod stale_directory_copy;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;

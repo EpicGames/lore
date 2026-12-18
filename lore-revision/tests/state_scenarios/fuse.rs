@@ -364,10 +364,11 @@ fn explore(
     );
 }
 
-/// H20: an RMDIR of an empty directory a commit adds, against the commit's settle owed and its
-/// settle, which may be dropped at any point once the revision is current. Wherever the RMDIR
-/// lands, once the settle is owed the directory's deletion is recorded: by the pre-record, by
-/// the RMDIR sampling the debt, or by the RMDIR of a directory that no longer counts as added.
+/// A committed directory left dirty: an RMDIR of an empty directory a commit adds, against the
+/// commit's settle owed and its settle, which may be dropped at any point once the revision is
+/// current. Wherever the RMDIR lands, once the settle is owed the directory's deletion is recorded:
+/// by the pre-record, by the RMDIR sampling the debt, or by the RMDIR of a directory that no longer
+/// counts as added.
 #[test]
 fn an_rmdir_of_a_handed_directory_against_the_owed_settle_is_recorded() {
     explore(
@@ -397,9 +398,9 @@ fn an_rmdir_of_a_handed_directory_against_the_owed_settle_is_recorded() {
     );
 }
 
-/// H15: an UNLINK in a directory a commit settles, its other children the committed ones. The
-/// settle never clears the directory over the removal, whichever phase the UNLINK lands in, so
-/// it ends dirty, and the deletion is recorded.
+/// A settle over a changed chain: an UNLINK in a directory a commit settles, its other children the
+/// committed ones. The settle never clears the directory over the removal, whichever phase the
+/// UNLINK lands in, so it ends dirty, and the deletion is recorded.
 #[test]
 fn an_unlink_against_the_settle_of_its_directory_keeps_it_dirty() {
     explore(
@@ -461,9 +462,9 @@ fn a_respell_against_the_settle_of_its_directory_keeps_it_dirty() {
     );
 }
 
-/// H16: a settle dropped at every point it parks at, then an UNLINK in its directory. The drop
-/// leaves no pending clear, the directory clean only where the settle finished, and the UNLINK
-/// marks it dirty again under the served chain rule.
+/// A clean directory over a dirty child: a settle dropped at every point it parks at, then an
+/// UNLINK in its directory. The drop leaves no pending clear, the directory clean only where the
+/// settle finished, and the UNLINK marks it dirty again under the served chain rule.
 #[test]
 fn a_settle_dropped_anywhere_then_an_unlink_marks_its_directory() {
     explore(
@@ -503,13 +504,14 @@ fn a_settle_dropped_anywhere_then_an_unlink_marks_its_directory() {
     );
 }
 
-/// H20 and H19: a RENAME away of an empty directory a commit adds, against the commit's settle
-/// owed and its settle, which may be dropped at any point once the revision may be current. Once
-/// the settle is owed, the old path's deletion is recorded wherever the RENAME lands: by the
-/// pre-record, by the RENAME of a node the settle no longer counts as added, as the move read it,
-/// or by the settle finding the path gone. The moved directory ends dirty. A directory the settle
-/// cleared refuses the move; empty, it would lose nothing moved, so the refusal's own test is
-/// `write_mount`'s `a_rename_of_a_directory_a_commit_settles_after_its_resolution_refuses`.
+/// A committed directory left dirty and a settle by path: a RENAME away of an empty directory a
+/// commit adds, against the commit's settle owed and its settle, which may be dropped at any point
+/// once the revision may be current. Once the settle is owed, the old path's deletion is recorded
+/// wherever the RENAME lands: by the pre-record, by the RENAME of a node the settle no longer
+/// counts as added, as the move read it, or by the settle finding the path gone. The moved
+/// directory ends dirty. A directory the settle cleared refuses the move; empty, it would lose
+/// nothing moved, so the refusal's own test is `write_mount`'s
+/// `a_rename_of_a_directory_a_commit_settles_after_its_resolution_refuses`.
 #[test]
 fn a_rename_of_a_handed_directory_against_the_owed_settle_is_recorded() {
     explore(
@@ -553,10 +555,10 @@ fn a_rename_of_a_handed_directory_against_the_owed_settle_is_recorded() {
     );
 }
 
-/// H19: two empty directories a commit adds, one moved away and the other onto its path while
-/// the commit's settle runs, which may have read the first at the path. The settle settles
-/// whichever directory stands at a path by its own content, re-finding the path where the one it
-/// read moved: the directory moved away ends dirty, and no pending clear is left.
+/// A settle by path: two empty directories a commit adds, one moved away and the other onto its
+/// path while the commit's settle runs, which may have read the first at the path. The settle
+/// settles whichever directory stands at a path by its own content, re-finding the path where the
+/// one it read moved: the directory moved away ends dirty, and no pending clear is left.
 #[test]
 fn a_directory_moved_onto_a_path_the_settle_reads_is_settled_by_its_own_content() {
     explore(

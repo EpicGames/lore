@@ -1476,7 +1476,7 @@ impl FuseFilesystem {
     /// directory and its detach, or a rename replacing it), the create's host step may have made
     /// the host directory again, and other creates their entries in it: the entry goes at the path
     /// the inodes spell, orphaned ones included, and then the directory's host directory, while
-    /// left empty, so the next mount takes no directory back (H11); the last create to go removes
+    /// left empty, so the next mount takes no directory back; the last create to go removes
     /// it. That host directory stays unless the State finds no node at the place: any node there,
     /// as a directory renamed over the gone one, any error finding it, or a create's or rename's
     /// claim on the name keeps it. The State is read before any host path is built, so no await
@@ -2847,6 +2847,9 @@ impl FuseFilesystem {
         removed
     }
 
+    /// Removes node `node_id`, inode `ino` in directory `parent`, as `resolved` found it. A
+    /// directory goes only while its chain holds what its emptiness check walked, so an entry a
+    /// create or a swap attached since keeps it.
     async fn remove_held(
         &self,
         served: &Served,
@@ -2860,8 +2863,6 @@ impl FuseFilesystem {
         let dir = resolved.found.is_dir();
         let mut checks: u8 = 0;
         loop {
-            // A directory goes only while its chain holds what its emptiness check walked, so an
-            // entry a create or a swap attached since keeps it (H11).
             let unchanged = if dir {
                 let Some(unchanged) = self.dir_is_empty(served, ino, fetch, false).await? else {
                     return Err(Errno::ENOTEMPTY.into());
@@ -4310,7 +4311,9 @@ impl FuseFilesystem {
     /// the committed bytes through it. With `since`, an inode found after a read that no inode
     /// held, no write may be arriving at `place` and no written inode of the node forgotten since
     /// that read's count: the forget marks the node under the number's shard lock, which this
-    /// inode's insert took after it, so the check under its guard sees the mark.
+    /// inode's insert took after it, so the check under its guard sees the mark. It must stand for
+    /// `node_id`: after a swap of two directories holding the same names, the read path holds the
+    /// other node's inode (the hazard A flip through another node's inode).
     fn flip_held(
         &self,
         path: &RelativePath,
@@ -4338,8 +4341,6 @@ impl FuseFilesystem {
             let Some(mut entry) = self.inodes().get_mut(ino) else {
                 return Ok(false);
             };
-            // The inode must stand for the node flipped: after a swap of two directories
-            // holding the same names, the read path holds the other node's inode (H25).
             let unchanged = !entry.orphaned
                 && entry.node == node_id
                 && entry.incarnation == incarnation
@@ -4399,7 +4400,10 @@ impl FuseFilesystem {
         settled
     }
 
-    /// [`Self::settle_unheld`] with the name claimed.
+    /// [`Self::settle_unheld`] with the name claimed. The host file at the read path may be another
+    /// node's: after a swap of two directories holding the same names, the path leads elsewhere
+    /// (the hazard A flip through another node's inode), so it flips only where the host file set
+    /// aside is the one found before and the path still leads to the file's node.
     fn settle_claimed(&self, current: &Served, local: &LocalFiles, file: &Unheld) -> bool {
         let path = &file.served.spelled;
         self.write_step_allowed(WriteStep::Settle {
@@ -4435,8 +4439,6 @@ impl FuseFilesystem {
         // With the host file aside, a lookup below a directory inode made since makes no local
         // inode of the file, so one found now covers every inode that could hold it.
         let dir = held.or_else(parent);
-        // The host file at the read path may be another node's: after a swap of two directories
-        // holding the same names, the path leads elsewhere (H25).
         let flipped = std::fs::symlink_metadata(&aside.staged)
             .is_ok_and(|taken| taken.dev() == file.host.st_dev && taken.ino() == file.host.st_ino)
             && path_leads_to(&current.state, file.served.node, path)

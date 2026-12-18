@@ -8,7 +8,6 @@ use lore_revision::repository::DOT_URCIGNORE;
 
 #[test]
 fn hash_salt_divergence_between_formats() {
-    // Same function name, different salts -> different keys (R2, R11)
     let key_urc = lore_storage::hash::hash_function(b"urc", "test_func");
     let key_lore = lore_storage::hash::hash_function(b"lore", "test_func");
     assert_ne!(key_urc, key_lore);

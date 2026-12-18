@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H1: a C API move leaving its node in no chain between its detach and its prepend, so a move of
-//! the same node from another call, reading it under its old parent, misses it there and fails.
-//! A C API move holds the State's moves permit for its whole batch (C10), and `node_move` moves the
-//! node in one critical section. The scenarios of a find and of a move against a reattach check the
-//! hazard, and that of two moves, each under the permit, checks the permit (C10); those of a move
-//! against an add, a detach, a children walk and a directory reattach pin what the section checks
-//! under its locks, and the permit checked moves share with directory reattaches.
+//! A move in no chain: a C API move leaving its node in no chain between its detach and its
+//! prepend, so a move of the same node from another call, reading it under its old parent, misses
+//! it there and fails. A C API move holds the State's moves permit for its whole batch, and
+//! `node_move` moves the node in one critical section. The scenarios of a find and of a move
+//! against a reattach check the hazard, and that of two moves, each under the permit, checks the
+//! permit; those of a move against an add, a detach, a children walk and a directory reattach pin
+//! what the section checks under its locks, and the permit checked moves share with directory
+//! reattaches.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -63,11 +64,11 @@ fn move_to(destination: &'static str, name: &'static str) -> Op<Context> {
 }
 
 /// Two calls moving one directory into two others, each under the moves permit: both succeed, one
-/// after the other (C10), and the directory ends in one of them.
+/// after the other, and the directory ends in one of them.
 #[test]
 fn two_moves_of_one_node_from_two_calls_both_succeed() {
     let scenario = Scenario::<Context> {
-        name: "h1: two C API moves of one node",
+        name: "two C API moves of one node",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree = Tree::new(&["p/x/f", "p/y", "q/", "r/"]).await;
@@ -127,7 +128,7 @@ fn find_in_either() -> Op<Context> {
 fn a_find_during_a_move_meets_the_node_in_one_of_its_directories() {
     MISSED.store(0, Ordering::Relaxed);
     let scenario = Scenario::<Context> {
-        name: "h1: a find during a C API move",
+        name: "a find during a C API move",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree = Tree::new(&["p/x/f", "p/y", "q/z"]).await;
@@ -246,7 +247,7 @@ fn explore(alongside: Alongside) {
 #[test]
 fn a_move_of_a_chains_head_and_an_add_into_its_directory_keep_both() {
     explore_alongside(
-        "h1: a move of a chain's head against an add",
+        "a move of a chain's head against an add",
         // `x`, made last, heads `p`'s chain.
         &["p/y", "p/x/f", "q/"],
         Box::new(|context: Arc<Context>| {
@@ -273,7 +274,7 @@ fn a_move_of_a_chains_head_and_an_add_into_its_directory_keep_both() {
 #[test]
 fn a_move_and_an_add_into_its_destination_keep_both() {
     explore_alongside(
-        "h1: a move against an add into its destination",
+        "a move against an add into its destination",
         &["p/x", "q/z"],
         Box::new(|context: Arc<Context>| {
             Box::pin(async move {
@@ -299,7 +300,7 @@ fn a_move_and_an_add_into_its_destination_keep_both() {
 #[test]
 fn a_move_and_a_detach_of_the_node_before_it_keep_the_chain() {
     explore_alongside(
-        "h1: a move against a detach of its predecessor",
+        "a move against a detach of its predecessor",
         // Each node made is prepended: `p`'s chain is `z`, `y`, `x`.
         &["p/x/f", "p/y", "p/z", "q/"],
         Box::new(|context: Arc<Context>| {
@@ -324,7 +325,7 @@ fn a_move_and_a_detach_of_the_node_before_it_keep_the_chain() {
 #[test]
 fn a_move_and_a_reattach_of_one_file_both_succeed() {
     explore_alongside(
-        "h1: a move against an unserved reattach of its file",
+        "a move against an unserved reattach of its file",
         &["p/x", "p/y", "q/", "r/"],
         Box::new(|context: Arc<Context>| {
             Box::pin(async move {
@@ -394,7 +395,7 @@ fn walk_children(dir: &'static str, kept: &'static [&'static str]) -> Op<Context
 #[test]
 fn a_walk_of_the_directory_a_move_leaves_yields_the_children_that_stay() {
     explore_alongside(
-        "h1: a move against a walk of its old directory",
+        "a move against a walk of its old directory",
         // Each node made is prepended: `p`'s chain is `y`, `x`, `w`.
         &["p/w", "p/x/f", "p/y", "q/z"],
         walk_children("p", &["p/w", "p/y"]),
@@ -408,7 +409,7 @@ fn a_walk_of_the_directory_a_move_leaves_yields_the_children_that_stay() {
 #[test]
 fn a_walk_of_the_directory_a_move_joins_yields_the_child_there() {
     explore_alongside(
-        "h1: a move against a walk of its new directory",
+        "a move against a walk of its new directory",
         &["p/x/f", "p/y", "q/z"],
         walk_children("q", &["q/z"]),
         &["q/x"],
@@ -433,7 +434,7 @@ fn a_checked_move_and_a_directory_reattach_never_form_a_cycle() {
         Err(error) => panic!("a directory move fails: {error}"),
     };
     let scenario = Scenario::<Context> {
-        name: "h1: a checked move and a directory reattach into each other",
+        name: "a checked move and a directory reattach into each other",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree = Tree::new(&["p/f", "q/g"]).await;
@@ -497,7 +498,7 @@ fn a_checked_move_and_a_directory_reattach_never_form_a_cycle() {
 #[test]
 fn a_rename_and_a_reattach_of_one_file_both_succeed() {
     explore(Alongside {
-        name: "h1: a rename in place against an unserved reattach of its file",
+        name: "a rename in place against an unserved reattach of its file",
         paths: &["p/x", "p/y", "r/"],
         dirty: &[],
         mover: move_to("p", "w"),
@@ -540,13 +541,13 @@ fn dirty_move_into(destination: &'static str) -> Op<Context> {
 /// A move of `x` into `q` while a clear of `q`'s only dirty child climbs into `q`: the move puts
 /// `x` in `q`'s chain before it marks `q`, so the clear's second walk meets `x` dirty and keeps `q`
 /// dirty, or the mark finds `q` clean and dirties it again. The mover marks after it moves, as the
-/// dirty and stage movers do; the C API's, which marks first, never runs beside a clear (C9).
-/// Beyond the contract, which runs a trusted move beside readers alone: it covers H1's order of the
-/// move and its mark against the clear's walks.
+/// dirty and stage movers do; the C API's, which marks first, never runs beside a clear (the
+/// contract's Unserved writers). Beyond the contract, which runs a trusted move beside readers
+/// alone: it covers the order of the move and its mark against the clear's walks.
 #[test]
 fn a_move_and_a_clear_of_its_destination_keep_dirty_closure() {
     explore(Alongside {
-        name: "h1: a move against a clear of its destination",
+        name: "a move against a clear of its destination",
         paths: &["p/x", "q/z"],
         dirty: &["q/z"],
         mover: dirty_move_into("q"),

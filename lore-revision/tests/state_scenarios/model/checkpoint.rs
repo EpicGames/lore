@@ -474,7 +474,8 @@ fn an_orphan_below_a_root_detached_clean_counts_unserved_and_fails_served() {
             model.admit_unlabelled();
             logged(&mut model, async {
                 assert!(ops::swap_detach_if_clean(&tree, tree.id("d")).await);
-                // `f` turned dirty below the root detached clean: what H7 left.
+                // `f` turned dirty below the root detached clean: the shape the hazard A mark
+                // stopping short leaves.
                 let block =
                     invariants::block_of(&tree.state, &tree.repository, tree.id("d/f")).await;
                 tree.state
@@ -569,11 +570,11 @@ fn below(parent: NodeID, file: bool, seed: u64) -> Node {
     }
 }
 
-/// C11c's check of a served walk against a committed one holds a clean directory to the children
-/// of the committed directory it stands for, as a multiset of name hash, kind, content and a file's
-/// mode: each difference is found; the root, a dirty directory, one along a swap's changed paths
-/// and one standing for no committed node are passed over, and a committed counterpart that is no
-/// directory is found.
+/// The check of Served closure on a served walk against a committed one holds a clean directory to
+/// the children of the committed directory it stands for, as a multiset of name hash, kind, content
+/// and a file's mode: each difference is found; the root, a dirty directory, one along a swap's
+/// changed paths and one standing for no committed node are passed over, and a committed
+/// counterpart that is no directory is found.
 #[test]
 fn committed_children_holds_a_clean_directory_to_its_committed_ones() {
     let dir = below(ROOT_NODE, false, 1);
@@ -646,9 +647,9 @@ fn committed_children_holds_a_clean_directory_to_its_committed_ones() {
 }
 
 /// The checkpoint holds a served State's clean directories to their committed ones, found by node
-/// (C11c): a clean `d` whose file holds other content than the committed one's, as no served
-/// change leaves it, is found; not where `d` is dirty, nor where a change the model could not tell
-/// a swap's from came since, its changed paths unknown.
+/// (the contract's Served closure): a clean `d` whose file holds other content than the committed
+/// one's, as no served change leaves it, is found; not where `d` is dirty, nor where a change the
+/// model could not tell a swap's from came since, its changed paths unknown.
 #[test]
 fn the_checkpoint_holds_a_served_states_clean_directories_to_their_committed_ones() {
     on_runtime(async {
@@ -676,9 +677,9 @@ fn the_checkpoint_holds_a_served_states_clean_directories_to_their_committed_one
             }
             let checked = model.checkpoint(&tree, Checkpoint::default()).await;
             if finds {
-                found(&checked.violations, "(C11c)");
+                found(&checked.violations, "(Served closure)");
             } else {
-                none(&checked.violations, "(C11c)");
+                none(&checked.violations, "(Served closure)");
             }
         }
     });
@@ -686,7 +687,7 @@ fn the_checkpoint_holds_a_served_states_clean_directories_to_their_committed_one
 
 /// A swap's rewrite of a file in a clean directory leaves the directory holding other content than
 /// its committed one's until the swap's settle, along its changed path, which the checkpoint passes
-/// over, its call telling it a swap's (C11c).
+/// over, its call telling it a swap's (the contract's Served closure).
 #[test]
 fn a_swaps_change_below_a_clean_directory_is_passed_over() {
     let scenario = Scenario::<Tree> {

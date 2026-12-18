@@ -73,7 +73,8 @@ pub struct ListingCache {
     /// By directory node, the answer a sync settled of whether a plain instance creates it, with
     /// the address it holds against, for the listing of its parent built next, until the next sync
     /// that settles answers. A node key holds because a served State frees no published slot but by
-    /// a sweep (C3, C15 in `state/node/mod.rs`), so a sweep of the served State drops these too.
+    /// a sweep (the State node contract's Slots and Sweeps), so a sweep of the served State drops
+    /// these too.
     carried: DashMap<NodeID, (Address, bool)>,
     /// How many answers `carried` holds, read where a listing is built: the map's own count
     /// takes the lock of every shard.

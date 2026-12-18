@@ -914,10 +914,10 @@ fn batch_tree() -> Setup<Tree> {
 
 /// A C API delete's batch of the tracked `g/h` and `g/j` and the added `g/n` and `g/m`, beside a
 /// C API add into `g/h`: each level and each detach a call of its own, spread over futures the
-/// batch spawns, every record one call's, each inside the batch's moves permit by its batch's rule
-/// (C10), each level climbing first (H8), every run replaying through the model clean. Every
-/// entry goes whole; the add lands before `g/h`'s level, which reaches it as an added root and
-/// detaches it, or is refused after. Within four preemptions a run.
+/// batch spawns, every record one call's, each inside the batch's moves permit by its batch's rule,
+/// each level climbing first, every run replaying through the model clean. Every entry goes whole;
+/// the add lands before `g/h`'s level, which reaches it as an added root and detaches it, or is
+/// refused after. Within four preemptions a run.
 #[test]
 fn a_delete_batch_steps_in_calls_of_their_own_inside_its_permit() {
     // The runs whose add landed, and those whose add was refused.
@@ -2101,8 +2101,9 @@ fn a_staged_add_beside_a_delete_or_a_detach_of_its_directory() {
 
 /// A C API restore of a file staged for deletion beside the C API delete of its directory's level,
 /// and a C API modify of a file beside the delete of the file's: the restore refuses below a
-/// directory the delete staged first (H18), the modify a file the delete staged first, each held
-/// to the model at some `seq` of its call; each run replays clean with its calls.
+/// directory the delete staged first (the hazard A delete freeing under a shared claim), the modify
+/// a file the delete staged first, each held to the model at some `seq` of its call; each run
+/// replays clean with its calls.
 #[test]
 fn a_restore_or_a_modify_beside_a_delete() {
     let cases: [(Setup<Tree>, OpFn, OpFn, Refusal); 2] = [
@@ -3679,9 +3680,9 @@ fn a_path_find_beside_a_detach_answers_per_hop() {
     }
 }
 
-/// A find of `d/f` beside a served rename of `d/g` onto it, replacing `d/f` (C7): the find answers
-/// either node, the one replaced in some runs and the one replacing it in others, and never misses
-/// the name, which a node carries throughout.
+/// A find of `d/f` beside a served rename of `d/g` onto it, replacing `d/f` (the contract's
+/// Replacing): the find answers either node, the one replaced in some runs and the one replacing it
+/// in others, and never misses the name, which a node carries throughout.
 #[test]
 fn a_find_beside_a_replacing_rename_answers_either_node() {
     let setup = served(&["d/f", "d/g"]);
@@ -4071,7 +4072,7 @@ fn walks_of_d() -> [(OpFn, &'static Kind); 5] {
 /// created node yielded in some runs and not in others, in some published after the walk's head
 /// read and not yielded; and some iterators report they may have repeated, the count moved since
 /// their head read. The model judges each walk against the head and count it read together, so a
-/// walk taking its head from an earlier record and its count fresh fails here (H10).
+/// walk taking its head from an earlier record and its count fresh fails here.
 #[test]
 fn a_walk_beside_a_create_in_its_directory_yields_what_the_model_holds() {
     for (walk, kind) in walks_of_d() {
@@ -4305,9 +4306,9 @@ fn a_walk_beside_a_reposition_may_pass_the_node_over() {
     }
 }
 
-/// A children walk of `d/` beside a served rename of `d/g` onto `d/f`, replacing it (C7): `d/g`,
-/// the chain's head before the move and after it, yielded in every run; the replaced `d/f` in some
-/// runs and not in others, the move landing while some walks were under way.
+/// A children walk of `d/` beside a served rename of `d/g` onto `d/f`, replacing it (the contract's
+/// Replacing): `d/g`, the chain's head before the move and after it, yielded in every run; the
+/// replaced `d/f` in some runs and not in others, the move landing while some walks were under way.
 #[test]
 fn a_walk_beside_a_replacing_rename_yields_what_the_model_holds() {
     let walk: OpFn = |tree| {
@@ -4964,10 +4965,10 @@ fn served_create_n() -> OpFn {
 }
 
 /// Each listing reader's change taking the name `n` in `d` beside another task's served create of
-/// `d/n`: one of them takes the name in every run, the model holding it unique (C8); in some runs
-/// the listing reader's change goes through its absence, and in some the log since its lookup holds
-/// the create's attach, which its check finds. Within five preemptions a run, which reach the
-/// create between the lookup and the change.
+/// `d/n`: one of them takes the name in every run, the model holding it unique (the contract's
+/// Unique names on a served State); in some runs the listing reader's change goes through its
+/// absence, and in some the log since its lookup holds the create's attach, which its check finds.
+/// Within five preemptions a run, which reach the create between the lookup and the change.
 #[test]
 fn a_listing_change_beside_a_create_of_its_name_takes_it_or_finds_it_held() {
     for change in [listing_create_n(), listing_rename_f_to_n()] {

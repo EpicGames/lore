@@ -243,20 +243,20 @@ pub struct StateModel {
     /// Its moves permit, where taken.
     permit: Option<Permit>,
     /// Each node's moves to another directory since its grab: each one's `seq` and the directory
-    /// it left, for the parents a node had over a call (H8).
+    /// it left, for the parents a node had over a call.
     moved_from: BTreeMap<NodeID, Vec<(u64, NodeID)>>,
     /// Each node's last `seq` holding its base marks, where a `Word` or a free took them since: a
-    /// climb read before then may have stopped at it (H8).
+    /// climb read before then may have stopped at it.
     base_marks_until: BTreeMap<NodeID, u64>,
     /// Each link's changes of its pin since its grab: each one's `seq` and the pin it replaced, for
     /// the pins a reader of its words may have read since a `seq` ([`Self::pins_since`]).
     pins_before: BTreeMap<NodeID, Vec<(u64, NodeLink)>>,
     /// The breaches of closure a dropped or failed call's records formed, as (dirty node, clean
-    /// directory) pairs, excused while they stand (C12).
+    /// directory) pairs, excused while they stand.
     pub excused: BTreeSet<(NodeID, NodeID)>,
     /// The nodes along a swap's changed paths since its apply, which no swap's settle runs in the
     /// harness to end: a clean directory among them may hold children its committed directory
-    /// does not (C11c).
+    /// does not.
     pub swapped: BTreeSet<NodeID>,
     /// Whether a record changed a node of the State, served, in a replay given no calls to tell a
     /// swap's records apart, so its swaps' changed paths are unknown.
@@ -318,7 +318,7 @@ pub struct Model {
     section: Option<(u64, u64)>,
     roles: Vec<(NodeID, Role)>,
     /// The mover a served move of the section moved, with the action and dirty bits its word
-    /// must hold once the section ends (H20).
+    /// must hold once the section ends (the hazard A committed directory left dirty).
     moved_bits: Option<MovedBits>,
     /// The node the section admitted a change of ([`Effect::Admitted`]).
     admitted: Option<NodeID>,
@@ -893,7 +893,7 @@ struct Replay<'a> {
     /// The id of that call where it is a sweep's ([`sweeps`]).
     sweeping: Option<u64>,
     /// Whether that call runs under the C API's shared claim ([`Tier::Shared`]), where no
-    /// published slot is freed (C3).
+    /// published slot is freed.
     shared: bool,
     roles: &'a mut Vec<(NodeID, Role)>,
     moved_bits: &'a mut Option<MovedBits>,
@@ -1141,8 +1141,9 @@ impl Replay<'_> {
     }
 
     /// A free pushes its slot, of a node in flight, of an abandoned build, or below a detached
-    /// root or a freed slot; never of a live one (H6), never of a published one under a shared
-    /// claim (C3, H18), nor on a served State but by a sweep (C3), and a sweep's as its plan says
+    /// root or a freed slot; never of a live one (the hazard Freeing before detaching), never of a
+    /// published one under a shared claim, nor on a served State but by a sweep (the contract's
+    /// Slots; the hazard A delete freeing under a shared claim), and a sweep's as its plan says
     /// ([`sweeps`]), a build left in flight freed whole. The slot keeps its size, mode and
     /// extension word; its block resets where its used count falls to its free count.
     fn free(&mut self, node: NodeID, instance: u64) {
@@ -1177,9 +1178,7 @@ impl Replay<'_> {
             _ => {}
         }
         if published && self.shared {
-            self.fail(format!(
-                "a free of published {node} under a shared claim (C3, H18)"
-            ));
+            self.fail(format!("a free of published {node} under a shared claim"));
         }
         if published && self.state.served && !sweep {
             self.fail(format!("a free of published {node} on a served State"));
@@ -1313,7 +1312,7 @@ impl Replay<'_> {
     }
 
     /// No other node carrying `name_hash` in `directory`'s chain, not Discarded: on a served State,
-    /// whose names are unique by hash (C8), and for a change that checked its name free.
+    /// whose names are unique by hash, and for a change that checked its name free.
     fn unique(&mut self, directory: NodeID, name_hash: u64, mover: NodeID) {
         let state = &*self.state;
         let held = state.chains.get(&directory).and_then(|chain| {
@@ -1326,7 +1325,7 @@ impl Replay<'_> {
         });
         if let Some(holder) = held {
             self.fail(format!(
-                "{mover} joins {directory}, where {holder} holds its name (C8)"
+                "{mover} joins {directory}, where {holder} holds its name"
             ));
         }
     }
@@ -1816,7 +1815,7 @@ pub trait Modelled {
     }
 
     /// What each of its States a provider would serve settles against, a committed State among
-    /// [`Self::states`], which the checkpoint holds a served one's clean directories to (C11c);
+    /// [`Self::states`], which the checkpoint holds a served one's clean directories to;
     /// none for a context whose settles compare with no State of its own.
     fn committed(&self) -> Vec<Committed> {
         Vec::new()

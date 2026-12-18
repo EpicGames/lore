@@ -911,7 +911,7 @@ pub async fn apply_plan(
 ///
 /// No added subtree is checked again after the marks: an added directory the check did not see,
 /// added since, holds only added nodes. A tracked node stands below an added directory only where
-/// a move put it or a restore took it back, and each takes the State's moves permit (C10): a move
+/// a move put it or a restore took it back, and each takes the State's moves permit: a move
 /// in `move_batch` (`move_node.rs`) before its plan, and a restore below an added directory in
 /// `State::restore_ordered` (lore-revision's `state/node/rewrite.rs`). This call holds the permit
 /// from before its plan to after its last change ([`delete_batch`]).

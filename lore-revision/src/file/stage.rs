@@ -1009,6 +1009,9 @@ async fn mark_through_provider_diff(
 ///   `true`, and over every provider when the stage is forced, the directory is
 ///   walked recursively on the filesystem, every contained file is reconciled,
 ///   and the dirty flags are disregarded.
+///
+/// Where it saves the State, the stage first sweeps the slots its walks left detached or in
+/// flight, once every walk drained, as nothing else frees them.
 pub async fn stage(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1245,8 +1248,6 @@ pub async fn stage(
         )
         .await?;
 
-        // Before the save, with every walk drained, as nothing else frees a slot a walk left
-        // detached or in flight (C15).
         state
             .node_sweep_detached(&repository)
             .await

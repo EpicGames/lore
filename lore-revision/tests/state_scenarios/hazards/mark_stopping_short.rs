@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H7: a bottom-up mark stops at the first ancestor already marked, which may belong to a mark
-//! not yet above it, so a swap's clean detach of a higher ancestor takes a subtree holding a
-//! node just created.
+//! A mark stopping short: a bottom-up mark stops at the first ancestor already marked, which may
+//! belong to a mark not yet above it, so a swap's clean detach of a higher ancestor takes a subtree
+//! holding a node just created.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -36,7 +36,7 @@ impl Modelled for Context {
 /// directory's parent: a create that answered attached is still in the tree.
 #[test]
 fn two_marks_and_a_clean_detach_keep_a_created_node() {
-    explore("h7: two markers and a clean detach", vec![]);
+    explore("two markers and a clean detach", vec![]);
 }
 
 /// [`two_marks_and_a_clean_detach_keep_a_created_node`], the create also dropped at every
@@ -45,10 +45,7 @@ fn two_marks_and_a_clean_detach_keep_a_created_node() {
 /// (`a_cancelled_climbing_mark_and_a_clean_detach_of_an_ancestor`).
 #[test]
 fn a_mark_a_create_cancelled_midway_and_a_clean_detach_keep_a_created_node() {
-    explore(
-        "h7: a marker, a cancelled create and a clean detach",
-        vec![1],
-    );
+    explore("a marker, a cancelled create and a clean detach", vec![1]);
 }
 
 /// Explores the scenario to completion, asserting some run's create attached, so the check on

@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The served chain rule (C11a) against the changes that race it: a served mark, removal,
-//! rename or copy-up below a directory a swap removes clean or a rename moves, and each served
-//! change below a directory a settle clears. Beside them, RMDIRs against a create or a swap's copy
-//! into their directory (H11) and against its settle, a commit's flip against a rename of its file,
-//! and H20's renames of a created file over a held name, beside a removal of the holder or a
+//! The served chain rule against the changes that race it: a served mark, removal, rename or
+//! copy-up below a directory a swap removes clean or a rename moves, and each served change below a
+//! directory a settle clears. Beside them, RMDIRs against a create or a swap's copy into their
+//! directory (the hazard An emptiness check outside the lock) and against its settle, a commit's
+//! flip against a rename of its file, and renames of a created file over a held name, which take
+//! its path over (the hazard A committed directory left dirty), beside a removal of the holder or a
 //! settle. And the take-over of a node the view hides: claims of one clean directory, a claim
 //! against a settle or a removal of its directory, and a relist against a removal or a rename of
 //! its node.
@@ -652,9 +653,10 @@ fn a_copy_up_and_a_rename_of_its_file() {
     );
 }
 
-/// H11: an RMDIR of an empty directory and a create in it. The RMDIR removes the directory only
-/// where the create has not landed in it, wherever the create's attach falls between the RMDIR's
-/// emptiness check and its detach, so no created file goes with a removed directory.
+/// An emptiness check outside the lock: an RMDIR of an empty directory and a create in it. The
+/// RMDIR removes the directory only where the create has not landed in it, wherever the create's
+/// attach falls between the RMDIR's emptiness check and its detach, so no created file goes with a
+/// removed directory.
 #[test]
 fn an_rmdir_and_a_create_in_its_directory() {
     static MET: Rmdirs = Rmdirs::new();
@@ -713,8 +715,8 @@ fn an_rmdir_whose_walk_parks_and_a_create_in_its_directory() {
     );
 }
 
-/// H11: an RMDIR of an empty directory against both a create in it and a swap's copy into it.
-/// The RMDIR removes the directory only where neither has landed in it.
+/// An emptiness check outside the lock: an RMDIR of an empty directory against both a create in it
+/// and a swap's copy into it. The RMDIR removes the directory only where neither has landed in it.
 #[test]
 fn an_rmdir_a_create_and_a_swap_copy_in_its_directory() {
     static MET: Rmdirs = Rmdirs::new();
@@ -737,8 +739,8 @@ fn an_rmdir_a_create_and_a_swap_copy_in_its_directory() {
     );
 }
 
-/// H11: an RMDIR of an empty directory and a swap's copy into it, which marks nothing. The RMDIR
-/// removes the directory only where the copy has not landed in it.
+/// An emptiness check outside the lock: an RMDIR of an empty directory and a swap's copy into it,
+/// which marks nothing. The RMDIR removes the directory only where the copy has not landed in it.
 #[test]
 fn an_rmdir_and_a_swap_copy_into_its_directory() {
     static MET: Rmdirs = Rmdirs::new();
@@ -1540,8 +1542,8 @@ fn a_copy_up_and_a_cancelled_settle_of_its_directory() {
 /// [`a_create_and_a_settle_of_its_directory`] in a directory recorded added, the settle also
 /// dropped at every point it parks at: a settle that returned left the directory no longer added,
 /// cleared, or kept dirty through either keep; one dropped midway left it dirty, with no clear
-/// pending. Whether a dropped settle still leaves it added is H20's, closed by the settle dropping
-/// the add action as it begins.
+/// pending. Whether a dropped settle still leaves it added is the hazard A committed directory left
+/// dirty, closed by the settle dropping the add action as it begins.
 #[test]
 fn a_create_and_a_settle_of_an_added_directory() {
     static RUNS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
@@ -1629,7 +1631,7 @@ fn a_flip_and_a_rename_of_its_file() {
 
 /// The served tree `a/f`, `x/h`, with `marked` dirty, and the files `made`, each a directory and a
 /// name, created: files added, which a rename over a file the revision holds makes take that
-/// file's path over (H20).
+/// file's path over (the hazard A committed directory left dirty).
 async fn created(
     marked: &'static [&'static str],
     made: &'static [(&'static str, &'static str)],
@@ -1668,9 +1670,9 @@ fn created_at_holders_path(c: &Context, report: &Report) {
     assert!(node.is_dirty(), "the created file is dirty");
 }
 
-/// H20 under concurrency: a created file renamed over a file the revision holds, and a served
-/// removal of the holder: over the holder the file takes its path over, its action a modify; with
-/// the holder gone first it stays added.
+/// A committed directory left dirty, under concurrency: a created file renamed over a file the
+/// revision holds, and a served removal of the holder: over the holder the file takes its path
+/// over, its action a modify; with the holder gone first it stays added.
 #[test]
 fn a_created_files_replacing_rename_and_a_removal_of_the_holder() {
     static MODIFIED: AtomicUsize = AtomicUsize::new(0);
@@ -1698,8 +1700,8 @@ fn a_created_files_replacing_rename_and_a_removal_of_the_holder() {
     );
 }
 
-/// H20 beside a settle of the directory the created file takes the path in: the settle keeps the
-/// directory dirty wherever the rename lands in its phases.
+/// A committed directory left dirty, beside a settle of the directory the created file takes the
+/// path in: the settle keeps the directory dirty wherever the rename lands in its phases.
 #[test]
 fn a_created_files_replacing_rename_and_a_settle_of_its_directory() {
     let name = "served: a created file's replacing rename against a settle of its directory";

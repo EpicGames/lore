@@ -35,7 +35,7 @@ async fn save(state: &Arc<State>, repository: &Arc<RepositoryContext>) -> Arc<St
 }
 
 /// A detached record keeps its name through a save, which repacks its block's name table after
-/// a later add stored a name (C3), in the State saved and in the one read back: only a free
+/// a later add stored a name, in the State saved and in the one read back: only a free
 /// slot's name goes.
 #[tokio::test]
 async fn a_detached_node_keeps_its_name_through_a_save() {

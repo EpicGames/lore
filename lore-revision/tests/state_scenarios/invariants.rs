@@ -40,7 +40,7 @@ async fn edited(tree: &Tree, path: &str, edit: impl FnOnce(&mut Node)) {
 }
 
 /// A typed slot in no chain, naming a live directory as its parent: the shape an attach dropped
-/// before its publish leaves (H8).
+/// before its publish leaves (the hazard A dropped add or change).
 #[tokio::test]
 async fn a_typed_slot_outside_every_chain_is_reported() {
     crate::in_context(async {
@@ -131,7 +131,7 @@ async fn a_typed_node_below_a_detached_root_is_reported_with_no_builds() {
 }
 
 /// A block on the tree's unused chain twice, here following itself: the shape a save threading the
-/// chain's full head onto it leaves (H4).
+/// chain's full head onto it leaves (the hazard An edit lost to a save).
 #[tokio::test]
 async fn a_block_twice_on_the_unused_chain_is_reported() {
     crate::in_context(async {

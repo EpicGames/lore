@@ -1230,10 +1230,10 @@ fn a_flip_refused_under_its_lock_logs_the_file_gone() {
     );
 }
 
-/// H2's producer: a served RMDIR's detach refused at its pre-test, its parent's clear pending in a
-/// settle's window so the parent admits no change, ends there and marks no parent. A child created
-/// since the RMDIR read its directory moves the count it expects. Run through its call, so the
-/// model judges the order of its pre-test and its marks.
+/// The producer of a mark before a refused detach: a served RMDIR's detach refused at its pre-test,
+/// its parent's clear pending in a settle's window so the parent admits no change, ends there and
+/// marks no parent. A child created since the RMDIR read its directory moves the count it expects.
+/// Run through its call, so the model judges the order of its pre-test and its marks.
 #[test]
 fn a_detach_refused_at_its_pre_test_below_a_pending_clear_marks_no_parent() {
     use crate::harness::catalogue;

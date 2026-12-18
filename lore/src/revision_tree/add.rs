@@ -442,7 +442,7 @@ enum ParentProgress {
 /// Check that an existing node can take children, attributing any failure to
 /// `entry_id`. Runs once per parent per batch, for the first entry that names it.
 /// Every later lookup under the parent reads it again, with the head of its child
-/// chain and the chain's change count (H10).
+/// chain and the chain's change count read together.
 ///
 /// A discarded slot and a slot the allocator never handed out both read back as
 /// ordinary directories, so each is refused on its own terms: a child hung off a

@@ -401,7 +401,7 @@ async fn a_staged_move_refuses_what_a_trusted_move_takes() {
     .await;
 }
 
-/// H5: a move of a node its parent's chain does not reach is a broken hierarchy, on every
+/// A move of a node its parent's chain does not reach is a broken hierarchy, on every
 /// attempt: the node is linked nowhere else and nothing is written.
 #[tokio::test]
 async fn a_move_of_a_node_its_parents_chain_misses_writes_nothing() {

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The sweeps' rules (C15).
+//! The sweeps' rules (the contract's Sweeps).
 //!
 //! A sweep's call is judged by a plan read from the model as the call begins, as nothing runs
 //! beside a sweep: each root, a slot `Discarded` and neither live nor free, walked as the sweep

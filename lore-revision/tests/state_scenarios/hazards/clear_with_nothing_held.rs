@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H21: an unserved clear checks a directory for dirty children, then clears it, holding nothing
-//! in between, so another writer's mark that stops at the still-dirty directory, an `os_diff`
-//! task's, a VFS provider diff's or `lore dirty`'s, is left under a clean one. The clear checks the
-//! children again after it clears the directory, and marks it again where one turned dirty.
+//! A clear with nothing held: an unserved clear checks a directory for dirty children, then clears
+//! it, holding nothing in between, so another writer's mark that stops at the still-dirty
+//! directory, an `os_diff` task's, a VFS provider diff's or `lore dirty`'s, is left under a clean
+//! one. The clear checks the children again after it clears the directory, and marks it again where
+//! one turned dirty.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -99,7 +100,8 @@ fn closure_holds() -> Check<Tree> {
 }
 
 /// A clear passing `x` beside `add` into `x`, on the tree `x/f1` dirty, explored: closure kept,
-/// and some run's clear marked `x` again, so the add reached the window H21 is.
+/// and some run's clear marked `x` again, so the add reached the window between the clear's check
+/// and its clear.
 fn clear_beside_add(name: &'static str, add: Op<Tree>) {
     let rechecked = Arc::new(AtomicU64::new(0));
     let scenario = Scenario::<Tree> {
@@ -162,7 +164,7 @@ fn dropped_before_its_mark(
 fn a_clear_and_a_siblings_mark_keep_dirty_closure() {
     let rechecked = Arc::new(AtomicU64::new(0));
     let scenario = Scenario::<Tree> {
-        name: "h21: an os_diff clear against a sibling's mark",
+        name: "an os_diff clear against a sibling's mark",
         setup: Box::new(|| Box::pin(dirty_tree(&["x/q1/f1", "x/q3/g"], &["x/q1/f1"]))),
         ops: vec![clear("x/q1/f1"), mark_modified("x/q3/g")],
         cancellable: vec![],
@@ -181,7 +183,7 @@ fn a_clear_and_a_siblings_mark_keep_dirty_closure() {
 fn two_clears_through_a_shared_parent_and_a_mark_keep_dirty_closure() {
     let rechecked = Arc::new(AtomicU64::new(0));
     let scenario = Scenario::<Tree> {
-        name: "h21: two os_diff clears through a shared parent and a sibling's mark",
+        name: "two os_diff clears through a shared parent and a sibling's mark",
         setup: Box::new(|| Box::pin(dirty_tree(&["x/f1", "x/f2", "x/q3/g"], &["x/f1", "x/f2"]))),
         ops: vec![clear("x/f1"), clear("x/f2"), mark_modified("x/q3/g")],
         cancellable: vec![],
@@ -200,7 +202,7 @@ fn two_clears_through_a_shared_parent_and_a_mark_keep_dirty_closure() {
 #[test]
 fn two_clears_at_a_shared_parent_leave_it_clean_once_every_child_is() {
     let scenario = Scenario::<Tree> {
-        name: "h21: two os_diff clears refusing and passing at a shared parent",
+        name: "two os_diff clears refusing and passing at a shared parent",
         setup: Box::new(|| {
             Box::pin(dirty_tree(
                 &["x/p/a", "x/p/b", "x/q/g"],
@@ -233,7 +235,7 @@ fn two_clears_at_a_shared_parent_leave_it_clean_once_every_child_is() {
 fn a_clears_recheck_marks_its_directory_again_against_a_clear_above() {
     let rechecked = Arc::new(AtomicU64::new(0));
     let scenario = Scenario::<Tree> {
-        name: "h21: a clear's re-check against a mark below and a clear above",
+        name: "a clear's re-check against a mark below and a clear above",
         setup: Box::new(|| Box::pin(dirty_tree(&["x/p/a", "x/p/c", "x/h"], &["x/p/a", "x/h"]))),
         ops: vec![clear("x/p/a"), clear("x/h"), mark_modified("x/p/c")],
         cancellable: vec![],
@@ -253,7 +255,7 @@ fn a_clears_recheck_marks_its_directory_again_against_a_clear_above() {
 fn a_vacated_clears_recheck_marks_its_directory_again_against_a_mark_below() {
     let rechecked = Arc::new(AtomicU64::new(0));
     let scenario = Scenario::<Tree> {
-        name: "h21: a vacated clear's re-check against a mark below",
+        name: "a vacated clear's re-check against a mark below",
         setup: Box::new(|| Box::pin(dirty_tree(&["x/p/a", "x/p/c"], &["x/p"]))),
         ops: vec![vacate("x/p"), mark_modified("x/p/c")],
         cancellable: vec![],
@@ -272,7 +274,7 @@ fn a_vacated_clears_recheck_marks_its_directory_again_against_a_mark_below() {
 fn a_vacated_clear_keeps_dirty_closure_against_a_mark_below_and_a_clear_above() {
     let rechecked = Arc::new(AtomicU64::new(0));
     let scenario = Scenario::<Tree> {
-        name: "h21: a vacated clear against a mark below and a clear above",
+        name: "a vacated clear against a mark below and a clear above",
         setup: Box::new(|| Box::pin(dirty_tree(&["x/p/a", "x/p/c", "x/h"], &["x/p", "x/h"]))),
         ops: vec![vacate("x/p"), clear("x/h"), mark_modified("x/p/c")],
         cancellable: vec![],
@@ -293,7 +295,7 @@ fn a_vacated_clear_keeps_dirty_closure_against_a_mark_below_and_a_clear_above() 
 #[test]
 fn a_clear_and_a_checked_create_into_its_directory_keep_dirty_closure() {
     clear_beside_add(
-        "h21: an os_diff clear against a checked create into its directory",
+        "an os_diff clear against a checked create into its directory",
         Box::new(|tree: Arc<Tree>| {
             Box::pin(async move {
                 let created = ops::checked_create(&tree, tree.id("x"), "n").await;
@@ -311,7 +313,7 @@ fn a_clear_and_a_checked_create_into_its_directory_keep_dirty_closure() {
 #[test]
 fn a_clear_and_a_scan_add_into_its_directory_keep_dirty_closure() {
     clear_beside_add(
-        "h21: an os_diff clear against an os_diff add into its directory",
+        "an os_diff clear against an os_diff add into its directory",
         Box::new(|tree: Arc<Tree>| {
             Box::pin(async move {
                 ops::scan_add(&tree, tree.id("x"), "n").await;
@@ -326,11 +328,11 @@ fn a_clear_and_a_scan_add_into_its_directory_keep_dirty_closure() {
 fn a_clear_against_a_detach_of_its_directory_or_a_sibling_keeps_dirty_closure() {
     let detaches = [
         (
-            "h21: an os_diff clear against an unserved detach of its directory",
+            "an os_diff clear against an unserved detach of its directory",
             "x/p",
         ),
         (
-            "h21: an os_diff clear against an unserved detach of a sibling",
+            "an os_diff clear against an unserved detach of a sibling",
             "x/p/c",
         ),
     ];
@@ -359,7 +361,7 @@ fn a_clear_against_a_detach_of_its_directory_or_a_sibling_keeps_dirty_closure() 
 fn a_clear_against_a_detach_of_a_sibling_keeps_dirty_closure() {
     let rechecked = Arc::new(AtomicU64::new(0));
     let scenario = Scenario::<Tree> {
-        name: "h21: an os_diff clear against a sibling's detach and a mark",
+        name: "an os_diff clear against a sibling's detach and a mark",
         // `c`, added last, heads the chain.
         setup: Box::new(|| Box::pin(dirty_tree(&["x/a", "x/g", "x/c"], &["x/a"]))),
         ops: vec![
@@ -410,12 +412,12 @@ fn a_clear_and_a_mark_across_blocks_on_a_loaded_state_keep_dirty_closure() {
         &'static [&'static str],
     ); 2] = [
         (
-            "h21: an os_diff clear and a mark across blocks, its file in a later block",
+            "an os_diff clear and a mark across blocks, its file in a later block",
             &["x/q3/g"],
             &["x/f1"],
         ),
         (
-            "h21: an os_diff clear and a mark across blocks, its chain's head in a later block",
+            "an os_diff clear and a mark across blocks, its chain's head in a later block",
             &["x/f1", "x/q3/g"],
             &["x/late"],
         ),
@@ -467,7 +469,7 @@ fn a_clear_and_a_mark_across_blocks_on_a_loaded_state_keep_dirty_closure() {
 #[test]
 fn a_clear_marking_again_a_directory_detached_meanwhile_succeeds() {
     let scenario = Scenario::<Tree> {
-        name: "h21: an os_diff clear's re-mark of a directory detached meanwhile",
+        name: "an os_diff clear's re-mark of a directory detached meanwhile",
         // `c`, added after `a`, heads `p`'s chain.
         setup: Box::new(|| Box::pin(dirty_tree(&["x/p/a", "x/p/c", "x/q/g"], &["x/p/a"]))),
         ops: vec![
@@ -501,7 +503,7 @@ fn a_clear_marking_again_a_directory_detached_meanwhile_succeeds() {
 #[test]
 fn a_clear_and_a_scan_chain_into_its_directory_keep_dirty_closure() {
     clear_beside_add(
-        "h21: an os_diff clear against a scan's directory chain into its directory",
+        "an os_diff clear against a scan's directory chain into its directory",
         Box::new(|tree: Arc<Tree>| {
             Box::pin(async move {
                 let chained = ops::scan_chain(&tree, tree.id("x"), "n1/n2").await;
@@ -516,7 +518,7 @@ fn a_clear_and_a_scan_chain_into_its_directory_keep_dirty_closure() {
 #[test]
 fn a_clear_and_the_products_scan_chain_into_its_directory_keep_dirty_closure() {
     clear_beside_add(
-        "h21: an os_diff clear against ensure_scan_dir_chain into its directory",
+        "an os_diff clear against ensure_scan_dir_chain into its directory",
         Box::new(|tree: Arc<Tree>| {
             Box::pin(async move {
                 lore_revision::state::os_diff::ensure_scan_dir_chain(
@@ -534,11 +536,11 @@ fn a_clear_and_the_products_scan_chain_into_its_directory_keep_dirty_closure() {
 
 /// A clear dropped at each point it parks at, against a mark of a sibling of its file: a clear
 /// that finishes keeps closure, and one dropped between clearing a directory and its re-mark's
-/// write may leave that directory clean over the marked file (C12).
+/// write may leave that directory clean over the marked file (the contract's Cancellation).
 #[test]
 fn a_finished_clear_keeps_closure_and_a_dropped_one_may_not() {
     let scenario = Scenario::<Tree> {
-        name: "h21: a cancelled os_diff clear against a sibling's mark",
+        name: "a cancelled os_diff clear against a sibling's mark",
         setup: Box::new(|| {
             Box::pin(async {
                 CLEAR_FINISHED.store(false, Ordering::Relaxed);
@@ -589,7 +591,7 @@ fn a_finished_clear_keeps_closure_and_a_dropped_one_may_not() {
 #[test]
 fn a_clear_and_a_diff_add_into_its_directory_keep_dirty_closure() {
     clear_beside_add(
-        "h21: an os_diff clear against a diff add into its directory",
+        "an os_diff clear against a diff add into its directory",
         Box::new(|tree: Arc<Tree>| {
             Box::pin(async move {
                 let added = ops::diff_add(&tree, tree.id("x"), "n", true).await;
@@ -604,7 +606,7 @@ fn a_clear_and_a_diff_add_into_its_directory_keep_dirty_closure() {
 #[test]
 fn a_clear_and_a_dirty_add_below_its_directory_keep_dirty_closure() {
     clear_beside_add(
-        "h21: an os_diff clear against a dirty add below its directory",
+        "an os_diff clear against a dirty add below its directory",
         Box::new(|tree: Arc<Tree>| {
             Box::pin(async move {
                 let added = ops::dirty_add(&tree, tree.id("x"), "m", "n", true).await;
@@ -617,12 +619,12 @@ fn a_clear_and_a_dirty_add_below_its_directory_keep_dirty_closure() {
 /// A clear of a file in a directory while a VFS provider diff settles an add under it whose name a
 /// staged delete holds: the chain finds the directory, and the checked create takes the delete
 /// back, marks the holder modified and marks the directory. The directory stays dirty over the
-/// held file, so the clear never clears it: closure alone is checked, H21's window being the other
-/// chained create's.
+/// held file, so the clear never clears it: closure alone is checked, the window between a
+/// clear's check and its clear being the other chained create's.
 #[test]
 fn a_clear_and_a_chained_checked_create_of_a_held_name_keep_dirty_closure() {
     let scenario = Scenario::<Tree> {
-        name: "h21: an os_diff clear against a chained checked create of a held name",
+        name: "an os_diff clear against a chained checked create of a held name",
         setup: Box::new(|| {
             Box::pin(async {
                 let tree = dirty_tree(&["x/f1", "x/f", "x/q/g"], &["x/f1"]).await;
@@ -651,7 +653,7 @@ fn a_clear_and_a_chained_checked_create_of_a_held_name_keep_dirty_closure() {
 #[test]
 fn a_clear_and_a_chained_checked_create_into_a_directory_it_adds_keep_dirty_closure() {
     clear_beside_add(
-        "h21: an os_diff clear against a chained checked create into a directory it adds",
+        "an os_diff clear against a chained checked create into a directory it adds",
         Box::new(|tree: Arc<Tree>| {
             Box::pin(async move {
                 let created = ops::chain_checked_create(&tree, ROOT_NODE, "x/m", "n").await;
@@ -668,7 +670,7 @@ fn a_clear_and_a_chained_checked_create_into_a_directory_it_adds_keep_dirty_clos
 #[test]
 fn a_diff_add_dropped_before_its_mark_is_excused() {
     dropped_before_its_mark(
-        "h21: a diff add dropped before its mark",
+        "a diff add dropped before its mark",
         Box::new(|tree: Arc<Tree>| {
             Box::pin(async move {
                 let _ = ops::diff_add(&tree, tree.id("x"), "n", true).await;
@@ -682,7 +684,7 @@ fn a_diff_add_dropped_before_its_mark_is_excused() {
 #[test]
 fn a_scan_chain_dropped_before_its_mark_is_excused() {
     dropped_before_its_mark(
-        "h21: a scan chain dropped before its mark",
+        "a scan chain dropped before its mark",
         Box::new(|tree: Arc<Tree>| {
             Box::pin(async move {
                 let _ = ops::scan_chain(&tree, tree.id("x"), "n1/n2").await;

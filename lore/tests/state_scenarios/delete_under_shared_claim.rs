@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H18: the C API delete freeing slots under a shared claim while adds, modifications and moves run
-//! beside it, and marking a subtree in steps a dropped call can stop between. A node moved out of
-//! the deleted subtree after its walk is freed while attached, or staged for deletion where it
-//! lands; an add or a modification validated before the delete's mark goes on under it; an add
-//! published into an added subtree after the walk is left below a freed slot; and an add whose
-//! node the walk met before its marks fails the delete as a mixed subtree.
+//! A delete freeing under a shared claim: the C API delete freeing slots under a shared claim while
+//! adds, modifications and moves run beside it, and marking a subtree in steps a dropped call can
+//! stop between. A node moved out of the deleted subtree after its walk is freed while attached, or
+//! staged for deletion where it lands; an add or a modification validated before the delete's mark
+//! goes on under it; an add published into an added subtree after the walk is left below a freed
+//! slot; and an add whose node the walk met before its marks fails the delete as a mixed subtree.
 //!
 //! Each scenario runs the C API's own calls on one handle, every interleaving of their steps, a
 //! spawned task of a call being a task of its own. The tree holds a tracked part (`t`, `q`),
@@ -315,7 +315,7 @@ fn a_delete_and_an_add_into_its_added_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and an add into its added subtree",
+        name: "a delete and an add into its added subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n", 0), add("n/m", "x", 1)],
         cancellable: vec![],
@@ -352,7 +352,7 @@ fn a_delete_and_an_add_into_its_tracked_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and an add into its tracked subtree",
+        name: "a delete and an add into its tracked subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("t", 0), add("t/sub", "x", 1)],
         cancellable: vec![],
@@ -390,7 +390,7 @@ fn a_delete_and_a_move_out_of_its_added_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a move out of its added subtree",
+        name: "a delete and a move out of its added subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n", 0), move_to("n/m", "q", "m", 1)],
         cancellable: vec![],
@@ -429,7 +429,7 @@ fn a_delete_and_a_move_out_of_its_tracked_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a move out of its tracked subtree",
+        name: "a delete and a move out of its tracked subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("t", 0), move_to("t/sub", "q", "sub", 1)],
         cancellable: vec![],
@@ -470,7 +470,7 @@ fn a_delete_and_a_move_into_its_added_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a move into its added subtree",
+        name: "a delete and a move into its added subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n", 0), move_to("q/y", "n/m", "y", 1)],
         cancellable: vec![],
@@ -505,7 +505,7 @@ fn a_delete_and_a_move_into_its_tracked_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a move into its tracked subtree",
+        name: "a delete and a move into its tracked subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("t", 0), move_to("q/y", "t/sub", "y", 1)],
         cancellable: vec![],
@@ -541,7 +541,7 @@ fn a_delete_and_a_modify_in_its_tracked_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a modify in its tracked subtree",
+        name: "a delete and a modify in its tracked subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("t", 0), modify("t/a", 1)],
         cancellable: vec![],
@@ -566,7 +566,7 @@ fn a_delete_and_a_restore_below_it() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a restore below it",
+        name: "a delete and a restore below it",
         setup: Box::new(|| Box::pin(setup(2, &["t/sub/b"]))),
         ops: vec![delete("t/sub", 0), add("t/sub", "b", 1)],
         cancellable: vec![],
@@ -597,7 +597,7 @@ fn a_delete_and_an_add_into_its_added_root() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and an add into its added root",
+        name: "a delete and an add into its added root",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n", 0), add("n", "x", 1)],
         cancellable: vec![],
@@ -633,7 +633,7 @@ fn a_delete_and_a_modify_in_its_added_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a modify in its added subtree",
+        name: "a delete and a modify in its added subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n", 0), modify("n/c", 1)],
         cancellable: vec![],
@@ -674,7 +674,7 @@ fn a_delete_and_a_modify_of_its_added_file() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a modify of its added file",
+        name: "a delete and a modify of its added file",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n/c", 0), modify("n/c", 1)],
         cancellable: vec![],
@@ -714,7 +714,7 @@ fn two_deletes_of_a_tracked_subtree_and_a_directory_below_it() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: two deletes of a tracked subtree and a directory below it",
+        name: "two deletes of a tracked subtree and a directory below it",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("t", 0), delete("t/sub", 1)],
         cancellable: vec![],
@@ -752,7 +752,7 @@ fn two_deletes_of_an_added_subtree_and_a_directory_below_it() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: two deletes of an added subtree and a directory below it",
+        name: "two deletes of an added subtree and a directory below it",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n", 0), delete("n/m", 1)],
         cancellable: vec![],
@@ -841,7 +841,7 @@ fn a_batch_delete_of_roots_sharing_parents_beside_an_add() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a batch delete of roots sharing parents beside an add",
+        name: "a batch delete of roots sharing parents beside an add",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![
             delete_batch(&["t/a", "t/sub", "n/c", "n/m"], 0),
@@ -885,7 +885,7 @@ fn a_batch_delete_of_roots_sharing_parents_beside_an_add() {
 #[test]
 fn a_batch_delete_of_nested_entries_is_refused_whole() {
     let scenario = Scenario::<Context> {
-        name: "h18: a batch delete of nested entries",
+        name: "a batch delete of nested entries",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete_batch(&["t", "t/sub"], 0), add("t/sub", "x", 1)],
         cancellable: vec![],
@@ -917,7 +917,7 @@ fn a_batch_delete_beside_a_move_into_one_of_its_added_roots() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a batch delete beside a move into one of its added roots",
+        name: "a batch delete beside a move into one of its added roots",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![
             delete_batch(&["t/a", "t/sub", "n/m"], 0),
@@ -971,7 +971,7 @@ fn a_delete_and_a_restore_below_its_added_subtree() {
         })
     });
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a restore below its added subtree",
+        name: "a delete and a restore below its added subtree",
         setup: Box::new(|| Box::pin(setup_moved(2))),
         ops: vec![delete("n", 0), restore],
         cancellable: vec![],
@@ -1020,7 +1020,7 @@ fn a_delete_and_a_listing_in_its_added_subtree() {
         })
     });
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a listing in its added subtree",
+        name: "a delete and a listing in its added subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n", 0), list],
         cancellable: vec![],
@@ -1065,7 +1065,7 @@ fn a_delete_and_an_info_in_its_added_subtree() {
         })
     });
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and an info in its added subtree",
+        name: "a delete and an info in its added subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n", 0), info],
         cancellable: vec![],
@@ -1116,7 +1116,7 @@ fn a_commit_alone_names_a_task_in_each_record() {
         })
     });
     let scenario = Scenario::<Context> {
-        name: "h18: a commit alone, recorded",
+        name: "a commit alone, recorded",
         setup: Box::new(|| {
             Box::pin(async {
                 let context = setup(1, &[]).await;
@@ -1175,7 +1175,7 @@ fn a_delete_and_a_commit() {
         })
     });
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a commit",
+        name: "a delete and a commit",
         setup: Box::new(|| {
             Box::pin(async {
                 let context = setup(2, &[]).await;
@@ -1244,7 +1244,7 @@ fn a_delete_and_a_move_of_an_added_node_into_its_tracked_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a delete and a move of an added node into its tracked subtree",
+        name: "a delete and a move of an added node into its tracked subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("t", 0), move_to("n/c", "t/sub", "c", 1)],
         cancellable: vec![],
@@ -1289,7 +1289,7 @@ fn a_dropped_delete_and_an_add_into_its_added_subtree() {
     let outcomes = Arc::new(Outcomes::default());
     let seen = outcomes.clone();
     let scenario = Scenario::<Context> {
-        name: "h18: a dropped delete and an add into its added subtree",
+        name: "a dropped delete and an add into its added subtree",
         setup: Box::new(|| Box::pin(setup(2, &[]))),
         ops: vec![delete("n", 0), add("n/m", "x", 1)],
         cancellable: vec![0],
@@ -1368,7 +1368,7 @@ fn a_dropped_delete(name: &'static str, path: &'static str, deleted: fn(&Report,
 #[test]
 fn a_dropped_delete_of_an_added_subtree_takes_it_whole() {
     a_dropped_delete(
-        "h18: a dropped delete of an added subtree",
+        "a dropped delete of an added subtree",
         "n",
         |report, context| {
             for path in ["n", "n/c", "n/m", "n/m/e"] {
@@ -1386,7 +1386,7 @@ fn a_dropped_delete_of_an_added_subtree_takes_it_whole() {
 #[test]
 fn a_dropped_delete_of_a_tracked_subtree_stages_it_whole() {
     a_dropped_delete(
-        "h18: a dropped delete of a tracked subtree",
+        "a dropped delete of a tracked subtree",
         "t",
         |report, context| {
             for path in ["t", "t/a", "t/sub", "t/sub/b"] {

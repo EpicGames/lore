@@ -1301,12 +1301,12 @@ impl<'a, H: HoldHost> Directories<'a, H> {
     /// the copy lands whole. A live node found at the name, at its place, stays: a directory
     /// there where `node` is one, as a user's MKDIR or RENAME racing the copy puts there, takes
     /// what it lacks of the target's, but nothing of what it holds changes, as it is the user's,
-    /// and it is not recorded as copied, so the changes below it are placed too (H23); below
-    /// anything else nothing is placed. A holder removed or moved meanwhile leaves the name free,
-    /// and the copy tries again, at most [`COPY_ATTEMPTS`] times, then [`SlowDown`]. A `parent`
-    /// removed meanwhile, a user's removal, is the user's deletion: nothing is copied, and the
-    /// next apply adds back neither `path` nor `parent`, nor any directory above it this apply or
-    /// an earlier incomplete one recorded to add back (H11).
+    /// and it is not recorded as copied, so the changes below it are placed too (the hazard A copy
+    /// landing on a user's directory); below anything else nothing is placed. A holder removed or
+    /// moved meanwhile leaves the name free, and the copy tries again, at most [`COPY_ATTEMPTS`]
+    /// times, then [`SlowDown`]. A `parent` removed meanwhile, a user's removal, is the user's
+    /// deletion: nothing is copied, and the next apply adds back neither `path` nor `parent`, nor
+    /// any directory above it this apply or an earlier incomplete one recorded to add back.
     /// Answers the node standing at `path` where the copy or a directory found there stands, for
     /// the resolver to take.
     async fn copy(
@@ -1362,16 +1362,17 @@ impl<'a, H: HoldHost> Directories<'a, H> {
 
     /// Attaches each directory on `path` that the State lacks, a user deleted it, as the target
     /// `side` holds it, so a file the target changes below it is restored as an ordinary sync
-    /// restores it. Each attached directory is published dirty, its parent marked first: it holds
-    /// only what the hold restores into it. None is recorded: a replay restores one again only for
-    /// a change below it, which the diff gives again, where a record would have it refilled
-    /// exactly, or added whole, bringing back what the user deleted below it that the target does
-    /// not change. A directory found at a level's name, at its place, takes what lies
-    /// below it; a holder removed or moved meanwhile leaves the name free, and the level is tried
-    /// again, at most [`COPY_ATTEMPTS`] times, then [`SlowDown`]. Answers the directory at
-    /// `path`; `None` where the target holds none there, a user's file holds a level's name, or a
-    /// user's removal took a level, which, with each directory above it, the next apply adds back
-    /// no more (H11).
+    /// restores it. Each attached directory is published dirty, its parent marked first, as a
+    /// served create publishes: it holds only what the hold restores into it, so no settle may take
+    /// it for the target's directory, and no moment leaves it published clean (the contract's
+    /// Served closure). None is recorded: a replay restores one again only for a change below it,
+    /// which the diff gives again, where a record would have it refilled exactly, or added whole,
+    /// bringing back what the user deleted below it that the target does not change. A directory
+    /// found at a level's name, at its place, takes what lies below it; a holder removed or moved
+    /// meanwhile leaves the name free, and the level is tried again, at most [`COPY_ATTEMPTS`]
+    /// times, then [`SlowDown`]. Answers the directory at `path`; `None` where the target holds
+    /// none there, a user's file holds a level's name, or a user's removal took a level, which,
+    /// with each directory above it, the next apply adds back no more.
     async fn restore_directories(
         &mut self,
         path: &RelativePath,
@@ -1398,9 +1399,6 @@ impl<'a, H: HoldHost> Directories<'a, H> {
                 Err(error) => return Err(error),
             };
             self.paths.reads += 1;
-            // Published dirty, its parent marked first where it is not, as a served create
-            // publishes: no settle may take it for the target's directory, since it holds only
-            // what the hold restores into it, and no moment leaves it published clean (C11c).
             // The target's record in a block of its own, so the attempts below hold only the copy.
             let restored = {
                 let node = side.state.node(side.repository.clone(), wanted).await?;
@@ -1434,7 +1432,6 @@ impl<'a, H: HoldHost> Directories<'a, H> {
                     .await
                 {
                     Ok(outcome) => outcome,
-                    // `dir` removed meanwhile, a user's removal: the user's deletion (H11).
                     Err(error) if error.is_node_not_found() => {
                         self.keep_removed(&at.parent_path());
                         return Ok(None);
@@ -1963,8 +1960,8 @@ enum Copied {
 /// Attaches a copy of `node`, named `name` and node `side.node` of `side.state`, below
 /// `parent`, with every node below it, built out of every chain and published whole
 /// ([`SwapNodes::node_attach_tree`]): no request reaches the copy, or adds to it, before it is
-/// complete (H14, H22). The nodes below go into directories the build made, so they are added
-/// without a name lookup.
+/// complete (the hazards A copy published unfilled and A partial clean copy). The nodes below go
+/// into directories the build made, so they are added without a name lookup.
 ///
 /// [`SwapNodes::node_attach_tree`]: crate::state::SwapNodes::node_attach_tree
 async fn copy_subtree<H: HoldHost>(

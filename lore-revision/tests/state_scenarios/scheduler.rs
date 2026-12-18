@@ -168,7 +168,7 @@ fn steps_writing_one_block_are_tried_in_more_orders_than_steps_writing_two() {
 }
 
 /// A thread taking a block's guard while it holds one of a later block panics, before the lock
-/// could deadlock against a change taking both in order (C13).
+/// could deadlock against a change taking both in order (the contract's Locks).
 #[test]
 #[should_panic(expected = "blocks lock in ascending index")]
 fn a_block_locked_out_of_order_panics() {

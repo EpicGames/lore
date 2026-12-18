@@ -3090,7 +3090,7 @@ fn went_after(went: Option<bool>, step: &Step<impl Sized>) -> Option<bool> {
 /// and `apply`), under the moves permit its call takes for the whole batch, as the C API's task
 /// takes it: each root read, one gone, staged for deletion or of no name refusing its entry; then,
 /// in a window of the call, so each step is a call of its own, held to the permit by its batch's
-/// rule (C10), the tracked roots staged for deletion a level at a time, each level's nodes spread
+/// rule, the tracked roots staged for deletion a level at a time, each level's nodes spread
 /// over at most [`BATCH_GROUPS`] futures it spawns, or marked in place where one would take them
 /// all, each node a call of its own, its children read from the chain head its mark read; then
 /// every added root an entry reached detached onto the pending queue, grouped by parent, the
@@ -3360,7 +3360,7 @@ pub async fn drain(tree: &Tree) -> DiscardCounts {
 /// The sweep the stage, the CLI commit and the C API commit run before they save, under their
 /// exclusive claim with nothing beside it ([`State::node_sweep_detached`]): the pending queue
 /// drained, then every slot a flagged block in memory holds detached or leaked in flight freed with
-/// the subtree below it (C15). What it freed.
+/// the subtree below it. What it freed.
 pub async fn sweep(tree: &Tree) -> DiscardCounts {
     call(&tree.state, (&super::SWEEP, None), async {
         sweeping(&tree.state, swept_on(&tree.state, &[]));
@@ -3766,7 +3766,8 @@ pub async fn swap_rewrite(tree: &Tree, node: NodeID, content: &Content) -> bool 
 }
 
 /// [`swap_copy_tree`], `pace` awaited before each file's add, as the swap copies each file's content
-/// there. The copy where it attached.
+/// there. An add that fails abandons the build, as the swap's fill does, since a dropped build
+/// leaves its slots to the next sweep. The copy where it attached.
 pub async fn swap_copy_paced<P: Future<Output = ()>>(
     tree: &Tree,
     (dir, name): (NodeID, &str),
@@ -3789,7 +3790,6 @@ pub async fn swap_copy_paced<P: Future<Output = ()>>(
             for child in children {
                 window(&tree.state, pace()).await;
                 if let Err(error) = build.add(build.root(), &file(child), child).await {
-                    // As the swap's fill fails: the build abandoned, which a drop would leak (C12).
                     Box::pin(build.abandon()).await;
                     return (None, failed(&error));
                 }

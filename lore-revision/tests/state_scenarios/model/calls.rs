@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! The model's rules that need a record's call, on records and calls made by hand over the State
-//! made by hand: the served chain rule by entry point, climb first (H8), the pre-test (H2) per
-//! attempt, the moves permit (C10), the served reattach's `added` answer, and each kind's sections.
-//! Each as the code keeps it is clean; each broken is caught, and a record no call holds is judged
-//! by the rules that need none.
+//! made by hand: the served chain rule by entry point, climb first, a refused detach's pre-test per
+//! attempt, the moves permit, the served reattach's `added` answer, and each kind's sections. Each
+//! as the code keeps it is clean; each broken is caught, and a record no call holds is judged by
+//! the rules that need none.
 
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
@@ -791,7 +791,6 @@ fn the_moves_permit_has_one_holder_and_covers_its_holders_records() {
     );
     // A served directory move holding its own permit; a permit released by another call than took
     // it.
-    // Moved clean, it takes `Dirty` (H20).
     let mut dirtied = marked(A, DIRTY);
     dirtied.parent = B;
     let moved_dirty = section(

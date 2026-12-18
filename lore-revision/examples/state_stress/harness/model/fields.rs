@@ -273,8 +273,8 @@ pub fn set(section: Section, role: Role, served: bool, link: bool) -> Set {
         Section::ServedMark => (F::DIRTY | F::ACTION | F::CLEAR_PENDING, false),
         // `Halves::apply`: the halves, the target's extension word, merge state set or kept.
         Section::UnservedMark => (marks | F::MERGE, true),
-        // A served move of a directory dirties it and drops its pending clear; H20's actions on
-        // a file; the holder's `Discarded` is the record's.
+        // A served move of a directory dirties it and drops its pending clear; the actions of a
+        // file taking a held path over; the holder's `Discarded` is the record's.
         Section::Reattach => match role {
             Role::Target if served => (F::DIRTY | F::ACTION | F::CLEAR_PENDING, false),
             _ => (F::NONE, false),

@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! The closure exceptions on an unserved State, narrowed to what a dropped or failed call left
-//! (C12): each (dirty node, clean directory) pair one of its own records formed, a future it
-//! spawned's included, kept while it stands, until the directory turns dirty or the node clean,
-//! moves to another directory or leaves the tree. The model checks closure itself on a State
-//! holding such pairs, all but those; what excuses closure on the whole State, a task dropped or a
-//! read failed outside every call, or an unfinished change the State held as the run began, is the
-//! checkpoint's ([`super::checkpoint::rules`]).
+//! (the contract's Cancellation): each (dirty node, clean directory) pair one of its own records
+//! formed, a future it spawned's included, kept while it stands, until the directory turns dirty or
+//! the node clean, moves to another directory or leaves the tree. The model checks closure itself
+//! on a State holding such pairs, all but those; what excuses closure on the whole State, a task
+//! dropped or a read failed outside every call, or an unfinished change the State held as the run
+//! began, is the checkpoint's ([`super::checkpoint::rules`]).
 
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;

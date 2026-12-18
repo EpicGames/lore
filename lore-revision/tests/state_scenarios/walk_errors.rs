@@ -4,11 +4,11 @@
 //! the clears' loads, walks and climbs, the rewrites', restores', modifies' and delete levels'
 //! loads and climbs, the slot of an add, an attach and a build, and the finds of a scan's and
 //! `lore dirty`'s directory chains. Each answers the error, its directory left dirty where it was,
-//! closure kept but where a climb failed part way (C12), a modify or a delete level whose climb
-//! began noting an unfinished change, a slot it grabbed freed again, and a chain adding no second
-//! directory of a name. The scenarios beside an eviction evict the blocks and fail the store at
-//! every point of the operation, and name the stage each run failed at, so each shows it reached
-//! the arm it is there for.
+//! closure kept but where a climb failed part way (the contract's Cancellation), a modify or a
+//! delete level whose climb began noting an unfinished change, a slot it grabbed freed again, and a
+//! chain adding no second directory of a name. The scenarios beside an eviction evict the blocks
+//! and fail the store at every point of the operation, and name the stage each run failed at, so
+//! each shows it reached the arm it is there for.
 //!
 //! Loads that cannot fail, so have no test, each of a block the operation, or a change it
 //! follows, wrote, which stays in memory, dirty, until a save, and no save runs beside a node
@@ -387,7 +387,7 @@ async fn a_served_clear_whose_names_fail_to_load_keeps_its_directory_dirty() {
 
 /// A served clear whose walk over the directory's own chain reaches a block that fails to load:
 /// its pending clear goes, and the directory stays dirty, the action bits its first phase drops
-/// gone whatever the outcome (H20).
+/// gone whatever the outcome (the hazard A committed directory left dirty).
 #[tokio::test]
 async fn a_served_clear_whose_walk_fails_to_load_keeps_its_directory_dirty() {
     crate::in_context(async {
@@ -837,7 +837,8 @@ async fn a_delete_level_whose_block_fails_to_load_marks_nothing() {
 
 /// A delete of a file whose block fails to load stages nothing. One whose climb, marking each
 /// node before its parent as the unserved mark does, reaches an ancestor in a block that fails to
-/// load answers the error with the file and the levels below that ancestor marked (C12).
+/// load answers the error with the file and the levels below that ancestor marked (the contract's
+/// Cancellation).
 #[tokio::test]
 async fn a_delete_whose_loads_fail_answers_the_error() {
     crate::in_context(async {
@@ -1263,7 +1264,7 @@ fn an_unserved_clear_whose_recheck_fails_to_load_marks_its_directory_again() {
 }
 
 /// A served clear beside an eviction, failing before or after its first phase: wherever it fails,
-/// its directory stays dirty with no clear pending, and the served closure holds.
+/// its directory stays dirty with no clear pending, and Served closure holds.
 #[test]
 fn a_served_clear_beside_an_eviction() {
     beside_an_eviction(
@@ -1342,7 +1343,7 @@ impl Modelled for ClearAndCreate {
 /// A served clear beside an eviction and a served create in its directory, which marks the
 /// directory again where it finds the clear pending, under at most four preemptions: wherever
 /// the clear fails, its pending clear goes and the directory stays dirty, a file created kept;
-/// the served closure holds, with nothing left in flight. Asserts some run had the create begin
+/// Served closure holds, with nothing left in flight. Asserts some run had the create begin
 /// with the clear pending and attach, and the clear fail.
 #[test]
 fn a_served_clear_beside_an_eviction_and_a_create() {
@@ -1576,8 +1577,8 @@ fn a_copy_up_beside_a_detach_of_its_directory() {
 
 /// A restore of `p/b`, staged for deletion, beside an eviction, failing at its loads or at its
 /// climb to `p`, in another block: where it fails before its write, the file stays staged for
-/// deletion; where its climb fails, the file is restored and `p` keeps the delete's marks (H8);
-/// closure holds.
+/// deletion; where its climb fails, the file is restored and `p` keeps the delete's marks (the
+/// hazard A dropped add or change); closure holds.
 #[test]
 fn a_restore_beside_an_eviction() {
     beside_an_eviction(
@@ -1867,9 +1868,9 @@ fn a_chain_to_a_held_directory_beside_an_eviction() {
 /// A scan's chain from `q` to a new `q/r/n` through its op beside an eviction, failing before its
 /// add, at a find or the add's slot or parent, or at its mark's climb from `q/r` to `q`: the model
 /// holds its answer to its reads; names stay unique, closure kept but where the mark's climb
-/// stopped part way (C12); where it does not fail, `q/r/n` is added. A failed find of `r` is the
-/// held directory's case: here `q`'s block goes with the eviction, so an add into `q` would fail
-/// too.
+/// stopped part way (the contract's Cancellation); where it does not fail, `q/r/n` is added. A
+/// failed find of `r` is the held directory's case: here `q`'s block goes with the eviction, so an
+/// add into `q` would fail too.
 #[test]
 fn a_scan_chain_to_a_new_directory_beside_an_eviction() {
     beside_an_eviction(
@@ -2010,7 +2011,7 @@ fn judge_build(context: Arc<Evicting>) -> Pin<Box<dyn Future<Output = ()>>> {
 /// A build on a served State that takes slots from its stored blocks, beside an eviction: a
 /// child's slot fails to load its file metadata, or the names of a block the root took no slot
 /// from, and over two blocks the child's grab fails to load that block; wherever a load fails,
-/// nothing is left in flight, and the served closure holds.
+/// nothing is left in flight, and Served closure holds.
 #[test]
 fn a_build_beside_an_eviction() {
     beside_an_eviction(

@@ -671,7 +671,7 @@ async fn a_cold_fused_discard_frees_a_subtree_over_two_blocks() {
 }
 
 /// A fused discard registers each block its frees turn dirty, so a save writes them: here block
-/// 1, loaded clean and held in memory, holding only a file deep in the subtree (C14).
+/// 1, loaded clean and held in memory, holding only a file deep in the subtree.
 #[tokio::test]
 async fn a_fused_discard_registers_the_clean_blocks_it_frees() {
     with_state(|repository, written| async move {

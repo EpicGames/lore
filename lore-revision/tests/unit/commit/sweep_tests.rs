@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The commits' calls of the sweep of detached slots (C15): a CLI commit and a C API commit each
+//! The commits' calls of the sweep of detached slots: a CLI commit and a C API commit each
 //! free, before they save, a slot a dropped add left in flight, taken from its block's free list
 //! and never published. Without its call a commit leaves its slot taken. The CLI commit's slot is
 //! one an earlier session saved in the staged State, which its sweep finds only by the flag the

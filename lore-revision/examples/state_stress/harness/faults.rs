@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! A store double that fails its reads on demand, for the scenarios of an operation meeting an
-//! error part way (H6), and the stress suite's failure windows.
+//! error part way, and the stress suite's failure windows.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

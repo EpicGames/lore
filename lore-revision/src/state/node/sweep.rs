@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The sweep of detached slots (C15). Nothing else frees a slot flagged `Discarded` that is on no
-//! free list and in no chain: every other free reaches slots through live chains, the pending
+//! The sweep of detached slots (Sweeps). Nothing else frees a slot flagged `Discarded` that is on
+//! no free list and in no chain: every other free reaches slots through live chains, the pending
 //! queue or the owner's own id, and a save writes the slot as it is and a load restores it, so it
 //! would keep its record, its name and its block's room for good. A sweep frees each with the
 //! subtree below it where nothing else runs on the State. A block flags itself where a slot in it
@@ -33,7 +33,7 @@ use crate::state::node::hooks::log;
 impl State {
     /// Frees, under an exclusive claim with nothing else running on the State, the subtrees the
     /// C API delete queued ([`Self::node_free_pending`]), then every slot a block in memory holds
-    /// detached or taken and never published, with the subtree below it (C15). A root whose
+    /// detached or taken and never published, with the subtree below it. A root whose
     /// subtree reaches a block that fails to load stays for a later sweep; only the pending
     /// drain's error is answered.
     pub async fn node_sweep_detached(
@@ -49,7 +49,7 @@ impl ServedNodes<'_> {
     /// [`State::node_sweep_detached`] on a served State, where every request, settle and swap the
     /// provider began has finished, none suspended part way, and the provider holds no
     /// unpublished build: the sweep frees every slot in flight, as it cannot tell one a call still
-    /// owns from one a dropped call left (C15). A detached subtree any node of which `retained`
+    /// owns from one a dropped call left. A detached subtree any node of which `retained`
     /// names, the provider's test of whether the kernel still references a node, is kept whole for
     /// a later sweep. Every chain mark and absence proof taken before a sweep that frees a slot
     /// answers stale after it, so a slot taken again never reads as the node a listing saw.

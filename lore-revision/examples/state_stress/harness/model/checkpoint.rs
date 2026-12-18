@@ -11,7 +11,7 @@
 //!    node's words, may leave wrong ([`invariants::after_save`]); and, on a served State walked
 //!    whose context names the committed State it settles against (`Modelled::committed`), each
 //!    clean directory's children against its committed directory's, outside the swaps' changed
-//!    paths, where the model knows them ([`invariants::committed_children`], C11c);
+//!    paths, where the model knows them ([`invariants::committed_children`]);
 //! 4. the round trip, on a State the run wrote that is unserved and takes no fresh blocks: saved,
 //!    the revision it answers loaded into a new State and compared node by node ([`by_path`])
 //!    with the walk of part 3, as a save writes no node's words (`State::serialize`).
@@ -69,7 +69,7 @@ pub fn rules(state: &StateModel, dropped: bool) -> Rules {
 
 /// Whether closure on `state` is excused whole: unserved, where an operation of the run stopped
 /// part way outside every call, `dropped` there or by a fault the context tells, or the State held
-/// an unfinished change as the run began, which no record explains (C12). One a call of the run
+/// an unfinished change as the run began, which no record explains. One a call of the run
 /// left is narrowed to the breaches its records formed ([`StateModel::excused`]).
 fn excused_whole(state: &StateModel, dropped: bool) -> bool {
     !state.served && (dropped || state.unfinished_at_start)

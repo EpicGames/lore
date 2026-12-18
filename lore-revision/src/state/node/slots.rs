@@ -67,8 +67,8 @@ impl State {
     /// block that holds it.
     ///
     /// The slot is initialized fully before it is reachable, and stays `Discarded` until its
-    /// publish clears that under the publish's locks (C2), so an attach dropped before its
-    /// publish leaves a detached slot, never a typed one outside every chain (H8). The record is
+    /// publish clears that under the publish's locks (Publishing), so an attach dropped before its
+    /// publish leaves a detached slot, never a typed one outside every chain. The record is
     /// the node's own: `sibling` is set at the publish and `child` starts empty, but for a link,
     /// whose `child` is its source node in the linked State. The node's name hash is the
     /// caller's, checked under `state-hooks`.
@@ -314,8 +314,8 @@ impl State {
 
     /// Take one slot out of `block`, recording the dirty state a successful grab
     /// produces. `None` means the block had nothing left. The slot is `Discarded` from here to
-    /// its publish (H8), and its block flagged for the next sweep, which frees it where a call
-    /// dropped or failed meanwhile left it in flight (C15).
+    /// its publish, and its block flagged for the next sweep, which frees it where a call
+    /// dropped or failed meanwhile left it in flight (Sweeps).
     #[lore_macro::test_pub]
     pub(in crate::state) fn try_grab_in(
         &self,
@@ -386,7 +386,7 @@ impl State {
     ///
     /// Initialization runs after the allocator hands the slot out, so a failure
     /// there would otherwise leave it reachable from no chain until the next sweep
-    /// (C15). The allocation permit is held for the free, which keeps it out of
+    /// (Sweeps). The allocation permit is held for the free, which keeps it out of
     /// [`Self::retire_full_block`]'s test of the block's fullness; a grab from the head of the
     /// unused chain takes none.
     pub(in crate::state) async fn release_node(

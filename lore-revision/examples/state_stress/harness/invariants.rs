@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! The contract's invariants over a quiescent State: the tree's shape, the slots, the dirty state
 //! and the names, read through the State's public readers; and that the next sweep reaches every
-//! slot neither live nor free (C15), and a sweep left none but in a subtree the provider retains
+//! slot neither live nor free, and a sweep left none but in a subtree the provider retains
 //! ([`swept`]).
 
 use std::collections::BTreeMap;
@@ -25,8 +25,8 @@ use lore_storage::hash::hash_string;
 /// Which invariants apply beyond those every State keeps.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rules {
-    /// Every live dirty node's live non-root ancestors are dirty (C11c). A served State keeps
-    /// it at every moment; an unserved one at every quiescent point.
+    /// Every live dirty node's live non-root ancestors are dirty. A served State keeps it at every
+    /// moment (the contract's Served closure); an unserved one at every quiescent point.
     pub dirty_closure: bool,
     /// No two live siblings share a name hash: the checked tiers' guarantee.
     pub unique_names: bool,
@@ -199,8 +199,8 @@ pub async fn check(
 /// node count, and none is live. No pending clear stands, as a settle drops its own once it
 /// ends, finished, refused or cancelled; a block holding changes not in the store is recorded
 /// changed, with the State dirty, so a save writes it; and each block is registered at most once,
-/// exactly where its registered bit is set (C14). Answers the Discarded slots
-/// that are neither free nor live, the slots that are none of the three, and the free ones.
+/// exactly where its registered bit is set. Answers the Discarded slots that are neither free nor
+/// live, the slots that are none of the three, and the free ones.
 #[allow(clippy::type_complexity)]
 fn free_slots(
     state: &Arc<State>,
@@ -287,7 +287,7 @@ fn free_slots(
 }
 
 /// What a save leaves for the next save to read: each block registered at most once, exactly where
-/// its registered bit is set (C14), and the unused chain of blocks as [`check`] reads it.
+/// its registered bit is set, and the unused chain of blocks as [`check`] reads it.
 pub fn after_save(state: &Arc<State>) -> Vec<String> {
     let mut violations = state.registration_faults();
     unused_chain(state, &mut violations);
@@ -335,9 +335,9 @@ fn unused_chain(state: &Arc<State>, violations: &mut Vec<String>) {
 /// from: it must hang below a Discarded node that is not free, as the members of a detached
 /// subtree and the nodes of a build not yet published do. One whose ancestors reach a live node
 /// without meeting a Discarded one is a typed slot outside every chain, which a cancelled attach
-/// leaves (H8); one below a free slot outlived an ancestor that was freed before it. The free
-/// slots are those of resident blocks alone, so a slot below a free one in a block not in memory
-/// goes unreported.
+/// leaves (the hazard A dropped add or change); one below a free slot outlived an ancestor that was
+/// freed before it. The free slots are those of resident blocks alone, so a slot below a free one
+/// in a block not in memory goes unreported.
 async fn outside_every_chain(
     state: &Arc<State>,
     repository: &Arc<RepositoryContext>,
@@ -370,7 +370,7 @@ async fn outside_every_chain(
     Some(format!("the ancestors of unreached node {node} do not end"))
 }
 
-/// Every slot of `report.unreleased` the next sweep reaches (C15): it scans each block in memory
+/// Every slot of `report.unreleased` the next sweep reaches: it scans each block in memory
 /// the State noted whose flag is set, and walks each `Discarded` slot there, holding a node, as a
 /// root, with the subtree below it. One it reaches none of, as an earlier sweep dropped or a write
 /// that left a slot detached without flagging its block leaves one, stays for good, stored with
@@ -434,7 +434,7 @@ async fn unswept(
 /// State: every slot of a block in memory neither live nor free is a node of the subtree of a
 /// `Discarded` root there, walked as the sweep walks it, that holds a node `retained` names, the
 /// provider's test of what the kernel references; and each such root's block is flagged and noted
-/// for the next sweep (C15). A walk meeting a block that does not load leaves nothing judged.
+/// for the next sweep. A walk meeting a block that does not load leaves nothing judged.
 pub async fn swept(
     state: &Arc<State>,
     repository: &Arc<RepositoryContext>,
@@ -562,8 +562,8 @@ fn node_id(block_index: usize, index: usize) -> NodeID {
     NodeID::try_from(block_index * BLOCK_NODE_COUNT + index).expect("a node id")
 }
 
-/// What a settle's clear compares of a child (C11b): its name hash, its kind by its file and link
-/// flags, its content hash and, for a file, its mode.
+/// What a settle's clear compares of a child (the clear's phases): its name hash, its kind by its
+/// file and link flags, its content hash and, for a file, its mode.
 type ChildKey = (u64, u16, Hash, u16);
 
 /// The children of each directory a walk reached, by the directory, each as a settle compares it
@@ -589,12 +589,12 @@ fn children_by_parent(walk: &Report) -> BTreeMap<NodeID, Vec<ChildKey>> {
     children
 }
 
-/// C11c's second half on a served State its invariants' walk reached as `served`: every clean live
-/// directory but the root and those along a swap's changed paths (`swapped`) holds the children of
-/// its committed directory, the node `committed_of` maps it to in the committed State walked as
-/// `committed`, as a settle's clear compares them (C11b): as multisets of [`ChildKey`]. A
-/// directory `committed_of` maps to nothing, made since the commit, is passed over: no settle
-/// compares it with a committed one.
+/// The second half of the contract's Served closure on a served State its invariants' walk reached
+/// as `served`: every clean live directory but the root and those along a swap's changed paths
+/// (`swapped`) holds the children of its committed directory, the node `committed_of` maps it to in
+/// the committed State walked as `committed`, as a settle's clear compares them: as multisets of
+/// [`ChildKey`]. A directory `committed_of` maps to nothing, made since the commit, is passed over:
+/// no settle compares it with a committed one.
 pub fn committed_children(
     served: &Report,
     (committed, committed_of): (&Report, &BTreeMap<NodeID, NodeID>),
@@ -616,7 +616,8 @@ pub fn committed_children(
             .is_some_and(Node::is_directory)
         {
             violations.push(format!(
-                "clean '{path}' ({dir}) stands for committed {against}, no live directory (C11c)"
+                "clean '{path}' ({dir}) stands for committed {against}, no live directory \
+                 (Served closure)"
             ));
             continue;
         }
@@ -627,7 +628,8 @@ pub fn committed_children(
         if holds != wanted {
             violations.push(format!(
                 "clean '{path}' ({dir}) holds {} children, committed {against} {}, as name hash, \
-                 kind, content and mode they differ: {holds:x?} against {wanted:x?} (C11c)",
+                 kind, content and mode they differ: {holds:x?} against {wanted:x?} \
+                 (Served closure)",
                 holds.len(),
                 wanted.len()
             ));

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! Tests for link targets: the pin a link records, its linked revision in `address.hash` and the
-//! node it exposes in the linked State in `child`, as the writers that repin a link set them
-//! (H17); and the content the same writers give a file in place.
+//! node it exposes in the linked State in `child`, as the writers that repin a link set them,
+//! never the pin without its `child`; and the content the same writers give a file in place.
 
 use std::sync::Arc;
 
@@ -20,9 +20,9 @@ use super::null_repository;
 use super::record;
 use crate::fs::filesystem_provider::setup_test_execution;
 
-/// H17: staging a link over the link already at its path takes the whole pin: the linked
-/// revision and the node it exposes, not the revision alone over a stale `child`; and the
-/// staged link's size and mode.
+/// Staging a link over the link already at its path takes the whole pin: the linked revision and
+/// the node it exposes, not the revision alone over a stale `child`; and the staged link's size and
+/// mode.
 #[tokio::test]
 async fn staging_a_link_over_a_link_takes_its_revision_and_its_node() {
     LORE_CONTEXT
@@ -60,8 +60,8 @@ async fn staging_a_link_over_a_link_takes_its_revision_and_its_node() {
         .await;
 }
 
-/// H17: a merge grafting a source link over the staged link takes the source's whole pin, its
-/// node included, and the source's size and mode.
+/// A merge grafting a source link over the staged link takes the source's whole pin, its node
+/// included, and the source's size and mode.
 #[tokio::test]
 async fn a_merge_grafting_a_link_takes_the_sources_node() {
     LORE_CONTEXT

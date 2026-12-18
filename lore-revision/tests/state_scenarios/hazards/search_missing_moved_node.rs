@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H9: the stage's search for what was attached to a directory since its listing walking from the
-//! chain's head to the head the listing saw, which holds while children are only prepended. A
-//! reattach re-prepends: a served rename putting the listing's head back in front leaves what was
-//! added since behind it, and the search answers that nothing was, so the stage adds the name
-//! again. The raw scenarios run the stage's own listing and claim (`claim_from_listing`, then
-//! `claim_child`) beside served renames; their twins run the stage's claims as one modelled call
-//! (`STAGE_CLAIM`), which re-composes `claim_from_listing` and `claim_child` over the same State
-//! calls, the mark's unchanged read among them, each held to the model. What each catches:
+//! A search missing a moved node: the stage's search for what was attached to a directory since its
+//! listing walking from the chain's head to the head the listing saw, which holds while children
+//! are only prepended. A reattach re-prepends: a served rename putting the listing's head back in
+//! front leaves what was added since behind it, and the search answers that nothing was, so the
+//! stage adds the name again. The raw scenarios run the stage's own listing and claim
+//! (`claim_from_listing`, then `claim_child`) beside served renames; their twins run the stage's
+//! claims as one modelled call (`STAGE_CLAIM`), which re-composes `claim_from_listing` and
+//! `claim_child` over the same State calls, the mark's unchanged read among them, each held to the
+//! model. What each catches:
 //! - the head scenario, a create and then a rename of the listing's head both landing between the
 //!   listing and the claim; with the claim
 //!   ignoring the listing's mark, or answering a stale search from its listing without the find
@@ -248,7 +249,7 @@ impl Modelled for HeadContext {
 fn a_claim_after_a_create_and_a_rename_of_the_listing_head_finds_the_created() {
     let raced = Arc::new(AtomicUsize::new(0));
     let scenario = Scenario::<HeadContext> {
-        name: "h9: a claim beside a create and a rename of the listing's head",
+        name: "a claim beside a create and a rename of the listing's head",
         setup: Box::new(|| Box::pin(HeadContext::new())),
         ops: vec![
             Box::new(|c: Arc<HeadContext>| {
@@ -347,9 +348,9 @@ fn respell_beside_a_claim(detach_listing_head: bool) {
     let seen = raced.clone();
     let scenario = Scenario::<RespellContext> {
         name: if detach_listing_head {
-            "h9: a claim beside a respell, the listing's head detached"
+            "a claim beside a respell, the listing's head detached"
         } else {
-            "h9: a claim beside a respell of a child added since the listing"
+            "a claim beside a respell of a child added since the listing"
         },
         setup: Box::new(move || {
             Box::pin(async move {
@@ -463,7 +464,7 @@ impl Modelled for ListingContext {
 fn a_claim_after_a_create_and_a_rename_landing_during_the_listing_finds_the_created() {
     let raced = Arc::new(AtomicUsize::new(0));
     let scenario = Scenario::<ListingContext> {
-        name: "h9: a claim after a create and a rename landing during the listing",
+        name: "a claim after a create and a rename landing during the listing",
         setup: Box::new(|| Box::pin(ListingContext::new())),
         ops: vec![
             Box::new(|c: Arc<ListingContext>| {
@@ -618,7 +619,7 @@ fn stage_claims_after_a_create_and_a_rename_of_the_listing_head_find_the_created
     let (raced, staged) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let counted = staged.clone();
     let scenario = Scenario::<HeadContext> {
-        name: "h9: stage claims beside a create and a rename of the listing's head",
+        name: "stage claims beside a create and a rename of the listing's head",
         setup: Box::new(|| Box::pin(HeadContext::new())),
         ops: vec![
             Box::new(move |c: Arc<HeadContext>| {
@@ -722,7 +723,7 @@ fn stage_claims_after_a_create_and_a_rename_of_the_listing_head_find_the_created
 fn stage_claims_after_a_create_and_a_rename_landing_during_the_listing_find_the_created() {
     let raced = Arc::new(AtomicUsize::new(0));
     let scenario = Scenario::<ListingContext> {
-        name: "h9: stage claims after a create and a rename landing during the listing",
+        name: "stage claims after a create and a rename landing during the listing",
         setup: Box::new(|| Box::pin(ListingContext::new())),
         ops: vec![
             Box::new(|c: Arc<ListingContext>| {
@@ -810,7 +811,7 @@ fn sequential_stage_claims(name: &'static str, claims: Op<OtherContext>) {
 #[test]
 fn stage_claims_of_two_names_sharing_a_hash_answer_the_listed_child_twice() {
     sequential_stage_claims(
-        "h9: stage claims of two names sharing a hash",
+        "stage claims of two names sharing a hash",
         Box::new(|c: Arc<OtherContext>| {
             Box::pin(async move {
                 let (other, name) = c.other;
@@ -830,7 +831,7 @@ fn stage_claims_of_two_names_sharing_a_hash_answer_the_listed_child_twice() {
 #[test]
 fn a_stage_claim_of_a_renamed_listed_childs_new_name_claims_it_in_the_listing() {
     sequential_stage_claims(
-        "h9: a stage claim of a renamed listed child's new name",
+        "a stage claim of a renamed listed child's new name",
         Box::new(|c: Arc<OtherContext>| {
             Box::pin(async move {
                 let (other, d) = (c.other.0, c.tree.id("d"));

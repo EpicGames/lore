@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H13: a directory's stale copy, `child` included, written over a concurrent add. The stage's
-//! update of a node it found in the tree, against an add landing between its read of the node and
-//! its writes, driven through the `StageWindow` scheduling point.
+//! A stale directory copy: a directory's stale copy, `child` included, written over a concurrent
+//! add. The stage's update of a node it found in the tree, against an add landing between its read
+//! of the node and its writes, driven through the `StageWindow` scheduling point.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -168,7 +168,7 @@ async fn stage_with_an_add_in_window(
     (instance, state, directory)
 }
 
-/// H13: a stage updating a committed directory, as a merge stage does with `StagedMerge`, keeps
+/// A stage updating a committed directory, as a merge stage does with `StagedMerge`, keeps
 /// a child added to the directory between its read of the directory and its update: the update
 /// writes no stale copy of the directory, whose `child` would drop the add from the chain.
 #[tokio::test]
@@ -193,7 +193,7 @@ async fn a_directory_staged_while_a_child_is_added_keeps_the_child() {
         .await;
 }
 
-/// H13: a stage clearing a directory's mode in its window keeps a child added meanwhile.
+/// A stage clearing a directory's mode in its window keeps a child added meanwhile.
 #[tokio::test]
 async fn a_directory_whose_mode_the_stage_clears_keeps_a_child_added_meanwhile() {
     let (immutable_store, mutable_store, execution) =
@@ -212,7 +212,7 @@ async fn a_directory_whose_mode_the_stage_clears_keeps_a_child_added_meanwhile()
         .await;
 }
 
-/// H13: a stage renaming a directory's case in its window, as `--case rename` does, keeps a
+/// A stage renaming a directory's case in its window, as `--case rename` does, keeps a
 /// child added meanwhile.
 #[tokio::test]
 async fn a_directory_whose_case_the_stage_renames_keeps_a_child_added_meanwhile() {

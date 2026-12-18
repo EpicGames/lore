@@ -1964,8 +1964,8 @@ async fn a_mixed_directory_below_a_climb_that_failed_fails_its_entry_unchanged()
 }
 
 /// An entry whose marks of the directories above it fail, here at an ancestor whose parent link
-/// names a block the tree does not have, fails alone, its node unmarked, as the climb comes first
-/// (H8), and an unfinished change noted for the directories the climb staged before it failed;
+/// names a block the tree does not have, fails alone, its node unmarked, as the climb comes first,
+/// and an unfinished change noted for the directories the climb staged before it failed;
 /// the entry beside it reports what it removed.
 #[tokio::test]
 async fn an_entry_whose_ancestors_cannot_be_marked_fails_alone() {

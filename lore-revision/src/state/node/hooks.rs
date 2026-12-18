@@ -270,7 +270,7 @@ pub fn task() -> Option<usize> {
 }
 
 /// The count of owned block holds the running task has open, for a hold to count itself in, so
-/// [`reached`] can tell the task parks holding none (C13). `None` outside a task.
+/// [`reached`] can tell the task parks holding none. `None` outside a task.
 pub(crate) fn task_holds() -> Option<Arc<AtomicUsize>> {
     TASK.try_with(|task| task.holds.clone()).ok()
 }
@@ -429,7 +429,7 @@ pub(crate) fn with_current<R>(f: impl FnOnce(&dyn Scheduler) -> R) -> Option<R> 
 
 /// A scheduling point: suspends the current task there if the thread's scheduler says so.
 /// Where a scheduler is installed on the thread, asserts the thread holds no block guard and its
-/// task no owned block hold, where a parked task would keep every other task from the block (C13).
+/// task no owned block hold, where a parked task would keep every other task from the block.
 pub async fn reached(point: Point) {
     let Some(scheduler) = current() else {
         return;
@@ -454,12 +454,12 @@ async fn park(scheduler: Arc<dyn Scheduler>, point: Point) {
     let guards = crate::node::block_guards_held();
     assert!(
         guards == 0,
-        "a task reached {point:?} holding {guards} node block guards (C13)"
+        "a task reached {point:?} holding {guards} node block guards"
     );
     if let Ok(holds) = TASK.try_with(|task| task.holds.load(Ordering::Relaxed)) {
         assert!(
             holds == 0,
-            "a task reached {point:?} holding {holds} owned node block holds (C13)"
+            "a task reached {point:?} holding {holds} owned node block holds"
         );
     }
     assert!(

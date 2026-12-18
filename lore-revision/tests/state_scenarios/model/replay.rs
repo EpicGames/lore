@@ -287,8 +287,9 @@ fn a_free_of_a_free_slot_is_caught() {
     caught(&model, 1, "which is free");
 }
 
-/// On a served State only a sweep frees a published slot (C3): a free of one in another section
-/// is caught; in the drain's and the sweeps' section, which only a sweep writes there, it is not.
+/// On a served State only a sweep frees a published slot (the contract's Slots): a free of one in
+/// another section is caught; in the drain's and the sweeps' section, which only a sweep writes
+/// there, it is not.
 #[test]
 fn a_served_free_of_a_published_node_is_caught() {
     let records = [
@@ -697,11 +698,11 @@ fn served_names_are_unique_by_hash() {
     caught(
         &replayed(&served(), &attach(1, A, "g")),
         3,
-        "holds its name (C8)",
+        "holds its name",
     );
     clean(&replayed(&snapshot(), &attach(1, A, "g")));
     let onto = section(1, Section::Reattach, vec![moved(H, (B, A), "f", None)]);
-    caught(&replayed(&served(), &onto), 1, "holds its name (C8)");
+    caught(&replayed(&served(), &onto), 1, "holds its name");
     let replacing = section(1, Section::Reattach, vec![moved(H, (B, A), "f", Some(F))]);
     clean(&replayed(&served(), &replacing));
 }

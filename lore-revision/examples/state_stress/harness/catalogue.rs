@@ -57,13 +57,14 @@ pub enum Runs {
 pub enum Writes {
     /// Through a `ServedNodes` entry point, under the served chain rule.
     Served,
-    /// A staged change, which climbs first (H8).
+    /// A staged change, which marks the directories above it before it changes its node.
     Staged,
-    /// A detach of its target, a served conditional one pre-testing each attempt (H2).
+    /// A detach of its target, a served conditional one testing its condition before it marks, on
+    /// each attempt.
     Detaches,
     /// The C API delete's pend: an unlink of its target.
     Pends,
-    /// Holding the moves permit across its own steps, or inside its batch's (C10).
+    /// Holding the moves permit across its own steps, or inside its batch's.
     Permitted,
 }
 

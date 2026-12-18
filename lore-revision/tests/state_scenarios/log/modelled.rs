@@ -295,8 +295,8 @@ fn a_checks_write_of_no_section_fails_it_where_it_runs_first() {
 
 /// A clear dropped at each point it parks at beside a mark of its file's sibling: a clear dropped
 /// between clearing its directory and marking it again leaves the directory clean over the marked
-/// file (C12), which a dropped run excuses, and holds where the scenario says drops excuse
-/// nothing.
+/// file (the contract's Cancellation), which a dropped run excuses, and holds where the scenario
+/// says drops excuse nothing.
 #[test]
 fn a_dropped_run_excuses_closure_where_the_modelling_says() {
     let clear_dropped = || Scenario::<Tree> {

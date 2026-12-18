@@ -3,8 +3,8 @@
 //! A reader's finds held to the model from the `seq` each began at to its call's end: a node found
 //! carried the hash in the directory, in its chain and not `Discarded`, at some `seq` of that span;
 //! a miss is a violation where one node carried it there throughout, the node a replacing reattach
-//! put there carrying on for the one it replaced (C7). A path find is judged per hop, and a find's
-//! answer is what its last lookup found.
+//! put there carrying on for the one it replaced (the contract's Replacing). A path find is judged
+//! per hop, and a find's answer is what its last lookup found.
 
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
@@ -186,8 +186,9 @@ fn a_miss_is_a_violation_where_a_node_carried_the_name_throughout() {
     ));
 }
 
-/// A replacing reattach hands the name from its holder to the node it moves in one record (C7):
-/// a find across it answers either node, and its miss is a violation, the name carried throughout.
+/// A replacing reattach hands the name from its holder to the node it moves in one record (the
+/// contract's Replacing): a find across it answers either node, and its miss is a violation, the
+/// name carried throughout.
 #[test]
 fn a_find_across_a_replacing_reattach_answers_either_node() {
     let made = served();

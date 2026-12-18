@@ -2565,7 +2565,9 @@ pub(crate) fn stage_single_node_below(
 
 /// Stages `node` at the working-tree path `relative_path`, whose part past its first `from_len`
 /// bytes is spelled below `from_node` of `state`. An offset rather than that part as a path, which
-/// the future would hold to its end.
+/// the future would hold to its end. An existing node of the same type takes `node`'s content, and
+/// an existing link the whole pin, its node in the linked State included, so no pin is written
+/// without its `child`.
 #[allow(clippy::too_many_arguments)]
 async fn stage_node_below(
     repository: Arc<RepositoryContext>,
@@ -2655,8 +2657,6 @@ async fn stage_node_below(
             };
 
             if same_type {
-                // Update the existing node: a link takes the whole pin, its node in the linked
-                // State included (H17); any other node its content.
                 if link {
                     state
                         .node_set_link_target_in(

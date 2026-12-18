@@ -305,7 +305,7 @@ fn a_settle_drops_its_directorys_action() {
 }
 
 /// A served rename of an added file over a file the revision holds takes the path over: its add
-/// becomes a modify in the reattach's section (H20).
+/// becomes a modify in the reattach's section (the hazard A committed directory left dirty).
 #[test]
 fn a_served_rename_over_a_revisions_file_turns_its_add_to_a_modify() {
     let (records, tree) = logged(

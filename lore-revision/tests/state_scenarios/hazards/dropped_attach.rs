@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! H8, the attach half: an attach dropped between its slot's grab and its publish leaving a typed
-//! slot in no chain, its record naming a live directory as its parent. The slot is Discarded from
-//! its grab to its publish, so a dropped attach leaves a detached slot, counted as one. Each
-//! scenario drops its attach at every point it parks at; the serialize scenario pins that the slot
-//! in flight keeps the name it stored through a save's repack.
+//! A dropped add or change, the attach half: an attach dropped between its slot's grab and its
+//! publish leaving a typed slot in no chain, its record naming a live directory as its parent. The
+//! slot is Discarded from its grab to its publish, so a dropped attach leaves a detached slot,
+//! counted as one. Each scenario drops its attach at every point it parks at; the serialize
+//! scenario pins that the slot in flight keeps the name it stored through a save's repack.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -56,7 +56,7 @@ fn attaching(
 #[test]
 fn a_served_create_dropped_at_every_point_leaves_no_slot_outside_every_chain() {
     explore(
-        "h8: a served create dropped at every point",
+        "a served create dropped at every point",
         true,
         false,
         vec![
@@ -78,7 +78,7 @@ fn a_served_create_dropped_at_every_point_leaves_no_slot_outside_every_chain() {
 #[test]
 fn a_checked_create_dropped_at_every_point_leaves_no_slot_outside_every_chain() {
     explore(
-        "h8: a checked create dropped at every point",
+        "a checked create dropped at every point",
         false,
         false,
         vec![attaching(|c| {
@@ -93,7 +93,7 @@ fn a_checked_create_dropped_at_every_point_leaves_no_slot_outside_every_chain() 
 #[test]
 fn an_add_dropped_at_every_point_leaves_no_slot_outside_every_chain() {
     explore(
-        "h8: an add dropped at every point",
+        "an add dropped at every point",
         false,
         false,
         vec![attaching(|c| {
@@ -111,7 +111,7 @@ fn an_add_dropped_at_every_point_leaves_no_slot_outside_every_chain() {
 #[test]
 fn an_attach_alongside_a_save_keeps_its_name() {
     explore(
-        "h8: an attach alongside a save",
+        "an attach alongside a save",
         false,
         true,
         vec![

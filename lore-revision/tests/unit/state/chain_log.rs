@@ -208,7 +208,7 @@ async fn own_prepends_counted_in_a_mark_never_make_it_stale() {
     .await;
 }
 
-/// H9: a reattach puts a node at the head, the head seen among them, which leaves what was
+/// A reattach puts a node at the head, the head seen among them, which leaves what was
 /// prepended since behind it. A search since that head finds what was added before the
 /// reattach, or answers that it cannot tell; it never answers that nothing was added.
 #[tokio::test]

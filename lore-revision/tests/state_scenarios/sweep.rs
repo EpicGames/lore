@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The sweep of detached slots (C15) and its served form. Each scenario leaves slots neither live
-//! nor free as production leaves them: adds and attaches dropped between their grab and their
-//! publish, a discard failing part way on a store that fails its reads, the C API delete's pending
-//! queue, a VFS provider's removals; then sweeps at a quiescent point and checks that every such
-//! slot is freed, once, nothing live is, and on a served State nothing the provider retains. A root
-//! whose subtree reaches a block that fails to load stays for a later sweep, and every chain mark
-//! and absence proof taken before a sweep that freed a slot answers stale after it, as a slot it
-//! freed may be taken again, while those taken after stand.
+//! The sweep of detached slots (the contract's Sweeps) and its served form. Each scenario leaves
+//! slots neither live nor free as production leaves them: adds and attaches dropped between their
+//! grab and their publish, a discard failing part way on a store that fails its reads, the C API
+//! delete's pending queue, a VFS provider's removals; then sweeps at a quiescent point and checks
+//! that every such slot is freed, once, nothing live is, and on a served State nothing the provider
+//! retains. A root whose subtree reaches a block that fails to load stays for a later sweep, and
+//! every chain mark and absence proof taken before a sweep that freed a slot answers stale after
+//! it, as a slot it freed may be taken again, while those taken after stand.
 //!
 //! The explored ones run under the model, which holds a sweep made through the catalogue's call to
 //! the plan it reads as the call begins ([`crate::harness::model::Model`]), and the checkpoint,
