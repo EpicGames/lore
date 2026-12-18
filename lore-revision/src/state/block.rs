@@ -45,6 +45,8 @@ use crate::repository::RepositoryContext;
 use crate::repository::is_reserved_node_name;
 use crate::state::State;
 use crate::state::StateError;
+use crate::state::node::discard::SLOT_WORDS;
+use crate::state::node::discard::free_list_slots;
 use crate::util::path::resolves_elsewhere;
 
 /// Identifier of a node within a revision tree.
@@ -966,6 +968,23 @@ pub struct NodeBlockData {
 
 impl ReadBoxFromImmutable for NodeBlockData {}
 block_payload_on_tree_heap!(NodeBlockData, ZeroHeapAlloc, CloneHeapAlloc);
+
+impl NodeBlockData {
+    /// The slots on the free list, from its head along each slot's sibling link. The walk takes
+    /// at most the stored unused count and at most [`BLOCK_NODE_COUNT`] steps, the most a list of
+    /// distinct slots holds, and ends at a link that leaves the block, such as [`INVALID_NODE`]. A
+    /// list that cycles yields its slots again, up to the step bound.
+    pub fn free_list(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut at = self.node_unused as usize;
+        (0..(self.node_unused_count as usize).min(BLOCK_NODE_COUNT)).map_while(move |_| {
+            let slot = at;
+            (slot < BLOCK_NODE_COUNT).then(|| {
+                at = self.node[slot].sibling as usize;
+                slot
+            })
+        })
+    }
+}
 
 /// A block of nodes, 45184 bytes - 128 byte metadata, 512 nodes (96 bytes each)
 #[repr(C)]
@@ -3590,24 +3609,27 @@ impl NodeBlockReader<'_> {
             && self.lock.data.node_count == BLOCK_NODE_COUNT as u32
     }
 
+    /// Whether the slot at `node_index` holds a node: below the node count and off the free list
+    /// ([`NodeBlockData::free_list`]).
     pub fn is_node_in_use(&self, node_index: usize) -> bool {
-        if node_index >= self.lock.data.node_count as usize {
-            return false;
-        }
+        node_index < self.lock.data.node_count as usize
+            && !self.lock.data.free_list().any(|slot| slot == node_index)
+    }
 
-        // Check if one of the unused nodes
-        let mut unused_count = self.lock.data.node_unused_count;
-        let mut unused = self.lock.data.node_unused;
-        while unused != INVALID_NODE && unused_count > 0 {
-            let unused_index = Node::index(unused);
-            if unused_index == node_index {
-                return false;
+    /// The slots in use, as [`Self::is_node_in_use`] tells each, a bit for each slot: the slots
+    /// below the node count, less those on the free list ([`free_list_slots`]). Walks the free
+    /// list once for the whole block, where [`Self::is_node_in_use`] walks it once for each slot.
+    pub fn nodes_in_use(&self) -> [u64; SLOT_WORDS] {
+        let free = free_list_slots(&self.lock.data);
+        let node_count = (self.lock.data.node_count as usize).min(BLOCK_NODE_COUNT);
+        let mut in_use = [0u64; SLOT_WORDS];
+        for (word, bits) in in_use.iter_mut().enumerate() {
+            let first = word * 64;
+            if node_count > first {
+                *bits = (u64::MAX >> (64 - (node_count - first).min(64))) & !free[word];
             }
-            unused = self.lock.data.node[unused_index].sibling;
-            unused_count -= 1;
         }
-
-        true
+        in_use
     }
 }
 
@@ -4016,18 +4038,14 @@ impl NodeBlockRuntimeData {
         }
         let mut new_name = HeapBuf::with_capacity_in(lock.name.capacity(), lock.name.allocator());
 
-        let node_count = lock.data.node_count as usize;
-        // A broken list ends at the first slot it reaches that is not Discarded, which keeps its
-        // name with every slot past it.
+        let node_count = (lock.data.node_count as usize).min(BLOCK_NODE_COUNT);
+        // A broken list ends at the first slot it reaches that is not Discarded or not below the
+        // node count, which keeps its name with every slot past it.
         let mut free = [0u64; BLOCK_NODE_COUNT / 64];
-        let mut at = lock.data.node_unused as usize;
-        // Bounded by the slots too, so a broken count cannot loop over a cycle of Discarded slots.
-        for _ in 0..lock.data.node_unused_count.min(node_count as u32) {
-            if at >= node_count || lock.data.node[at].flags & NodeFlags::Discarded == 0 {
-                break;
-            }
+        for at in lock.data.free_list().take_while(|&at| {
+            at < node_count && lock.data.node[at].flags & NodeFlags::Discarded != 0
+        }) {
             free[at / 64] |= 1 << (at % 64);
-            at = lock.data.node[at].sibling as usize;
         }
         for node_index in 0..node_count {
             if free[node_index / 64] & (1 << (node_index % 64)) != 0 {

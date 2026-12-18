@@ -544,6 +544,31 @@ async fn push_linear_revisions(
     signatures
 }
 
+/// Pushes `revision` to `branch`, storing it onto the latest revision.
+async fn push_revision(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    revision: Hash,
+) -> Result<PushResult, tonic::Status> {
+    push(
+        repository.clone(),
+        None,
+        branch,
+        revision,
+        crate::util::test_support::PUSH_ANY,
+        false,
+        false,
+        DEFAULT_HISTORY_STEP_SIZE,
+        RevisionListAcceleration::default(),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
+    )
+    .await
+}
+
 /// Push a merge revision whose `parent_other` carries a much higher
 /// revision number, so the branch's revision number jumps to
 /// `other_revision_number + 1` and skips the numbers in between.
@@ -1802,6 +1827,114 @@ mod push {
             }))
             .await;
         }
+    }
+
+    /// Sets the file metadata blob of `node` in `state` to `metadata`.
+    async fn set_file_metadata(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        node: NodeID,
+        metadata: Hash,
+    ) {
+        let metadata_node = node_to_file_metadata(node);
+        let block_index = NodeFileMetadataBlock::index(metadata_node);
+        let block = state
+            .block_file_metadata(repository.clone(), block_index)
+            .await
+            .expect("Failed to read the file metadata block");
+        block
+            .write()
+            .node(NodeFileMetadata::index(metadata_node))
+            .metadata = metadata;
+        block.write().mark_dirty();
+        state.block_file_metadata_modified(block, block_index);
+        state.mark_dirty();
+    }
+
+    /// A push adding a file in a slot no node of its parent uses, whose metadata blob the parent
+    /// held for that slot and the server does not hold, is refused naming the blob's address,
+    /// and leaves the latest revision.
+    #[tokio::test]
+    async fn a_node_added_in_a_slot_holding_its_metadata_unused_names_the_missing_blob() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            let blob = random::<Hash>();
+            let file = |name: &str| Node {
+                flags: NodeFlags::File.bits(),
+                name_hash: lore_storage::hash::hash_string(name),
+                ..Default::default()
+            };
+
+            let parent =
+                new_revision(&repository, branch, Hash::default(), Hash::default(), 1).await;
+            let discarded = parent
+                .node_add(
+                    repository.clone(),
+                    ROOT_NODE,
+                    file("discarded"),
+                    "discarded",
+                )
+                .await
+                .expect("node_add");
+            state::node_discard_fused(parent.clone(), repository.clone(), discarded)
+                .await
+                .expect("discard the node");
+            set_file_metadata(&repository, &parent, discarded, blob).await;
+            parent
+                .serialize(repository.clone(), &get_write_token())
+                .await
+                .expect("serialize state");
+            let latest = push_revision(&repository, branch, parent.revision())
+                .await
+                .expect("a blob in a slot no node uses is not collected")
+                .revision;
+
+            let state = State::deserialize(repository.clone(), latest)
+                .await
+                .expect("load the parent");
+            state.set_parent_self(latest);
+            state.set_revision_number(2);
+            let added = state
+                .node_add(repository.clone(), ROOT_NODE, file("added"), "added")
+                .await
+                .expect("node_add");
+            assert_eq!(added, discarded, "the add takes the slot no node uses");
+            set_file_metadata(&repository, &state, added, blob).await;
+            state
+                .serialize(repository.clone(), &get_write_token())
+                .await
+                .expect("serialize state");
+
+            let Err(status) = push_revision(&repository, branch, state.revision()).await else {
+                panic!("a revision whose added node names a missing blob cannot be pushed");
+            };
+            assert_eq!(status.code(), Code::FailedPrecondition);
+            match lore_transport::ProtocolError::from(status) {
+                lore_transport::ProtocolError::AddressNotFound(named) => assert_eq!(
+                    named.address,
+                    lore_base::error::AddressNotFound::from(Address::zero_context_hash(blob))
+                        .address,
+                ),
+                error => panic!("a missing blob is refused as one: {error:?}"),
+            }
+            assert_eq!(
+                branch::load_latest_local(repository.clone(), branch)
+                    .await
+                    .expect("load the latest revision"),
+                latest,
+                "a refused push leaves the latest revision"
+            );
+        }))
+        .await;
     }
 
     /// Pushes `revision` to `branch`, merging it on the server where the branch moved past its
@@ -3706,30 +3839,6 @@ mod refused_names {
             .serialize(repository.clone(), &get_write_token())
             .await
             .expect("serialize the revision")
-    }
-
-    async fn push_revision(
-        repository: &Arc<RepositoryContext>,
-        branch: BranchId,
-        revision: Hash,
-    ) -> Result<PushResult, tonic::Status> {
-        push(
-            repository.clone(),
-            None,
-            branch,
-            revision,
-            crate::util::test_support::PUSH_ANY,
-            false,
-            false,
-            DEFAULT_HISTORY_STEP_SIZE,
-            RevisionListAcceleration::default(),
-            &mut PushReport::new(
-                PushHandler::Legacy,
-                Default::default(),
-                DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
-            ),
-        )
-        .await
     }
 
     /// The status a push of `revision` to `branch` fails with.

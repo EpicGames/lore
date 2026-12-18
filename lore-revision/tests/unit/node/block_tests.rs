@@ -249,6 +249,183 @@ async fn add_delete() {
         .expect("Test task failed");
 }
 
+/// The slots in use `nodes_in_use` gives are those `is_node_in_use` tells of
+/// each slot, for node counts at and around the bitmap's word boundaries, with an unused chain
+/// that crosses words.
+#[test]
+fn nodes_in_use_matches_each_slot_across_words() {
+    for count in [0, 1, 63, 64, 65, BLOCK_NODE_COUNT] {
+        let block = NodeBlock::new_zeroed();
+        for _ in 0..count {
+            block.write_for_tests().grab_node_unused(0);
+        }
+        let mut discarded = [1, 63, 64, count / 2, count.saturating_sub(1)]
+            .into_iter()
+            .filter(|&index| index < count)
+            .collect::<Vec<_>>();
+        discarded.sort_unstable();
+        discarded.dedup();
+        for &index in &discarded {
+            block.write_for_tests().discard_node(0, index);
+        }
+        let reader = block.read();
+        let in_use = reader.nodes_in_use();
+        for slot in 0..BLOCK_NODE_COUNT {
+            assert_eq!(
+                in_use[slot / 64] & (1 << (slot % 64)) != 0,
+                reader.is_node_in_use(slot),
+                "slot {slot} of {count}"
+            );
+        }
+        assert_eq!(
+            in_use
+                .iter()
+                .map(|word| word.count_ones() as usize)
+                .sum::<usize>(),
+            count - discarded.len(),
+            "{count} nodes"
+        );
+    }
+}
+
+/// Each slot's answer from `nodes_in_use` and from `is_node_in_use` for `block`, a bit per slot
+/// for each.
+fn in_use_both_ways(block: &NodeBlock) -> ([u64; BLOCK_NODE_COUNT / 64], [bool; BLOCK_NODE_COUNT]) {
+    let reader = block.read();
+    (
+        reader.nodes_in_use(),
+        std::array::from_fn(|slot| reader.is_node_in_use(slot)),
+    )
+}
+
+/// A free list whose links cycle inside the block, under a stored count far above the slots of a
+/// block, is walked for at most `BLOCK_NODE_COUNT` steps, and `nodes_in_use` and
+/// `is_node_in_use` both mark exactly the slots on the cycle free.
+#[test]
+fn a_cycling_free_list_walk_is_bounded_by_the_slots_of_a_block() {
+    let block = NodeBlock::new_zeroed();
+    {
+        let mut writer = block.write_for_tests();
+        let data = writer.node_block();
+        data.node_count = 6;
+        data.node_unused = 1;
+        data.node_unused_count = u32::MAX;
+        data.node[1].sibling = 2;
+        data.node[2].sibling = 4;
+        data.node[4].sibling = 2;
+    }
+    let reader = block.read();
+    assert_eq!(reader.node_block().free_list().nth(BLOCK_NODE_COUNT), None);
+    let mut on_list = reader.node_block().free_list().collect::<Vec<_>>();
+    on_list.sort_unstable();
+    on_list.dedup();
+    assert_eq!(on_list, [1, 2, 4]);
+    drop(reader);
+    let (in_use, each) = in_use_both_ways(&block);
+    let mut expected = [0u64; BLOCK_NODE_COUNT / 64];
+    expected[0] = 0b10_1001;
+    assert_eq!(in_use, expected);
+    for (slot, &used) in each.iter().enumerate() {
+        assert_eq!(
+            used,
+            in_use[slot / 64] & (1 << (slot % 64)) != 0,
+            "slot {slot}"
+        );
+    }
+}
+
+/// A free list under a stored count larger than the list answers as under its true count,
+/// whether the list ends at `INVALID_NODE`, as a discard leaves it, or, malformed, at a link that
+/// leaves the block.
+#[test]
+fn a_free_list_under_a_stored_count_above_its_length_answers_as_under_its_true_count() {
+    for leaves in [false, true] {
+        let block = NodeBlock::new_zeroed();
+        for _ in 0..100 {
+            block.write_for_tests().grab_node_unused(1);
+        }
+        for index in [3, 64, 70, 99] {
+            block.write_for_tests().discard_node(1, index);
+        }
+        if leaves {
+            let mut writer = block.write_for_tests();
+            let data = writer.node_block();
+            let last = data.free_list().last().expect("a free slot");
+            data.node[last].sibling = NodeBlock::node_id(1, 5);
+        }
+        let true_count = in_use_both_ways(&block);
+        let on_list = block.read().node_block().free_list().collect::<Vec<_>>();
+        assert_eq!(on_list, [99, 70, 64, 3], "leaves {leaves}");
+        block.write_for_tests().node_block().node_unused_count = u32::MAX;
+        assert_eq!(in_use_both_ways(&block), true_count, "leaves {leaves}");
+        assert_eq!(
+            block.read().node_block().free_list().collect::<Vec<_>>(),
+            on_list,
+            "leaves {leaves}"
+        );
+    }
+}
+
+/// A block of three named slots in block 1, `live`, `freed` and `after`, with `freed` on the free
+/// list and a repack of its name table asked for.
+fn block_to_repack() -> (Arc<NodeBlock>, [usize; 3]) {
+    let block = NodeBlock::new_zeroed();
+    let mut indices = [0; 3];
+    {
+        let mut writer = block.write_for_tests();
+        for (at, name) in ["live", "freed", "after"].into_iter().enumerate() {
+            let index = Node::index(writer.grab_node_unused(1));
+            let (offset, length) = writer.node_name_store(name, 0, 0).expect("the name stores");
+            let node = writer.node(index);
+            node.flags = NodeFlags::File.bits();
+            node.name_offset = offset;
+            node.name_length = length;
+            indices[at] = index;
+        }
+        writer.discard_node(1, indices[1]);
+        writer.node_block().flags |= NodeBlockFlags::RepackNametable.bits();
+    }
+    (block, indices)
+}
+
+/// A block whose stored node and unused counts exceed the slots of a block repacks its name table
+/// as its well-formed twin does, without indexing past the slots: whether its free list ends at
+/// `INVALID_NODE` or at a link to a slot past the block's slots but below the stored node count.
+#[test]
+fn a_repack_under_stored_counts_past_the_slots_of_a_block_repacks_as_under_its_true_counts() {
+    let (well_formed, indices) = block_to_repack();
+    well_formed.write_for_tests().node_name_repack();
+    let table = well_formed.read().clone_name_table();
+    assert_eq!(&table[..], &b"liveafter"[..]);
+    for links_past_the_slots in [false, true] {
+        let (block, _) = block_to_repack();
+        {
+            let mut writer = block.write_for_tests();
+            let data = writer.node_block();
+            data.node_count = (BLOCK_NODE_COUNT + 100) as u32;
+            data.node_unused_count = u32::MAX;
+            if links_past_the_slots {
+                data.node[indices[1]].sibling = (BLOCK_NODE_COUNT + 50) as u32;
+            }
+            writer.node_name_repack();
+        }
+        assert_eq!(
+            block.read().clone_name_table(),
+            table,
+            "links past the slots {links_past_the_slots}"
+        );
+        for (at, name) in [(0, "live"), (2, "after")] {
+            assert_eq!(
+                block
+                    .node_name_clone(NodeBlock::node_id(1, indices[at]))
+                    .expect("the name reads"),
+                name,
+                "links past the slots {links_past_the_slots}"
+            );
+        }
+    }
+}
+
 /// Helper to set an inline name on a `NodeV0`.
 fn v0_set_inline_name(node: &mut lore_revision::node::NodeV0, name: &str) {
     assert!(

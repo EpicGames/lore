@@ -13184,8 +13184,8 @@ pub fn collect_new_fragments(
 /// The addresses of the fragments `state_to` holds that `state_from` does not, that
 /// `collection` keeps, sorted and deduplicated.
 ///
-/// `tracker` counts the store lookups of the collection's walks, and the reads of metadata blobs
-/// named by changed file metadata blocks.
+/// `tracker` counts the store lookups of the collection's walks, and the reads of the file metadata
+/// blobs [`collect_new_node_metadata_fragments`] collects.
 ///
 /// Fails as [`InvalidArguments`] where a directory `state_to` adds or changes against
 /// `state_from`, or the root, holds two children of one name hash ([`folded_pair`]).
@@ -13255,9 +13255,10 @@ pub async fn collect_fragments(
             tracker
                 .time_step(CollectStep::FromNodeBlocks, async move {
                     // Blocks are never fragmented, safe to not call collect_new_addresses
-                    let mut addresses = collect_node_blocks(repository, state).await?;
+                    let by_index = collect_node_blocks(repository, state).await?;
+                    let mut addresses = by_index.clone();
                     addresses.sort_unstable();
-                    Ok(addresses)
+                    Ok((by_index, addresses))
                 })
                 .await
         }
@@ -13271,9 +13272,10 @@ pub async fn collect_fragments(
             tracker
                 .time_step(CollectStep::ToNodeBlocks, async move {
                     // Blocks are never fragmented, safe to not call collect_new_addresses
-                    let mut addresses = collect_node_blocks(repository, state).await?;
+                    let by_index = collect_node_blocks(repository, state).await?;
+                    let mut addresses = by_index.clone();
                     addresses.sort_unstable();
-                    Ok(addresses)
+                    Ok((by_index, addresses))
                 })
                 .await
         }
@@ -13363,26 +13365,26 @@ pub async fn collect_fragments(
     // Get the diff of the node blocks addresses
     let from_block_address = from_block_address.await;
     let to_block_address = to_block_address.await;
-    let from_block_address = match from_block_address
+    let (from_block_by_index, from_block_address) = match from_block_address
         .internal("Task failure")
         .map_err(StateError::from)
         .flatten()
     {
-        Ok(address) => address,
+        Ok(addresses) => addresses,
         Err(err) => {
             failure = failure.or(Some(err));
-            vec![]
+            (vec![], vec![])
         }
     };
-    let to_block_address = match to_block_address
+    let (to_block_by_index, to_block_address) = match to_block_address
         .internal("Task failure")
         .map_err(StateError::from)
         .flatten()
     {
-        Ok(address) => address,
+        Ok(addresses) => addresses,
         Err(err) => {
             failure = failure.or(Some(err));
-            vec![]
+            (vec![], vec![])
         }
     };
     let from_len = from_block_address.len();
@@ -13527,24 +13529,30 @@ pub async fn collect_fragments(
                     continue;
                 }
 
-                let from_block_address = from_file_metadata_block_address.get(block_index).cloned();
-                if from_block_address != Some(*to_block_address) {
+                let blocks = BlockAddresses {
+                    file_metadata_from: from_file_metadata_block_address.get(block_index).copied(),
+                    file_metadata_to: *to_block_address,
+                    node_from: from_block_by_index.get(block_index).copied(),
+                    node_to: to_block_by_index.get(block_index).copied(),
+                };
+                let file_metadata_changed = blocks.file_metadata_changed();
+                if file_metadata_changed {
                     new_file_metadata_address.push(*to_block_address);
-
-                    // Check which metadata is new
+                }
+                if file_metadata_changed || blocks.node_from != blocks.node_to {
                     let repository = repository.clone();
+                    let state_from = state_from.clone();
                     let state_to = state_to.clone();
-                    let to_block_address = *to_block_address;
                     let tracker = tracker.clone();
                     let blob_tasks = blob_tasks.clone();
                     blob_tasks.add();
                     lore_spawn!(tasks, async move {
                         let addresses = collect_new_node_metadata_fragments(
                             repository,
+                            state_from,
                             state_to,
-                            from_block_address,
-                            to_block_address,
                             block_index,
+                            blocks,
                             tracker,
                         )
                         .await;
@@ -14182,50 +14190,107 @@ fn collect_metadata_address_refs(
     Ok(())
 }
 
-/// The addresses of the file metadata the block at `block_address_to` changes against the block at
-/// `block_address_from`, for the nodes `state_to` uses, and of the binary values that metadata
-/// holds, unwalked.
+/// The addresses of the file metadata blocks and node blocks at one block index of the earlier and
+/// the later state of a collection ([`collect_new_node_metadata_fragments`]).
+#[derive(Clone, Copy)]
+struct BlockAddresses {
+    /// `None` where the earlier state's file metadata block list holds no entry at the index.
+    file_metadata_from: Option<Address>,
+    file_metadata_to: Address,
+    /// `None` where the earlier state's node block list holds no entry at the index.
+    node_from: Option<Address>,
+    /// `None` where the later state's node block list holds no entry at the index.
+    node_to: Option<Address>,
+}
+
+impl BlockAddresses {
+    /// Whether the file metadata block at the index differs between the two states.
+    fn file_metadata_changed(&self) -> bool {
+        self.file_metadata_from != Some(self.file_metadata_to)
+    }
+}
+
+/// The addresses of the file metadata blobs at block `block_index` of `state_to` that
+/// `state_from` does not hold for the same slot, and of the binary values that metadata holds,
+/// unwalked, `blocks` naming the blocks at that index of both.
+///
+/// A slot's blob is collected where a node of `state_to` uses the slot and its hash is not zero,
+/// unless `state_from` holds the same hash in the slot with a node in use there: the value of a
+/// slot no node uses counts as unset, as the collection of `state_from` skipped it. A block index
+/// `state_from`'s node block list holds no address for has no slot in use.
+///
+/// Reads the earlier node block only where the node block at the index changed, and the file
+/// metadata blocks only where the file metadata block changed or a node came into use in a slot.
 async fn collect_new_node_metadata_fragments(
     repository: Arc<RepositoryContext>,
+    state_from: Arc<State>,
     state_to: Arc<State>,
-    block_address_from: Option<Address>,
-    block_address_to: Address,
     block_index: usize,
+    blocks: BlockAddresses,
     tracker: Arc<StoreRequestTracker>,
 ) -> Result<Vec<Address>, StateError> {
-    let metadata_block_from = if let Some(address) = block_address_from {
-        NodeFileMetadataBlockData::read_box_from_immutable_compat(repository.clone(), address, true)
-            .await
-            .forward::<StateError>("Failed to deserialize metadata")?
-    } else {
-        NodeFileMetadataBlockData::new_from_heap_zeroed()
+    let in_use_to = state_to
+        .block(repository.clone(), block_index)
+        .await?
+        .read()
+        .nodes_in_use();
+    let in_use_from = match blocks.node_from {
+        _ if blocks.node_from == blocks.node_to => in_use_to,
+        Some(address) if !address.hash.is_zero() => state_from
+            .block(repository.clone(), block_index)
+            .await?
+            .read()
+            .nodes_in_use(),
+        _ => [0; node::discard::SLOT_WORDS],
     };
+    let file_metadata_changed = blocks.file_metadata_changed();
+    if !file_metadata_changed
+        && in_use_to
+            .iter()
+            .zip(&in_use_from)
+            .all(|(to, from)| to & !from == 0)
+    {
+        return Ok(vec![]);
+    }
 
     let metadata_block_to = NodeFileMetadataBlockData::read_box_from_immutable_compat(
         repository.clone(),
-        block_address_to,
+        blocks.file_metadata_to,
         true,
     )
     .await
     .forward::<StateError>("Failed to deserialize metadata")?;
+    let metadata_block_from = match blocks.file_metadata_from {
+        _ if !file_metadata_changed => None,
+        Some(address) => Some(
+            NodeFileMetadataBlockData::read_box_from_immutable_compat(
+                repository.clone(),
+                address,
+                true,
+            )
+            .await
+            .forward::<StateError>("Failed to deserialize metadata")?,
+        ),
+        None => Some(NodeFileMetadataBlockData::new_from_heap_zeroed()),
+    };
+    let metadata_block_from = metadata_block_from.as_deref().unwrap_or(&metadata_block_to);
 
     let mut metadata_blobs = vec![];
-    {
-        let node_block_to = state_to.block(repository.clone(), block_index).await?;
-        let node_block_to = node_block_to.read();
-
-        for node_index in 0..metadata_block_to.node.len() {
-            let metadata_hash = metadata_block_to.node[node_index].metadata;
-            if metadata_block_from.node[node_index].metadata == metadata_hash
-                || metadata_hash.is_zero()
+    for (word, (&to, &from)) in in_use_to.iter().zip(&in_use_from).enumerate() {
+        let came_into_use = to & !from;
+        let mut slots = to;
+        while slots != 0 {
+            let bit = slots.trailing_zeros() as usize;
+            slots &= slots - 1;
+            let slot = word * 64 + bit;
+            let metadata_hash = metadata_block_to.node[slot].metadata;
+            if metadata_hash.is_zero()
+                || (metadata_block_from.node[slot].metadata == metadata_hash
+                    && came_into_use & (1 << bit) == 0)
             {
                 continue;
             }
-
-            // We need to check if the node is actually in use or old stale data
-            if node_block_to.is_node_in_use(node_index) {
-                metadata_blobs.push(Address::zero_context_hash(metadata_hash));
-            }
+            metadata_blobs.push(Address::zero_context_hash(metadata_hash));
         }
     }
 

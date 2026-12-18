@@ -5320,6 +5320,359 @@ mod collect_fragment_lists {
         .await;
     }
 
+    /// File metadata blobs, each naming a leaf of its own, for the collections of a node added in
+    /// a slot whose earlier value no node used.
+    struct SlotMetadata {
+        /// Of the file kept in both revisions, unchanged.
+        kept: Hash,
+        /// Of the file changed between the revisions, in the earlier revision.
+        changed_from: Hash,
+        /// Of the file changed between the revisions, in the later revision.
+        changed_to: Hash,
+        /// Held by the slot of the added node in both revisions.
+        added: Hash,
+        /// Held in the later revision by a slot no node uses.
+        unused: Hash,
+        /// Every blob above and the leaf each names.
+        candidates: HashSet<Address>,
+    }
+
+    impl SlotMetadata {
+        async fn new(fixture: &Fixture) -> Self {
+            let mut candidates = HashSet::new();
+            let mut blobs = [Hash::default(); 5];
+            for (seed, blob) in (10..).zip(blobs.iter_mut()) {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                *blob = metadata_naming(&fixture.repository, leaf).await;
+                candidates.insert(leaf);
+                candidates.insert(Address::zero_context_hash(*blob));
+            }
+            let [kept, changed_from, changed_to, added, unused] = blobs;
+            Self {
+                kept,
+                changed_from,
+                changed_to,
+                added,
+                unused,
+                candidates,
+            }
+        }
+
+        /// The addresses of the blobs `blobs` and the leaf each names.
+        async fn naming(
+            &self,
+            repository: &Arc<RepositoryContext>,
+            blobs: &[Hash],
+        ) -> Vec<Address> {
+            let mut addresses = Vec::with_capacity(2 * blobs.len());
+            for &blob in blobs {
+                let metadata = Metadata::deserialize(repository.clone(), blob)
+                    .await
+                    .expect("Failed to read a metadata blob");
+                addresses.push(Address::zero_context_hash(blob));
+                addresses.push(
+                    metadata
+                        .get_address("value")
+                        .expect("Failed to read the metadata value"),
+                );
+            }
+            sorted(addresses)
+        }
+
+        /// The addresses of `collected` among [`Self::candidates`], sorted.
+        fn among(&self, collected: &[Address]) -> Vec<Address> {
+            sorted(
+                collected
+                    .iter()
+                    .filter(|address| self.candidates.contains(address))
+                    .copied()
+                    .collect(),
+            )
+        }
+    }
+
+    /// The slots of the earlier revision ([`earlier_with_an_unused_slot`]).
+    struct EarlierSlots {
+        changed: NodeID,
+        added: NodeID,
+    }
+
+    /// A stored revision holding the files `kept` and `changed`, with the blobs
+    /// [`SlotMetadata::kept`] and [`SlotMetadata::changed_from`], and the blob
+    /// [`SlotMetadata::added`] in the slot of a discarded node, which no node uses: its signature
+    /// and its slots.
+    async fn earlier_with_an_unused_slot(
+        fixture: &Fixture,
+        metadata: &SlotMetadata,
+    ) -> (Hash, EarlierSlots) {
+        let repository = &fixture.repository;
+        let state = State::new();
+        let mut nodes = [0 as NodeID; 3];
+        for (seed, (name, node)) in
+            (20..).zip(["kept", "changed", "discarded"].iter().zip(&mut nodes))
+        {
+            let content = Address::zero_context_hash(fixture.leaf(seed).await);
+            *node = state
+                .node_add(
+                    repository.clone(),
+                    ROOT_NODE,
+                    file_node(name, content),
+                    name,
+                )
+                .await
+                .expect("Failed to add a file");
+        }
+        let [kept, changed, discarded] = nodes;
+        lore_revision::state::node_discard_fused(state.clone(), repository.clone(), discarded)
+            .await
+            .expect("Failed to discard a node");
+        set_file_metadata(&state, repository, kept, metadata.kept).await;
+        set_file_metadata(&state, repository, changed, metadata.changed_from).await;
+        set_file_metadata(&state, repository, discarded, metadata.added).await;
+        let signature = state
+            .serialize(repository.clone(), &fixture.test_repository.write_token)
+            .await
+            .expect("Failed to serialize the state");
+        (
+            signature,
+            EarlierSlots {
+                changed,
+                added: discarded,
+            },
+        )
+    }
+
+    /// The revision `earlier` with the file `added` in the slot of its discarded node, given the
+    /// blob [`SlotMetadata::added`], stored and read back.
+    async fn later_adding_in_the_unused_slot(
+        fixture: &Fixture,
+        earlier: Hash,
+        slots: &EarlierSlots,
+        metadata: &SlotMetadata,
+        edit: impl AsyncFnOnce(&Arc<State>),
+    ) -> Arc<State> {
+        let repository = &fixture.repository;
+        let state = State::deserialize(repository.clone(), earlier)
+            .await
+            .expect("Failed to deserialize the state");
+        let content = Address::zero_context_hash(fixture.leaf(30).await);
+        let added = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                file_node("added", content),
+                "added",
+            )
+            .await
+            .expect("Failed to add a file");
+        assert_eq!(added, slots.added, "the add takes the slot no node uses");
+        set_file_metadata(&state, repository, added, metadata.added).await;
+        edit(&state).await;
+        let signature = state
+            .serialize(repository.clone(), &fixture.test_repository.write_token)
+            .await
+            .expect("Failed to serialize the state");
+        State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize the state")
+    }
+
+    /// Whether the node blocks and the file metadata blocks at index 0 of `from` and `to` differ.
+    async fn blocks_changed(
+        repository: &Arc<RepositoryContext>,
+        from: &State,
+        to: &State,
+    ) -> (bool, bool) {
+        let (from_nodes, from_metadata) = from
+            .block_address_lists(repository.clone())
+            .await
+            .expect("Failed to read the block lists");
+        let (to_nodes, to_metadata) = to
+            .block_address_lists(repository.clone())
+            .await
+            .expect("Failed to read the block lists");
+        (
+            from_nodes.as_type_slice::<Hash>()[0] != to_nodes.as_type_slice::<Hash>()[0],
+            from_metadata.as_type_slice::<Hash>()[0] != to_metadata.as_type_slice::<Hash>()[0],
+        )
+    }
+
+    /// Checks that the blocks at index 0 of the revision `earlier` and of `state_to` change as
+    /// `changed` says, node block first, and that the collections [`Collection::New`] and
+    /// [`Collection::Recovery`] of `state_to` against `earlier` keep `expected` of the candidates of
+    /// `metadata`, reading one metadata blob for each two addresses of `expected`.
+    async fn assert_collected(
+        fixture: &Fixture,
+        earlier: Hash,
+        state_to: &Arc<State>,
+        metadata: &SlotMetadata,
+        changed: (bool, bool),
+        expected: &[Address],
+    ) {
+        let repository = &fixture.repository;
+        for collection in [Collection::New, Collection::Recovery] {
+            let state_from = State::deserialize(repository.clone(), earlier)
+                .await
+                .expect("Failed to deserialize the state");
+            assert_eq!(
+                blocks_changed(repository, &state_from, state_to).await,
+                changed
+            );
+            let tracker = Arc::new(StoreRequestTracker::default());
+            let collected = collect_fragments(
+                fixture.collecting.clone(),
+                state_from,
+                state_to.clone(),
+                collection,
+                tracker.clone(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{collection:?} collects: {err:?}"));
+            assert_eq!(metadata.among(&collected), expected, "{collection:?}");
+            assert_eq!(
+                tracker.metadata_reads(),
+                expected.len() as u64 / 2,
+                "{collection:?}"
+            );
+        }
+    }
+
+    /// The metadata blob of a node added in a slot no node used, which the earlier revision held
+    /// for that slot, is collected with the leaf it names where the file metadata block changed,
+    /// beside the changed blob of a file of both revisions. The unchanged blob of a file of both
+    /// revisions and a blob in a slot no node uses in the later revision are not.
+    #[tokio::test]
+    async fn the_metadata_of_a_node_added_where_its_file_metadata_block_changed_is_collected() {
+        with_fixture(None, |fixture| async move {
+            let repository = fixture.repository.clone();
+            let metadata = SlotMetadata::new(&fixture).await;
+            let (earlier, slots) = earlier_with_an_unused_slot(&fixture, &metadata).await;
+            let unused_slot: NodeID = 200;
+            let state_to = later_adding_in_the_unused_slot(
+                &fixture,
+                earlier,
+                &slots,
+                &metadata,
+                async |state| {
+                    set_file_metadata(state, &repository, slots.changed, metadata.changed_to).await;
+                    set_file_metadata(state, &repository, unused_slot, metadata.unused).await;
+                },
+            )
+            .await;
+            let expected = metadata
+                .naming(&repository, &[metadata.changed_to, metadata.added])
+                .await;
+            assert_collected(
+                &fixture,
+                earlier,
+                &state_to,
+                &metadata,
+                (true, true),
+                &expected,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    /// The metadata blob of a node added in a slot no node used, which the earlier revision held
+    /// for that slot, is collected with the leaf it names where the file metadata block is
+    /// unchanged and the node block changed. The unchanged blob of a file of both revisions is
+    /// not.
+    #[tokio::test]
+    async fn the_metadata_of_a_node_added_where_its_file_metadata_block_is_unchanged_is_collected()
+    {
+        with_fixture(None, |fixture| async move {
+            let repository = fixture.repository.clone();
+            let metadata = SlotMetadata::new(&fixture).await;
+            let (earlier, slots) = earlier_with_an_unused_slot(&fixture, &metadata).await;
+            let state_to =
+                later_adding_in_the_unused_slot(&fixture, earlier, &slots, &metadata, async |_| {})
+                    .await;
+            let expected = metadata.naming(&repository, &[metadata.added]).await;
+            assert_collected(
+                &fixture,
+                earlier,
+                &state_to,
+                &metadata,
+                (true, false),
+                &expected,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    /// A changed node block whose file metadata block is unchanged, and where no node came into
+    /// use in a slot, has no metadata blob collected or read.
+    #[tokio::test]
+    async fn no_metadata_is_collected_where_only_the_node_block_changed_and_no_node_came_into_use()
+    {
+        with_fixture(None, |fixture| async move {
+            let repository = fixture.repository.clone();
+            let metadata = SlotMetadata::new(&fixture).await;
+            let (earlier, slots) = earlier_with_an_unused_slot(&fixture, &metadata).await;
+            let state_to = State::deserialize(repository.clone(), earlier)
+                .await
+                .expect("Failed to deserialize the state");
+            let content = Address::zero_context_hash(fixture.leaf(31).await);
+            state_to
+                .node_modify_staged(
+                    &repository,
+                    slots.changed,
+                    &Content {
+                        mode: 0o644,
+                        size: 10,
+                        address: content,
+                    },
+                )
+                .await
+                .expect("Failed to modify a file");
+            let signature = state_to
+                .serialize(repository.clone(), &fixture.test_repository.write_token)
+                .await
+                .expect("Failed to serialize the state");
+            let state_to = State::deserialize(repository.clone(), signature)
+                .await
+                .expect("Failed to deserialize the state");
+            assert_collected(&fixture, earlier, &state_to, &metadata, (true, false), &[]).await;
+        })
+        .await;
+    }
+
+    /// A changed file metadata block whose node block is unchanged has the blob of the slot that
+    /// changed collected, with the leaf it names, and not the blob of a slot no node uses.
+    #[tokio::test]
+    async fn the_changed_metadata_of_a_node_is_collected_where_its_node_block_is_unchanged() {
+        with_fixture(None, |fixture| async move {
+            let repository = fixture.repository.clone();
+            let metadata = SlotMetadata::new(&fixture).await;
+            let (earlier, slots) = earlier_with_an_unused_slot(&fixture, &metadata).await;
+            let state_to = State::deserialize(repository.clone(), earlier)
+                .await
+                .expect("Failed to deserialize the state");
+            set_file_metadata(&state_to, &repository, slots.changed, metadata.changed_to).await;
+            let signature = state_to
+                .serialize(repository.clone(), &fixture.test_repository.write_token)
+                .await
+                .expect("Failed to serialize the state");
+            let state_to = State::deserialize(repository.clone(), signature)
+                .await
+                .expect("Failed to deserialize the state");
+            let expected = metadata.naming(&repository, &[metadata.changed_to]).await;
+            assert_collected(
+                &fixture,
+                earlier,
+                &state_to,
+                &metadata,
+                (false, true),
+                &expected,
+            )
+            .await;
+        })
+        .await;
+    }
+
     /// A fragment list both a file's content and its metadata name is loaded once across the two
     /// walks of the collection, and its leaves collected.
     #[tokio::test]

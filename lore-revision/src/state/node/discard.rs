@@ -785,16 +785,12 @@ fn free_group(
 /// The words of a bitmap with a bit per slot of a block.
 pub(in crate::state) const SLOT_WORDS: usize = BLOCK_NODE_COUNT / 64;
 
-/// The slots on `data`'s free list, a bit each.
+/// The slots on `data`'s free list, a bit each, from a walk of at most [`BLOCK_NODE_COUNT`] steps
+/// whatever the stored unused count ([`NodeBlockData::free_list`]).
 pub(in crate::state) fn free_list_slots(data: &NodeBlockData) -> [u64; SLOT_WORDS] {
     let mut free = [0u64; SLOT_WORDS];
-    let mut at = data.node_unused as usize;
-    for _ in 0..data.node_unused_count {
-        if at >= BLOCK_NODE_COUNT {
-            break;
-        }
-        free[at / 64] |= 1 << (at % 64);
-        at = data.node[at].sibling as usize;
+    for slot in data.free_list() {
+        free[slot / 64] |= 1 << (slot % 64);
     }
     free
 }
