@@ -4864,6 +4864,542 @@ async fn a_background_pass_leaves_a_store_in_use_for_later() {
     );
 }
 
+/// Counts the eviction and compaction passes that report their start.
+#[derive(Default)]
+struct PassesBegun {
+    evictions: AtomicUsize,
+    compactions: AtomicUsize,
+}
+
+impl lore_storage::gc_event::GcEventSink for PassesBegun {
+    fn eviction_begin(&self, _target_fragments: u64) {
+        self.evictions.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+
+    fn eviction_progress(&self, _evicted: u64) {}
+
+    fn eviction_end(&self, _total_evicted: u64) {}
+
+    fn compaction_begin(&self, _target_bytes: u64) {
+        self.compactions.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+
+    fn compaction_progress(&self, _compacted_bytes: u64) {}
+
+    fn compaction_end(&self, _total_compacted_bytes: u64) {}
+}
+
+/// Starts a write claim in another task of this process and holds it in its epoch advance,
+/// where it holds the lock's gate. Returns the pause to resume it at, and the task.
+async fn hold_an_advance(
+    store: &LocalImmutableStore,
+) -> (
+    Arc<lore_storage::test_util::Pause>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let lock = store.lock.clone().expect("a disk-backed store has a lock");
+    let landed = pause_at(PausePoint::Advanced);
+    let advancing =
+        lore_base::lore_spawn!(async move { lock.acquire(Intent::Write).await.map(drop) });
+    tokio::time::timeout(Duration::from_secs(5), landed.reached.notified())
+        .await
+        .expect("the advance lands");
+    (landed, advancing)
+}
+
+/// Holds the store's flock as another process does: a second description of the lock file
+/// excludes this process's own.
+async fn hold_the_flock_elsewhere(dir: &Path) -> lore_base::fs::lock::FSLock {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        lore_base::fs::lock::FSLock::acquire_exact_path(&dir.join("immutable").join("lock")),
+    )
+    .await
+    .expect("the store's lock is free")
+    .expect("another process takes the store's lock")
+}
+
+/// What `task` returned, failing unless it ends within a minute.
+async fn joined_within_a_minute<T>(task: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), task)
+        .await
+        .expect("the task ends within a minute")
+        .expect("the task completes")
+}
+
+/// Runs `pass` for a call `cancellation` cancels, and returns its task once the pass waits for
+/// the store's lock.
+async fn spawn_waiting_for_the_lock<T: Send + 'static>(
+    cancellation: &lore_base::cancellation::Cancellation,
+    pass: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::on_call;
+    use lore_base::cancellation::test_util::start_sweep;
+
+    let waits = start_sweep(cancellation, 0);
+    let pass = lore_base::lore_spawn!({
+        let cancellation = cancellation.clone();
+        async move { on_call(&cancellation, pass).await }
+    });
+    wait_until(
+        || {
+            waits
+                .sites()
+                .iter()
+                .any(|site| site.file().ends_with("store_lock.rs"))
+        },
+        &pass,
+    )
+    .await;
+    end_sweep(&waits);
+    assert!(!pass.is_finished(), "the pass waits for the lock");
+    pass
+}
+
+/// A store whose one fragment eviction may take and compaction may rewrite.
+async fn store_to_collect(dir: &Path) -> Arc<LocalImmutableStore> {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let store = LocalImmutableStore::new(
+        Some(dir.to_path_buf()),
+        ImmutableStoreSettings {
+            protect_local_fragment: false,
+            ..quiet_settings()
+        },
+    )
+    .await
+    .unwrap();
+    let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
+    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
+    store
+}
+
+/// **A pass that waits for the store waits for a store this process has mid-transition**, rather
+/// than ending with nothing collected as a background pass does, and collects once the
+/// transition ends.
+#[tokio::test]
+async fn a_waiting_pass_collects_a_store_this_process_has_mid_transition() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_waiting_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let compacting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move {
+            store
+                .compact_waiting_for_store(1, None, false, Some(sink))
+                .await
+        }
+    })
+    .await;
+    landed.resume.notify_one();
+    let compacted = joined_within_a_minute(compacting).await;
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert!(compacted.is_ok(), "{compacted:?}");
+    assert_eq!(
+        sink.compactions.load(atomic::Ordering::Relaxed),
+        1,
+        "the compaction pass claims the store and compacts"
+    );
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let evicting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move { store.evict_waiting_for_store(1, false, Some(sink)).await }
+    })
+    .await;
+    landed.resume.notify_one();
+    let evicted = joined_within_a_minute(evicting).await;
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert_eq!(
+        sink.evictions.load(atomic::Ordering::Relaxed),
+        1,
+        "the eviction pass claims the store"
+    );
+    assert!(evicted.unwrap() > 0, "and evicts from it");
+}
+
+/// **A cancel ends a pass that waits for its claim**, before it compacts or evicts anything, and a
+/// later pass collects the store.
+#[tokio::test]
+async fn a_cancel_ends_a_pass_waiting_for_its_claim() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_cancelled_claim_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let cancellation = lore_base::cancellation::Cancellation::new();
+    let compacting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move {
+            store
+                .compact_waiting_for_store(1, None, false, Some(sink))
+                .await
+        }
+    })
+    .await;
+    cancellation.cancel();
+    let compacted = joined_within_a_minute(compacting).await;
+    assert!(
+        compacted.as_ref().is_err_and(StoreError::is_cancelled),
+        "{compacted:?}"
+    );
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let cancellation = lore_base::cancellation::Cancellation::new();
+    let evicting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move { store.evict_waiting_for_store(1, false, Some(sink)).await }
+    })
+    .await;
+    cancellation.cancel();
+    let evicted = joined_within_a_minute(evicting).await;
+    assert!(
+        evicted.as_ref().is_err_and(StoreError::is_cancelled),
+        "{evicted:?}"
+    );
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+    assert_eq!(sink.evictions.load(atomic::Ordering::Relaxed), 0);
+    let evicted = store.clone().evict(1, false, None).await.unwrap();
+    assert!(evicted > 0, "a later pass evicts");
+}
+
+/// **A stop request ends a pass that waits for a claim this process has mid-transition**, before
+/// it compacts or evicts anything, and the stop returns once it has.
+#[tokio::test]
+async fn a_stop_ends_a_pass_waiting_for_a_store_this_process_has_mid_transition() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_stopped_claim_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let compacting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move {
+            store
+                .compact_waiting_for_store(1, None, false, Some(sink))
+                .await
+        }
+    })
+    .await;
+    let evicting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move { store.evict_waiting_for_store(1, false, Some(sink)).await }
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), store.clone().stop_gc(false))
+        .await
+        .expect("the stop returns while the advance holds the lock");
+    let compacted = joined_within_a_minute(compacting).await;
+    let evicted = joined_within_a_minute(evicting).await;
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert_eq!(compacted.unwrap(), None, "the stopped compaction ends");
+    assert_eq!(evicted.unwrap(), 0, "the stopped eviction evicts nothing");
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+    assert_eq!(sink.evictions.load(atomic::Ordering::Relaxed), 0);
+
+    let evicted = store.clone().evict(1, false, None).await.unwrap();
+    assert!(evicted > 0, "a later pass evicts");
+}
+
+/// **A stop request ends a pass that waits for the flock another process holds**, and the stop
+/// returns while the other process still holds it.
+#[tokio::test]
+async fn a_stop_ends_a_pass_waiting_for_a_store_another_process_holds() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_stopped_elsewhere_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let elsewhere = hold_the_flock_elsewhere(dir.as_ref()).await;
+    let evicting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move { store.evict_waiting_for_store(1, false, Some(sink)).await }
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), store.clone().stop_gc(false))
+        .await
+        .expect("the stop returns while another process holds the store");
+    let evicted = joined_within_a_minute(evicting).await;
+    assert_eq!(evicted.unwrap(), 0, "the stopped eviction evicts nothing");
+
+    let compacting = spawn_waiting_for_the_lock(&cancellation, {
+        let (store, sink) = (store.clone(), sink.clone());
+        async move {
+            store
+                .compact_waiting_for_store(1, None, false, Some(sink))
+                .await
+        }
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), store.clone().stop_gc(false))
+        .await
+        .expect("the stop returns while another process holds the store");
+    let compacted = tokio::time::timeout(Duration::from_secs(5), compacting)
+        .await
+        .expect("the stopped compaction ends while another process holds the store")
+        .unwrap();
+    assert_eq!(compacted.unwrap(), None);
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+    assert_eq!(sink.evictions.load(atomic::Ordering::Relaxed), 0);
+
+    drop(elsewhere);
+    let evicted = store.clone().evict(1, false, None).await.unwrap();
+    assert!(evicted > 0, "a later pass evicts once the store is free");
+}
+
+/// **The garbage collection a command asks for waits for a store this process has
+/// mid-transition**, and evicts and compacts once the transition ends.
+#[tokio::test]
+async fn a_requested_collection_waits_for_a_store_this_process_has_mid_transition() {
+    let dir = lore_base::test_util::TempDir::new("is_gc_requested_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let (landed, advancing) = hold_an_advance(&store).await;
+    let collecting = spawn_waiting_for_the_lock(
+        &cancellation,
+        lore_storage::maintenance::gc_waiting_for_store(
+            store.clone(),
+            1,
+            1,
+            false,
+            Some(sink.clone()),
+        ),
+    )
+    .await;
+    landed.resume.notify_one();
+    let collected = joined_within_a_minute(collecting).await;
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert!(collected.is_ok(), "{collected:?}");
+    assert_eq!(sink.evictions.load(atomic::Ordering::Relaxed), 1);
+    assert!(
+        sink.compactions.load(atomic::Ordering::Relaxed) > 0,
+        "and compacts"
+    );
+}
+
+/// **A pass the store's loads fire leaves a store another process holds for later**, as the
+/// periodic passes do, rather than waiting for it.
+#[tokio::test]
+async fn a_load_triggered_pass_leaves_a_store_in_use_for_later() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_fired_busy_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let counters = store.gc_counters().expect("the store collects");
+    counters.set_caps(0, 1, false);
+    let elsewhere = hold_the_flock_elsewhere(dir.as_ref()).await;
+
+    let unclaimed = Arc::strong_count(&store);
+    counters.add_loaded_fragments(2);
+    assert_eq!(
+        Arc::strong_count(&store),
+        unclaimed + 1,
+        "the load fires a pass"
+    );
+    wait_for(
+        async || Arc::strong_count(&store) == unclaimed,
+        "the fired pass ends while another process holds the store",
+    )
+    .await;
+    drop(elsewhere);
+    let evicted = store.clone().evict(1, false, None).await.unwrap();
+    assert!(evicted > 0, "a later pass evicts once the store is free");
+}
+
+/// **A stop request ends a compaction step that waits for its claim to write**, which the step
+/// takes once it holds its permit, and the stop returns while the lock is still in transition.
+#[tokio::test]
+async fn a_stop_ends_a_compaction_waiting_for_its_claim_to_write() {
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::on_call;
+    use lore_base::cancellation::test_util::start_sweep;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_stopped_write_claim_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let measuring = pause_at(PausePoint::Measuring);
+    let waits = start_sweep(&cancellation, 0);
+    let compacting = lore_base::lore_spawn!({
+        let (store, sink, cancellation) = (store.clone(), sink.clone(), cancellation.clone());
+        async move {
+            on_call(
+                &cancellation,
+                store.compact_waiting_for_store(1, None, false, Some(sink)),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), measuring.reached.notified())
+        .await
+        .expect("the step measures the store under its claim to read");
+    let (landed, advancing) = hold_an_advance(&store).await;
+    measuring.resume.notify_one();
+    wait_until(
+        || {
+            waits
+                .sites()
+                .iter()
+                .any(|site| site.file().ends_with("store_lock.rs"))
+        },
+        &compacting,
+    )
+    .await;
+    end_sweep(&waits);
+    assert!(
+        !compacting.is_finished(),
+        "the step waits for its claim to write"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), store.clone().stop_gc(false))
+        .await
+        .expect("the stop returns while the advance holds the lock");
+    let compacted = joined_within_a_minute(compacting).await;
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert_eq!(compacted.unwrap(), None, "the stopped step ends");
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+}
+
+/// **A cancel ends a compaction step that waits for its claim to write**, which the step takes
+/// once it holds its permit, and a later step compacts.
+#[tokio::test]
+async fn a_cancel_ends_a_compaction_waiting_for_its_claim_to_write() {
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::on_call;
+    use lore_base::cancellation::test_util::start_sweep;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_cancelled_write_claim_");
+    let store = store_to_collect(dir.as_ref()).await;
+    let sink = Arc::new(PassesBegun::default());
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let measuring = pause_at(PausePoint::Measuring);
+    let waits = start_sweep(&cancellation, 0);
+    let compacting = lore_base::lore_spawn!({
+        let (store, sink, cancellation) = (store.clone(), sink.clone(), cancellation.clone());
+        async move {
+            on_call(
+                &cancellation,
+                store.compact_waiting_for_store(1, None, false, Some(sink)),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), measuring.reached.notified())
+        .await
+        .expect("the step measures the store under its claim to read");
+    let (landed, advancing) = hold_an_advance(&store).await;
+    measuring.resume.notify_one();
+    wait_until(
+        || {
+            waits
+                .sites()
+                .iter()
+                .any(|site| site.file().ends_with("store_lock.rs"))
+        },
+        &compacting,
+    )
+    .await;
+    end_sweep(&waits);
+    assert!(
+        !compacting.is_finished(),
+        "the step waits for its claim to write"
+    );
+
+    cancellation.cancel();
+    let compacted = joined_within_a_minute(compacting).await;
+    landed.resume.notify_one();
+    joined_within_a_minute(advancing)
+        .await
+        .expect("the advance completes");
+    assert!(
+        compacted.as_ref().is_err_and(StoreError::is_cancelled),
+        "{compacted:?}"
+    );
+    assert_eq!(sink.compactions.load(atomic::Ordering::Relaxed), 0);
+
+    store
+        .clone()
+        .compact_waiting_for_store(1, None, false, Some(sink.clone()))
+        .await
+        .expect("a later step");
+    assert_eq!(
+        sink.compactions.load(atomic::Ordering::Relaxed),
+        1,
+        "a later step compacts"
+    );
+}
+
+/// **A pass that waits for the store ends at once on a store whose collection was stopped
+/// before it started**, also while another process holds the store.
+#[tokio::test]
+async fn a_waiting_pass_on_a_stopped_store_ends_without_waiting() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_gc_stopped_first_");
+    let store = store_to_collect(dir.as_ref()).await;
+    store.clone().stop_gc(true).await;
+    let elsewhere = hold_the_flock_elsewhere(dir.as_ref()).await;
+
+    let compacted = tokio::time::timeout(
+        Duration::from_secs(5),
+        store
+            .clone()
+            .compact_waiting_for_store(1, None, false, None),
+    )
+    .await
+    .expect("the compaction does not wait for the store");
+    assert_eq!(compacted.unwrap(), None);
+    let evicted = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.clone().evict_waiting_for_store(1, false, None),
+    )
+    .await
+    .expect("nor does the eviction");
+    assert_eq!(evicted.unwrap(), 0);
+    drop(elsewhere);
+}
+
 /// **A compaction pass measures the store under its claim.** The claim reloads a store
 /// another process has changed, so a pass measures what is on disk now rather than what
 /// this store held in memory; one that measured first would claim to write, and

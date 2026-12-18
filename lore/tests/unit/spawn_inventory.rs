@@ -291,7 +291,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-storage/src/fragment_engine.rs", "write_fragmented", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-storage/src/fragment_engine.rs", "write_fragmented_from_file", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-storage/src/fragment_engine.rs", "write_fragmentlist_impl", "lore_spawn!", Form::Direct, 1, Call),
-    ("lore-storage/src/local/immutable_store.rs", "compact_packfiles", "lore_spawn!", Form::Direct, 1, Call),
+    ("lore-storage/src/local/immutable_store.rs", "compact_packfiles_claiming", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-storage/src/local/immutable_store.rs", "deserialize_all_buckets", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-storage/src/local/immutable_store.rs", "drop", "lore_spawn_nocontext!", Form::Direct, 1, Library),
     ("lore-storage/src/local/immutable_store.rs", "evict_group_sized", "lore_spawn!", Form::Direct, 1, Call),

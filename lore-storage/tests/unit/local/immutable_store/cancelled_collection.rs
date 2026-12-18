@@ -28,7 +28,7 @@ use lore_storage::local::immutable_store::GROUP_COUNT;
 use lore_storage::local::immutable_store::ImmutableStoreSettings;
 use lore_storage::local::immutable_store::LocalImmutableStore;
 use lore_storage::local::immutable_store::format_bucket_path;
-use lore_storage::maintenance::gc;
+use lore_storage::maintenance::gc_waiting_for_store;
 use lore_storage::test_util::PausePoint;
 use lore_storage::test_util::pause_at;
 
@@ -105,7 +105,7 @@ fn collect(
     store: Arc<dyn ImmutableStore>,
     evicts: bool,
 ) -> impl Future<Output = Result<(), StoreError>> {
-    gc(store, 1, usize::from(evicts), false, None)
+    gc_waiting_for_store(store, 1, usize::from(evicts), false, None)
 }
 
 /// Each site of `sites`, by its place in the code.
@@ -271,7 +271,7 @@ async fn a_collection_that_ends_as_its_call_is_cancelled_reports_its_own_outcome
         cancellation: Cancellation::new(),
     });
     let fixture = Fixture::new("lore-storage-collection-steps-").await;
-    gc(fixture.collected(), 1, 1, false, Some(counted.clone()))
+    gc_waiting_for_store(fixture.collected(), 1, 1, false, Some(counted.clone()))
         .await
         .expect("the pass");
     let steps = counted.ended.load(Ordering::Relaxed);
@@ -285,7 +285,7 @@ async fn a_collection_that_ends_as_its_call_is_cancelled_reports_its_own_outcome
     let fixture = Fixture::new("lore-storage-collection-ends-cancelled-").await;
     let collected = on_call(
         &cancellation,
-        gc(fixture.collected(), 1, 1, false, Some(cancelling.clone())),
+        gc_waiting_for_store(fixture.collected(), 1, 1, false, Some(cancelling.clone())),
     )
     .await;
     assert!(cancellation.is_cancelled(), "the call is cancelled");

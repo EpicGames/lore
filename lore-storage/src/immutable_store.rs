@@ -812,6 +812,31 @@ pub trait ImmutableStore: Any + Send + Sync {
         sink: Option<crate::gc_event::GcEventSinkRef>,
     ) -> Result<Option<usize>, StoreError>;
 
+    /// Evict as [`Self::evict`] does, waiting for a store that other work has in use rather than
+    /// leaving it to a later pass, until the call is cancelled or [`Self::stop_gc`] is called. The
+    /// default evicts as [`Self::evict`] does.
+    async fn evict_waiting_for_store(
+        self: Arc<Self>,
+        max_capacity: usize,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+    ) -> Result<usize, StoreError> {
+        self.evict(max_capacity, sync_data, sink).await
+    }
+
+    /// Compact as [`Self::compact`] does, waiting for a store that other work has in use rather
+    /// than leaving it to a later pass, until the call is cancelled or [`Self::stop_gc`] is
+    /// called. The default compacts as [`Self::compact`] does.
+    async fn compact_waiting_for_store(
+        self: Arc<Self>,
+        max_size: usize,
+        at: Option<usize>,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+    ) -> Result<Option<usize>, StoreError> {
+        self.compact(max_size, at, sync_data, sink).await
+    }
+
     /// Return the current resume point for compaction
     async fn compact_resume_at(self: Arc<Self>) -> Option<usize>;
 

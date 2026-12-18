@@ -22,8 +22,8 @@ pub(crate) use lore_storage::StoreMatch;
 pub(crate) use lore_storage::StoreMatchResult;
 pub(crate) use lore_storage::StoreObliterateStats;
 pub(crate) use lore_storage::immutable_store::query_one;
-// Re-export maintenance functions (used as crate::store::gc etc.)
-pub(crate) use lore_storage::maintenance::gc;
+// Re-export the collection `repository::gc` runs, as `crate::store::gc_waiting_for_store`.
+pub(crate) use lore_storage::maintenance::gc_waiting_for_store;
 
 /// Whether this process keeps its client stores in memory after each call, without their
 /// claims, and reuses their state at the next call when the store's epoch is unchanged:

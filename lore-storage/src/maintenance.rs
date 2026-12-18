@@ -166,28 +166,93 @@ pub async fn compactor(
     lore_base::lore_debug!("Store compactor exiting");
 }
 
-/// Run eviction, then compaction, in a single pass, so that compaction reclaims the payloads of the
-/// entries eviction removes. Compaction runs after a failed eviction. A failed compaction step is
-/// logged and ends the compaction; a later pass takes up the work left.
+/// Run eviction, then compaction, in a single pass, as [`collect`] does, claiming the store as
+/// [`ImmutableStore::evict`] and [`ImmutableStore::compact`] do: eviction and each compaction
+/// step leave a store in use to a later pass, and a compaction step that has begun waits for its
+/// claim to write.
 ///
 /// # Errors
 ///
-/// `Cancelled` alone, where the cancel of the call the pass runs for stopped it before its end. A
-/// compaction step that fails as the cancel stops it ends the compaction as a failed step does.
-pub async fn gc(
+/// `Cancelled` alone, where the cancel of the call the pass runs for stopped it before its end.
+pub fn gc(
     store: Arc<dyn ImmutableStore>,
     max_size: usize,
     max_capacity: usize,
     sync_data: bool,
     sink: Option<GcEventSinkRef>,
-) -> Result<(), StoreError> {
+) -> impl Future<Output = Result<(), StoreError>> {
+    collect(
+        store,
+        max_size,
+        max_capacity,
+        sync_data,
+        sink,
+        |store, max_capacity, sync_data, sink| store.evict(max_capacity, sync_data, sink),
+        |store, max_size, at, sync_data, sink| store.compact(max_size, at, sync_data, sink),
+    )
+}
+
+/// Run eviction, then compaction, in a single pass, as [`collect`] does, waiting for a store in
+/// use, as [`ImmutableStore::evict_waiting_for_store`] and
+/// [`ImmutableStore::compact_waiting_for_store`] do.
+///
+/// # Errors
+///
+/// `Cancelled` alone, where the cancel of the call the pass runs for stopped it before its end.
+pub fn gc_waiting_for_store(
+    store: Arc<dyn ImmutableStore>,
+    max_size: usize,
+    max_capacity: usize,
+    sync_data: bool,
+    sink: Option<GcEventSinkRef>,
+) -> impl Future<Output = Result<(), StoreError>> {
+    collect(
+        store,
+        max_size,
+        max_capacity,
+        sync_data,
+        sink,
+        |store, max_capacity, sync_data, sink| {
+            store.evict_waiting_for_store(max_capacity, sync_data, sink)
+        },
+        |store, max_size, at, sync_data, sink| {
+            store.compact_waiting_for_store(max_size, at, sync_data, sink)
+        },
+    )
+}
+
+/// Run eviction with `evict`, then compaction with `compact`, in a single pass, so that
+/// compaction reclaims the payloads of the entries eviction removes. Compaction runs after a
+/// failed eviction. A failed compaction step is logged and ends the compaction; a later pass takes
+/// up the work left.
+///
+/// # Errors
+///
+/// `Cancelled` alone, where the cancel of the call the pass runs for stopped it before its end. A
+/// compaction step that fails as the cancel stops it ends the compaction as a failed step does.
+async fn collect<Evicting, Compacting>(
+    store: Arc<dyn ImmutableStore>,
+    max_size: usize,
+    max_capacity: usize,
+    sync_data: bool,
+    sink: Option<GcEventSinkRef>,
+    evict: impl FnOnce(Arc<dyn ImmutableStore>, usize, bool, Option<GcEventSinkRef>) -> Evicting,
+    compact: impl Fn(
+        Arc<dyn ImmutableStore>,
+        usize,
+        Option<usize>,
+        bool,
+        Option<GcEventSinkRef>,
+    ) -> Compacting,
+) -> Result<(), StoreError>
+where
+    Evicting: Future<Output = Result<usize, StoreError>>,
+    Compacting: Future<Output = Result<Option<usize>, StoreError>>,
+{
     #[cfg(feature = "test-util")]
     let _task = crate::test_util::store_task(crate::test_util::StoreTask::GcPass);
     if max_capacity > 0 {
-        if let Err(err) = store
-            .clone()
-            .evict(max_capacity, sync_data, sink.clone())
-            .await
+        if let Err(err) = evict(store.clone(), max_capacity, sync_data, sink.clone()).await
             && err.is_cancelled()
         {
             return Err(err);
@@ -198,11 +263,7 @@ pub async fn gc(
     if max_size > 0 {
         let mut at = store.clone().compact_resume_at().await;
         loop {
-            match store
-                .clone()
-                .compact(max_size, at, sync_data, sink.clone())
-                .await
-            {
+            match compact(store.clone(), max_size, at, sync_data, sink.clone()).await {
                 Ok(Some(step_at)) => {
                     at = Some(step_at);
                     lore_base::lore_debug!(

@@ -17,6 +17,7 @@ use std::backtrace::Backtrace;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
@@ -580,8 +581,8 @@ impl ImmutableStoreGroup {
     }
 }
 
-/// What a background pass gets when it claims the store without waiting.
-enum BackgroundClaim {
+/// What a garbage collection pass gets when it claims the store.
+enum PassClaim {
     /// Claimed, and reloaded first if the store had changed.
     Held(StoreGuard),
     /// An in-memory store, which has no flock to claim.
@@ -589,6 +590,8 @@ enum BackgroundClaim {
     /// Another process holds the store, or this one has it mid-transition; the pass
     /// runs another time.
     Busy,
+    /// A stop was requested before the claim was taken.
+    Stopped,
 }
 
 /// What a flush would write, which decides the claim it takes.
@@ -755,6 +758,8 @@ pub struct LocalImmutableStore {
     /// Stop requests outstanding; callers overlap, so the stop stays raised until the last
     /// of them has drained.
     stop_requests: AtomicUsize,
+    /// Woken as a stop is requested, for the passes that wait for their claim.
+    stop_requested: tokio::sync::Notify,
     /// The [`BackgroundFlushHold`]s on this store.
     background_flush_holds: AtomicUsize,
     /// Bytes reclaimed by the compaction step in progress, accumulated across its groups
@@ -1978,18 +1983,50 @@ impl LocalImmutableStore {
     async fn try_hold(
         &self,
         intent: Intent,
-    ) -> Result<BackgroundClaim, crate::immutable_store::StoreError> {
+    ) -> Result<PassClaim, crate::immutable_store::StoreError> {
         let Some(lock) = self.lock.as_ref() else {
-            return Ok(BackgroundClaim::Unlocked);
+            return Ok(PassClaim::Unlocked);
         };
         let Some(guard) = lock
             .try_acquire(intent)
             .await
             .internal("Failed to acquire store lock")?
         else {
-            return Ok(BackgroundClaim::Busy);
+            return Ok(PassClaim::Busy);
         };
-        self.settle_claim(guard).await.map(BackgroundClaim::Held)
+        self.settle_claim(guard).await.map(PassClaim::Held)
+    }
+
+    /// Claims this store with `intent` for a garbage collection pass, waiting as
+    /// [`StoreLock::acquire_unless_cancelled`] does, for the flock of another process included,
+    /// until the call is cancelled or a stop is requested. Answers [`PassClaim::Stopped`] at a stop
+    /// requested before the lock is taken. A stop that lands while the acquisition advances the
+    /// epoch ends the wait, and the advance still completes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::hold`], and `Cancelled` at a cancel of the call, see
+    /// [`StoreLock::acquire_unless_cancelled`].
+    async fn claim_unless_stopped(
+        &self,
+        intent: Intent,
+    ) -> Result<PassClaim, crate::immutable_store::StoreError> {
+        let Some(lock) = self.lock.as_ref() else {
+            return Ok(PassClaim::Unlocked);
+        };
+        let stop = self.stop_requested.notified();
+        if self.gc_stop_requested() {
+            return Ok(PassClaim::Stopped);
+        }
+        let guard = tokio::select! {
+            biased;
+            taken = lock.acquire_unless_cancelled(intent) => taken
+                .forward::<crate::immutable_store::StoreError>(
+                    "Failed to claim the store for garbage collection",
+                )?,
+            () = stop => return Ok(PassClaim::Stopped),
+        };
+        self.settle_claim(guard).await.map(PassClaim::Held)
     }
 
     /// Reloads the store if `guard` reports it stale.
@@ -2487,6 +2524,7 @@ impl LocalImmutableStore {
             eviction: Semaphore::new(1),
             compaction: Semaphore::new(1),
             stop_requests: AtomicUsize::new(0),
+            stop_requested: tokio::sync::Notify::new(),
             background_flush_holds: AtomicUsize::new(0),
             compaction_reclaimed: AtomicU64::new(0),
             deserialize_all: Semaphore::new(1),
@@ -4244,21 +4282,98 @@ impl LocalImmutableStore {
         eviction
     }
 
+    /// Ends the eviction pass `eviction` reports: writes the buckets it changed, or schedules
+    /// their delayed flushes, releases its claim, and returns how many entries it evicted.
+    ///
+    /// # Errors
+    ///
+    /// `Cancelled` where the cancel of the call stopped the pass.
+    async fn finish_eviction(
+        self: &Arc<Self>,
+        eviction: Eviction,
+        sync_data: bool,
+    ) -> Result<usize, StoreError> {
+        let Eviction {
+            evicted,
+            writing,
+            stopped,
+        } = eviction;
+        // **A pass on a store whose background writes a hold holds back leaves its changes to the
+        // flush that ends the hold. A pass that defers eviction writes schedules a delayed flush
+        // for every changed bucket, including buckets that an earlier delayed flush failed to
+        // write. Any other pass writes its eviction changes before it ends. Every write holds a
+        // claim until it finishes, independent of other uses of the store.** A changed bucket
+        // holds the flock until it is written. Eviction runs on a background timer. Without a
+        // scheduled write, a changed bucket could hold the flock indefinitely if the process keeps
+        // the store but no longer uses it, which is why the last hold to go schedules one.
+        let evicted_any = evicted > 0;
+        // Deferral is safe only when nothing waits on the write. Delayed flushes do not perform the
+        // sync a caller may request. A pass ending after a stop request writes its own evictions so
+        // delayed flushes do not claim the store after background work is asked to stop.
+        let held = self.background_flush_held();
+        if !held && self.defers_eviction_flush() && !sync_data && !self.gc_stop_requested() {
+            self.schedule_eviction_flushes().await;
+        } else if !held && evicted_any {
+            // The write uses the eviction's claim because it lasts until the write finishes. It
+            // can't rely on the span of another use of the store: that span may end while the write
+            // is still running.
+            let options = FlushOptions {
+                sync_data,
+                ..FlushOptions::default()
+            };
+            let _ = self.clone().flush_all(self.path.clone(), options).await;
+        }
+        drop(writing);
+        if let Some(stop) = stopped {
+            stop.reported()?;
+        }
+        Ok(evicted)
+    }
+
+    /// Evicts as [`Self::evict_oldest_claiming`] does, claiming the store without waiting, see
+    /// [`Self::try_hold`]: a store in use ends the pass with nothing evicted.
+    pub fn evict_oldest<'a>(
+        &'a self,
+        max_capacity: usize,
+        sink: Option<&'a crate::gc_event::GcEventSinkRef>,
+    ) -> impl Future<Output = Eviction> + 'a {
+        self.evict_oldest_claiming(max_capacity, sink, |store| store.try_hold(Intent::Write))
+    }
+
+    /// Evicts as [`Self::evict_oldest_claiming`] does, waiting for its claim as
+    /// [`Self::claim_unless_stopped`] does.
+    fn evict_oldest_waiting_for_store<'a>(
+        &'a self,
+        max_capacity: usize,
+        sink: Option<&'a crate::gc_event::GcEventSinkRef>,
+    ) -> impl Future<Output = Eviction> + 'a {
+        self.evict_oldest_claiming(max_capacity, sink, |store| {
+            store.claim_unless_stopped(Intent::Write)
+        })
+    }
+
     /// Evicts the least recently accessed entries of every bucket over its share of
     /// `max_capacity`, and returns how many, with the write claim the pass took at its first
-    /// eviction, if it took one, and what stopped it before its last group, if anything did. A
-    /// stop lands before the pass waits for its permit, once it holds the permit and before each
-    /// group, and a cancel also in the wait for the permit.
+    /// eviction, if it took one, and what stopped it before its last group, if anything did.
+    /// `claim` takes the write claim, at the first group with entries to evict. A claim that
+    /// answers busy, stopped or an error ends the pass with nothing evicted, and a `Cancelled`
+    /// error stops it as a cancel does. A stop or a cancel lands before the pass waits for its
+    /// permit, once it holds the permit, before each group and in `claim` where `claim` honors it,
+    /// and a cancel also in the wait for the permit.
     ///
     /// The caller receives the claim and holds it while writing the buckets the pass evicted
     /// from, or until it delegates those writes to flushes that acquire their own claims. Without
     /// this claim, the caller's write uses a span held by another operation on the store. That
     /// span can end and release its flock while the write is still running.
-    pub async fn evict_oldest(
-        &self,
+    async fn evict_oldest_claiming<'a, Claiming>(
+        &'a self,
         max_capacity: usize,
-        sink: Option<&crate::gc_event::GcEventSinkRef>,
-    ) -> Eviction {
+        sink: Option<&'a crate::gc_event::GcEventSinkRef>,
+        claim: impl Fn(&'a Self) -> Claiming,
+    ) -> Eviction
+    where
+        Claiming: Future<Output = Result<PassClaim, crate::immutable_store::StoreError>>,
+    {
         let cancellation = CancellationCheck::current();
         let mut evict_count = 0;
         let mut began = false;
@@ -4332,14 +4447,18 @@ impl LocalImmutableStore {
                 // Taken once — later groups join it — and never at all by a pass that
                 // finds nothing, which is what keeps an idle timer from announcing a
                 // change to every other process on the store.
-                match self.try_hold(Intent::Write).await {
-                    Ok(BackgroundClaim::Held(claim)) => writing = Some(claim),
-                    Ok(BackgroundClaim::Unlocked) => {}
-                    // A timer pass has no reason to queue behind a store in use, holding
-                    // the eviction permit `stop_gc` waits for; the next pass comes anyway.
-                    Ok(BackgroundClaim::Busy) => {
+                match claim(self).await {
+                    Ok(PassClaim::Held(claim)) => writing = Some(claim),
+                    Ok(PassClaim::Unlocked) => {}
+                    Ok(PassClaim::Busy) => {
                         lore_base::lore_debug!("Eviction deferred: the store is in use");
                         return Eviction::default();
+                    }
+                    Ok(PassClaim::Stopped) => {
+                        return Eviction::stopped_before_start(GcStop::Requested);
+                    }
+                    Err(err) if err.is_cancelled() => {
+                        return Eviction::stopped_before_start(GcStop::CallCancelled);
                     }
                     Err(err) => {
                         lore_base::lore_warn!("Eviction could not claim the store: {err}");
@@ -4469,25 +4588,75 @@ impl LocalImmutableStore {
         evict_count
     }
 
-    /// Run a compaction step over the next `compaction_parallel_groups` groups from `at`, or
-    /// start a pass when `at` is `None` and the store holds at least `max_size` bytes. Returns
-    /// the group the next step starts at, or `None` when there is no step left to take, when the
-    /// store is in use and cannot be claimed without waiting, or when a stop request lands before
-    /// the step waits for its permit or once it holds it. A step in which a group stopped with
-    /// work left returns the group it started at, so that a later step repeats it. The step fails
-    /// with `Cancelled` where the cancel of the call it runs for stopped it before it waits for its
-    /// permit, in that wait, once it holds the permit, or in a group, leaving the resume point
-    /// where it was. A group's other failure is returned in place of `Cancelled`. Every bucket is
-    /// loaded first, and [`Self::compact_group_packfiles`] leaves out a group with a bucket that
-    /// failed to load.
+    /// Runs a compaction step as [`Self::compact_packfiles_claiming`] does, with a read claim taken
+    /// without waiting, see [`Self::try_hold`], and a write claim taken as [`Self::claim`] takes
+    /// it. A store in use as the step starts ends it with `None`, leaving it to a later pass.
     #[lore_macro::test_pub]
-    async fn compact_packfiles(
+    fn compact_packfiles(
         self: Arc<Self>,
         max_size: usize,
         at: Option<usize>,
         sync_data: bool,
         sink: Option<crate::gc_event::GcEventSinkRef>,
-    ) -> Result<Option<usize>, StoreError> {
+    ) -> impl Future<Output = Result<Option<usize>, StoreError>> {
+        self.compact_packfiles_claiming(
+            max_size,
+            at,
+            sync_data,
+            sink,
+            |store| async move { store.try_hold(Intent::Read).await },
+            |store| async move {
+                let writing = store.claim(Intent::Write).await?;
+                Ok(writing.map_or(PassClaim::Unlocked, PassClaim::Held))
+            },
+        )
+    }
+
+    /// Runs a compaction step as [`Self::compact_packfiles_claiming`] does, with its read and write
+    /// claims taken as [`Self::claim_unless_stopped`] takes them.
+    fn compact_packfiles_waiting_for_store(
+        self: Arc<Self>,
+        max_size: usize,
+        at: Option<usize>,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+    ) -> impl Future<Output = Result<Option<usize>, StoreError>> {
+        self.compact_packfiles_claiming(
+            max_size,
+            at,
+            sync_data,
+            sink,
+            |store| async move { store.claim_unless_stopped(Intent::Read).await },
+            |store| async move { store.claim_unless_stopped(Intent::Write).await },
+        )
+    }
+
+    /// Run a compaction step over the next `compaction_parallel_groups` groups from `at`, or
+    /// start a pass when `at` is `None` and the store holds at least `max_size` bytes. The step
+    /// measures and loads the store under the read claim `claim_to_read` takes as it starts, and
+    /// rewrites under the write claim `claim_to_write` takes once it holds its permit. Returns the
+    /// group the next step starts at, or `None` when there is no step left to take, when a claim
+    /// answers busy or stopped, or when a stop request lands before the step waits for its permit
+    /// or once it holds it. A step in which a group stopped with work left returns the group it
+    /// started at, so that a later step repeats it. The step fails with `Cancelled` where the
+    /// cancel of the call it runs for stopped it in a claim, before it waits for its permit, in
+    /// that wait, once it holds the permit, or in a group, leaving the resume point where it was.
+    /// A group's other failure is returned in place of `Cancelled`. A claim's failure is returned
+    /// as it occurs. Every bucket is loaded first, and [`Self::compact_group_packfiles`] leaves out
+    /// a group with a bucket that failed to load.
+    async fn compact_packfiles_claiming<Reading, Writing>(
+        self: Arc<Self>,
+        max_size: usize,
+        at: Option<usize>,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+        claim_to_read: impl FnOnce(Arc<Self>) -> Reading,
+        claim_to_write: impl FnOnce(Arc<Self>) -> Writing,
+    ) -> Result<Option<usize>, StoreError>
+    where
+        Reading: Future<Output = Result<PassClaim, StoreError>>,
+        Writing: Future<Output = Result<PassClaim, StoreError>>,
+    {
         let cancellation = CancellationCheck::current();
         let target_percentage = self.settings.target_size_percentage;
         let target_size = (max_size * target_percentage) / 100;
@@ -4504,13 +4673,11 @@ impl LocalImmutableStore {
         // read, because it may still find the store under its cap, stop, or lose the
         // permit below without changing anything. A claim that reloaded the store has
         // the size measured from what is on disk now.
-        let _reading = match self.try_hold(Intent::Read).await? {
-            BackgroundClaim::Held(claim) => Some(claim),
-            BackgroundClaim::Unlocked => None,
-            // Left for another pass rather than queued behind a store in use. `None` has
-            // the compactor wait out its interval, and a resumed pass reads its resume point
-            // back from disk.
-            BackgroundClaim::Busy => return Ok(None),
+        let _reading = match claim_to_read(self.clone()).await? {
+            PassClaim::Held(claim) => Some(claim),
+            PassClaim::Unlocked => None,
+            // A resumed pass reads its resume point back from disk.
+            PassClaim::Busy | PassClaim::Stopped => return Ok(None),
         };
         if starting_pass {
             let total_size = self.measure_packstores().await;
@@ -4559,7 +4726,11 @@ impl LocalImmutableStore {
         // are gone with the reload, and rewriting packfiles against buckets that no longer
         // describe them would truncate payloads still referenced on disk. The resume point
         // stays where it was, so the next pass starts from state loaded under its own claim.
-        let writing = self.claim(Intent::Write).await?;
+        let writing = match claim_to_write(self.clone()).await? {
+            PassClaim::Held(claim) => Some(claim),
+            PassClaim::Unlocked => None,
+            PassClaim::Busy | PassClaim::Stopped => return Ok(None),
+        };
         if writing.as_ref().is_some_and(StoreGuard::is_stale) {
             return Ok(at);
         }
@@ -6087,46 +6258,31 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         // from it. No claim is taken to look, because a write claim advances the epoch as it
         // is taken: claiming to write while evicting nothing would tell every other process
         // on the store that it changed, several times a minute.
-        let (writing, stopped);
-        let evicted = timed!(
+        let Ok(eviction) = timed!(
             self.instruments.operation_latency,
             &self.instruments.get_labels_for_operation_context("evict"),
-            {
-                let eviction = self.evict_oldest(max_capacity, sink.as_ref()).await;
-                (writing, stopped) = (eviction.writing, eviction.stopped);
-                Ok(eviction.evicted)
-            }
-        );
-        // **A pass on a store whose background writes a hold holds back leaves its changes to the
-        // flush that ends the hold. A pass that defers eviction writes schedules a delayed flush
-        // for every changed bucket, including buckets that an earlier delayed flush failed to
-        // write. Any other pass writes its eviction changes before it ends. Every write holds a
-        // claim until it finishes, independent of other uses of the store.** A changed bucket
-        // holds the flock until it is written. Eviction runs on a background timer. Without a
-        // scheduled write, a changed bucket could hold the flock indefinitely if the process keeps
-        // the store but no longer uses it, which is why the last hold to go schedules one.
-        let evicted_any = evicted.result.as_ref().is_ok_and(|count| *count > 0);
-        // Deferral is safe only when nothing waits on the write. Delayed flushes do not perform the
-        // sync a caller may request. A pass ending after a stop request writes its own evictions so
-        // delayed flushes do not claim the store after background work is asked to stop.
-        let held = self.background_flush_held();
-        if !held && self.defers_eviction_flush() && !sync_data && !self.gc_stop_requested() {
-            self.schedule_eviction_flushes().await;
-        } else if !held && evicted_any {
-            // The write uses the eviction's claim because it lasts until the write finishes. It
-            // can't rely on the span of another use of the store: that span may end while the write
-            // is still running.
-            let options = FlushOptions {
-                sync_data,
-                ..FlushOptions::default()
-            };
-            let _ = self.clone().flush_all(self.path.clone(), options).await;
-        }
-        drop(writing);
-        if let Some(stop) = stopped {
-            stop.reported()?;
-        }
-        evicted.into()
+            Ok::<_, Infallible>(self.evict_oldest(max_capacity, sink.as_ref()).await)
+        )
+        .result;
+        self.finish_eviction(eviction, sync_data).await
+    }
+
+    async fn evict_waiting_for_store(
+        self: Arc<Self>,
+        max_capacity: usize,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+    ) -> Result<usize, StoreError> {
+        let Ok(eviction) = timed!(
+            self.instruments.operation_latency,
+            &self.instruments.get_labels_for_operation_context("evict"),
+            Ok::<_, Infallible>(
+                self.evict_oldest_waiting_for_store(max_capacity, sink.as_ref())
+                    .await
+            )
+        )
+        .result;
+        self.finish_eviction(eviction, sync_data).await
     }
 
     async fn compact(
@@ -6145,6 +6301,25 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             {
                 self.clone()
                     .compact_packfiles(max_size, at, sync_data, sink)
+                    .await
+            }
+        );
+        compacted.into()
+    }
+
+    async fn compact_waiting_for_store(
+        self: Arc<Self>,
+        max_size: usize,
+        at: Option<usize>,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+    ) -> Result<Option<usize>, StoreError> {
+        let compacted = timed!(
+            self.instruments.operation_latency,
+            &self.instruments.get_labels_for_operation_context("compact"),
+            {
+                self.clone()
+                    .compact_packfiles_waiting_for_store(max_size, at, sync_data, sink)
                     .await
             }
         );
@@ -6175,6 +6350,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
 
     async fn stop_gc(self: Arc<Self>, terminate: bool) {
         let _request = GcStopRequest::raise(&self.stop_requests, terminate);
+        self.stop_requested.notify_waiters();
         // Taking both permits is what waits for the passes in flight to give up.
         let _evict = self.eviction.acquire().await;
         let _compact = self.compaction.acquire().await;

@@ -6061,7 +6061,7 @@ pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryErro
     {
         lore_warn!("Garbage collection could not load the whole store index: {err}");
     }
-    crate::store::gc(
+    crate::store::gc_waiting_for_store(
         repository.immutable_store(),
         max_size,
         max_capacity,

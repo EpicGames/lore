@@ -868,6 +868,31 @@ impl crate::immutable_store::ImmutableStore for HoldingStore {
             .await
     }
 
+    async fn evict_waiting_for_store(
+        self: Arc<Self>,
+        max_capacity: usize,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+    ) -> Result<usize, crate::immutable_store::StoreError> {
+        self.inner
+            .clone()
+            .evict_waiting_for_store(max_capacity, sync_data, sink)
+            .await
+    }
+
+    async fn compact_waiting_for_store(
+        self: Arc<Self>,
+        max_size: usize,
+        at: Option<usize>,
+        sync_data: bool,
+        sink: Option<crate::gc_event::GcEventSinkRef>,
+    ) -> Result<Option<usize>, crate::immutable_store::StoreError> {
+        self.inner
+            .clone()
+            .compact_waiting_for_store(max_size, at, sync_data, sink)
+            .await
+    }
+
     async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
         self.inner.clone().compact_resume_at().await
     }
@@ -1487,6 +1512,31 @@ impl ImmutableStore for HookedImmutableStore {
         self.inner
             .clone()
             .compact(max_size, at, sync_data, sink)
+            .await
+    }
+
+    async fn evict_waiting_for_store(
+        self: Arc<Self>,
+        max_capacity: usize,
+        sync_data: bool,
+        sink: Option<GcEventSinkRef>,
+    ) -> Result<usize, StoreError> {
+        self.inner
+            .clone()
+            .evict_waiting_for_store(max_capacity, sync_data, sink)
+            .await
+    }
+
+    async fn compact_waiting_for_store(
+        self: Arc<Self>,
+        max_size: usize,
+        at: Option<usize>,
+        sync_data: bool,
+        sink: Option<GcEventSinkRef>,
+    ) -> Result<Option<usize>, StoreError> {
+        self.inner
+            .clone()
+            .compact_waiting_for_store(max_size, at, sync_data, sink)
             .await
     }
 

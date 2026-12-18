@@ -2086,6 +2086,31 @@ impl ImmutableStore for CompositeStore {
             .await
     }
 
+    async fn evict_waiting_for_store(
+        self: Arc<Self>,
+        max_capacity: usize,
+        sync_data: bool,
+        sink: Option<lore_storage::gc_event::GcEventSinkRef>,
+    ) -> Result<usize, StoreError> {
+        self.local
+            .store()
+            .evict_waiting_for_store(max_capacity, sync_data, sink)
+            .await
+    }
+
+    async fn compact_waiting_for_store(
+        self: Arc<Self>,
+        max_size: usize,
+        at: Option<usize>,
+        sync_data: bool,
+        sink: Option<lore_storage::gc_event::GcEventSinkRef>,
+    ) -> Result<Option<usize>, StoreError> {
+        self.local
+            .store()
+            .compact_waiting_for_store(max_size, at, sync_data, sink)
+            .await
+    }
+
     async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
         self.local.store().compact_resume_at().await
     }
