@@ -24,6 +24,7 @@ from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_LINKED_FILE,
     DEFAULT_PARENT_FILE,
+    MAPPED_BAR,
     MAPPED_FOO,
     SAME_SIZE_LINK_FILES,
     add_a_link,
@@ -38,6 +39,7 @@ from link_helpers import (
     link_entry,
     link_pin,
     link_pin_at,
+    link_pins,
     make_mapped_parent,
     make_parent_with_link,
     make_parent_with_links,
@@ -1384,6 +1386,35 @@ def test_link_update_refused_for_a_local_change_leaves_the_bits(new_lore_repo):
     parent_repo.link_update(DEFAULT_LINK_MOUNT, pin=pin_two)
     mode = os.stat(tool).st_mode
     assert mode & stat.S_IXUSR, f"{mode:o}"
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows holds no executable bit")
+def test_link_update_refused_at_one_mount_leaves_the_bits_another_mount_gave(
+    new_lore_repo,
+):
+    """An update of a repository mounted twice, refused for a local change at one mount, leaves the
+    executable bit the other mount's check gave a file whose content the working tree holds there.
+    The refused mount keeps the change, and both mounts keep their pin."""
+    parent, linked = make_mapped_parent(new_lore_repo)
+    pin_one = link_pin(parent, linked.get_id())
+    linked.write_files({"bar/b1.txt": "bar 2\n"})
+    os.chmod(os.path.join(linked.path, "foo/f1.txt"), 0o755)
+    linked.stage(["foo/f1.txt", "bar/b1.txt"])
+    linked.commit("Pin two")
+    linked.push()
+    pin_two = linked.branch_info().local_latest
+    edited = f"{MAPPED_BAR}/b1.txt"
+    parent.write_files({edited: "locally edited\n"})
+
+    with pytest.raises(LocalChanges) as refused:
+        parent.link_update(MAPPED_FOO, pin=pin_two)
+
+    assert refused.value.returncode == LOCAL_MODIFICATIONS, refused.value
+    mode = os.stat(os.path.join(parent.path, MAPPED_FOO, "f1.txt")).st_mode
+    assert mode & stat.S_IXUSR, f"{mode:o}"
+    assert read_text(parent, edited) == "locally edited\n"
+    assert link_pins(parent, linked.get_id()) == [pin_one, pin_one]
 
 
 LINKED_A = {"a1.txt": "a1\n", "keep/k.txt": "k\n", "sub/a2.txt": "a2\n"}

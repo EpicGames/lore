@@ -1319,6 +1319,56 @@ async fn delete_plugin(
     Box::pin(realize_verified(repository, state, changes, verify)).await
 }
 
+/// A mount whose realize fails, here before it writes anything, leaves the realize of the other
+/// mounts of a link to run to its end: the failure is returned once every mount it started is
+/// realized.
+#[tokio::test]
+async fn a_mount_whose_realize_fails_leaves_the_other_mounts_realized() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let content = pseudo_random_bytes(1174, 0);
+        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+        write_working_files(&repository, &[(TRACKED, &content)]).await;
+        let unrealizable = NodeChange {
+            flags: change::Flags::Subtree,
+            ..delete_change(&repository, &state, TRACKED).await
+        };
+        let mut deletes = Vec::new();
+        for path in [PLUGIN, SOURCE, TRACKED] {
+            deletes.push(delete_change(&repository, &state, path).await);
+        }
+
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        let applied = lore_revision::link::apply_verified_link_pins(
+            &operation,
+            repository.clone(),
+            &[],
+            vec![
+                VerifiedChanges {
+                    changes: Arc::new(vec![unrealizable]),
+                    kept: Vec::new(),
+                },
+                VerifiedChanges {
+                    changes: Arc::new(deletes),
+                    kept: Vec::new(),
+                },
+            ],
+        )
+        .await;
+
+        assert!(
+            applied.as_ref().is_err_and(|error| error.is_internal()),
+            "{applied:?}"
+        );
+        assert!(
+            !working_path_exists(&repository, PLUGIN).await,
+            "The other mount's realize ran to its end"
+        );
+    }))
+    .await;
+}
+
 /// A working tree spelling a tracked name in another case holds the tree's own file where the
 /// content agrees, which deleting its directory loses nothing of.
 #[tokio::test]

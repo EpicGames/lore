@@ -1756,6 +1756,7 @@ pub struct LinkPinRealizeTarget {
 }
 
 /// A link pin move read against the two revisions it moves between.
+#[lore_macro::test_pub]
 pub(crate) struct ResolvedLinkPin {
     link_path: RelativePath,
     new_signature: Hash,
@@ -1970,7 +1971,7 @@ pub(crate) async fn repin_repository(
 /// ids of each, and every mount keeps the node it exposes.
 ///
 /// With `realize_in`, the working tree takes the move of each mount in the view through that
-/// operation, verified at every mount before any is written, where the caller can read the
+/// operation, verified at every mount before any is realized, where the caller can read the
 /// repository.
 #[lore_macro::test_pub]
 pub(crate) async fn repin_staged_mounts(
@@ -3964,7 +3965,9 @@ async fn link_pin_diff(
 }
 
 /// Verifies the working tree against the changes the pin move makes, refusing where a local
-/// modification would be overwritten, and returns the changes with what the check settled.
+/// modification would be overwritten, and returns the changes with what the check settled. Where
+/// `carries_modes` is set, gives each file already holding its new content the change's
+/// executable bit once every change of this mount has passed.
 async fn verify_link_pin_diff(
     operation: &Arc<InstanceOperationImpl>,
     link_context: Arc<RepositoryContext>,
@@ -4025,8 +4028,9 @@ async fn realize_link_pin_diff(
 }
 
 /// Realizes each of `pins`, a pin move of the linked repository its context names, verifying the
-/// working tree at every mount before it writes to any, so a local modification at one leaves
-/// every mount as it was.
+/// working tree at every mount before it realizes any, so a local modification at one leaves the
+/// content of every mount as it was. A mount whose verify passed can keep the executable bits it
+/// set ([`verify_resolved_link_pins`]).
 pub(crate) async fn realize_resolved_link_pins_in_operation(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
@@ -4038,7 +4042,11 @@ pub(crate) async fn realize_resolved_link_pins_in_operation(
 
 /// The changes that realize each of `pins` in the working tree, verified against it at every
 /// mount. Of the working tree this writes only the executable bit of a file already holding its
-/// new content. Where the provider holds its state, there is nothing to verify.
+/// new content, at a mount once that mount's changes pass, so a mount whose verify passed can keep
+/// the bits it set where another refuses. Takes the mounts in order, at most
+/// [`MAX_CONCURRENT_LINK_TASKS`] at once, and none after the first it reaches in that order whose
+/// verify failed, and returns that failure once the verify of every mount taken has run to its end
+/// ([`try_join_links`]). Where the provider holds its state, there is nothing to verify.
 pub(crate) async fn verify_resolved_link_pins(
     operation: &Arc<InstanceOperationImpl>,
     pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
@@ -4046,23 +4054,30 @@ pub(crate) async fn verify_resolved_link_pins(
     if operation.holds_state() {
         return Ok(Vec::new());
     }
-    futures::future::try_join_all(pins.iter().map(async |(link_context, pin)| {
-        let diff = link_pin_diff(link_context, pin).await?;
-        verify_link_pin_diff(
-            operation,
-            link_context.clone(),
-            pin.new_signature,
-            diff,
-            true,
-        )
-        .await
-    }))
+    try_join_links(
+        pins.iter()
+            .map(async |(link_context, pin)| {
+                let diff = link_pin_diff(link_context, pin).await?;
+                verify_link_pin_diff(
+                    operation,
+                    link_context.clone(),
+                    pin.new_signature,
+                    diff,
+                    true,
+                )
+                .await
+            })
+            .collect(),
+    )
     .await
 }
 
 /// Realizes `pins` with `verified`, the changes [`verify_resolved_link_pins`] verified, in the
-/// working tree. Where the provider holds its state, serves each link at its new pin instead
-/// ([`serve_resolved_link_pin`]).
+/// working tree. Takes the mounts in order, at most [`MAX_CONCURRENT_LINK_TASKS`] at once, and none
+/// after the first it reaches in that order whose realize failed, and returns that failure once the
+/// realize of every mount taken has run to its end ([`try_join_links`]). Where the provider holds
+/// its state, serves each link at its new pin instead ([`serve_resolved_link_pin`]).
+#[lore_macro::test_pub]
 pub(crate) async fn apply_verified_link_pins(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
@@ -4075,10 +4090,11 @@ pub(crate) async fn apply_verified_link_pins(
         }
         return Ok(());
     }
-    futures::future::try_join_all(
+    try_join_links(
         verified
             .into_iter()
-            .map(|changes| apply_link_pin_changes(operation, repository.clone(), changes)),
+            .map(|changes| apply_link_pin_changes(operation, repository.clone(), changes))
+            .collect(),
     )
     .await?;
     Ok(())
