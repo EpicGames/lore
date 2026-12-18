@@ -439,7 +439,13 @@ mod refused {
     }
 
     /// A session start for alice through `endpoint` with `credentials`, on a server that refuses
-    /// `refused`. Returns the server and what the session start returned.
+    /// `refused`. Returns the server, once it has recorded the client's connection, and what the
+    /// session start returned.
+    ///
+    /// The client's connect returns before the server has recorded the connection, and a session
+    /// start that fails locally sends nothing that would order the two, so this waits for the
+    /// record with the client still connected: dropping the client could close the connection
+    /// before the server accepts it.
     async fn session_start(
         endpoint: &AuthEndpoint,
         refused: &[&str],
@@ -448,6 +454,11 @@ mod refused {
         let server = TestStorageServer::start_refusing_authorizations(refused);
         let client = connect(&server, endpoint, &Arc::new(credentials)).await;
         let started = client.session_start(test_partition(), "test").await;
+        wait_until(
+            || !server.requested_session_starts_per_connection().is_empty(),
+            "the server did not record the connection",
+        )
+        .await;
         (server, started)
     }
 
