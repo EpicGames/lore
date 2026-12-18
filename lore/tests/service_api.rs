@@ -232,13 +232,60 @@ mod tests {
             LoreServiceRunArgs {},
             lore_revision::event::convert_event_callback(no_callback()),
         ));
-        assert!(
-            lore::remote::service_process::wait_until_a_service_is_listening()
-                .await
-                .expect("waiting for the service must not fail"),
-            "the service must begin listening"
-        );
+        until_listening().await;
         service
+    }
+
+    /// Waits up to 15 s for this target's socket to accept a connection, failing the test where it
+    /// doesn't.
+    ///
+    /// Connects from the calling thread rather than through the core runtime's blocking pool. The
+    /// service's accept loop and its connections hold threads of that pool, and a wait that needs
+    /// one more can't see the service while other work holds it.
+    async fn until_listening() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !socket_is_accepting() {
+            assert!(
+                Instant::now() < deadline,
+                "the service must begin listening within 15 s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits up to 15 s for the service task `service` to end, failing the test where it doesn't,
+    /// and answers its status.
+    async fn service_ended(service: tokio::task::JoinHandle<i32>) -> i32 {
+        tokio::time::timeout(Duration::from_secs(15), service)
+            .await
+            .expect("the service must end within 15 s of being asked to")
+            .expect("the service task must not panic")
+    }
+
+    /// Waits up to 15 s for `child` to exit, and answers how it exited. Kills it and fails the test
+    /// where it hasn't exited by then.
+    fn child_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().expect("the child can be waited on") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the child must exit within 15 s");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Runs `call` on the runtime for up to 30 s, failing the test where it hasn't finished by then.
+    fn within_30_s<T>(call: impl Future<Output = T>) -> T {
+        lore::runtime().block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), call)
+                .await
+                .expect("the call must finish within 30 s")
+        })
     }
 
     /// Whether anything accepts connections on this target's socket.
@@ -546,9 +593,9 @@ mod tests {
             assert_eq!(call(), expected, "{path}");
         }
 
-        assert_eq!(lore::runtime().block_on(stop()), 0);
+        assert_eq!(within_30_s(stop()), 0);
         assert!(
-            service.0.wait().expect("the service exits").success(),
+            child_exit(&mut service.0).success(),
             "the service ends without a failure"
         );
     }
@@ -587,7 +634,7 @@ mod tests {
         let _settings = machine_settings("service-api-stop-none-");
 
         assert_eq!(
-            lore::runtime().block_on(stop()),
+            within_30_s(stop()),
             0,
             "a stop with no service running asks for a state that already holds"
         );
@@ -620,10 +667,7 @@ mod tests {
             assert!(socket_is_accepting());
 
             assert_eq!(quit().await, 0);
-            let status = tokio::time::timeout(Duration::from_secs(15), service)
-                .await
-                .expect("the service must end after a quit")
-                .expect("the service task must not panic");
+            let status = service_ended(service).await;
             assert_eq!(status, 0, "a service that is quit ends successfully");
 
             assert!(
@@ -655,10 +699,7 @@ mod tests {
                 assert!(socket_is_accepting());
 
                 assert_eq!(quit().await, 0);
-                let status = tokio::time::timeout(Duration::from_secs(15), service)
-                    .await
-                    .expect("the service must end after a quit")
-                    .expect("the service task must not panic");
+                let status = service_ended(service).await;
                 assert_eq!(status, 0);
             }
         });
@@ -728,10 +769,7 @@ mod tests {
                 "the refused run must not clear the running service's state"
             );
             assert_eq!(quit().await, 0);
-            let status = tokio::time::timeout(Duration::from_secs(15), service)
-                .await
-                .expect("the service must still end after a quit")
-                .expect("the service task must not panic");
+            let status = service_ended(service).await;
             assert_eq!(status, 0);
             assert!(!socket_is_accepting());
         });
@@ -750,7 +788,9 @@ mod tests {
             assert!(socket_is_accepting());
 
             service.abort();
-            let _ = service.await;
+            let _ = tokio::time::timeout(Duration::from_secs(15), service)
+                .await
+                .expect("an aborted service task must end within 15 s");
 
             let deadline = Instant::now() + Duration::from_secs(15);
             while socket_is_accepting() {
@@ -780,10 +820,7 @@ mod tests {
             );
 
             assert_eq!(quit().await, 0);
-            tokio::time::timeout(Duration::from_secs(15), service)
-                .await
-                .expect("the service must end after a quit")
-                .expect("the service task must not panic");
+            service_ended(service).await;
         });
     }
 
@@ -799,10 +836,7 @@ mod tests {
             let service = run_service_here().await;
             assert_eq!(quit().await, 0);
             assert_eq!(quit().await, 0);
-            let status = tokio::time::timeout(Duration::from_secs(15), service)
-                .await
-                .expect("the service must end after a quit")
-                .expect("the service task must not panic");
+            let status = service_ended(service).await;
             assert_eq!(status, 0);
 
             assert_eq!(quit().await, 0, "a quit after the service ended is a no-op");
@@ -828,13 +862,28 @@ mod tests {
         opening: Vec<u8>,
         read: fn(&mut lore::remote::network::UdsStream) -> Answer,
     ) -> (std::io::Result<()>, Answer) {
+        let (written, answer, _connection) = exchange_keeping_open(opening, read).await;
+        (written, answer)
+    }
+
+    /// What [`exchange_writing`] answers, with the connection, which stays open until the caller
+    /// drops it. Fails the test where the service hasn't answered within 15 seconds.
+    async fn exchange_keeping_open<Answer: Send + 'static>(
+        opening: Vec<u8>,
+        read: fn(&mut lore::remote::network::UdsStream) -> Answer,
+    ) -> (
+        std::io::Result<()>,
+        Answer,
+        lore::remote::network::UdsStream,
+    ) {
         let (answered, answer) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let mut connection =
                 lore::remote::network::UdsStream::connect(lore::remote::service_socket_name())
                     .expect("the service must accept a connection");
             let written = std::io::Write::write_all(connection.writer(), &opening);
-            let _ = answered.send((written, read(&mut connection)));
+            let answer = read(&mut connection);
+            let _ = answered.send((written, answer, connection));
         });
         tokio::time::timeout(Duration::from_secs(15), answer)
             .await
@@ -902,18 +951,11 @@ mod tests {
 
             // A refused client that stays open without closing must not hold a core blocking
             // worker and stall other clients behind its drain window.
-            let mut silent_refused =
-                lore::remote::network::UdsStream::connect(lore::remote::service_socket_name())
-                    .expect("the service must accept a connection");
-            std::io::Write::write_all(
-                silent_refused.writer(),
-                &hello_of([ours.to_server ^ 1, ours.to_client]),
-            )
-            .expect("the refused hello must write");
-            assert!(matches!(
-                read_answer(&mut silent_refused),
-                Answer::Refusal(_)
-            ));
+            let (written, answer, silent_refused) =
+                exchange_keeping_open(hello_of([ours.to_server ^ 1, ours.to_client]), read_answer)
+                    .await;
+            written.expect("the refused hello must write");
+            assert!(matches!(answer, Answer::Refusal(_)));
             let began = Instant::now();
             assert_eq!(
                 exchange(hello_of([ours.to_server, ours.to_client]), read_answer).await,
@@ -928,10 +970,7 @@ mod tests {
 
             assert!(socket_is_accepting(), "a refusal must not end the service");
             assert_eq!(quit().await, 0);
-            tokio::time::timeout(Duration::from_secs(15), service)
-                .await
-                .expect("the service must end after a quit")
-                .expect("the service task must not panic");
+            service_ended(service).await;
         });
     }
 
@@ -943,6 +982,7 @@ mod tests {
         let _settings = machine_settings("service-api-stop-request-");
 
         lore::runtime().block_on(async {
+            let _stops = StopsTheService;
             let service = run_service_here().await;
             let mut stop = Vec::new();
             write_stop(&mut stop, false).expect("the stop must write");
@@ -955,11 +995,7 @@ mod tests {
             .await;
             assert_eq!((status, message.as_str()), (0, ""));
 
-            let status = tokio::time::timeout(Duration::from_secs(15), service)
-                .await
-                .expect("the service must end after a stop")
-                .expect("the service task must not panic");
-            assert_eq!(status, 0);
+            assert_eq!(service_ended(service).await, 0);
         });
     }
 
@@ -1182,7 +1218,7 @@ mod tests {
 
         let (messages, callback) = capturing();
         let started = Instant::now();
-        let status = lore::runtime().block_on(start(callback));
+        let status = within_30_s(start(callback));
         let elapsed = started.elapsed();
         let reported = messages
             .lock()
@@ -1216,7 +1252,7 @@ mod tests {
         unsafe { std::env::set_var(EXECUTABLE_VAR, &missing) };
 
         let (messages, callback) = capturing();
-        let status = lore::runtime().block_on(start(callback));
+        let status = within_30_s(start(callback));
         let reported = messages
             .lock()
             .expect("the collector lock is not poisoned")
@@ -1243,7 +1279,7 @@ mod tests {
         unsafe { std::env::remove_var(EXECUTABLE_VAR) };
 
         let (messages, callback) = capturing();
-        let status = lore::runtime().block_on(start(callback));
+        let status = within_30_s(start(callback));
         let reported = messages
             .lock()
             .expect("the collector lock is not poisoned")
@@ -1281,7 +1317,7 @@ mod tests {
             }
         }));
 
-        let exit_code = lore::runtime().block_on(status(callback));
+        let exit_code = within_30_s(status(callback));
 
         assert_eq!(
             exit_code, 0,
@@ -1347,10 +1383,7 @@ mod tests {
             }
             assert_eq!(status(callback).await, 0, "the status succeeds");
             assert_eq!(quit().await, 0);
-            tokio::time::timeout(Duration::from_secs(15), service)
-                .await
-                .expect("the service must end after a quit")
-                .expect("the service task must not panic");
+            service_ended(service).await;
         });
 
         let events = status_events
@@ -1688,7 +1721,7 @@ mod tests {
         let mut handle = lore::service::external_root::ServiceProcess::open(running.id())
             .expect("the handle opens");
         let while_running = handle.has_exited().expect("the handle is read");
-        running.wait().expect("the child exits");
+        child_exit(&mut running);
         let after = handle.has_exited().expect("the handle is read");
 
         assert!(!while_running, "the child still runs");
@@ -1704,7 +1737,7 @@ mod tests {
         let mut handle = lore::service::external_root::ServiceProcess::polling(running.id())
             .expect("the handle opens");
         let while_running = handle.has_exited().expect("the handle is read");
-        running.wait().expect("the child exits");
+        child_exit(&mut running);
         let after = handle.has_exited().expect("the handle is read");
 
         assert!(!while_running, "the child still runs");
@@ -1741,7 +1774,7 @@ mod tests {
 
         let other = lore::remote::network::UdsListener::new(name).expect("another service listens");
         let mut exited = child_running_for(0);
-        exited.wait().expect("the child exits");
+        child_exit(&mut exited);
         let mut handle = lore::service::external_root::ServiceProcess::open(exited.id())
             .expect("the handle opens");
         let started = Instant::now();
@@ -1795,7 +1828,7 @@ mod tests {
         ));
         let child_exited = handle.has_exited().expect("the handle is read");
         let taken = taken.map(drop).is_ok();
-        holder.wait().expect("the child exits");
+        child_exit(&mut holder);
 
         let other =
             lore_base::fs::lock::FSLock::try_acquire_shared_file_lock(global.join("external"))
@@ -1870,7 +1903,7 @@ mod tests {
         let global = global_data_dir(&settings);
         let other_build = Replier::other_build(use_a_socket_of_our_own());
 
-        let ended = lore::runtime().block_on(async {
+        let ended = within_30_s(async {
             let found = lore::service::external_root::find_service()
                 .await
                 .expect("the status");
@@ -1906,7 +1939,7 @@ mod tests {
         replier: Replier,
     ) -> (Option<(i32, String)>, usize) {
         let global = global_data_dir(settings);
-        let refused = lore::runtime().block_on(async {
+        let refused = within_30_s(async {
             let found = lore::service::external_root::find_service()
                 .await
                 .expect("the status");
@@ -1999,6 +2032,27 @@ mod tests {
         reply
     }
 
+    /// Runs `run`, and kills `process` once `service` has stopped listening, or after 30 s where it
+    /// hasn't: `process` stands for the process of the service `service` stands in for, which exits
+    /// only after the service has given up its socket.
+    #[cfg(target_family = "unix")]
+    fn ending_once_stopped<T>(
+        process: &mut std::process::Child,
+        service: &Replier,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !service.has_stopped() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = process.kill();
+            });
+            run()
+        })
+    }
+
     /// An executable at `path` that, run as the service, makes `ran` and then waits `seconds`.
     #[cfg(target_family = "unix")]
     fn fake_service_executable(path: &std::path::Path, ran: &std::path::Path, seconds: u32) {
@@ -2033,7 +2087,7 @@ mod tests {
         );
 
         let began = Instant::now();
-        let stopped = lore::runtime().block_on(async {
+        let stopped = within_30_s(async {
             let found = lore::service::external_root::find_service()
                 .await
                 .expect("the status");
@@ -2074,9 +2128,10 @@ mod tests {
         std::fs::create_dir_all(&global).expect("the global data directory");
         let (executable, ran) = (settings.path().join("lore"), settings.path().join("ran"));
         fake_service_executable(&executable, &ran, 0);
-        let mut process = std::process::Command::new("true")
+        let mut process = std::process::Command::new("sleep")
+            .arg("60")
             .spawn()
-            .expect("a process that exits");
+            .expect("a process that runs until it is ended");
         let service = Replier::service(
             use_a_socket_of_our_own(),
             vec![status_reply(process.id(), &executable)],
@@ -2086,24 +2141,26 @@ mod tests {
                 .expect("attempt")
                 .expect("hold shared access");
 
-        let stopped = lore::runtime().block_on(async {
-            let found = lore::service::external_root::find_service()
+        let stopped = ending_once_stopped(&mut process, &service, || {
+            within_30_s(async {
+                let found = lore::service::external_root::find_service()
+                    .await
+                    .expect("the status");
+                lore::service::external_root::stop_for_move(
+                    &global,
+                    &settings.path().join("target"),
+                    found,
+                    false,
+                    Duration::from_secs(5),
+                    std::future::pending(),
+                )
                 .await
-                .expect("the status");
-            lore::service::external_root::stop_for_move(
-                &global,
-                &settings.path().join("target"),
-                found,
-                false,
-                Duration::from_secs(1),
-                std::future::pending(),
-            )
-            .await
-            .err()
-            .map(|error| error.ffi_code())
+                .err()
+                .map(|error| error.ffi_code())
+            })
         });
         drop(shared);
-        let _ = process.wait();
+        child_exit(&mut process);
         drop(service);
 
         assert_eq!(
@@ -2130,35 +2187,38 @@ mod tests {
         let global = global_data_dir(&settings);
         let (executable, ran) = (settings.path().join("lore"), settings.path().join("ran"));
         fake_service_executable(&executable, &ran, 30);
-        let mut process = std::process::Command::new("true")
+        let mut process = std::process::Command::new("sleep")
+            .arg("60")
             .spawn()
-            .expect("a process that exits");
+            .expect("a process that runs until it is ended");
         let service = Replier::service(
             use_a_socket_of_our_own(),
             vec![status_reply(process.id(), &executable)],
         );
 
-        let ended = lore::runtime().block_on(async {
-            let found = lore::service::external_root::find_service()
+        let ended = ending_once_stopped(&mut process, &service, || {
+            within_30_s(async {
+                let found = lore::service::external_root::find_service()
+                    .await
+                    .expect("the status");
+                let stopped = lore::service::external_root::stop_for_move(
+                    &global,
+                    &settings.path().join("target"),
+                    found,
+                    false,
+                    Duration::from_secs(10),
+                    std::future::pending(),
+                )
                 .await
-                .expect("the status");
-            let stopped = lore::service::external_root::stop_for_move(
-                &global,
-                &settings.path().join("target"),
-                found,
-                false,
-                Duration::from_secs(10),
-                std::future::pending(),
-            )
-            .await
-            .expect("the stop");
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                stopped.end(tokio::time::sleep(Duration::from_millis(300))),
-            )
-            .await
+                .expect("the stop");
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    stopped.end(tokio::time::sleep(Duration::from_millis(300))),
+                )
+                .await
+            })
         });
-        let _ = process.wait();
+        child_exit(&mut process);
         drop(service);
 
         assert_eq!(
@@ -2238,7 +2298,7 @@ mod tests {
         let _settings = machine_settings("service-api-status-closed-");
         let service = Replier::service(use_a_socket_of_our_own(), vec![Vec::new()]);
 
-        let found = lore::runtime().block_on(lore::service::external_root::find_service());
+        let found = within_30_s(lore::service::external_root::find_service());
         drop(service);
 
         assert!(
@@ -2300,7 +2360,7 @@ mod tests {
     fn a_start_again_that_fails_twice_reports_no_service() {
         let _settings = machine_settings("service-api-restart-fails-");
 
-        let started = lore::runtime().block_on(lore::service::external_root::start_again(
+        let started = within_30_s(lore::service::external_root::start_again(
             std::path::Path::new(exits_immediately()),
         ));
 
@@ -2438,7 +2498,7 @@ mod tests {
             )
             .await;
             assert_eq!(quit().await, 0);
-            service.await.expect("the service ends");
+            service_ended(service).await;
             assert_eq!(
                 status,
                 code_of(lore_base::error::MountsBusy {
@@ -2484,7 +2544,7 @@ mod tests {
             .await;
             listened.resume();
             assert_eq!(quit().await, 0);
-            service.await.expect("the service ends");
+            service_ended(service).await;
             let status = status.expect("the command answers while the service starts");
             assert_eq!(
                 status,
@@ -2539,7 +2599,7 @@ mod tests {
                 "the start answers while the service starts"
             );
             assert_eq!(quit().await, 0);
-            assert_eq!(service.await.expect("the service ends"), 0);
+            assert_eq!(service_ended(service).await, 0);
         });
     }
 
@@ -2564,7 +2624,7 @@ mod tests {
             let _stops = StopsTheService;
             let (reported, service) = in_the_listen_window(status(callback)).await;
             assert_eq!(quit().await, 0);
-            service.await.expect("the service ends");
+            service_ended(service).await;
             assert_eq!(
                 reported,
                 Some(0),
@@ -2639,11 +2699,7 @@ mod tests {
             let reported = tokio::time::timeout(Duration::from_secs(30), status(callback)).await;
             refused.resume();
             assert_eq!(quit().await, 0);
-            assert_ne!(
-                service.await.expect("the service task"),
-                0,
-                "the start is refused"
-            );
+            assert_ne!(service_ended(service).await, 0, "the start is refused");
             assert_eq!(reported.expect("the status answers"), 0);
         });
         drop(held);
@@ -2713,14 +2769,9 @@ mod tests {
             let _stops = StopsTheService;
             let (started, service) = racing_this_programs_claim(start(None)).await;
             assert_eq!(started, Some(0), "the start answers");
-            assert!(
-                lore::remote::service_process::wait_until_a_service_is_listening()
-                    .await
-                    .expect("waiting for the service must not fail"),
-                "the service listens"
-            );
+            until_listening().await;
             assert_eq!(quit().await, 0);
-            assert_eq!(service.await.expect("the service ends"), 0);
+            assert_eq!(service_ended(service).await, 0);
         });
     }
 
@@ -2744,14 +2795,9 @@ mod tests {
         lore::runtime().block_on(async {
             let _stops = StopsTheService;
             let (reported, service) = racing_this_programs_claim(status(callback)).await;
-            assert!(
-                lore::remote::service_process::wait_until_a_service_is_listening()
-                    .await
-                    .expect("waiting for the service must not fail"),
-                "the service listens"
-            );
+            until_listening().await;
             assert_eq!(quit().await, 0);
-            service.await.expect("the service ends");
+            service_ended(service).await;
             assert_eq!(reported, Some(0), "the status answers");
         });
         let events = status_events
@@ -2808,14 +2854,9 @@ mod tests {
                     std::future::pending(),
                 ))
                 .await;
-            assert!(
-                lore::remote::service_process::wait_until_a_service_is_listening()
-                    .await
-                    .expect("waiting for the service must not fail"),
-                "the service listens"
-            );
+            until_listening().await;
             assert_eq!(quit().await, 0);
-            service.await.expect("the service ends");
+            service_ended(service).await;
             assert_eq!(
                 status,
                 Some(code_of(lore_base::error::MountsBusy {
@@ -2844,7 +2885,7 @@ mod tests {
             let (started, service) = racing_this_programs_start(start(None)).await;
             assert_eq!(started, Some(0), "the start answers");
             assert_eq!(quit().await, 0);
-            assert_eq!(service.await.expect("the service ends"), 0);
+            assert_eq!(service_ended(service).await, 0);
         });
     }
 
@@ -2869,7 +2910,7 @@ mod tests {
             let _stops = StopsTheService;
             let (reported, service) = racing_this_programs_start(status(callback)).await;
             assert_eq!(quit().await, 0);
-            service.await.expect("the service ends");
+            service_ended(service).await;
             assert_eq!(reported, Some(0), "the status answers");
         });
         let events = status_events
@@ -2927,7 +2968,7 @@ mod tests {
                 ))
                 .await;
             assert_eq!(quit().await, 0);
-            service.await.expect("the service ends");
+            service_ended(service).await;
             assert_eq!(
                 status,
                 Some(code_of(lore_base::error::MountsBusy {

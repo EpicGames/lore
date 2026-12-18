@@ -202,6 +202,14 @@ impl Replier {
     pub fn answered(&self) -> usize {
         self.answered.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Whether it has stopped listening and given up its claim on the socket, as it does once it
+    /// honours a stop.
+    pub fn has_stopped(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
 }
 
 impl Drop for Replier {
