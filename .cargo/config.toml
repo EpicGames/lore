@@ -8,7 +8,6 @@
 rustflags = [
     # Needed for tokio metrics
     "--cfg", "tokio_unstable",
-    "-C", "force-unwind-tables=yes",
     "-C", "force-frame-pointers=yes",
     # allows uuid IntoBytes/FromBytes unstable feature
     "--cfg", "uuid_unstable"
@@ -18,7 +17,6 @@ rustdocflags = ["--cfg", "tokio_unstable"]
 [target.x86_64-pc-windows-msvc]
 rustflags = [
     "--cfg", "tokio_unstable",
-    "-C", "force-unwind-tables=yes",
     "-C", "force-frame-pointers=yes",
     "-C", "target-feature=+crt-static",
     # For Windows builds, always split debuginfo
@@ -43,7 +41,6 @@ rustflags = [
 # .cargo/neoverse-512tvb.toml --features lore-base/neoverse-512tvb.
 rustflags = [
     "--cfg", "tokio_unstable",
-    "-C", "force-unwind-tables=yes",
     "-C", "force-frame-pointers=yes",
     # Leave debug symbols in the binary for now, we want these in place for the server binary, but still split them via
     # package-cli.sh for CLI binaries.
@@ -55,6 +52,10 @@ rustflags = [
 # macOS: split-debuginfo=packed emits a separate .dSYM bundle (runs dsymutil);
 # the default "unpacked" leaves DWARF in the .o files and ships no .dSYM. Both
 # blocks repeat the [build] flags (see the note there).
+# force-unwind-tables=yes: these targets emit no unwind tables by default when a
+# panic aborts (the release-lto profile), and panic backtraces and the
+# allocation tracker walk them. x86_64 and aarch64 Linux (gnu) emit them by
+# default, and Windows MSVC always requires them.
 [target.x86_64-apple-darwin]
 rustflags = [
     "--cfg", "tokio_unstable",
