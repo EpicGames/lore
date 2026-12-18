@@ -1743,8 +1743,9 @@ async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
     );
 }
 
-/// A wait the limit ends, for a time the filesystem never stamps past, reports it did not settle
-/// and leaves no probe behind. Each round can reach the limit with a probe in flight.
+/// A wait the limit ends, for a time the filesystem never stamps past, lasts the whole limit,
+/// reports it did not settle and leaves no probe behind. Each round can reach the limit with a
+/// probe in flight, or within its last poll interval.
 #[tokio::test]
 async fn a_wait_that_does_not_settle_removes_its_probe() {
     let dir = lore_base::test_util::TempDir::new("lore-state-test-");
@@ -1754,9 +1755,15 @@ async fn a_wait_that_does_not_settle_removes_its_probe() {
         .await
         .expect("create the probe directory");
     for round in 0..64u8 {
+        let began = std::time::Instant::now();
         assert!(
             !wait_until_settled(&probe, u64::MAX).await,
             "round {round}: settled past the last time"
+        );
+        let waited = began.elapsed();
+        assert!(
+            waited >= MODIFIED_TIME_SETTLE_LIMIT,
+            "round {round}: gave up after {waited:?}"
         );
         assert_eq!(
             std::fs::read_dir(&probe)
@@ -1765,6 +1772,41 @@ async fn a_wait_that_does_not_settle_removes_its_probe() {
             0,
             "round {round}: the probe is removed"
         );
+    }
+}
+
+/// A clock that moves past the recorded time only at the deadline is seen: the poll probes once
+/// more once the deadline has passed, rather than giving up within its last interval. Paused
+/// time puts every sleep exactly where the poll asked for it.
+#[tokio::test(start_paused = true)]
+async fn a_poll_sees_a_clock_that_moves_on_at_its_deadline() {
+    let deadline = tokio::time::Instant::now() + MODIFIED_TIME_SETTLE_LIMIT;
+    let mut probes = 0u32;
+    let settled = poll_until_settled(deadline, 7, || {
+        probes += 1;
+        std::future::ready(Some(if tokio::time::Instant::now() >= deadline {
+            8
+        } else {
+            7
+        }))
+    })
+    .await;
+    assert!(settled, "not settled after {probes} probes");
+}
+
+/// A poll whose deadline passed before it began still probes once, and answers what it read.
+#[tokio::test(start_paused = true)]
+async fn a_poll_past_its_deadline_probes_once() {
+    let deadline = tokio::time::Instant::now();
+    tokio::time::advance(MODIFIED_TIME_SETTLE_LIMIT).await;
+    for (stamp, settled) in [(Some(8), true), (Some(7), false), (None, false)] {
+        let mut probes = 0u32;
+        let answered = poll_until_settled(deadline, 7, || {
+            probes += 1;
+            std::future::ready(stamp)
+        })
+        .await;
+        assert_eq!((answered, probes), (settled, 1), "{stamp:?}");
     }
 }
 

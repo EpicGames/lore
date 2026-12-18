@@ -16347,7 +16347,7 @@ async fn a_commit_records_the_modification_time_of_a_local_file_written_after_it
 
 /// A commit holds its flips back until the filesystem holding `write/` stamps later than the
 /// latest time it recorded, up to the limit on the wait: a file dated an hour ahead holds them
-/// back for the whole limit, 10 ms.
+/// back for the whole limit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_flips_its_files_once_the_clock_passed_the_times_it_recorded() {
     use lore_revision::fs::fuse::filesystem::WriteStep;
@@ -16392,7 +16392,10 @@ async fn a_commit_flips_its_files_once_the_clock_passed_the_times_it_recorded() 
             let held = held
                 .lock()
                 .expect("the flips ran after the reconcile began");
-            assert!(held >= Duration::from_millis(10), "flipped after {held:?}");
+            assert!(
+                held >= lore_revision::state::MODIFIED_TIME_SETTLE_LIMIT,
+                "flipped after {held:?}"
+            );
         })
         .await;
 }

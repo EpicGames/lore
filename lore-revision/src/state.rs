@@ -12308,13 +12308,15 @@ impl RecordedModifiedTimes {
 /// Name of the file stamped to read the working copy's own clock.
 const MODIFIED_TIME_PROBE: &str = "mtime-probe";
 
-/// The time after which [`wait_until_settled`] starts no further probe of the filesystem's clock.
+/// The time after which [`wait_until_settled`] gives up, once a probe of the filesystem's clock
+/// has returned.
 ///
 /// A filesystem whose stamps do not advance — one keeping a clock coarser than the tick the
 /// wait assumes, one handing out a single time for the whole run, or one failing every probe —
 /// would otherwise hold the operation open indefinitely. Giving up leaves the recorded times
 /// unable to tell a following write apart, the same position a working copy that cannot be
 /// stamped at all is in.
+#[lore_macro::test_pub]
 const MODIFIED_TIME_SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The path of the file stamped to read the working copy's clock, `None` when the working copy
@@ -12423,9 +12425,10 @@ pub(crate) async fn time_before_next_write(dir: Option<&std::path::Path>) -> u64
 /// A file carrying the stamp the filesystem is still handing out can be written again without
 /// that stamp changing, so a time recorded for it cannot tell the two states apart. Holding
 /// the operation open until the filesystem has moved past every time it recorded leaves all
-/// of them able to, at the cost of at most the tick the filesystem is currently in — and no
-/// probe starts after [`MODIFIED_TIME_SETTLE_LIMIT`], so the wait ends at most one probe past it.
-/// The probe in flight at the limit is awaited: the IO driver carries out a dropped write, which
+/// of them able to, at the cost of at most the tick the filesystem is currently in — and the
+/// wait probes until a probe returns after [`MODIFIED_TIME_SETTLE_LIMIT`] has passed
+/// ([`poll_until_settled`]), so it watches the clock for the whole limit and no longer. The
+/// probe in flight at the limit is awaited: the IO driver carries out a dropped write, which
 /// could land after the probe is removed.
 ///
 /// A probe that failed says nothing about the clock — least of all that it has moved on — so
@@ -12438,26 +12441,45 @@ pub(crate) async fn time_before_next_write(dir: Option<&std::path::Path>) -> u64
 /// Answers whether the filesystem stamped later than `mtime_max`, `false` where the limit ended
 /// the wait first.
 pub async fn wait_until_settled(dir: &std::path::Path, mtime_max: u64) -> bool {
-    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
     let path = dir.join(MODIFIED_TIME_PROBE);
     let deadline = tokio::time::Instant::now() + MODIFIED_TIME_SETTLE_LIMIT;
-    let settled = loop {
-        if tokio::time::Instant::now() >= deadline {
-            break false;
-        }
-        if stamp_probe(&path)
-            .await
-            .is_some_and(|stamp| stamp > mtime_max)
-        {
-            break true;
-        }
-        if deadline.saturating_duration_since(tokio::time::Instant::now()) <= POLL_INTERVAL {
-            break false;
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    };
+    let settled = poll_until_settled(deadline, mtime_max, || stamp_probe(&path)).await;
     let _ = lore_io::IoDriver::global().remove_file(&path).await;
     settled
+}
+
+/// Calls `probe` every millisecond until it answers a stamp later than `mtime_max`, or until a
+/// probe has returned after `deadline`: `false` where that probe was not later either. Every
+/// call probes at least once, and a probe that answers `None` is asked again.
+///
+/// Not an `async fn`, whose future would hold a copy of each argument beside its capture.
+#[lore_macro::test_pub]
+pub(crate) fn poll_until_settled<P, F>(
+    deadline: tokio::time::Instant,
+    mtime_max: u64,
+    mut probe: P,
+) -> impl std::future::Future<Output = bool>
+where
+    P: FnMut() -> F,
+    F: std::future::Future<Output = Option<u64>>,
+{
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+    async move {
+        loop {
+            if probe().await.is_some_and(|stamp| stamp > mtime_max) {
+                return true;
+            }
+            // Scoped, so `now` is not held across the sleep, which would grow the wait's future.
+            let next_poll = {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                tokio::time::sleep_until((now + POLL_INTERVAL).min(deadline))
+            };
+            next_poll.await;
+        }
+    }
 }
 
 /// The key a file's modification time is stored under in the mutable store.
