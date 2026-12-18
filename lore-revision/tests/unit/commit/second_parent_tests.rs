@@ -114,9 +114,8 @@ async fn a_second_parent_is_an_invalid_argument_only_where_the_store_does_not_ho
         assert_on(&repository, first).await;
 
         let (store, repository, first, other) = two_lines().await;
-        store.fail_next(
+        store.fail(
             other,
-            usize::MAX,
             lore_storage::StoreError::from(lore_base::error::NotAuthorized),
         );
         let refused = commit_merge(&repository, first, other)

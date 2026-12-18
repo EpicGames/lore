@@ -490,14 +490,14 @@ async fn a_block_added_after_a_serialize_reads_the_serialized_file_metadata_list
 }
 
 /// A store that holds every get of the hashes it is told to hold until released, answers every get
-/// of the hashes it is told to refuse as missing, and the next gets of those it is told to fail
-/// with the error it is given, and counts every get.
+/// of the hashes it is told to refuse as missing, and of those it is told to fail with the error it
+/// is given, until told to answer them, and counts every get.
 pub(crate) struct HoldingStore {
     inner: Arc<dyn lore_storage::ImmutableStore>,
     held: std::sync::Mutex<Vec<Hash>>,
     refused: std::sync::Mutex<Vec<Hash>>,
-    /// Each hash whose next gets fail, how many more, and the error they answer.
-    failing: std::sync::Mutex<Vec<(Hash, usize, lore_storage::StoreError)>>,
+    /// Each hash whose gets fail, and the error they answer.
+    failing: std::sync::Mutex<Vec<(Hash, lore_storage::StoreError)>>,
     released: tokio::sync::Notify,
     gets: std::sync::atomic::AtomicUsize,
 }
@@ -549,29 +549,37 @@ impl HoldingStore {
         })
     }
 
-    /// Answers every later get of `hash` as missing.
+    /// Answers every later get of `hash` as missing, until told to [`answer`](Self::answer) it.
     pub(crate) fn refuse(&self, hash: Hash) {
         self.refused.lock().expect("refused hashes").push(hash);
     }
 
-    /// Answers the next `count` gets of `hash` with `error`, and those after them as the store it
-    /// wraps does.
-    pub(crate) fn fail_next(&self, hash: Hash, count: usize, error: lore_storage::StoreError) {
-        (self.failing.lock().expect("failing hashes")).push((hash, count, error));
+    /// Answers every later get of `hash` with `error`, until told to [`answer`](Self::answer) it.
+    pub(crate) fn fail(&self, hash: Hash, error: lore_storage::StoreError) {
+        (self.failing.lock().expect("failing hashes")).push((hash, error));
     }
 
-    /// The error a get of `hash` answers in place of the store it wraps, spending a failure of it
-    /// where it is told to fail: missing where it is refused.
+    /// Ends the refusal and the failure of `hash`, so later gets of it pass to the store it wraps,
+    /// still waiting while it is held.
+    pub(crate) fn answer(&self, hash: Hash) {
+        self.refused
+            .lock()
+            .expect("refused hashes")
+            .retain(|refused| *refused != hash);
+        (self.failing.lock().expect("failing hashes")).retain(|(failing, _)| *failing != hash);
+    }
+
+    /// The error a get of `hash` answers in place of the store it wraps: missing where it is
+    /// refused.
     fn failure(&self, hash: &Hash) -> Option<lore_storage::StoreError> {
         if self.refused.lock().expect("refused hashes").contains(hash) {
             return Some(lore_storage::StoreError::from(lore_base::error::NotFound));
         }
-        let mut failing = self.failing.lock().expect("failing hashes");
-        let (_, left, error) = failing
-            .iter_mut()
-            .find(|(failing, left, _)| failing == hash && *left > 0)?;
-        *left -= 1;
-        Some(error.clone())
+        let failing = self.failing.lock().expect("failing hashes");
+        failing
+            .iter()
+            .find(|(failing, _)| failing == hash)
+            .map(|(_, error)| error.clone())
     }
 
     pub(crate) fn gets(&self) -> usize {
@@ -811,8 +819,26 @@ async fn a_save_whose_address_list_read_fails_joins_its_block_writes() {
     );
 }
 
-/// A node block read the store fails, though it answers the reads after, fails with the store's
-/// answer: the block is in the current format, so no older format's read answers in its place.
+/// The output of `read`, and the gets of `store` it made where no store of content in `address`'s
+/// bucket of [`lore_storage::write::stores_landed`] landed while it ran. A read that misses probes
+/// the store again where one may have landed, by any store in the process, so only where none did
+/// does the count follow from the read alone.
+async fn gets_with_no_store_landing<T>(
+    store: &HoldingStore,
+    address: Address,
+    read: impl std::future::Future<Output = T>,
+) -> (T, Option<usize>) {
+    let landed = lore_storage::write::stores_landed(address);
+    let gets = store.gets();
+    let output = read.await;
+    let made = store.gets() - gets;
+    let none_landed = lore_storage::write::stores_landed(address) == landed;
+    (output, none_landed.then_some(made))
+}
+
+/// A node block read the store answers as missing, however many times the read asks it, fails
+/// with the store's answer, asking the store once where no store may have landed meanwhile, and a
+/// read made once the store answers reads the block.
 #[tokio::test]
 async fn a_node_block_read_the_store_fails_fails_with_the_stores_answer() {
     let backing = null_repository().await;
@@ -825,26 +851,36 @@ async fn a_node_block_read_the_store_fails_fails_with_the_stores_answer() {
         .await
         .expect("the block writes");
     let (store, repository) = holding_repository(&backing).await;
-    let missing = lore_storage::StoreError::from(lore_base::error::NotFound);
-    store.fail_next(address.hash, 1, missing);
+    store.refuse(address.hash);
 
     let state = State::new();
-    let failed = NodeBlock::deserialize(repository.clone(), &state, address)
-        .await
-        .map(|_| ())
-        .expect_err("the store fails the read");
+    let (read, gets) = gets_with_no_store_landing(
+        &store,
+        address,
+        NodeBlock::deserialize(repository.clone(), &state, address),
+    )
+    .await;
+    let failed = read.map(|_| ()).expect_err("the store fails the read");
     assert!(
         failed.is_address_not_found(),
         "the store's answer: {failed}"
     );
+    if let Some(gets) = gets {
+        assert_eq!(
+            gets, 1,
+            "a miss reads no older format and asks the store once"
+        );
+    }
+    store.answer(address.hash);
     NodeBlock::deserialize(repository, &state, address)
         .await
         .expect("the block reads once the store answers");
 }
 
 /// A node block read the store fails as internal, through reads that report a failed local read,
-/// fails with the store's error, though the store answers the reads after: the read in the smaller
-/// format refuses the content as larger, so the block is of neither older format.
+/// fails with the store's error, however many times the read asks the store, asking it twice in
+/// the current format and twice in the smaller one where no store may have landed meanwhile, and a
+/// read made once the store answers reads the block.
 #[tokio::test]
 async fn a_node_block_read_the_store_fails_as_internal_fails_with_the_stores_error() {
     let backing = null_repository().await;
@@ -858,20 +894,24 @@ async fn a_node_block_read_the_store_fails_as_internal_fails_with_the_stores_err
         .expect("the block writes");
     let (store, repository) = strict_holding_repository(&backing).await;
     let failure = lore_storage::StoreError::internal("a read the test fails");
-    store.fail_next(address.hash, 2, failure);
-    let gets = store.gets();
+    store.fail(address.hash, failure);
 
     let state = State::new();
-    let failed = NodeBlock::deserialize(repository.clone(), &state, address)
-        .await
-        .map(|_| ())
-        .expect_err("the store fails the read");
+    let (read, gets) = gets_with_no_store_landing(
+        &store,
+        address,
+        NodeBlock::deserialize(repository.clone(), &state, address),
+    )
+    .await;
+    let failed = read.map(|_| ()).expect_err("the store fails the read");
     assert!(failed.is_internal(), "the store's error: {failed}");
-    assert_eq!(
-        store.gets() - gets,
-        3,
-        "the strict read probes the store twice, then the smaller format's read reaches the block"
-    );
+    if let Some(gets) = gets {
+        assert_eq!(
+            gets, 4,
+            "the strict read probes the store twice in the current format, then twice in the smaller"
+        );
+    }
+    store.answer(address.hash);
     NodeBlock::deserialize(repository, &state, address)
         .await
         .expect("the block reads once the store answers");
@@ -904,8 +944,9 @@ async fn a_name_table_collection_takes_a_v2_blocks_name_table() {
 }
 
 /// A collection of the name tables of node blocks whose block read the store fails, through reads
-/// that report a failed local read, fails with the store's error, though the store answers the
-/// reads after.
+/// that report a failed local read, fails with the store's error, however many times the read asks
+/// the store, probing it twice and reading no older format where no store may have landed
+/// meanwhile, and a collection made once the store answers reads the block.
 #[tokio::test]
 async fn a_name_table_collection_the_store_fails_fails_with_the_stores_error() {
     LORE_CONTEXT
@@ -921,12 +962,23 @@ async fn a_name_table_collection_the_store_fails_fails_with_the_stores_error() {
                 .expect("the block writes");
             let (store, repository) = strict_holding_repository(&backing).await;
             let failure = lore_storage::StoreError::from(lore_base::error::Disconnected);
-            store.fail_next(address.hash, 2, failure);
+            store.fail(address.hash, failure);
 
-            let failed = collect_name_fragments(repository.clone(), vec![address])
-                .await
-                .expect_err("the store fails the read");
+            let (read, gets) = gets_with_no_store_landing(
+                &store,
+                address,
+                collect_name_fragments(repository.clone(), vec![address]),
+            )
+            .await;
+            let failed = read.expect_err("the store fails the read");
             assert!(failed.is_disconnected(), "the store's error: {failed}");
+            if let Some(gets) = gets {
+                assert_eq!(
+                    gets, 2,
+                    "the strict read probes the store twice, then gives up"
+                );
+            }
+            store.answer(address.hash);
             collect_name_fragments(repository, vec![address])
                 .await
                 .expect("the block reads once the store answers");
