@@ -26,7 +26,6 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::lore_context;
 use lore_base::types::Address;
 use lore_base::types::Hash;
-use lore_transport::StorageSession;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::OnceCell;
@@ -38,7 +37,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::filter::FilterMode;
 use crate::immutable;
-use crate::immutable::CacheGets;
+use crate::immutable::CacheSession;
 use crate::immutable::ImmutableError;
 use crate::link::LinkedState;
 use crate::lore::RepositoryId;
@@ -526,9 +525,6 @@ async fn report(
         .ok();
 }
 
-/// What a warm-up caches a repository's file contents through.
-type ContentSession = (Arc<StorageSession>, CacheGets);
-
 /// What one content fetch of a warm-up came to, for the `item` it was started for.
 pub(crate) struct ContentFetched<Item> {
     pub item: Item,
@@ -542,7 +538,7 @@ pub(crate) struct ContentFetched<Item> {
 /// repository's session is taken once, with the first file it serves.
 pub(crate) struct ContentFetches<Item> {
     /// The session of each repository asked for one; `None` where it has none.
-    sessions: HashMap<RepositoryId, Option<ContentSession>>,
+    sessions: HashMap<RepositoryId, Option<CacheSession>>,
     fetching: JoinSet<ContentFetched<Item>>,
 }
 
@@ -571,7 +567,7 @@ impl<Item: Send + 'static> ContentFetches<Item> {
     async fn session(
         &mut self,
         repository: &Arc<RepositoryContext>,
-    ) -> Result<&ContentSession, Option<ImmutableError>> {
+    ) -> Result<&CacheSession, Option<ImmutableError>> {
         match self.sessions.entry(repository.id) {
             Entry::Occupied(session) => session.into_mut().as_ref().ok_or(None),
             Entry::Vacant(session) => match Box::pin(immutable::cache_session(repository)).await {
@@ -597,19 +593,22 @@ impl<Item: Send + 'static> ContentFetches<Item> {
         address: Address,
         item: Item,
     ) -> Result<(), (Item, Option<ImmutableError>)> {
-        let (session, permits) = match self.session(repository).await {
-            Ok((session, permits)) => (session.clone(), permits.clone()),
+        let session = match self.session(repository).await {
+            Ok(session) => session.clone(),
             Err(cause) => return Err((item, cause)),
         };
         let cached =
-            immutable::cache_through(repository.clone(), session, permits, vec![address], true);
+            immutable::cache_through(repository.clone(), Some(session), vec![address], true);
         let fetching = &mut self.fetching;
         lore_spawn!(
             fetching,
-            futures::FutureExt::map(cached, move |cached| ContentFetched {
-                item,
-                bytes: cached.bytes,
-                failure: cached.failure,
+            futures::FutureExt::map(cached, move |cached| {
+                let cached = cached.unwrap_or_else(immutable::Cached::failed);
+                ContentFetched {
+                    item,
+                    bytes: cached.bytes,
+                    failure: cached.failure,
+                }
             })
         );
         Ok(())

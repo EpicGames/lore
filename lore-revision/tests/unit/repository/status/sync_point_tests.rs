@@ -791,3 +791,35 @@ async fn a_local_only_search_caches_no_batch() {
     assert_eq!(found.ok(), Some(line.line[0].signature));
     assert!(line.storage.peak() <= 2, "{}", line.storage.peak());
 }
+
+/// A search repeated over a line where every revision is a merge requests none of the states or
+/// the metadata of the revisions merged in, which the first search stored locally.
+#[tokio::test]
+async fn a_repeated_search_requests_no_revision_the_local_store_holds() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let line = MergingLine::new(|_| Some(other())).await;
+            line.search().await;
+            let first = line.requests.recorded().len();
+
+            let found = line.search().await;
+
+            assert_eq!(found, line.line[0].signature);
+            let requested: Vec<Address> = line.requests.recorded()[first..]
+                .iter()
+                .filter_map(|(request, _)| match request {
+                    Request::Get(address)
+                        if line.is_merged_metadata(*address)
+                            || line.merged.iter().any(|(_, state)| {
+                                Address::zero_context_hash(*state) == *address
+                            }) =>
+                    {
+                        Some(*address)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(requested.is_empty(), "{requested:?}");
+        })
+        .await;
+}

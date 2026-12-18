@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: MIT
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
+use lore_base::error::Disconnected;
+use lore_base::error::NoRemote;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
@@ -21,14 +25,20 @@ use lore_revision::test_util::context_built;
 use lore_revision::test_util::context_with_state;
 use lore_storage::options::ReadOptions;
 use lore_storage::options::WriteOptions;
+use lore_transport::Connection;
+use lore_transport::ProtocolError;
 
 use super::serving::Serving;
+use super::serving::counted_connect;
 use super::serving::remote_copy;
 use super::serving::serving_remote;
 use super::serving::serving_session;
 use super::serving::until;
 use super::session_tests::under_execution_context;
 use super::session_tests::under_globals;
+use crate::paged_remote::CountingStore;
+use crate::paged_remote::Request;
+use crate::paged_remote::Requests;
 
 /// A repository holding 1 MiB of content, unique to `seed`, stored as a fragment list, and that
 /// list's address. Read flights join on content across tests, so each test writes its own.
@@ -86,6 +96,24 @@ async fn held(context: &Arc<RepositoryContext>, addresses: &BTreeSet<Address>) -
     true
 }
 
+/// [`cache_through`] fetching through `session` with `permits`, which it never fails to take.
+async fn cache_via(
+    context: Arc<RepositoryContext>,
+    session: Arc<lore_transport::StorageSession>,
+    permits: Option<Arc<tokio::sync::Semaphore>>,
+    addresses: Vec<Address>,
+    cache_fragmented: bool,
+) -> Cached {
+    cache_through(
+        context,
+        Some((session, permits)),
+        addresses,
+        cache_fragmented,
+    )
+    .await
+    .expect("a cache given its session takes none")
+}
+
 /// A cache of a fragment list the local store holds without its subfragments asks the remote
 /// for exactly those, and stores them; without `cache_fragmented` it asks for nothing.
 #[tokio::test]
@@ -107,7 +135,7 @@ async fn caching_a_local_list_asks_the_remote_for_its_missing_subfragments() {
     for cache_fragmented in [false, true] {
         let (session, remote) = serving_session(&written, Serving::default()).await;
         let fetched = under_execution_context(|| {
-            cache_through(cached.clone(), session, None, vec![root], cache_fragmented)
+            cache_via(cached.clone(), session, None, vec![root], cache_fragmented)
         })
         .await
         .into_result()
@@ -142,7 +170,7 @@ async fn caching_a_remote_list_fetches_its_subfragments() {
     let before = lore_storage::remote_fetch_bytes();
 
     let fetched =
-        under_execution_context(|| cache_through(cached.clone(), session, None, vec![root], true))
+        under_execution_context(|| cache_via(cached.clone(), session, None, vec![root], true))
             .await
             .into_result()
             .expect("the cache fetches what it lacks");
@@ -175,7 +203,7 @@ async fn a_cache_trusting_the_remote_walks_a_fetched_list_unhashed() {
         ..LoreGlobalArgs::default()
     };
     let fetched = under_globals(trusting, || {
-        cache_through(cached.clone(), session, None, vec![root], true)
+        cache_via(cached.clone(), session, None, vec![root], true)
     })
     .await
     .into_result()
@@ -275,12 +303,11 @@ async fn caching_a_list_with_a_hole_asks_for_its_leaves_alone() {
         }
         let (session, remote) = serving_session(&written, Serving::default()).await;
 
-        let fetched = under_execution_context(|| {
-            cache_through(cached.clone(), session, None, vec![root], true)
-        })
-        .await
-        .into_result()
-        .expect("the cache fetches what it lacks");
+        let fetched =
+            under_execution_context(|| cache_via(cached.clone(), session, None, vec![root], true))
+                .await
+                .into_result()
+                .expect("the cache fetches what it lacks");
 
         assert_eq!(fetched, wanted.len(), "list held: {list_held}");
         assert_eq!(remote.asked(), wanted, "list held: {list_held}");
@@ -329,7 +356,7 @@ async fn caching_a_local_list_naming_itself_ends() {
     let (session, remote) = serving_session(&empty, Serving::default()).await;
     let cached = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        under_execution_context(|| cache_through(context.clone(), session, None, vec![root], true)),
+        under_execution_context(|| cache_via(context.clone(), session, None, vec![root], true)),
     )
     .await
     .expect("the cache of a list naming itself ends");
@@ -372,7 +399,7 @@ async fn caching_a_local_list_that_does_not_expand_fetches_and_overwrites_it() {
     let (session, remote) = serving_session(&written, Serving::default()).await;
 
     let fetched =
-        under_execution_context(|| cache_through(cached.clone(), session, None, vec![root], true))
+        under_execution_context(|| cache_via(cached.clone(), session, None, vec![root], true))
             .await
             .into_result()
             .expect("the cache fetches what it lacks");
@@ -452,12 +479,11 @@ async fn caching_a_tree_as_deep_as_a_read_walks_caches_every_level() {
     let cached = context_with_state(RemoteState::Offline).await;
     let (session, _) = serving_session(&source, Serving::default()).await;
 
-    let fetched = under_execution_context(|| {
-        cache_through(cached.clone(), session, None, vec![address], true)
-    })
-    .await
-    .into_result()
-    .expect("the deepest tree a read walks is cached");
+    let fetched =
+        under_execution_context(|| cache_via(cached.clone(), session, None, vec![address], true))
+            .await
+            .into_result()
+            .expect("the deepest tree a read walks is cached");
 
     assert_eq!(fetched, wanted.len());
     assert!(held(&cached, &wanted).await, "every level is stored");
@@ -477,12 +503,11 @@ async fn caching_an_entry_without_its_payload_fetches_it() {
         .expect("the entry is stored without its payload");
     let (session, remote) = serving_session(&source, Serving::default()).await;
 
-    let fetched = under_execution_context(|| {
-        cache_through(context.clone(), session, None, vec![address], false)
-    })
-    .await
-    .into_result()
-    .expect("the cache fetches what it lacks");
+    let fetched =
+        under_execution_context(|| cache_via(context.clone(), session, None, vec![address], false))
+            .await
+            .into_result()
+            .expect("the cache fetches what it lacks");
 
     assert_eq!(fetched, 1);
     assert_eq!(remote.asked(), BTreeSet::from([address]));
@@ -573,7 +598,7 @@ async fn a_cache_trusting_the_remote_stores_its_payload_unchecked() {
         ..LoreGlobalArgs::default()
     };
     let fetched = under_globals(trusting, || {
-        cache_through(cached.clone(), session, None, vec![address], false)
+        cache_via(cached.clone(), session, None, vec![address], false)
     })
     .await
     .into_result()
@@ -629,7 +654,7 @@ async fn a_cache_trusting_the_remote_stores_no_payload_whose_sizes_disagree() {
         ..LoreGlobalArgs::default()
     };
     let outcome = under_globals(trusting, || {
-        cache_through(cached.clone(), session, None, vec![address], false)
+        cache_via(cached.clone(), session, None, vec![address], false)
     })
     .await;
 
@@ -661,10 +686,9 @@ async fn a_cache_stores_no_payload_that_fails_its_check() {
     )
     .await;
 
-    let outcome = under_execution_context(|| {
-        cache_through(cached.clone(), session, None, vec![address], false)
-    })
-    .await;
+    let outcome =
+        under_execution_context(|| cache_via(cached.clone(), session, None, vec![address], false))
+            .await;
 
     assert_eq!((outcome.fragments, outcome.bytes), (1, 0));
     assert!(
@@ -703,7 +727,7 @@ async fn a_cache_counts_the_fragments_and_payload_bytes_it_fetches() {
         };
 
         let outcome = under_globals(globals, || {
-            cache_through(cached.clone(), session, None, vec![address], false)
+            cache_via(cached.clone(), session, None, vec![address], false)
         })
         .await;
 
@@ -759,7 +783,7 @@ async fn cache_get_permits_bound_the_gets_in_flight() {
     let fetched = tokio::time::timeout(
         Duration::from_secs(10),
         under_execution_context(|| {
-            cache_through(cached.clone(), session, permits, addresses.clone(), false)
+            cache_via(cached.clone(), session, permits, addresses.clone(), false)
         }),
     )
     .await
@@ -846,7 +870,7 @@ async fn a_root_stored_while_its_get_waits_is_walked_in_the_next_round() {
         .expect("the test holds the only permit");
 
     let cache = under_execution_context(|| {
-        cache_through(
+        cache_via(
             cached.clone(),
             session,
             Some(permits.clone()),
@@ -883,7 +907,7 @@ async fn a_cached_fragment_is_stored_durable() {
     let cached = context_with_state(RemoteState::Offline).await;
     let (session, _) = serving_session(&source, Serving::default()).await;
 
-    under_execution_context(|| cache_through(cached.clone(), session, None, vec![address], false))
+    under_execution_context(|| cache_via(cached.clone(), session, None, vec![address], false))
         .await
         .into_result()
         .expect("the cache fetches what it lacks");
@@ -919,7 +943,7 @@ async fn a_fetched_list_failing_its_check_is_healed_and_stored() {
     .await;
 
     let fetched =
-        under_execution_context(|| cache_through(cached.clone(), session, None, vec![root], true))
+        under_execution_context(|| cache_via(cached.clone(), session, None, vec![root], true))
             .await
             .into_result()
             .expect("the healed list is cached");
@@ -959,12 +983,11 @@ async fn a_cache_get_answered_slow_down_is_retried() {
     )
     .await;
 
-    let fetched = under_execution_context(|| {
-        cache_through(cached.clone(), session, None, vec![address], false)
-    })
-    .await
-    .into_result()
-    .expect("the retried get is cached");
+    let fetched =
+        under_execution_context(|| cache_via(cached.clone(), session, None, vec![address], false))
+            .await
+            .into_result()
+            .expect("the retried get is cached");
 
     assert_eq!(fetched, 1);
     assert_eq!(remote.gets(), 2, "asked twice");
@@ -1008,7 +1031,7 @@ async fn identical_content_under_two_contexts_is_fetched_once() {
     let followers = lore_storage::test_util::followers();
 
     let cache = under_execution_context(|| {
-        cache_through(cached.clone(), session, None, vec![address, twin], false)
+        cache_via(cached.clone(), session, None, vec![address, twin], false)
     });
     let release = async {
         until(|| lore_storage::test_util::followers() > followers).await;
@@ -1079,7 +1102,7 @@ async fn a_cache_fetch_and_a_read_of_the_same_content_share_one_get() {
                 until(|| remote.gets() == 1).await;
             }
             under_execution_context(|| {
-                cache_through(cached.clone(), session.clone(), None, vec![address], false)
+                cache_via(cached.clone(), session.clone(), None, vec![address], false)
             })
             .await
         };
@@ -1217,7 +1240,7 @@ async fn a_cached_list_its_flight_stored_has_its_subfragments_cached() {
     let followers = lore_storage::test_util::followers();
 
     let cache = under_execution_context(|| {
-        cache_through(cached.clone(), session.clone(), None, vec![root], true)
+        cache_via(cached.clone(), session.clone(), None, vec![root], true)
     });
     let read = async {
         until(|| remote.asked().contains(&root)).await;
@@ -1275,7 +1298,7 @@ async fn a_payload_a_cache_fetch_finds_altered_is_healed_for_the_read_that_joine
     let followers = lore_storage::test_util::followers();
 
     let cache = under_execution_context(|| {
-        cache_through(cached.clone(), session.clone(), None, vec![address], false)
+        cache_via(cached.clone(), session.clone(), None, vec![address], false)
     });
     let read = async {
         until(|| remote.gets() == 1).await;
@@ -1379,7 +1402,7 @@ async fn a_cache_fetch_joining_another_gives_its_permit_back() {
     let permits = Arc::new(tokio::sync::Semaphore::new(2));
 
     let cache = under_execution_context(|| {
-        cache_through(
+        cache_via(
             cached.clone(),
             session,
             Some(permits),
@@ -1408,4 +1431,230 @@ async fn a_cache_fetch_joining_another_gives_its_permit_back() {
         held(&cached, &BTreeSet::from([address, twin, other])).await,
         "all three are stored"
     );
+}
+
+/// A context in `state` whose local store holds the list `written` holds at `root` and every
+/// subfragment of it.
+async fn holding_list(
+    state: RemoteState,
+    written: &Arc<RepositoryContext>,
+    root: Address,
+) -> Arc<RepositoryContext> {
+    let context = context_with_state(state).await;
+    for address in subfragments(written, root).await.into_iter().chain([root]) {
+        let stored = written
+            .immutable_store()
+            .get(written.id, address)
+            .await
+            .expect("the fragment is stored");
+        context
+            .immutable_store()
+            .put(context.id, address, stored.fragment, stored.payload, false)
+            .await
+            .expect("the fragment stores");
+    }
+    context
+}
+
+/// A cache of fragments all held locally, on a context whose remote cannot be connected to,
+/// succeeds without trying to connect and fetches nothing. A cache of a fragment the local store
+/// lacks then tries the connect once and fails with its error.
+#[tokio::test]
+async fn a_cache_of_held_fragments_succeeds_without_a_reachable_remote() {
+    let (written, root) = written_list(0x71).await;
+    let (_, lacking, _) = remote_copy(b"content an unreachable remote holds", 0x71, 0).await;
+    for cache_fragmented in [false, true] {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let unreachable = counted_connect(&connects, Err(ProtocolError::from(Disconnected)));
+        let context = holding_list(RemoteState::Pending(unreachable), &written, root).await;
+
+        let held =
+            under_execution_context(|| cache(context.clone(), vec![root], cache_fragmented)).await;
+        assert_eq!(held.ok(), Some(0));
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            0,
+            "the remote was connected to"
+        );
+
+        let fetched = under_execution_context(|| {
+            cache(context.clone(), vec![root, lacking], cache_fragmented)
+        })
+        .await;
+        assert!(
+            fetched.as_ref().is_err_and(|err| err.is_disconnected()),
+            "got {fetched:?}"
+        );
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// A cache of fragments all held locally, on a context whose remote can be connected to, neither
+/// connects nor makes a request. A cache of a fragment the local store lacks then connects once
+/// and requests that fragment alone.
+#[tokio::test]
+async fn a_cache_of_held_fragments_neither_connects_nor_requests() {
+    let (written, root) = written_list(0x72).await;
+    let (source, lacking, _) = remote_copy(b"content a reachable remote holds", 0x72, 0).await;
+    for cache_fragmented in [false, true] {
+        let requests = Arc::new(Requests::default());
+        let remote = serving_remote(&source, Serving::recording(requests.clone()));
+        let connects = Arc::new(AtomicUsize::new(0));
+        let reachable = counted_connect(&connects, Ok(Connection::detached(vec![remote.clone()])));
+        let context = holding_list(RemoteState::Pending(reachable), &written, root).await;
+
+        let held =
+            under_execution_context(|| cache(context.clone(), vec![root], cache_fragmented)).await;
+        assert_eq!(held.ok(), Some(0));
+        assert_eq!(
+            (
+                connects.load(Ordering::SeqCst),
+                requests.recorded().len(),
+                remote.starts()
+            ),
+            (0, 0, 0)
+        );
+
+        let fetched = under_execution_context(|| {
+            cache(context.clone(), vec![root, lacking], cache_fragmented)
+        })
+        .await;
+        assert_eq!(fetched.ok(), Some(1));
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.recorded(), vec![(Request::Get(lacking), 1)]);
+    }
+}
+
+/// A cache of a fragment list the local store holds without its subfragments connects once it
+/// finds them lacking, a round below the list, and fetches them all over that one connect.
+#[tokio::test]
+async fn a_cache_connects_once_for_subfragments_found_lacking() {
+    let (written, root) = written_list(0x73).await;
+    let leaves = subfragments(&written, root).await;
+    let list = written
+        .immutable_store()
+        .get(written.id, root)
+        .await
+        .expect("the list is stored");
+    let remote = serving_remote(&written, Serving::default());
+    let connects = Arc::new(AtomicUsize::new(0));
+    let reachable = counted_connect(&connects, Ok(Connection::detached(vec![remote.clone()])));
+    let context = context_with_state(RemoteState::Pending(reachable)).await;
+    context
+        .immutable_store()
+        .put(context.id, root, list.fragment, list.payload, false)
+        .await
+        .expect("the list alone is stored");
+
+    let fetched = under_execution_context(|| cache(context.clone(), vec![root], true)).await;
+
+    assert_eq!(fetched.ok(), Some(leaves.len()));
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+    assert_eq!(remote.asked(), leaves);
+}
+
+/// A context over in-memory stores counting the reads reaching them, with `remote` as its remote,
+/// and the counting store.
+async fn counted_context(remote: RemoteState) -> (Arc<RepositoryContext>, Arc<CountingStore>) {
+    let (stores, counting) = crate::paged_remote::counted_client_stores().await;
+    let context = RepositoryContext::new_with_state(
+        None,
+        stores.immutable.clone(),
+        stores.mutable.clone(),
+        stores.writer.id,
+        lore_revision::instance::InstanceId::default(),
+        remote,
+        Arc::default(),
+        None,
+    );
+    (Arc::new(context), counting)
+}
+
+/// A cache whose lookup of a fragment in the local store fails fetches that fragment from the
+/// remote, stores it and succeeds. A lookup by query fails for its whole batch, so the fragment
+/// held beside it is fetched too; a lookup by metadata read, as a cache of fragment lists makes,
+/// fails for its address alone.
+#[tokio::test]
+async fn a_cache_fetches_a_fragment_whose_local_lookup_fails() {
+    let (source, address, _) = remote_copy(b"content whose local lookup fails", 0x74, 0).await;
+    let (copied, held, _) = remote_copy(b"content held beside it", 0x74, 0).await;
+    let stored = copied
+        .immutable_store()
+        .get(copied.id, held)
+        .await
+        .expect("the held fragment is stored");
+    source
+        .immutable_store()
+        .put(
+            source.id,
+            held,
+            stored.fragment,
+            stored.payload.clone(),
+            false,
+        )
+        .await
+        .expect("the remote holds the held fragment");
+    for (cache_fragmented, asked) in [
+        (false, BTreeSet::from([address, held])),
+        (true, BTreeSet::from([address])),
+    ] {
+        let remote = serving_remote(&source, Serving::default());
+        let connection = Connection::detached(vec![remote.clone()]);
+        let (context, counting) = counted_context(RemoteState::Connected(connection)).await;
+        context
+            .immutable_store()
+            .put(
+                context.id,
+                held,
+                stored.fragment,
+                stored.payload.clone(),
+                false,
+            )
+            .await
+            .expect("the held fragment stores");
+        if cache_fragmented {
+            counting.fail_metadata_read_of(address);
+        } else {
+            counting.fail_query_of(address, Box::pin(std::future::ready(())));
+        }
+
+        let fetched = under_execution_context(|| {
+            cache(context.clone(), vec![address, held], cache_fragmented)
+        })
+        .await;
+
+        assert_eq!(fetched.ok(), Some(asked.len()));
+        assert_eq!(remote.asked(), asked);
+        assert!(
+            is_stored_local(context.clone(), address).await,
+            "the fragment is stored"
+        );
+    }
+}
+
+/// A cache whose lookup of a fragment in the local store fails, on a context whose remote cannot
+/// be connected to, fails with the connect's error.
+#[tokio::test]
+async fn a_cache_whose_local_lookup_fails_answers_the_connect_error() {
+    let (_, address, _) = remote_copy(b"content an unconnected remote holds", 0x75, 0).await;
+    for cache_fragmented in [false, true] {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let unconnected = counted_connect(&connects, Err(ProtocolError::from(NoRemote)));
+        let (context, counting) = counted_context(RemoteState::Pending(unconnected)).await;
+        if cache_fragmented {
+            counting.fail_metadata_read_of(address);
+        } else {
+            counting.fail_query_of(address, Box::pin(std::future::ready(())));
+        }
+
+        let fetched =
+            under_execution_context(|| cache(context.clone(), vec![address], cache_fragmented))
+                .await;
+
+        assert!(
+            fetched.as_ref().is_err_and(|err| err.is_no_remote()),
+            "got {fetched:?}"
+        );
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+    }
 }

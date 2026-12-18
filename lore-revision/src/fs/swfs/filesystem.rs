@@ -260,16 +260,16 @@ pub(crate) fn cache_contents<'a>(
         if address.is_zero() {
             return Ok(0);
         }
-        let Ok((session, permits)) = immutable::cache_session(repository).await else {
+        let Ok(session) = immutable::cache_session(repository).await else {
             let options = immutable::read_options_from_repository(repository);
             let content = immutable::read(repository.clone(), address, None, options)
                 .await
                 .forward::<ImmutableError>("reading file contents into the store")?;
             return Ok(content.len() as u64);
         };
-        immutable::cache_through(repository.clone(), session, permits, vec![address], true)
+        immutable::cache_through(repository.clone(), Some(session), vec![address], true)
             .await
-            .into_result()
+            .and_then(immutable::Cached::into_result)
             .forward::<ImmutableError>("caching file contents")?;
         let held = repository
             .immutable_store()

@@ -625,12 +625,14 @@ impl WarmFetch {
         address: Address,
         cache_fragmented: bool,
     ) -> impl Future<Output = immutable::Cached> {
-        immutable::cache_through(
-            self.repository.clone(),
-            self.session.clone(),
-            self.permits.clone(),
-            vec![address],
-            cache_fragmented,
+        futures::FutureExt::map(
+            immutable::cache_through(
+                self.repository.clone(),
+                Some((self.session.clone(), self.permits.clone())),
+                vec![address],
+                cache_fragmented,
+            ),
+            |cached| cached.unwrap_or_else(immutable::Cached::failed),
         )
     }
 }

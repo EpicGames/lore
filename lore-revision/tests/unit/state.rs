@@ -489,6 +489,57 @@ async fn a_block_added_after_a_serialize_reads_the_serialized_file_metadata_list
     );
 }
 
+/// A State caching its records and file metadata blocks, on a context whose remote cannot be
+/// connected to, succeeds without trying to connect where the local store holds every one.
+#[tokio::test]
+async fn caching_the_file_metadata_held_locally_needs_no_remote() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+                .await
+                .expect("in-memory stores");
+            let writer = Arc::new(RepositoryContext::new_null_context(
+                immutable.clone(),
+                mutable.clone(),
+                allow_all_repositories(),
+            ));
+            let written = State::new();
+            set_file_metadata(&written, &writer, 0, 1, Hash::from([3u8; 32])).await;
+            let signature = written
+                .serialize(
+                    writer.clone(),
+                    &RepositoryWriteToken::in_memory(&InMemoryMarker),
+                )
+                .await
+                .expect("the State serializes");
+
+            let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let unreachable = crate::immutable::serving::counted_connect(
+                &connects,
+                Err(lore_transport::ProtocolError::from(Disconnected)),
+            );
+            let repository = Arc::new(RepositoryContext::new_with_state(
+                None,
+                immutable,
+                mutable,
+                writer.id,
+                InstanceId::default(),
+                lore_revision::repository::RemoteState::Pending(unreachable),
+                Arc::default(),
+                None,
+            ));
+            let state = State::deserialize(repository.clone(), signature)
+                .await
+                .expect("the State loads");
+
+            let cached = state.cache_fragments(repository.clone(), true).await;
+
+            assert!(cached.is_ok(), "got {cached:?}");
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 0);
+        })
+        .await;
+}
+
 /// A store that holds every get of the hashes it is told to hold until released, answers every get
 /// of the hashes it is told to refuse as missing, and of those it is told to fail with the error it
 /// is given, until told to answer them, and counts every get.

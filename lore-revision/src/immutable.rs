@@ -849,6 +849,10 @@ fn cache_gets_from(value: Option<String>) -> usize {
 /// cap.
 pub(crate) type CacheGets = Option<Arc<tokio::sync::Semaphore>>;
 
+/// The session [`cache_through`] fetches go through, and the cache get permits they take
+/// ([`cache_session`]).
+pub(crate) type CacheSession = (Arc<StorageSession>, CacheGets);
+
 /// What one [`cache_through`] fetch came to.
 #[lore_macro::test_pub]
 enum Fetch {
@@ -876,7 +880,8 @@ enum Fetch {
 enum LocalCopy {
     /// A payload, which for a fragment list reads and expands.
     Held,
-    /// No entry, or an entry without its payload, as eviction leaves one: nothing to serve or walk.
+    /// No entry, an entry without its payload, as eviction leaves one, or a lookup that failed:
+    /// nothing to serve or walk.
     Lacking,
     /// A fragment list that does not read or expand, fetched again to overwrite it.
     Corrupt,
@@ -1011,9 +1016,10 @@ fn raw_and_list(
     }
 }
 
-/// One batch [`cache_through`] looked up locally: its addresses, what the store holds of each, and
-/// the subfragments of those it holds locally as fragment lists.
-type QueriedBatch = Result<(Bytes, Vec<LocalCopy>, Vec<Address>), StoreError>;
+/// One batch [`cache_through`] looked up locally: its addresses, what the store holds of each, the
+/// subfragments of those it holds locally as fragment lists, and the first lookup that failed, whose
+/// addresses count as lacking, boxed as a cold path the batch's task would otherwise hold in full.
+type QueriedBatch = (Bytes, Vec<LocalCopy>, Vec<Address>, Option<Box<StoreError>>);
 
 /// Pushes the subfragments of the fragment list the local store holds at `address` onto
 /// `children`, answering whether the list read and expanded; one that does not pushes nothing. The
@@ -1036,14 +1042,16 @@ async fn push_local_list_children(
 
 /// Fetches every fragment at `address` the local store lacks from the remote and stores it, then,
 /// when `cache_fragmented` is set, the subfragments of fragment lists, fetched or held locally. A
-/// fragment the store indexes without a local payload counts as lacking, and a local list it
-/// cannot read or expand is fetched again and overwritten, as a read replaces a corrupt fragment,
-/// and the fetched list walked. Every fetched payload is checked on receipt as a read's is
-/// ([`fetch_to_cache`]). Once connected, every fragment that can be cached is, and the answer is
-/// the failure to connect, the first failure to query, fetch, check or store a fragment, or else
-/// how many fragments it fetched, by its own get or one it joined: a fragment found local after
-/// waiting for a cache get permit is not fetched. A context reading from the remote alone
-/// ([`RepositoryContext::reading_remote_only`]) cannot cache: its cache fails with `NotSupported`.
+/// fragment the store indexes without a local payload, or whose local lookup fails, counts as
+/// lacking, and a local list it cannot read or expand is fetched again and overwritten, as a read
+/// replaces a corrupt fragment, and the fetched list walked. Every fetched payload is checked on
+/// receipt as a read's is ([`fetch_to_cache`]). The remote is connected to only once a fragment is
+/// found lacking, so a cache of fragments all held locally needs no remote. Once connected, every
+/// fragment that can be cached is, and the answer is the failure to connect, the first failure to
+/// fetch, check or store a fragment, or else how many fragments it fetched, by its own get or one
+/// it joined: a fragment found local after waiting for a cache get permit is not fetched. A
+/// context reading from the remote alone ([`RepositoryContext::reading_remote_only`]) cannot
+/// cache: its cache fails with `NotSupported`.
 pub async fn cache(
     repository: Arc<RepositoryContext>,
     address: Vec<Address>,
@@ -1066,11 +1074,19 @@ pub struct Cached {
     pub already_local: usize,
     /// Fragments looked up locally, at every level the walk reached.
     pub queried: usize,
-    /// The first failure to query, fetch, check or store a fragment.
+    /// The first failure to fetch, check or store a fragment.
     pub failure: Option<Box<ImmutableError>>,
 }
 
 impl Cached {
+    /// A cache that fetched nothing and failed with `failure`.
+    pub(crate) fn failed(failure: ImmutableError) -> Self {
+        Self {
+            failure: Some(Box::new(failure)),
+            ..Self::default()
+        }
+    }
+
     /// The fragments fetched, or the first failure, as [`cache`] answers.
     pub fn into_result(self) -> Result<usize, ImmutableError> {
         self.failure
@@ -1086,16 +1102,9 @@ pub async fn cache_counted(
     address: Vec<Address>,
     cache_fragmented: bool,
 ) -> Result<Cached, ImmutableError> {
-    let (remote_storage, permits) = cache_session(&repository).await?;
+    refuse_remote_only(&repository)?;
     let start = Instant::now();
-    let cached = cache_through(
-        repository,
-        remote_storage,
-        permits,
-        address,
-        cache_fragmented,
-    )
-    .await;
+    let cached = cache_through(repository, None, address, cache_fragmented).await?;
     lore_debug!(
         "Fetched {} / {} immutable fragments in {:.3}s",
         cached.fragments,
@@ -1117,16 +1126,12 @@ pub(crate) fn may_cache(repository: &RepositoryContext) -> bool {
 /// starts its server-side sessions again once a fetch invalidates them, and the connection's cache
 /// get permits they take ([`cache_through`]).
 ///
-/// Every cache takes its session here, so this refuses a context reading from the remote alone
-/// ([`RepositoryContext::reading_remote_only`]) before anything is asked of the remote.
+/// Every cache that fetches takes its session here, so this refuses a context reading from the
+/// remote alone ([`refuse_remote_only`]) before anything is asked of the remote.
 pub(crate) async fn cache_session(
     repository: &Arc<RepositoryContext>,
-) -> Result<(Arc<StorageSession>, CacheGets), ImmutableError> {
-    if repository.local_reads == LocalReads::Skip {
-        return Err(ImmutableError::from(NotSupported {
-            operation: "caching on a context that reads from the remote alone".to_owned(),
-        }));
-    }
+) -> Result<CacheSession, ImmutableError> {
+    refuse_remote_only(repository)?;
     let remote_result: Result<_, ImmutableError> = repository
         .remote()
         .await
@@ -1138,8 +1143,22 @@ pub(crate) async fn cache_session(
     Ok((session, remote.cache_get_permits(cache_gets())))
 }
 
-/// [`cache_counted`] once connected, fetching through `remote_storage`, each get holding one of
-/// `permits`.
+/// `NotSupported` for a context reading from the remote alone
+/// ([`RepositoryContext::reading_remote_only`]), which stores nothing locally and so cannot cache.
+fn refuse_remote_only(repository: &RepositoryContext) -> Result<(), ImmutableError> {
+    if repository.local_reads == LocalReads::Skip {
+        return Err(ImmutableError::from(NotSupported {
+            operation: "caching on a context that reads from the remote alone".to_owned(),
+        }));
+    }
+    Ok(())
+}
+
+/// [`cache_counted`] on a context that reads the local store, fetching through `session`, each get
+/// holding one of its permits. Where `session` is `None`, it is taken ([`cache_session`]) once a
+/// fragment is found lacking, and the failure to take it is the error, answered once the queries
+/// in flight end; a cache that finds nothing lacking takes none. Taking it is boxed, as a cold path
+/// run once a call at most ([`take_cache_session`]).
 ///
 /// The walk descends one level of the tree a round, and queries a fragment found local after
 /// waiting for its permit once more the round after, so a tree no deeper than a read walks, lists
@@ -1147,18 +1166,14 @@ pub(crate) async fn cache_session(
 /// twice its levels in rounds. A walk that takes more, as one through a list naming itself or an
 /// ancestor would, fails.
 ///
-/// A function of its own because its batches live across several awaits: kept in
-/// [`cache_counted`] they would take space in its future while the remote is connected as well.
-///
 /// [`MAX_FRAGMENT_TREE_DEPTH`]: lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH
 #[lore_macro::test_pub]
 pub(crate) async fn cache_through(
     repository: Arc<RepositoryContext>,
-    remote_storage: Arc<StorageSession>,
-    permits: CacheGets,
+    mut session: Option<CacheSession>,
     address: Vec<Address>,
     cache_fragmented: bool,
-) -> Cached {
+) -> Result<Cached, ImmutableError> {
     const MAX_REQUEST_COUNT: usize = 1000;
     const MAX_ROUNDS: usize = 2 * (lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH + 2);
 
@@ -1176,6 +1191,7 @@ pub(crate) async fn cache_through(
     let mut total_bytes = 0;
     let mut total_query_count = 0;
     let mut failure = None;
+    let mut lookup_failed = false;
     let mut rounds = 0;
 
     while !query_address.is_empty() {
@@ -1210,10 +1226,17 @@ pub(crate) async fn cache_through(
             lore_spawn!(query_tasks, async move {
                 let addresses = slice.as_type_slice::<Address>();
                 let mut children = Vec::new();
+                let mut failure = None;
                 let held = if cache_fragmented {
                     let mut held = Vec::with_capacity(addresses.len());
                     for address in addresses {
-                        let flags = held_flags(&repository, *address).await?;
+                        let flags =
+                            held_flags(&repository, *address)
+                                .await
+                                .unwrap_or_else(|error| {
+                                    failure.get_or_insert_with(|| Box::new(error));
+                                    0
+                                });
                         held.push(if flags == 0 {
                             LocalCopy::Lacking
                         } else if flags & FragmentFlags::PayloadFragmented == 0
@@ -1227,14 +1250,16 @@ pub(crate) async fn cache_through(
                     held
                 } else {
                     let mut matches = vec![StoreMatchResult::default(); addresses.len()];
-                    repository
+                    failure = repository
                         .immutable_store()
                         .query(repository.id, addresses, &mut matches)
-                        .await?;
+                        .await
+                        .err()
+                        .map(Box::new);
                     matches
                         .iter()
                         .map(|resolved| {
-                            if held_locally(resolved) {
+                            if failure.is_none() && held_locally(resolved) {
                                 LocalCopy::Held
                             } else {
                                 LocalCopy::Lacking
@@ -1242,7 +1267,7 @@ pub(crate) async fn cache_through(
                         })
                         .collect()
                 };
-                Ok((slice, held, children))
+                (slice, held, children, failure)
             });
         }
 
@@ -1307,14 +1332,8 @@ pub(crate) async fn cache_through(
             };
 
         while let Some(result) = query_tasks.join_next().await {
-            let (address, held, children) = match result {
-                Ok(Ok(queried)) => queried,
-                Ok(Err(error)) => {
-                    failure.get_or_insert_with(|| {
-                        Box::new(error.forward("querying fragments to cache"))
-                    });
-                    continue;
-                }
+            let (address, held, children, lookup_failure) = match result {
+                Ok(queried) => queried,
                 Err(error) => {
                     failure.get_or_insert_with(|| {
                         Box::new(ImmutableError::internal_with_context(
@@ -1325,6 +1344,15 @@ pub(crate) async fn cache_through(
                     continue;
                 }
             };
+            if let Some(error) = lookup_failure
+                && !lookup_failed
+            {
+                lookup_failed = true;
+                lore_debug!(
+                    "Looking up fragments to cache in the local store failed; they are fetched \
+                     from the remote: {error}"
+                );
+            }
             additional_address.extend(children);
             let address = address.as_type_slice::<Address>();
             for (index, &local) in held.iter().enumerate() {
@@ -1332,6 +1360,11 @@ pub(crate) async fn cache_through(
                     continue;
                 }
 
+                let (remote_storage, permits) = match session {
+                    Some(ref taken) => taken,
+                    None => &*session
+                        .insert(Box::pin(take_cache_session(&repository, &mut query_tasks)).await?),
+                };
                 fetch_count += 1;
 
                 lore_spawn!(
@@ -1416,13 +1449,27 @@ pub(crate) async fn cache_through(
         }
     }
 
-    Cached {
+    Ok(Cached {
         fragments: total_fetches - total_already_local,
         bytes: total_bytes,
         already_local: total_already_local,
         queried: total_query_count,
         failure,
+    })
+}
+
+/// The session of `repository` ([`cache_session`]) for a [`cache_through`] that found a fragment
+/// lacking, or the failure to take it once every query of `query_tasks` has ended. Its caller boxes
+/// it: inline, it would make every cache's future as large as a connect's.
+async fn take_cache_session(
+    repository: &Arc<RepositoryContext>,
+    query_tasks: &mut JoinSet<QueriedBatch>,
+) -> Result<CacheSession, ImmutableError> {
+    let taken = cache_session(repository).await;
+    if taken.is_err() {
+        while query_tasks.join_next().await.is_some() {}
     }
+    taken
 }
 
 /// Keeps the failure of a [`cache_through`] store task in `failure`, unless it holds an earlier one.

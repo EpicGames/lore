@@ -888,6 +888,7 @@ pub(crate) fn counted_stores_over(
         failing: AtomicBool::new(false),
         failing_hashes: Mutex::new(Vec::new()),
         failing_query: Mutex::new(None),
+        failing_metadata: Mutex::new(Vec::new()),
         durable_only: AtomicBool::new(false),
         held_hashes: Mutex::new(Vec::new()),
         held: AtomicUsize::new(0),
@@ -957,7 +958,8 @@ pub(crate) struct Reads {
 /// An immutable store that counts the reads reaching the store it wraps, and fails each payload
 /// read after [`Self::fail_reads`] is called, and each of the hashes [`Self::fail_reads_of`]
 /// names. After [`Self::report_durable_only`] it answers each query as a server's store does. The
-/// query [`Self::fail_query_of`] names fails once its gate opens. It holds each payload read of
+/// query [`Self::fail_query_of`] names fails once its gate opens, and the metadata read
+/// [`Self::fail_metadata_read_of`] names fails. It holds each payload read of
 /// the hashes [`Self::hold_reads_of`] names until [`Self::release_reads`].
 pub(crate) struct CountingStore {
     inner: Arc<dyn ImmutableStore>,
@@ -966,6 +968,7 @@ pub(crate) struct CountingStore {
     failing: AtomicBool,
     failing_hashes: Mutex<Vec<Hash>>,
     failing_query: Mutex<Option<(Address, BoxFuture<'static, ()>)>>,
+    failing_metadata: Mutex<Vec<Address>>,
     durable_only: AtomicBool,
     held_hashes: Mutex<Vec<Hash>>,
     /// Payload reads held now.
@@ -1041,6 +1044,14 @@ impl CountingStore {
             .expect("the failing query is never poisoned") = Some((address, gate));
     }
 
+    /// Answer the next metadata read of `address` with `Disconnected`.
+    pub(crate) fn fail_metadata_read_of(&self, address: Address) {
+        self.failing_metadata
+            .lock()
+            .expect("the failing metadata reads are never poisoned")
+            .push(address);
+    }
+
     /// The gate of the failing query, taken where `addresses` names its address.
     fn failing_query_gate(&self, addresses: &[Address]) -> Option<BoxFuture<'static, ()>> {
         let mut failing = self
@@ -1114,6 +1125,17 @@ impl ImmutableStore for CountingStore {
         partition: Partition,
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
+        let failing = {
+            let mut failing = self
+                .failing_metadata
+                .lock()
+                .expect("the failing metadata reads are never poisoned");
+            let found = failing.iter().position(|failing| *failing == address);
+            found.map(|index| failing.swap_remove(index)).is_some()
+        };
+        if failing {
+            return Err(StoreError::from(Disconnected));
+        }
         self.inner.clone().get_metadata(partition, address).await
     }
 

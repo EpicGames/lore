@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use futures::FutureExt;
 use lore_base::error::NotFound;
 use lore_base::types::Address;
 use lore_base::types::Context;
@@ -19,6 +20,7 @@ use lore_base::types::HealResult;
 use lore_base::types::KeyType;
 use lore_base::types::Partition;
 use lore_base::types::VerifyResult;
+use lore_revision::protocol::RemoteFuture;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::test_util::context_with_state;
@@ -418,6 +420,20 @@ impl ServingStorage {
             .filter(|asked| **asked == address)
             .count()
     }
+}
+
+/// A connect that counts in `connects` each time it runs, and answers `connected`.
+pub(crate) fn counted_connect(
+    connects: &Arc<AtomicUsize>,
+    connected: Result<Arc<Connection>, ProtocolError>,
+) -> RemoteFuture {
+    let connects = connects.clone();
+    async move {
+        connects.fetch_add(1, Ordering::SeqCst);
+        connected
+    }
+    .boxed()
+    .shared()
 }
 
 /// A remote serving what `source` stores as `serving` says.
