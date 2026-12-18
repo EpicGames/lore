@@ -259,12 +259,13 @@ The Python test suite sets this per run, so running it leaves a service you have
 
 ## Environment variables
 
-`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote, and how much fragment data it holds in memory.
+`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote, how many QUIC storage commands it holds queued or in flight, and how much fragment data it holds in memory.
 
 | Variable | Effect |
 | --- | --- |
 | `LORE_UDS_SOCKET` | Names the socket of a machine server. Every gRPC channel the process opens goes through it, and a `lore-unix` remote requires it. |
 | `LORE_QUIC_CONGESTION_ALGORITHM` | Names the congestion controller a QUIC storage connection runs when the process establishes it, as the CLI or a program using the storage API does: `bbr`, the default, or `cubic`. |
+| `LORE_QUIC_INFLIGHT_COMMAND_LIMIT` | Sets the most commands one QUIC storage connection of the process holds queued or in flight. 10000 by default. |
 | `LORE_FRAGMENT_BUDGET_MIB` | Sets, in MiB, the process's fragment budget: how much fragment data it holds in memory at once across its writes, its streamed reads and its reads into a file. 1024 by default. |
 
 `LORE_UDS_SOCKET` holds the absolute path of a socket a machine server listens on, typically one bind-mounted into a container (see [Container sockets](lore-server-config.md#container-sockets)). With it set, every gRPC channel the process opens, the authentication service's included, connects through the socket in plaintext and keeps the host it would have dialed as the request's authority, which the machine server forwards the request by. A `lore-unix` remote also sends its storage requests through the socket, over one storage connection per process. The process sizes its network threads for that one connection. OIDC login requests, which are HTTP, still go to the network.
@@ -281,6 +282,12 @@ The Python test suite sets this per run, so running it leaves a service you have
 - A connection already established is reused as it is.
 - Each process reads the variable once, from its own environment, the first time it establishes a storage connection. The relay does not pass it to the Lore service, so set it for the service as well.
 - A Lore server doesn't read it. The connections a `remote` store establishes to its upstream run the controller its `congestion_algorithm` key names (see [Remote store mode](lore-server-config.md#remote-store-mode)).
+
+`LORE_QUIC_INFLIGHT_COMMAND_LIMIT` bounds the commands each QUIC storage connection of the process holds queued or in flight: a command past the limit waits until an earlier one on the connection is answered. It is the trade-off between memory and throughput. A larger limit lets one connection keep the server busy with more commands at once, and holds more of them in the process's memory while they wait for the server, which a server applying back pressure leaves queued. A smaller one holds less memory, and one connection keeps the server less busy. It doesn't change gRPC storage.
+
+- Unset or blank, the limit is 10000. A value of 0 is raised to 1, a value above the most a connection can count, 2305843009213693951 on a 64-bit system, is lowered to that, and a value that isn't a whole number, such as a negative one, leaves the default in place. Each of these three logs a warning.
+- Each process reads the variable once, from its own environment, the first time it creates a QUIC storage connection, and the limit applies to every QUIC storage connection the process creates. The storage connection of a `lore-unix` remote doesn't follow it. The relay does not pass it to the Lore service, so set it for the service as well.
+- A Lore server reads it too: the connections a `remote` store establishes to its upstream follow it. The connections of a replicated store don't.
 
 `LORE_FRAGMENT_BUDGET_MIB` bounds the fragments a process has fetched and not yet written: each fragment of a file a read writes holds its share of the budget from before it is fetched until its write ends. A read that returns content in memory isn't bounded by it.
 

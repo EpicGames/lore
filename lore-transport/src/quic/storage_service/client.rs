@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -14,6 +15,7 @@ use crossbeam_epoch as epoch;
 use lore_base::error::Disconnected;
 use lore_base::lore_debug;
 use lore_base::lore_trace;
+use lore_base::lore_warn;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
@@ -65,7 +67,59 @@ use crate::error::ProtocolError;
 use crate::quic::client::CongestionAlgorithm;
 use crate::traits::Storage;
 
-const INFLIGHT_COMMAND_LIMIT: usize = 10000;
+/// Environment variable that sets the most commands one storage connection holds queued or in
+/// flight, which bounds the client's memory for them. Read once per process, when it first creates
+/// a storage connection.
+const INFLIGHT_COMMAND_LIMIT_ENV: &str = "LORE_QUIC_INFLIGHT_COMMAND_LIMIT";
+
+/// In-flight command limit when [`INFLIGHT_COMMAND_LIMIT_ENV`] is unset, blank or not a whole
+/// number. A command past the limit waits until an earlier one is answered.
+#[lore_macro::test_pub]
+const INFLIGHT_COMMAND_LIMIT_DEFAULT: usize = 10_000;
+
+static INFLIGHT_COMMAND_LIMIT: LazyLock<usize> = LazyLock::new(|| {
+    let value = std::env::var_os(INFLIGHT_COMMAND_LIMIT_ENV);
+    let limit = inflight_command_limit_from(
+        value
+            .as_deref()
+            .map(|value| value.to_string_lossy())
+            .as_deref(),
+    );
+    lore_debug!("QUIC storage in-flight command limit set to {limit}");
+    limit
+});
+
+/// The in-flight command limit a value of [`INFLIGHT_COMMAND_LIMIT_ENV`] sets, where `None` or a
+/// blank value counts as unset.
+///
+/// A value that is not a whole number yields the default, and one outside 1 to
+/// [`Semaphore::MAX_PERMITS`], however large, is clamped into it. Each logs a warning, since the
+/// variable is read where no error can reach the caller.
+#[lore_macro::test_pub]
+fn inflight_command_limit_from(value: Option<&str>) -> usize {
+    let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+        return INFLIGHT_COMMAND_LIMIT_DEFAULT;
+    };
+    let limit = match text.parse::<usize>() {
+        Ok(limit) => limit,
+        Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => usize::MAX,
+        Err(_) => {
+            lore_warn!(
+                "{INFLIGHT_COMMAND_LIMIT_ENV} of {text:?} is not a whole number, using the \
+                 default {INFLIGHT_COMMAND_LIMIT_DEFAULT}"
+            );
+            return INFLIGHT_COMMAND_LIMIT_DEFAULT;
+        }
+    };
+    let clamped = limit.clamp(1, Semaphore::MAX_PERMITS);
+    if clamped != limit {
+        lore_warn!(
+            "{INFLIGHT_COMMAND_LIMIT_ENV} of {text:?} is outside 1 to {}, using {clamped}",
+            Semaphore::MAX_PERMITS
+        );
+    }
+    clamped
+}
 
 const MAX_BYTES_BANDWIDTH_PER_SEC: u64 = (1024 * 1024 * 1024) / 8;
 
@@ -125,7 +179,7 @@ impl StorageClient {
             connection_establish: Semaphore::new(1),
             counter: AtomicUsize::new(0),
             sent: AtomicUsize::new(0),
-            command_limit: Semaphore::new(INFLIGHT_COMMAND_LIMIT),
+            command_limit: Semaphore::new(*INFLIGHT_COMMAND_LIMIT),
             sessions: Sessions::default(),
             this: this.clone(),
         })

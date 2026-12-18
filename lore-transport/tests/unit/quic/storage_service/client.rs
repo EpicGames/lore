@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! A storage client: the congestion controller its connection runs, and a client one of whose
-//! streams stops carrying requests while its connection stays up.
+//! Tests for a storage client's connection congestion controller, the in-flight command limit set
+//! by `LORE_QUIC_INFLIGHT_COMMAND_LIMIT`, and client behavior when one stream stops carrying
+//! requests while the connection stays open.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +10,9 @@ use std::time::Duration;
 use lore_transport::error::ProtocolError;
 use lore_transport::quic::client::CongestionAlgorithm;
 use lore_transport::quic::client::ServiceClient;
+use lore_transport::quic::storage_service::client::INFLIGHT_COMMAND_LIMIT_DEFAULT;
 use lore_transport::quic::storage_service::client::StorageClient;
+use lore_transport::quic::storage_service::client::inflight_command_limit_from;
 use lore_transport::traits::Storage;
 
 use super::test_server::StreamFault;
@@ -171,4 +174,67 @@ async fn requests_a_failed_write_fails_are_answered_over_a_new_connection() {
     .await;
     assert!(started.iter().all(Result::is_ok), "{started:?}");
     assert_eq!(server.accepted_connections(), 2);
+}
+
+mod inflight_command_limit_from {
+    use tokio::sync::Semaphore;
+
+    use super::*;
+
+    /// An unset or blank variable leaves the default limit, 10000 as documented.
+    #[test]
+    fn unset_or_blank_is_the_default() {
+        for value in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                inflight_command_limit_from(value),
+                INFLIGHT_COMMAND_LIMIT_DEFAULT,
+                "{value:?}"
+            );
+        }
+        assert_eq!(INFLIGHT_COMMAND_LIMIT_DEFAULT, 10_000);
+    }
+
+    /// A whole number within the range is the limit.
+    #[test]
+    fn a_whole_number_in_range_is_the_limit() {
+        for (value, limit) in [("1", 1), ("250", 250), (" 20000 ", 20_000)] {
+            assert_eq!(inflight_command_limit_from(Some(value)), limit, "{value:?}");
+        }
+        let maximum = Semaphore::MAX_PERMITS.to_string();
+        assert_eq!(
+            inflight_command_limit_from(Some(&maximum)),
+            Semaphore::MAX_PERMITS
+        );
+    }
+
+    /// A limit below 1 is raised to 1, so commands can still be sent.
+    #[test]
+    fn zero_is_raised_to_one() {
+        assert_eq!(inflight_command_limit_from(Some("0")), 1);
+    }
+
+    /// A limit above what a semaphore holds is lowered to that, however large.
+    #[test]
+    fn above_the_maximum_is_lowered_to_it() {
+        let above = (Semaphore::MAX_PERMITS + 1).to_string();
+        for value in [above.as_str(), "99999999999999999999999999"] {
+            assert_eq!(
+                inflight_command_limit_from(Some(value)),
+                Semaphore::MAX_PERMITS,
+                "{value:?}"
+            );
+        }
+    }
+
+    /// A value that is not a whole number leaves the default limit.
+    #[test]
+    fn not_a_whole_number_is_the_default() {
+        for value in ["-1", "-5000", "many", "10k", "1.5"] {
+            assert_eq!(
+                inflight_command_limit_from(Some(value)),
+                INFLIGHT_COMMAND_LIMIT_DEFAULT,
+                "{value:?}"
+            );
+        }
+    }
 }
