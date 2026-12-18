@@ -2606,7 +2606,7 @@ async fn a_shed_association_read_asks_the_caller_to_retry() {
 /// association query reports no more than the single row its limit allows.
 ///
 /// What that cannot establish is whether the services agree with the fake, so the same battery
-/// runs against `MinIO` and `DynamoDB` Local in `lore-integration-tests` behind the
+/// runs against `RustFS` and `DynamoDB` Local in `lore-integration-tests` behind the
 /// `integration_tests` feature. Running it here keeps a contract regression one
 /// `cargo test -p lore-aws` away instead of one container stack away.
 ///
