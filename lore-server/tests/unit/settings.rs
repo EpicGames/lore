@@ -2459,7 +2459,7 @@ mod quic_settings_congestion_algorithm {
     use super::*;
 
     /// Offers one protocol and serves none, which is all building a configuration asks of it.
-    struct NoServices;
+    pub(super) struct NoServices;
 
     impl StreamHandlerFactory for NoServices {
         fn supported_protocols(&self) -> Vec<String> {
@@ -2528,6 +2528,173 @@ mod quic_settings_congestion_algorithm {
     #[test]
     fn an_unknown_algorithm_is_refused() {
         assert!(try_parse("congestion_algorithm = \"reno\"").is_err());
+    }
+}
+
+mod transport_windows {
+    use lore_server::quic::quinn::QuinnConfigBuilder;
+    use lore_server::quic::quinn::TransportWindows;
+    use lore_server::quic::quinn::TransportWindowsError;
+    use quinn::VarInt;
+
+    use super::deserialize_quic_internal::parse;
+    use super::quic_settings_congestion_algorithm::NoServices;
+    use super::*;
+
+    /// The windows of the connections an endpoint configured by `settings` accepts.
+    fn windows(settings: QuicSettings) -> Result<TransportWindows, TransportWindowsError> {
+        QuinnConfigBuilder::from(settings)
+            .address("127.0.0.1:0".parse().expect("loopback address"))
+            .stream_handler_factory(Box::new(NoServices))
+            .build()
+            .expect("quinn configuration")
+            .transport_windows()
+    }
+
+    /// The `[server.quic]` and `[server.quic_internal]` settings of the shipped `default.toml`.
+    fn shipped_endpoints() -> (QuicSettings, QuicSettings) {
+        let server = load_merged_config(&find_config_dir().join("default.toml"))
+            .expect("default.toml should load")
+            .server;
+        (
+            server.quic.expect("[server.quic] present"),
+            server
+                .quic_internal
+                .expect("[server.quic_internal] present"),
+        )
+    }
+
+    fn expected(receive: u32, stream_receive: u32) -> TransportWindows {
+        TransportWindows {
+            receive: VarInt::from_u32(receive),
+            stream_receive: VarInt::from_u32(stream_receive),
+            send: u64::from(receive),
+        }
+    }
+
+    #[test]
+    fn shipped_defaults_give_each_of_eight_streams_an_eighth_of_the_window() {
+        let (quic, quic_internal) = shipped_endpoints();
+
+        assert_eq!(
+            windows(quic).expect("public windows"),
+            expected(20_132_600, 2_516_575)
+        );
+        assert_eq!(
+            windows(quic_internal).expect("internal windows"),
+            expected(442_918_300, 55_364_787)
+        );
+    }
+
+    #[test]
+    fn unset_bandwidth_and_rtt_give_the_shipped_public_windows() {
+        let quic = parse("").quic.expect("[server.quic] present");
+
+        assert_eq!(
+            windows(quic).expect("public windows"),
+            expected(20_132_600, 2_516_575)
+        );
+    }
+
+    #[test]
+    fn six_streams_of_the_shipped_defaults_cover_the_window_of_two_thirds_their_bandwidth() {
+        let (quic, quic_internal) = shipped_endpoints();
+
+        for (settings, bulk_floor) in [(quic, 13_421_700), (quic_internal, 295_278_940)] {
+            let windows = windows(settings).expect("windows");
+            assert!(
+                6 * windows.stream_receive.into_inner() >= bulk_floor,
+                "{windows:?} gives six streams less than {bulk_floor} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn each_stream_gets_the_window_divided_by_max_bidi_streams() {
+        for (streams, stream_receive) in [(8, 2_516_575), (5, 4_026_520)] {
+            let quic = parse(&format!("max_bidi_streams = {streams}"))
+                .quic
+                .expect("[server.quic] present");
+
+            assert_eq!(
+                windows(quic).expect("public windows"),
+                expected(20_132_600, stream_receive)
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_beyond_32_bits_keeps_its_full_size() {
+        // 8,000,000,000 bit/s over 10,000 ms is a 10,000,000,000-byte receive window.
+        let quic = parse(
+            "transport_bits_per_second = 8000000000\ntransport_rtt = 10000\nmax_bidi_streams = 2",
+        )
+        .quic
+        .expect("[server.quic] present");
+
+        assert_eq!(
+            windows(quic).expect("windows above 4 GiB"),
+            TransportWindows {
+                receive: VarInt::from_u64(10_000_000_000).expect("receive window fits a varint"),
+                stream_receive: VarInt::from_u64(5_000_000_000)
+                    .expect("stream window fits a varint"),
+                send: 10_000_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn a_window_beyond_a_quic_varint_is_refused() {
+        let bits = 8_000_000_000_000_000_000_usize;
+        // At 5,000 ms, the connection window exceeds the largest QUIC variable-length integer.
+        // With one stream, its share also exceeds that limit; with eight streams, each share fits.
+        // At 20,000 ms, the multiplication overflows.
+        for (rtt, streams) in [(5_000, 1), (5_000, 8), (20_000, 8)] {
+            let quic = parse(&format!(
+                "transport_bits_per_second = {bits}\ntransport_rtt = {rtt}\nmax_bidi_streams = {streams}"
+            ))
+            .quic
+            .expect("[server.quic] present");
+
+            assert_eq!(
+                windows(quic).expect_err("window too large"),
+                TransportWindowsError::WindowTooLarge {
+                    transport_bits_per_second: bits,
+                    transport_rtt: rtt,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_window_too_small_to_give_each_stream_a_byte_is_refused() {
+        // 80,000 bit/s over 100 ms is a 1,000-byte receive window.
+        let quic = parse(
+            "transport_bits_per_second = 80000\ntransport_rtt = 100\nmax_bidi_streams = 2000",
+        )
+        .quic
+        .expect("[server.quic] present");
+
+        assert_eq!(
+            windows(quic).expect_err("window too small"),
+            TransportWindowsError::WindowTooSmall {
+                transport_bits_per_second: 80_000,
+                transport_rtt: 100,
+                max_bidi_streams: 2_000,
+            }
+        );
+    }
+
+    #[test]
+    fn zero_max_bidi_streams_is_refused() {
+        let quic = parse("max_bidi_streams = 0")
+            .quic
+            .expect("[server.quic] present");
+
+        assert_eq!(
+            windows(quic).expect_err("no streams"),
+            TransportWindowsError::NoStreams
+        );
     }
 }
 

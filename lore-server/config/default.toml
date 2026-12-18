@@ -44,7 +44,7 @@ max_bidi_streams = 8
 # Used on Linux and Android only; other platforms bind one socket.
 # Unset: 16, or one per processor on a machine with fewer.
 # num_sockets = 16
-transport_bits_per_second = 1_073_741_824  # 1 gbit/s
+transport_bits_per_second = 1_610_612_736  # 1.5 Gibit/s
 transport_rtt = 100  # 100 ms
 # Window each connection starts sending responses with. Unset, the congestion controller's own
 # default applies.
@@ -71,7 +71,7 @@ max_bidi_streams = 8
 # Few peers, and each peer's traffic stays on one socket, so a handful is enough.
 # Used on Linux and Android only; other platforms bind one socket.
 num_sockets = 4
-transport_bits_per_second = 10_737_418_240  # 10 gbit/s
+transport_bits_per_second = 16_106_127_360  # 15 Gibit/s
 # Sizes each connection's receive and send windows, which cap how much a client may have in
 # flight and how much of a response the server holds until it is acknowledged. The same value
 # applies to clients in this region and other regions, so it is sized for the most distant peers.

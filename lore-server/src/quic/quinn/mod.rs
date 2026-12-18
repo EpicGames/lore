@@ -13,6 +13,10 @@ use std::sync::Arc;
 
 pub(crate) use config::DEFAULT_IDLE_TIMEOUT_MILLIS;
 pub use config::QuinnConfigBuilder;
+#[cfg(feature = "test-util")]
+pub use config::TransportWindows;
+#[cfg(feature = "test-util")]
+pub use config::TransportWindowsError;
 use lore_transport::tls;
 pub use quinn_server::QuinnServer;
 #[cfg(feature = "test-util")]

@@ -13,6 +13,7 @@ use anyhow::anyhow;
 use lore_transport::quic::client::CongestionAlgorithm;
 use lore_transport::quic::client::STREAM_COUNT;
 use lore_transport::tls;
+use quinn::VarInt;
 use rustls::server::NoClientAuth;
 use rustls::server::danger::ClientCertVerifier;
 use tracing::info;
@@ -76,6 +77,84 @@ impl fmt::Debug for QuinnConfig {
     }
 }
 
+/// Flow-control windows of each connection the server accepts, in bytes.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TransportWindows {
+    /// Bytes a peer may send on a connection that the server has not read yet.
+    pub(crate) receive: VarInt,
+    /// Bytes a peer may send on one stream that the server has not read yet.
+    pub(crate) stream_receive: VarInt,
+    /// Bytes the server may have sent on a connection that the peer has not acknowledged yet.
+    pub(crate) send: u64,
+}
+
+/// A QUIC configuration whose windows can't be set.
+#[lore_macro::test_pub]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum TransportWindowsError {
+    /// `max_bidi_streams` is 0, which leaves no stream to share the receive window.
+    #[error("max_bidi_streams must be at least 1")]
+    NoStreams,
+    /// The receive window exceeds the largest value a QUIC variable-length integer holds.
+    #[error(
+        "transport_bits_per_second {transport_bits_per_second} and transport_rtt {transport_rtt} \
+         give a QUIC receive window larger than {max} bytes",
+        max = VarInt::MAX
+    )]
+    WindowTooLarge {
+        transport_bits_per_second: usize,
+        transport_rtt: usize,
+    },
+    /// The receive window is smaller than `max_bidi_streams` bytes, so a stream's share is 0 and
+    /// no peer could send on any stream.
+    #[error(
+        "transport_bits_per_second {transport_bits_per_second} and transport_rtt {transport_rtt} \
+         give each of the {max_bidi_streams} streams a QUIC receive window of 0 bytes"
+    )]
+    WindowTooSmall {
+        transport_bits_per_second: usize,
+        transport_rtt: usize,
+        max_bidi_streams: u64,
+    },
+}
+
+impl QuinnConfig {
+    /// The windows use the bandwidth-delay product of `transport_bits_per_second` and
+    /// `transport_rtt`. The send window equals the receive window. Each of the `max_bidi_streams`
+    /// streams gets an equal share of the receive window, so streams the server stops reading can't
+    /// take the credit the other streams need.
+    #[lore_macro::test_pub]
+    pub(crate) fn transport_windows(&self) -> Result<TransportWindows, TransportWindowsError> {
+        if self.max_bidi_streams == 0 {
+            return Err(TransportWindowsError::NoStreams);
+        }
+        let too_large = || TransportWindowsError::WindowTooLarge {
+            transport_bits_per_second: self.transport_bits_per_second,
+            transport_rtt: self.transport_rtt,
+        };
+        let receive_bytes = (self.transport_bits_per_second / 8 / 1000)
+            .checked_mul(self.transport_rtt)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(too_large)?;
+        let stream_bytes = receive_bytes / self.max_bidi_streams;
+        if stream_bytes == 0 {
+            return Err(TransportWindowsError::WindowTooSmall {
+                transport_bits_per_second: self.transport_bits_per_second,
+                transport_rtt: self.transport_rtt,
+                max_bidi_streams: self.max_bidi_streams,
+            });
+        }
+        let stream_receive = VarInt::from_u64(stream_bytes).ok().ok_or_else(too_large)?;
+        let receive = VarInt::from_u64(receive_bytes).ok().ok_or_else(too_large)?;
+        Ok(TransportWindows {
+            receive,
+            stream_receive,
+            send: receive_bytes,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct QuinnConfigBuilder {
     // In observability, what is the label that distinguishes this Quinn
@@ -106,7 +185,7 @@ const DEFAULT_LISTENERS_COUNT: NonZeroU8 = NonZeroU8::MIN;
 /// Sockets bound when none are configured, on a machine with at least as many processors.
 const DEFAULT_SOCKETS_COUNT: usize = 16;
 const DEFAULT_METRICS_FREQUENCY: Duration = Duration::from_millis(60_000);
-const DEFAULT_TRANSPORT_BITS_PER_SECOND: usize = 1_073_741_824; // 1gbit/s
+const DEFAULT_TRANSPORT_BITS_PER_SECOND: usize = 1_610_612_736; // 1.5 Gibit/s
 const DEFAULT_TRANSPORT_RTT: usize = 100; // 100ms
 
 impl QuinnConfigBuilder {
