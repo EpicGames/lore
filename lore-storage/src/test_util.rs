@@ -3,7 +3,8 @@
 //! Counters, served remote payloads and hooks the read and write paths consult under
 //! `test-util`, so a test can count the decodes, hashes and fetches a read costs, answer a remote
 //! fetch without a remote, order what concurrent reads, stores and compactions do, fail packfile
-//! opens, writes, syncs and metadata reads and store directory stats or keep writes in flight,
+//! opens for good or transiently and act before such an open is tried again, fail packfile
+//! writes, syncs and metadata reads and store directory stats or keep writes in flight,
 //! interrupt a payload gate hold, hold a read's memory past the read, refuse the lock a file read
 //! takes on its temporary file, see it wait for that lock or find the file moved, hold the rename
 //! that finishes the file, and count the tasks the store runs of its own accord. A mutable store wrapper shows a test each call it
@@ -68,6 +69,9 @@ thread_local! {
     static FAILED_SYNCS: Cell<usize> = const { Cell::new(0) };
     static FAILED_STATS: Cell<usize> = const { Cell::new(0) };
     static FAILED_OPENS: Cell<usize> = const { Cell::new(0) };
+    static TRANSIENTLY_FAILED_OPENS: Cell<usize> = const { Cell::new(0) };
+    static TRANSIENT_OPEN_FAILURE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
     static FAILED_DIRECTORY_STATS: Cell<usize> = const { Cell::new(0) };
     static PACKFILE_IN_FLIGHT: RefCell<Option<Arc<InFlight>>> = const { RefCell::new(None) };
     static STORE_WRITE_IN_FLIGHT: RefCell<Option<Arc<InFlight>>> = const { RefCell::new(None) };
@@ -276,6 +280,32 @@ pub fn fail_packfile_opens(count: usize) {
 /// Whether this packfile open fails, as [`fail_packfile_opens`] asked.
 pub(crate) fn take_packfile_open_failure() -> bool {
     take_failure(&FAILED_OPENS)
+}
+
+/// Makes the next `count` attempts on this thread at opening a packfile fail transiently, as on
+/// Windows while another handle holds the file without sharing writes.
+pub fn fail_packfile_opens_transiently(count: usize) {
+    TRANSIENTLY_FAILED_OPENS.with(|failed| failed.set(count));
+}
+
+/// Whether this attempt at opening a packfile fails transiently, as
+/// [`fail_packfile_opens_transiently`] asked.
+pub(crate) fn take_transient_packfile_open_failure() -> bool {
+    take_failure(&TRANSIENTLY_FAILED_OPENS)
+}
+
+/// Runs `hook` once, after the first attempt at the next packfile open on this thread fails
+/// transiently and before the open is tried again.
+pub fn on_transient_packfile_open_failure(hook: impl FnOnce() + 'static) {
+    TRANSIENT_OPEN_FAILURE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Runs the hook [`on_transient_packfile_open_failure`] set on this thread, if any.
+pub(crate) fn packfile_open_failed_transiently() {
+    let hook = TRANSIENT_OPEN_FAILURE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// Makes the next `count` checks on this thread of whether a store directory exists fail, as

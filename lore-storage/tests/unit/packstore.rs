@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use lore_base::test_util::TempDir;
+use lore_storage::fs_util::RETRY_LIMIT;
 use lore_storage::packstore::PackStore;
 use lore_storage::packstore::PackfileSize;
 use lore_storage::test_util::PausePoint;
 use lore_storage::test_util::fail_directory_stats;
 use lore_storage::test_util::fail_packfile_opens;
+use lore_storage::test_util::fail_packfile_opens_transiently;
 use lore_storage::test_util::fail_packfile_stats;
 use lore_storage::test_util::fail_packfile_syncs;
 use lore_storage::test_util::fail_packfile_writes;
@@ -93,6 +95,96 @@ async fn a_write_after_a_failed_packfile_open_opens_one() {
 
     assert_eq!(packstore.store(payload(3)).await.unwrap().id, 2);
     limit_packfile_size(0);
+}
+
+/// An open of a packfile that fails transiently, as on Windows while another handle holds the
+/// file without sharing writes, is tried again, so the load of the packfiles that a read makes
+/// succeeds rather than failing the read.
+#[tokio::test]
+async fn a_read_after_a_transiently_failed_packfile_open_loads_the_payload() {
+    let dir = TempDir::new("packstore-open-transient-");
+    {
+        let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+        assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    }
+
+    let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+    fail_packfile_opens_transiently(2);
+    assert_eq!(packstore.load(1, 0, 64).await.unwrap(), payload(1));
+}
+
+/// An open of a packfile that fails transiently is tried once inline and then as many times as
+/// the retry limit allows: a read loads the packfiles while the last attempt succeeds, and fails
+/// once every attempt has failed.
+#[tokio::test(start_paused = true)]
+async fn a_packfile_open_is_tried_again_up_to_the_retry_limit() {
+    let dir = TempDir::new("packstore-open-transient-limit-");
+    {
+        let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+        assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    }
+
+    let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+    fail_packfile_opens_transiently(RETRY_LIMIT + 2);
+    assert!(packstore.load(1, 0, 64).await.unwrap_err().is_internal());
+    fail_packfile_opens_transiently(RETRY_LIMIT + 1);
+    assert_eq!(packstore.load(1, 0, 64).await.unwrap(), payload(1));
+}
+
+/// An open of a packfile that fails other than transiently is not tried again: the read that
+/// loads the packfiles fails, and a later read loads them.
+#[tokio::test]
+async fn a_read_after_a_failed_packfile_open_fails_and_the_next_loads_the_payload() {
+    let dir = TempDir::new("packstore-open-failed-");
+    {
+        let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+        assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    }
+
+    let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+    fail_packfile_opens(1);
+    assert!(packstore.load(1, 0, 64).await.unwrap_err().is_internal());
+    assert_eq!(packstore.load(1, 0, 64).await.unwrap(), payload(1));
+}
+
+/// A packfile another handle holds open without sharing writes, as a virus scanner or a search
+/// indexer does, loads once that handle lets go after the first open failed, rather than failing
+/// the read that loads it.
+#[cfg(target_family = "windows")]
+#[tokio::test]
+async fn a_read_of_a_packfile_another_handle_holds_loads_once_it_lets_go() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use lore_storage::test_util::on_transient_packfile_open_failure;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let dir = TempDir::new("packstore-open-shared-");
+    {
+        let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+        assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    }
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(dir.join("pack").join("1"))
+        .expect("hold the packfile");
+    let let_go = Arc::new(AtomicBool::new(false));
+    let letting_go = Arc::clone(&let_go);
+    on_transient_packfile_open_failure(move || {
+        drop(held);
+        letting_go.store(true, Ordering::Release);
+    });
+
+    let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+    let loaded = tokio::time::timeout(Duration::from_secs(60), packstore.load(1, 0, 64))
+        .await
+        .expect("the load ends once the handle lets go");
+    assert!(
+        let_go.load(Ordering::Acquire),
+        "the first open fails while the handle holds it"
+    );
+    assert_eq!(loaded.unwrap(), payload(1));
 }
 
 /// Truncating a packfile discards every empty packfile at the end, keeping the minimum count

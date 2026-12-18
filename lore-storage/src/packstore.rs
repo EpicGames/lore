@@ -429,29 +429,75 @@ impl PackStore {
     /// existing file is opened as it is, never truncated, since an entry may point into it. A
     /// packfile is the store's own, and is open only while this process holds the store's flock:
     /// on Windows nothing outside this process may write it while it is open, where the driver
-    /// shares the files it opens by default.
-    async fn open_packfile(path: &Path, id: u32) -> Result<PackFile, PackfileError> {
-        #[cfg(feature = "test-util")]
-        if crate::test_util::take_packfile_open_failure() {
-            return Err(PackfileError::internal("packfile open failed as asked"));
-        }
+    /// shares the files it opens by default. An open that fails transiently, as on Windows while
+    /// another handle such as a virus scanner's holds the file without sharing writes, is logged and
+    /// tried again at once, then with the backoff and limit of [`crate::fs_util::retry_transient`].
+    /// The retry is a cold path and is boxed, so that an open that succeeds at once allocates
+    /// nothing for it. Not an `async fn`, which would hold `path` beside the packfile's own path.
+    #[allow(clippy::manual_async_fn)]
+    fn open_packfile(
+        path: &Path,
+        id: u32,
+    ) -> impl Future<Output = Result<PackFile, PackfileError>> + use<> {
         let file_path = path.join(id.to_string());
-        let file_options = OpenOptions::new().read(true).write(true).create(true);
-        #[cfg(target_family = "windows")]
-        let file_options =
-            file_options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
-        let file = IoDriver::global()
-            .open(file_path.as_path(), &file_options)
-            .await
-            .internal_with(|| format!("Failed opening packstore file {}", file_path.display()))?;
-        let size = file
-            .metadata()
-            .await
-            .internal_with(|| {
-                format!("Failed reading packstore file size {}", file_path.display())
-            })?
-            .len();
-        Ok(PackFile::new(id, Some(file), size as usize))
+        async move {
+            let file_options = OpenOptions::new().read(true).write(true).create(true);
+            #[cfg(target_family = "windows")]
+            let file_options =
+                file_options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+            let mut opened = Self::open_packfile_once(&file_path, &file_options).await;
+            if let Err(err) = &opened
+                && crate::fs_util::is_transient(err)
+            {
+                lore_base::lore_warn!(
+                    "Opening packstore file {} failed transiently, trying again: {err}",
+                    file_path.display()
+                );
+                #[cfg(feature = "test-util")]
+                crate::test_util::packfile_open_failed_transiently();
+                opened = Box::pin(crate::fs_util::retry_transient(|| {
+                    Self::open_packfile_once(&file_path, &file_options)
+                }))
+                .await;
+            }
+            let file = opened.internal_with(|| {
+                format!("Failed opening packstore file {}", file_path.display())
+            })?;
+            let size = file
+                .metadata()
+                .await
+                .internal_with(|| {
+                    format!("Failed reading packstore file size {}", file_path.display())
+                })?
+                .len();
+            Ok(PackFile::new(id, Some(file), size as usize))
+        }
+    }
+
+    /// One attempt at opening the packfile at `path` with `options`, which fails in test builds
+    /// as [`crate::test_util::fail_packfile_opens_transiently`] and
+    /// [`crate::test_util::fail_packfile_opens`] ask. Not an `async fn`, so that the attempt is the
+    /// driver's open future alone outside test builds.
+    fn open_packfile_once<'a>(
+        path: &'a Path,
+        options: &'a OpenOptions,
+    ) -> impl Future<Output = std::io::Result<IoFile>> + 'a {
+        #[cfg(feature = "test-util")]
+        {
+            let failure = if crate::test_util::take_transient_packfile_open_failure() {
+                Some(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            } else if crate::test_util::take_packfile_open_failure() {
+                Some(std::io::Error::other("packfile open failed as asked"))
+            } else {
+                None
+            };
+            match failure {
+                Some(err) => futures::future::Either::Left(std::future::ready(Err(err))),
+                None => futures::future::Either::Right(IoDriver::global().open(path, options)),
+            }
+        }
+        #[cfg(not(feature = "test-util"))]
+        IoDriver::global().open(path, options)
     }
 
     /// Take packfile `id` off the writeable list, as when it is full or a sync of it failed, which

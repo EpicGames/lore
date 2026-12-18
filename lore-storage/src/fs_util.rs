@@ -84,11 +84,13 @@ const RETRY_MAXIMUM_MILLIS: u64 = 10_000;
 /// Attempts before a transient failure is reported. With the schedule above this spends roughly
 /// fifteen minutes on an operation that keeps failing, which is a deliberate budget: whoever holds
 /// the file is expected to let go, and failing would fail the caller's whole operation.
+#[lore_macro::test_pub]
 const RETRY_LIMIT: usize = 100;
 
 /// Whether the operation is worth reissuing rather than reporting.
 ///
-/// Positional reads and writes are idempotent, so reissuing is always safe. What the set buys is
+/// Positional reads and writes are idempotent, and so is an open that neither truncates nor
+/// creates exclusively, so reissuing them is always safe. What the set buys is
 /// the other direction: a permanent failure — a short read from a truncated file, an offset past
 /// the end, a permission problem — is reported at once instead of after the whole retry budget
 /// above.
