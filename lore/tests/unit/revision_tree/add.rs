@@ -10,12 +10,14 @@ use lore::revision_tree::list_children::LoreRevisionTreeListChildrenArgs;
 use lore::revision_tree::list_children::list_children;
 use lore::revision_tree::node_info::LoreRevisionTreeNodeInfoArgs;
 use lore::revision_tree::node_info::node_info;
+use lore::storage::handle::LoreStore;
 use lore_base::error::InvalidArguments;
 use lore_base::error::Oversized;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
+use lore_base::types::RepositoryId;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
@@ -34,6 +36,8 @@ use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::batch_outcomes;
+use crate::revision_tree::support::commit_linked_repository;
+use crate::revision_tree::support::link_entry;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::node_info_event;
 use crate::revision_tree::support::release;
@@ -442,6 +446,13 @@ async fn add_rejects_bad_kinds_and_unknown_parents() {
 async fn add_generates_a_file_id_only_for_files_missing_one() {
     let partition = Partition::from([0x88u8; 16]);
     let (handle, store_handle_id) = load_handle("add-file-id", partition).await;
+    let linked = commit_linked_repository(
+        LoreStore {
+            handle_id: store_handle_id,
+        },
+        RepositoryId::from([0x89u8; 16]),
+    )
+    .await;
 
     let (status, events) = run_add(
         handle,
@@ -449,7 +460,7 @@ async fn add_generates_a_file_id_only_for_files_missing_one() {
             entry(1, ROOT_NODE, "a.txt", LoreNodeType::File),
             entry(2, ROOT_NODE, "b.txt", LoreNodeType::File),
             entry(3, ROOT_NODE, "dir", LoreNodeType::Directory),
-            entry(4, ROOT_NODE, "link", LoreNodeType::Link),
+            link_entry(4, ROOT_NODE, "link", (linked.repository, linked.revision)),
         ],
     )
     .await;
@@ -477,14 +488,16 @@ async fn add_generates_a_file_id_only_for_files_missing_one() {
         "each generated file id must be distinct"
     );
 
-    for (event_id, next) in [(3u64, 12u64), (4, 13)] {
+    for (event_id, next, kept) in [
+        (3u64, 12u64, Context::default()),
+        (4, 13, Context::from(linked.repository)),
+    ] {
         let (node_id, _) = add_outcome(&events, event_id).expect("AddComplete must fire");
         let info = node_info_events(handle, next, node_id).await;
         let data = node_info_event(&info).expect("node info must fire");
         assert_eq!(
-            data.file_id,
-            Context::default(),
-            "only files are assigned a file id, got {info:?}"
+            data.file_id, kept,
+            "only files are assigned a file id, a link keeps its repository, got {info:?}"
         );
     }
 
@@ -558,9 +571,16 @@ async fn add_accepts_repeated_zero_caller_ids() {
 async fn add_normalizes_fields_a_kind_does_not_carry() {
     let partition = Partition::from([0xadu8; 16]);
     let (handle, store_handle_id) = load_handle("add-normalize", partition).await;
+    let linked = commit_linked_repository(
+        LoreStore {
+            handle_id: store_handle_id,
+        },
+        RepositoryId::from([0x5bu8; 16]),
+    )
+    .await;
     let address = Address {
-        hash: Hash::from([0x5au8; 32]),
-        context: Context::from([0x5bu8; 16]),
+        hash: linked.revision,
+        context: Context::from(linked.repository),
     };
 
     let (status, events) = run_add(

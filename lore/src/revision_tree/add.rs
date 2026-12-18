@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT
 //! `lore_revision_tree_add` — add a batch of nodes in one call. An entry
 //! parents onto an existing node or onto an earlier entry in the same batch,
-//! so a whole subtree lands in a single atomic call.
+//! so a whole subtree lands in a single atomic call. The checks and the apply
+//! are shared with `lore_revision_tree_link_add`, whose entries are links
+//! ([`NodeAdds`]).
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use lore_base::cancellation::CancellationCheck;
@@ -18,6 +21,9 @@ use lore_base::error::SlowDown;
 use lore_base::lore_spawn;
 use lore_base::runtime::processor_count;
 use lore_base::types::Address;
+use lore_base::types::BranchId;
+use lore_base::types::Hash;
+use lore_base::types::RepositoryId;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
@@ -29,6 +35,11 @@ use lore_revision::file::stage::stage_queued_promoted_moves;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
+use lore_revision::link::LinkError;
+use lore_revision::link::LinkFlags;
+use lore_revision::link::is_stale_row;
+use lore_revision::link::refuse_link_cycle;
+use lore_revision::link::refuse_link_into_holder;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFileMode;
@@ -39,6 +50,10 @@ use lore_revision::node::ROOT_NODE;
 use lore_revision::node::validate_node_name_for_store;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::Content;
+use lore_revision::state::LinkPin;
+use lore_revision::state::LinkReference;
+use lore_revision::state::MAX_LINK_COUNT;
+use lore_revision::state::MovesPermit;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
 use lore_revision::state::StateNodeChildrenIterator;
@@ -55,6 +70,7 @@ use crate::revision_tree::call::cancel_entries;
 use crate::revision_tree::call::revision_tree_call;
 use crate::revision_tree::call::state_failure;
 use crate::revision_tree::handle::LoreRevisionTree;
+use crate::revision_tree::handle::RevisionTreeGuard;
 use crate::revision_tree::handle::RevisionTreeInternal;
 use crate::revision_tree::handle::SharedClaim;
 
@@ -90,7 +106,8 @@ pub struct LoreRevisionTreeAddEntry {
     pub mode: u16,
     /// Content size in bytes (leaf nodes); `0` for a directory
     pub size: u64,
-    /// Content address `(hash, file_id context)` of the new node
+    /// Content address `(hash, file_id context)` of the new node; for a link, the revision it pins
+    /// and the linked repository
     pub address: Address,
 }
 
@@ -116,8 +133,66 @@ pub struct LoreRevisionTreeAddArgs {
     pub entries: LoreArray<LoreRevisionTreeAddEntry>,
 }
 
+/// What the checks and the apply read of an entry of a call that adds nodes, its name borrowed
+/// from the call's arguments.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryView<'a> {
+    pub(crate) entry_id: u64,
+    pub(crate) parent_node_id: NodeID,
+    /// The earlier entry whose new node is the parent where `parent_node_id` is the invalid-node
+    /// sentinel; `None` for a call whose entries parent onto existing nodes only.
+    pub(crate) parent_entry_index: Option<u32>,
+    pub(crate) name: &'a str,
+    pub(crate) kind: u32,
+    pub(crate) mode: u16,
+    pub(crate) size: u64,
+    pub(crate) address: Address,
+    /// The folder a link exposes, as a node id of the revision it pins.
+    pub(crate) source_node_id: NodeID,
+    /// The stored branch and link flags a link gives, which every mount of its repository then
+    /// carries; `None` takes those of the tree's mounts of the repository, or none.
+    pub(crate) stored: Option<(BranchId, u32)>,
+}
+
+/// The arguments of a call that adds nodes: `lore_revision_tree_add`, or
+/// `lore_revision_tree_link_add`, whose entries are links. One implementation serves both, each
+/// call passing in its entries as [`EntryView`]s.
+pub(crate) trait NodeAdds: Send + Sync + 'static {
+    type Entry;
+
+    /// The entries of the batch, in order.
+    fn entries(&self) -> &[Self::Entry];
+
+    /// What the checks and the apply read of `entry`.
+    fn view(entry: &Self::Entry) -> EntryView<'_>;
+}
+
+impl NodeAdds for LoreRevisionTreeAddArgs {
+    type Entry = LoreRevisionTreeAddEntry;
+
+    fn entries(&self) -> &[LoreRevisionTreeAddEntry] {
+        self.entries.as_slice()
+    }
+
+    fn view(entry: &LoreRevisionTreeAddEntry) -> EntryView<'_> {
+        EntryView {
+            entry_id: entry.entry_id,
+            parent_node_id: entry.parent_node_id,
+            parent_entry_index: Some(entry.parent_entry_index),
+            name: entry.name.as_str(),
+            kind: entry.kind,
+            mode: entry.mode,
+            size: entry.size,
+            address: entry.address,
+            source_node_id: ROOT_NODE,
+            stored: None,
+        }
+    }
+}
+
+#[lore_macro::test_pub]
 #[error_set]
-enum AddError {
+pub(crate) enum AddError {
     InvalidArguments,
     Oversized,
     SlowDown,
@@ -148,19 +223,19 @@ fn emit_add_error(entry_id: u64, error_code: LoreErrorCode) {
     emit_add_complete(entry_id, INVALID_NODE, error_code);
 }
 
-/// Report every entry of the batch cancelled, for a cancel that came before the checks ended, and
+/// Report every entry of `args` cancelled, for a cancel that came before the checks ended, and
 /// fail the call with `Cancelled`, the count on its trace.
 #[track_caller]
-fn cancel_adds(entries: &[LoreRevisionTreeAddEntry]) -> AddError {
+fn cancel_adds<A: NodeAdds>(args: &A) -> AddError {
     cancel_entries(
-        entries,
-        |entry, code| emit_add_error(entry.entry_id, code),
+        args.entries(),
+        |entry, code| emit_add_error(A::view(entry).entry_id, code),
         "node adds",
     )
 }
 
 /// Emit the terminal for the call as a whole, carrying its `batch_id`.
-fn emit_batch_complete(batch_id: u64, error_code: LoreErrorCode) {
+pub(crate) fn emit_batch_complete(batch_id: u64, error_code: LoreErrorCode) {
     LoreEvent::RevisionTreeBatchComplete(LoreRevisionTreeBatchCompleteEventData {
         batch_id,
         error_code,
@@ -236,8 +311,8 @@ struct Planned {
 }
 
 /// The name of a planned entry, borrowed from the batch arguments.
-fn entry_name(args: &LoreRevisionTreeAddArgs, entry_index: usize) -> &str {
-    args.entries.as_slice()[entry_index].name.as_str()
+fn entry_name<A: NodeAdds>(args: &A, entry_index: usize) -> &str {
+    A::view(&args.entries()[entry_index]).name
 }
 
 fn resolve_parent(parent: ParentRef, created: &[NodeID]) -> NodeID {
@@ -275,15 +350,72 @@ fn reject_name(entry_id: u64, entry_index: usize, error: NodeNameError) -> AddEr
 
 /// Reject the whole batch because the tree could not be read, keeping the
 /// underlying failure as context: the entry reports the failure's own code, and the
-/// call `SLOW_DOWN` for a `SlowDown` of the State, `INTERNAL` otherwise.
+/// call `SLOW_DOWN` for a `SlowDown` of the State, `INTERNAL` otherwise. A read that
+/// answers `Cancelled` reports no entry and answers `Cancelled`, for the caller to
+/// report every entry cancelled ([`cancel_adds`]).
 fn reject_internal(
     entry_id: u64,
     entry_index: usize,
     error: StateError,
     context: &str,
 ) -> AddError {
+    if error.is_cancelled() {
+        let Err(error) = Err::<Infallible, _>(error).forward_any::<AddError>(context);
+        return error;
+    }
     emit_add_error(entry_id, LoreErrorCode::from_ffi_code(error.ffi_code()));
     state_failure(error, &format!("entry {entry_index}: {context}"))
+}
+
+/// Reject the whole batch for an entry whose link would take the link list past
+/// [`MAX_LINK_COUNT`] links, as `Oversized`, the code a size bound fails with.
+fn reject_link_count(entry_id: u64, entry_index: usize) -> AddError {
+    emit_add_error(entry_id, LoreErrorCode::Oversized);
+    AddError::from(Oversized {
+        context: format!("entry {entry_index}: the link list holds at most {MAX_LINK_COUNT} links"),
+    })
+}
+
+/// Reject the whole batch for an entry whose link pins or reaches a revision that cannot be read:
+/// as an invalid argument where the store does not hold it, and as [`reject_internal`] rejects
+/// otherwise.
+#[lore_macro::test_pub]
+fn reject_unreadable(
+    entry_id: u64,
+    entry_index: usize,
+    error: StateError,
+    context: &str,
+) -> AddError {
+    if !error.is_not_found() {
+        return reject_internal(entry_id, entry_index, error, context);
+    }
+    emit_add_error(entry_id, LoreErrorCode::InvalidArguments);
+    let reason = format!("entry {entry_index}: {context}: the store does not hold it");
+    AddError::InvalidArguments(InvalidArguments { reason }.chain_err_from(error, context))
+}
+
+/// Reject the whole batch for an entry whose link the link checks refused: as an invalid argument
+/// where the link would link a repository into itself, and as [`reject_unreadable`] rejects a
+/// revision the checks could not read.
+#[lore_macro::test_pub]
+fn reject_link(entry_id: u64, entry_index: usize, error: LinkError) -> AddError {
+    let error = match error {
+        LinkError::InvalidArguments(invalid) => {
+            emit_add_error(entry_id, LoreErrorCode::InvalidArguments);
+            let reason = format!("entry {entry_index}: {}", invalid.reason);
+            return AddError::InvalidArguments(
+                InvalidArguments { reason }.chain_err(invalid, "check the link"),
+            );
+        }
+        error => error,
+    };
+    let Err(error) = Err::<Infallible, _>(error).forward_any::<StateError>("check the link");
+    reject_unreadable(
+        entry_id,
+        entry_index,
+        error,
+        "read a revision the link reaches",
+    )
 }
 
 /// A child staged for deletion, which a matching name may restore rather than
@@ -497,11 +629,44 @@ async fn check_existing_parent(
     Ok(())
 }
 
+/// Check the fields of `entry`, entry `index`, that need no read of the tree: a caller id `ids`
+/// holds for an earlier entry, the name, the kind and the mode. Answers the node flags of its kind.
+fn check_entry_fields(
+    entry: &EntryView<'_>,
+    index: usize,
+    ids: &mut HashSet<u64>,
+) -> Result<NodeFlags, AddError> {
+    let entry_id = entry.entry_id;
+    if entry_id != 0 && !ids.insert(entry_id) {
+        return Err(reject(entry_id, index, "two entries share one caller id"));
+    }
+    if entry.name.is_empty() {
+        return Err(reject(entry_id, index, "name must not be empty"));
+    }
+    if let Err(error) = validate_node_name_for_store(entry.name) {
+        return Err(reject_name(entry_id, index, error));
+    }
+    let Some(flags) = node_flags_for_kind(entry.kind) else {
+        return Err(reject(entry_id, index, "kind is not a supported node type"));
+    };
+    if entry.mode & NodeFileMode::RESERVED != 0 {
+        return Err(reject(entry_id, index, "mode sets a bit reserved for Lore"));
+    }
+    Ok(flags)
+}
+
+/// The apply plan of a batch: every entry, validated, and the rows of its link entries.
+struct Plan {
+    entries: Vec<Planned>,
+    links: Vec<PlannedLink>,
+}
+
 /// Check every entry against the tree and against the rest of the batch,
 /// producing the apply plan. Mutates nothing; the first invalid entry rejects
 /// the batch. Names are held to the rules the name table applies on write, so a
 /// name it would refuse fails here rather than part-way through the apply phase
-/// with earlier nodes already created.
+/// with earlier nodes already created. The link entries are then checked as
+/// [`plan_links`] says.
 ///
 /// An existing parent is checked once per batch. Its names are looked up
 /// directly for the first entry that lands under it and, from the second entry
@@ -509,45 +674,41 @@ async fn check_existing_parent(
 /// one directory walks it once instead of once per entry, while a batch touching
 /// many parents once each never walks at all.
 ///
+/// An entry is read through its view ([`NodeAdds::view`]) where the checks need it rather than
+/// held across the parent's reads, which would make every add's future larger by the view's size.
+///
 /// Checks `cancellation` before each entry and before each child of a walk, and at
 /// a cancel reports every entry cancelled and fails with `Cancelled`.
-async fn plan_entries(
+async fn plan_entries<A: NodeAdds>(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
-    entries: &[LoreRevisionTreeAddEntry],
+    args: &A,
     cancellation: &CancellationCheck,
-) -> Result<Vec<Planned>, AddError> {
+) -> Result<Plan, AddError> {
+    let entries = args.entries();
     let mut existing: HashMap<NodeID, Option<ChildNames>> = HashMap::new();
     let mut planned: Vec<Planned> = Vec::with_capacity(entries.len());
     let mut taken: HashSet<(ParentRef, u64)> = HashSet::with_capacity(entries.len());
     let mut ids: HashSet<u64> = HashSet::with_capacity(entries.len());
+    let mut links: Vec<usize> = Vec::new();
 
-    for (index, entry) in entries.iter().enumerate() {
+    for (index, item) in entries.iter().enumerate() {
         if cancellation.check().is_err() {
-            return Err(cancel_adds(entries));
+            return Err(cancel_adds(args));
         }
-        let entry_id = entry.entry_id;
-        if entry_id != 0 && !ids.insert(entry_id) {
-            return Err(reject(entry_id, index, "two entries share one caller id"));
-        }
+        let EntryView {
+            entry_id,
+            parent_node_id,
+            parent_entry_index,
+            name,
+            ..
+        } = A::view(item);
+        let flags = check_entry_fields(&A::view(item), index, &mut ids)?;
 
-        let name = entry.name.as_str();
-        if name.is_empty() {
-            return Err(reject(entry_id, index, "name must not be empty"));
-        }
-        if let Err(error) = validate_node_name_for_store(name) {
-            return Err(reject_name(entry_id, index, error));
-        }
-
-        let Some(flags) = node_flags_for_kind(entry.kind) else {
-            return Err(reject(entry_id, index, "kind is not a supported node type"));
-        };
-        if entry.mode & NodeFileMode::RESERVED != 0 {
-            return Err(reject(entry_id, index, "mode sets a bit reserved for Lore"));
-        }
-
-        let parent = if entry.parent_node_id == INVALID_NODE {
-            let target = entry.parent_entry_index as usize;
+        let parent = if parent_node_id == INVALID_NODE
+            && let Some(target) = parent_entry_index
+        {
+            let target = target as usize;
             if target >= index {
                 return Err(reject(
                     entry_id,
@@ -560,7 +721,6 @@ async fn plan_entries(
             }
             ParentRef::Entry(target)
         } else {
-            let parent_node_id = entry.parent_node_id;
             let progress = match existing.get(&parent_node_id) {
                 None => ParentProgress::Unchecked,
                 Some(None) => ParentProgress::Checked,
@@ -577,7 +737,7 @@ async fn plan_entries(
                             existing.insert(parent_node_id, Some(names));
                         }
                         Err(error) if error.is_cancelled() => {
-                            return Err(cancel_adds(entries));
+                            return Err(cancel_adds(args));
                         }
                         Err(error) => {
                             return Err(reject_internal(
@@ -623,7 +783,7 @@ async fn plan_entries(
                 {
                     Ok(held) => held,
                     Err(error) if error.is_cancelled() => {
-                        return Err(cancel_adds(entries));
+                        return Err(cancel_adds(args));
                     }
                     Err(error) => {
                         return Err(reject_internal(
@@ -648,13 +808,26 @@ async fn plan_entries(
             }
         }
 
-        let (size, address) = fields_for_kind(flags, entry.size, entry.address);
+        let EntryView {
+            mode,
+            size,
+            address,
+            source_node_id,
+            ..
+        } = A::view(item);
+        let (size, address) = fields_for_kind(flags, size, address);
         let address = if restore.is_some() {
             address
         } else {
             with_generated_file_id(flags, address)
         };
 
+        let child = if flags.contains(NodeFlags::Link) {
+            links.push(index);
+            source_node_id
+        } else {
+            ROOT_NODE
+        };
         planned.push(Planned {
             entry_id,
             entry_index: index,
@@ -662,16 +835,291 @@ async fn plan_entries(
             restore,
             node: Node {
                 flags: flags.bits(),
-                mode: entry.mode,
+                mode,
                 size,
                 address,
                 name_hash,
+                child,
                 ..Default::default()
             },
         });
     }
 
-    Ok(planned)
+    let links = if links.is_empty() {
+        Vec::new()
+    } else {
+        Box::pin(plan_links(
+            state,
+            context,
+            args,
+            &planned,
+            &links,
+            cancellation,
+        ))
+        .await?
+    };
+    Ok(Plan {
+        entries: planned,
+        links,
+    })
+}
+
+/// The row a link entry registers in the link list, as the checks settled it: the entry, and the
+/// stored branch and link flags every mount of its repository carries. The repository, the
+/// revision it pins and the folder it exposes are in the entry's planned node.
+#[derive(Clone, Copy)]
+struct PlannedLink {
+    index: usize,
+    branch: BranchId,
+    flags: u32,
+}
+
+/// The pin of a linked repository a batch reaches, which every mount of it shares: that of the
+/// tree's mounts of it where `mounted`, else that of the first entry of the batch reaching it. The
+/// revision it pins is read once for the batch, through `context`.
+struct RepositoryPin {
+    revision: Hash,
+    branch: BranchId,
+    flags: u32,
+    mounted: bool,
+    context: Arc<RepositoryContext>,
+    state: Arc<State>,
+}
+
+/// Check the link entries of the batch, `links`, indices of `planned`, against the tree's link
+/// list and against each other, and settle the row each registers. Mutates nothing; the first
+/// invalid entry rejects the batch.
+///
+/// The link list is read once, and each linked repository's pin is settled once, by the first
+/// entry reaching it ([`repository_pin`]), one repository after another, so a rejection names the
+/// first link entry of the batch that breaks a rule. An entry's revision must equal its
+/// repository's pin, and the stored branch and link flags it gives, where it gives them, the pin's
+/// too; an entry giving none takes the pin's. Rejected are also a repository or a revision of
+/// zero, link flags holding a bit that is not a link flag, a link list it would take past
+/// [`MAX_LINK_COUNT`] links, and a source node that is not a folder of the pinned revision.
+///
+/// Boxed by [`plan_entries`], so only a batch with a link entry builds its future. Checks
+/// `cancellation` before each entry, before each link node [`repository_pin`] reads and before
+/// each source node [`refuse_source_not_folder`] checks, and at a cancel, or a read that answers
+/// `Cancelled`, reports every entry cancelled and fails with `Cancelled`.
+async fn plan_links<A: NodeAdds>(
+    state: &Arc<State>,
+    context: &Arc<RepositoryContext>,
+    args: &A,
+    planned: &[Planned],
+    links: &[usize],
+    cancellation: &CancellationCheck,
+) -> Result<Vec<PlannedLink>, AddError> {
+    let entries = args.entries();
+    let rows = match state.link_list(context.clone()).await {
+        Ok(rows) => rows,
+        Err(error) if error.is_cancelled() => return Err(cancel_adds(args)),
+        Err(error) => {
+            let first = links[0];
+            return Err(reject_internal(
+                planned[first].entry_id,
+                first,
+                error,
+                "read the link list",
+            ));
+        }
+    };
+    let mut pins: HashMap<RepositoryId, RepositoryPin> = HashMap::new();
+    let mut settled = Vec::with_capacity(links.len());
+    for (count, &index) in links.iter().enumerate() {
+        if cancellation.check().is_err() {
+            return Err(cancel_adds(args));
+        }
+        let entry = A::view(&entries[index]);
+        refuse_link_fields(entry, index, rows.len() + count)?;
+        let repository = RepositoryId::from(entry.address.context);
+        let pin = match pins.entry(repository) {
+            std::collections::hash_map::Entry::Occupied(pin) => pin.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                match repository_pin(
+                    state,
+                    context,
+                    &rows,
+                    repository,
+                    entry,
+                    index,
+                    cancellation,
+                )
+                .await
+                {
+                    Ok(pin) => vacant.insert(pin),
+                    Err(error) if error.is_cancelled() => return Err(cancel_adds(args)),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        refuse_other_pin(entry, index, pin)?;
+        match refuse_source_not_folder(entry, index, pin, cancellation).await {
+            Ok(()) => {}
+            Err(error) if error.is_cancelled() => return Err(cancel_adds(args)),
+            Err(error) => return Err(error),
+        }
+        settled.push(PlannedLink {
+            index,
+            branch: pin.branch,
+            flags: pin.flags,
+        });
+    }
+    Ok(settled)
+}
+
+/// Refuses link entry `entry`, entry `index`, where its link flags hold a bit that is not a link
+/// flag, where it names the zero repository or pins the zero revision, and where the link list,
+/// holding `held` links before it, has no room for it.
+fn refuse_link_fields(entry: EntryView<'_>, index: usize, held: usize) -> Result<(), AddError> {
+    if let Some((_, flags)) = entry.stored
+        && LinkFlags::from_bits(flags).is_none()
+    {
+        return Err(reject(
+            entry.entry_id,
+            index,
+            "flags hold a bit that is not a link flag",
+        ));
+    }
+    if entry.address.context.is_zero() {
+        return Err(reject(
+            entry.entry_id,
+            index,
+            "the link names no repository",
+        ));
+    }
+    if entry.address.hash.is_zero() {
+        return Err(reject(entry.entry_id, index, "the link pins no revision"));
+    }
+    if held >= MAX_LINK_COUNT {
+        return Err(reject_link_count(entry.entry_id, index));
+    }
+    Ok(())
+}
+
+/// Refuses link entry `entry`, entry `index`, where it pins another revision than `pin`, the pin
+/// of its repository, or gives another branch or other link flags.
+fn refuse_other_pin(
+    entry: EntryView<'_>,
+    index: usize,
+    pin: &RepositoryPin,
+) -> Result<(), AddError> {
+    let reason = if entry.address.hash != pin.revision {
+        if pin.mounted {
+            "the tree mounts the linked repository at another revision"
+        } else {
+            "another entry pins the linked repository at another revision"
+        }
+    } else if entry
+        .stored
+        .is_some_and(|stored| stored != (pin.branch, pin.flags))
+    {
+        if pin.mounted {
+            "the tree mounts the linked repository on another branch or with other flags"
+        } else {
+            "another entry links the repository on another branch or with other flags"
+        }
+    } else {
+        return Ok(());
+    };
+    Err(reject(entry.entry_id, index, reason))
+}
+
+/// Refuses link entry `entry`, entry `index`, where its source node is not a folder of the revision
+/// `pin` read. Checks `cancellation` first, and answers `Cancelled` at a cancel, or where the read
+/// of the source node answers it, reporting no entry.
+async fn refuse_source_not_folder(
+    entry: EntryView<'_>,
+    index: usize,
+    pin: &RepositoryPin,
+    cancellation: &CancellationCheck,
+) -> Result<(), AddError> {
+    cancellation.check()?;
+    match pin
+        .state
+        .holds_node(&pin.context, entry.source_node_id, LoreNodeType::Directory)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(reject(
+            entry.entry_id,
+            index,
+            "the source node is not a folder of the pinned revision",
+        )),
+        Err(error) => Err(reject_unreadable(
+            entry.entry_id,
+            index,
+            error,
+            "read the source node in the pinned revision",
+        )),
+    }
+}
+
+/// The pin of `repository`, which `entry`, entry `index`, is the first of the batch to link: that
+/// of the tree's first mount of it among `rows`, the tree's link list, else the entry's own. Reads
+/// the revision pinned, and refuses a link into the tree's own repository, a revision that cannot
+/// be read, and, where the tree mounts the repository nowhere yet, a link that would close a cycle
+/// ([`refuse_link_cycle`]). Whether the entry pins that revision is checked as for every entry
+/// ([`refuse_other_pin`]). Checks `cancellation` before each link node of the repository it reads,
+/// and answers `Cancelled` at a cancel, or where a read answers it, reporting no entry.
+async fn repository_pin(
+    state: &Arc<State>,
+    context: &Arc<RepositoryContext>,
+    rows: &[LinkReference],
+    repository: RepositoryId,
+    entry: EntryView<'_>,
+    index: usize,
+    cancellation: &CancellationCheck,
+) -> Result<RepositoryPin, AddError> {
+    let entry_id = entry.entry_id;
+    let link = context.to_link_context(repository).await;
+    let holders = [context.id];
+    if let Err(error) = refuse_link_into_holder(&link, &holders, entry.name).await {
+        return Err(reject_link(entry_id, index, error));
+    }
+    let mut mounted = None;
+    for row in rows.iter().filter(|row| row.repository() == repository) {
+        cancellation.check()?;
+        match state.node(context.clone(), row.local_node()).await {
+            Ok(node) if !is_stale_row(row, &node) => {
+                mounted = Some(*row);
+                break;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(reject_internal(entry_id, index, error, "read a link node"));
+            }
+        }
+    }
+    let revision = mounted.map_or(entry.address.hash, |row| row.signature());
+    let linked = match State::deserialize(link.clone(), revision).await {
+        Ok(linked) => linked,
+        Err(error) => {
+            return Err(reject_unreadable(
+                entry_id,
+                index,
+                error,
+                "read the revision the link pins",
+            ));
+        }
+    };
+    if mounted.is_none()
+        && let Err(error) = refuse_link_cycle(&link, &linked, &holders, entry.name).await
+    {
+        return Err(reject_link(entry_id, index, error));
+    }
+    let (branch, flags) = match mounted {
+        Some(row) => (row.branch(), row.flags()),
+        None => entry.stored.unwrap_or_default(),
+    };
+    Ok(RepositoryPin {
+        revision,
+        branch,
+        flags,
+        mounted: mounted.is_some(),
+        context: link,
+        state: linked,
+    })
 }
 
 /// Group the entries by their depth in the batch forest: level zero holds every
@@ -679,11 +1127,16 @@ async fn plan_entries(
 /// the one before it.
 ///
 /// Parent references only ever point backwards, so one forward pass settles every
-/// depth, and the levels partition the batch — each entry appears in exactly one.
+/// depth, and the levels partition the batch but for its links — each other entry
+/// appears in exactly one. A link is a leaf, and is added after every level
+/// ([`apply_links`]).
 fn entry_levels(planned: &[Planned]) -> Vec<Vec<usize>> {
     let mut depths = vec![0usize; planned.len()];
     let mut levels: Vec<Vec<usize>> = Vec::new();
     for (index, item) in planned.iter().enumerate() {
+        if item.node.is_link() {
+            continue;
+        }
         let depth = match item.parent {
             ParentRef::Existing(_) => 0,
             ParentRef::Entry(parent) => depths[parent] + 1,
@@ -757,26 +1210,44 @@ fn take_wave(
 ) -> Vec<(usize, NodeID)> {
     let mut wave = Vec::with_capacity(level.len());
     for &index in level {
-        let parent = resolve_parent(planned[index].parent, created);
-        if parent == INVALID_NODE {
-            let failure = match planned[index].parent {
-                ParentRef::Entry(parent_index) => failures.of(parent_index),
-                ParentRef::Existing(_) => EntryFailure::INTERNAL,
-            };
-            emit_add_error(planned[index].entry_id, failure.code());
-            failures.note(index, failure);
-            continue;
+        if let Some(parent) = live_parent(planned, created, failures, index) {
+            wave.push((index, parent));
         }
-        wave.push((index, parent));
     }
     wave
 }
 
-/// Report each entry of `wave`, which a cancel kept from starting, cancelled.
-fn cancel_wave(planned: &[Planned], failures: &mut Failures, wave: &[(usize, NodeID)]) {
-    for &(index, _) in wave {
-        emit_add_error(planned[index].entry_id, EntryFailure::CANCELLED.code());
-        failures.note(index, EntryFailure::CANCELLED);
+/// The resolved parent of entry `index`, or `None` where it resolves to the invalid node, its
+/// parent entry having failed: the entry is then reported, failing as its parent did.
+fn live_parent(
+    planned: &[Planned],
+    created: &[NodeID],
+    failures: &mut Failures,
+    index: usize,
+) -> Option<NodeID> {
+    let parent = resolve_parent(planned[index].parent, created);
+    if parent != INVALID_NODE {
+        return Some(parent);
+    }
+    let failure = match planned[index].parent {
+        ParentRef::Entry(parent_index) => failures.of(parent_index),
+        ParentRef::Existing(_) => EntryFailure::INTERNAL,
+    };
+    emit_add_error(planned[index].entry_id, failure.code());
+    failures.note(index, failure);
+    None
+}
+
+/// Report each entry of `indices`, which did not start, failed as `failure`.
+fn fail_entries(
+    planned: &[Planned],
+    failures: &mut Failures,
+    indices: impl IntoIterator<Item = usize>,
+    failure: EntryFailure,
+) {
+    for index in indices {
+        emit_add_error(planned[index].entry_id, failure.code());
+        failures.note(index, failure);
     }
 }
 
@@ -796,8 +1267,8 @@ fn cancel_wave(planned: &[Planned], failures: &mut Failures, wave: &[(usize, Nod
 /// checks `cancellation` before each entry it starts, and once it is cancelled
 /// starts no more and reports the rest of its entries cancelled; an entry it
 /// started runs to its end.
-async fn apply_wave(
-    args: &Arc<LoreRevisionTreeAddArgs>,
+async fn apply_wave<A: NodeAdds>(
+    args: &Arc<A>,
     planned: &Arc<Vec<Planned>>,
     claim: &SharedClaim,
     context: &Arc<RepositoryContext>,
@@ -846,7 +1317,7 @@ async fn apply_wave(
                             outcomes.push((index, Err(EntryFailure::CANCELLED)));
                             continue;
                         }
-                        let name = entry_name(&args, item.entry_index);
+                        let name = entry_name(&*args, item.entry_index);
                         let outcome = match item.restore {
                             Some(node_id) => {
                                 let content = Content {
@@ -902,6 +1373,234 @@ async fn apply_wave(
     applied
 }
 
+/// Add the link entries of the batch, `links`, whose parents exist by now or failed, in a task of
+/// their own the call waits for ([`add_links`]), so a call dropped part way still registers the row
+/// of each link it added. The task holds a share of the call's claim and a guard of its own on the
+/// handle, so a commit and a close wait for it.
+///
+/// Records each added or restored node in `created` and each failure in `failures`, and returns
+/// how many landed; every entry reports its own outcome once the task has ended, an entry whose
+/// parent entry failed as its parent did. Checks `cancellation` before it starts the task, and at a
+/// cancel reports every entry cancelled. A handle closed meanwhile fails every entry, and a task
+/// that ends without a result fails the call, as [`Failures::lost`] notes.
+///
+/// Boxed by [`apply_plan`], so only a batch with a link entry builds its future.
+async fn apply_links<A: NodeAdds>(
+    args: &Arc<A>,
+    planned: &Arc<Vec<Planned>>,
+    links: &[PlannedLink],
+    internal: &Arc<RevisionTreeInternal>,
+    claim: &SharedClaim,
+    cancellation: &CancellationCheck,
+    (created, failures): (&mut [NodeID], &mut Failures),
+) -> usize {
+    let mut wave: Vec<(PlannedLink, NodeID)> = Vec::with_capacity(links.len());
+    for &link in links {
+        if let Some(parent) = live_parent(planned, created, failures, link.index) {
+            wave.push((link, parent));
+        }
+    }
+    if wave.is_empty() {
+        return 0;
+    }
+    if cancellation.check().is_err() {
+        let indices = wave.iter().map(|(link, _)| link.index);
+        fail_entries(planned, failures, indices, EntryFailure::CANCELLED);
+        return 0;
+    }
+    let Some(guard) = RevisionTreeGuard::join(internal.clone()) else {
+        let indices = wave.iter().map(|(link, _)| link.index);
+        fail_entries(planned, failures, indices, EntryFailure::INTERNAL);
+        return 0;
+    };
+    let work = LinkWork {
+        args: args.clone(),
+        planned: planned.clone(),
+        wave,
+        context: internal.repository_context.clone(),
+        cancellation: cancellation.clone(),
+    };
+    let Ok(outcomes) = lore_spawn!(subtask!(add_links(claim.clone(), guard, work))).await else {
+        failures.lost();
+        return 0;
+    };
+    let mut applied = 0;
+    for (index, outcome) in outcomes {
+        match outcome {
+            Ok(node_id) => {
+                emit_add_complete(planned[index].entry_id, node_id, LoreErrorCode::None);
+                created[index] = node_id;
+                applied += 1;
+            }
+            Err(failure) => {
+                emit_add_error(planned[index].entry_id, failure.code());
+                failures.note(index, failure);
+            }
+        }
+    }
+    applied
+}
+
+/// What the task adding the links of a batch works on ([`add_links`]): the batch and its plan, the
+/// link entries to add, each with its resolved parent, and the call's context and cancellation.
+struct LinkWork<A> {
+    args: Arc<A>,
+    planned: Arc<Vec<Planned>>,
+    wave: Vec<(PlannedLink, NodeID)>,
+    context: Arc<RepositoryContext>,
+    cancellation: CancellationCheck,
+}
+
+/// Add the links of `work`, one after another under the State's moves permit, and register the
+/// rows of those added in one edit before the permit is given back ([`State::link_register`]),
+/// answering each entry's outcome. A C API delete takes the rows of the links it removes out of
+/// the link list under the same permit, so it finds each link with its row or neither. An entry
+/// restoring a link node staged for deletion restores it with its new target ([`restore_link`]).
+/// The links go one after another rather than over tasks as [`apply_wave`] spreads other entries:
+/// allocating a node slot is serialized per tree, so tasks would buy little beside the permit.
+///
+/// A link list the edit cannot write fails every entry whose node it added or restored, the node
+/// staying in the tree without its row. A restore that lands and then fails while it marks the
+/// folders above the link changed, such as on a slow-down or a block that cannot be read, fails its
+/// entry and leaves the link in the tree without its row too, pinning the new revision and keeping
+/// the node id of the folder it exposed before, read in the revision it now pins
+/// ([`restore_link`]). The permit's wait ends at a cancel, which fails every entry as
+/// cancelled; `cancellation` is checked before each entry, and once cancelled no further entry
+/// starts and the rest are cancelled, the rows of those added still registered. `claim`, the
+/// call's share of the handle's tree, and `guard`, which keeps a close waiting, are held to the
+/// end.
+async fn add_links<A: NodeAdds>(
+    claim: SharedClaim,
+    guard: RevisionTreeGuard,
+    work: LinkWork<A>,
+) -> Vec<(usize, Result<NodeID, EntryFailure>)> {
+    let LinkWork {
+        args,
+        planned,
+        wave,
+        context,
+        cancellation,
+    } = work;
+    let state: &State = claim.state();
+    let permit = match unless_cancelled(state.moves_permit()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(error)) => return every_link(&wave, EntryFailure::of(&error)),
+        Err(_) => return every_link(&wave, EntryFailure::CANCELLED),
+    };
+    let mut outcomes = Vec::with_capacity(wave.len());
+    let mut rows: Vec<LinkReference> = Vec::with_capacity(wave.len());
+    let mut stopped = false;
+    for (link, parent) in &wave {
+        let item = &planned[link.index];
+        stopped = stopped || cancellation.check().is_err();
+        if stopped {
+            outcomes.push((link.index, Err(EntryFailure::CANCELLED)));
+            continue;
+        }
+        match add_link(&*args, item, *parent, state, &context, &permit).await {
+            Ok(node_id) => {
+                rows.push(link_row(item, link, node_id));
+                outcomes.push((link.index, Ok(node_id)));
+            }
+            Err(error) => outcomes.push((link.index, Err(EntryFailure::of(&error)))),
+        }
+    }
+    if !rows.is_empty()
+        && let Err(error) = state.link_register(context, &rows).await
+    {
+        let failure = EntryFailure::of(&error);
+        for (_, outcome) in &mut outcomes {
+            if outcome.is_ok() {
+                *outcome = Err(failure);
+            }
+        }
+    }
+    drop(permit);
+    drop(guard);
+    outcomes
+}
+
+/// Each link entry of `wave` failed as `failure`.
+fn every_link(
+    wave: &[(PlannedLink, NodeID)],
+    failure: EntryFailure,
+) -> Vec<(usize, Result<NodeID, EntryFailure>)> {
+    wave.iter()
+        .map(|(link, _)| (link.index, Err(failure)))
+        .collect()
+}
+
+/// Add the link node of `item`, a planned link entry, under `parent`, or restore the node staged
+/// for deletion it names ([`restore_link`]), for a caller holding `permit`, answering its node id.
+async fn add_link<A: NodeAdds>(
+    args: &A,
+    item: &Planned,
+    parent: NodeID,
+    state: &State,
+    context: &Arc<RepositoryContext>,
+    permit: &MovesPermit<'_>,
+) -> Result<NodeID, StateError> {
+    match item.restore {
+        Some(node_id) => restore_link(state, context, node_id, &item.node, permit)
+            .await
+            .map(|()| node_id),
+        None => {
+            state
+                .node_add_staged(
+                    context.clone(),
+                    parent,
+                    item.node,
+                    entry_name(args, item.entry_index),
+                )
+                .await
+        }
+    }
+}
+
+/// The row of the link list registering `node_id`, the link node of `item`, a planned link entry,
+/// as `link` settled it.
+fn link_row(item: &Planned, link: &PlannedLink, node_id: NodeID) -> LinkReference {
+    let address = item.node.address;
+    LinkReference::new(
+        RepositoryId::from(address.context),
+        link.branch,
+        address.hash,
+        node_id,
+        link.flags,
+    )
+}
+
+/// Restore `node_id`, a link node staged for deletion, as `node`, its planned record, describes it,
+/// for a caller holding `permit`: the node with its new address first, then the folder it exposes,
+/// so it comes back with its whole target. A restore refused, such as of a node another call
+/// restored first, changes nothing.
+async fn restore_link(
+    state: &State,
+    context: &Arc<RepositoryContext>,
+    node_id: NodeID,
+    node: &Node,
+    permit: &MovesPermit<'_>,
+) -> Result<(), StateError> {
+    let content = Content {
+        mode: node.mode,
+        size: node.size,
+        address: node.address,
+    };
+    state
+        .node_restore_holding(context, node_id, &content, permit)
+        .await?;
+    state
+        .node_set_link_target(
+            context,
+            node_id,
+            LinkPin::Whole {
+                address: node.address,
+                child: node.child,
+            },
+        )
+        .await
+}
+
 /// Create the planned nodes, one depth level at a time.
 ///
 /// Everything at a level is independent of everything else at that level — an
@@ -918,6 +1617,8 @@ async fn apply_wave(
 /// nothing an entry carries is moved or copied per wave: a wave is a list of
 /// indices.
 ///
+/// The link entries are added after every level ([`apply_links`]).
+///
 /// Checks `cancellation` before each level, and the wave tasks before each entry.
 /// At a cancel no further entry starts: each entry that did not start is reported
 /// cancelled, as is each entry below one. The call then stages the moves queued on
@@ -926,13 +1627,18 @@ async fn apply_wave(
 /// below them. The call fails with `Cancelled`, with `Internal` where the staging
 /// failed and no entry failed otherwise, or with the call's error for an entry that
 /// failed otherwise, `SlowDown` or `Internal`.
-async fn apply_plan(
-    args: Arc<LoreRevisionTreeAddArgs>,
+async fn apply_plan<A: NodeAdds>(
+    args: Arc<A>,
+    internal: &Arc<RevisionTreeInternal>,
     claim: SharedClaim,
     context: Arc<RepositoryContext>,
     cancellation: &CancellationCheck,
-    planned: Vec<Planned>,
+    plan: Plan,
 ) -> Result<(), AddError> {
+    let Plan {
+        entries: planned,
+        links,
+    } = plan;
     let total = planned.len();
     let levels = entry_levels(&planned);
     let planned = Arc::new(planned);
@@ -944,7 +1650,8 @@ async fn apply_plan(
         if cancellation.check().is_err() {
             for level in &levels[depth..] {
                 let wave = take_wave(&planned, &created, &mut failures, level);
-                cancel_wave(&planned, &mut failures, &wave);
+                let indices = wave.iter().map(|&(index, _)| index);
+                fail_entries(&planned, &mut failures, indices, EntryFailure::CANCELLED);
             }
             break;
         }
@@ -961,6 +1668,18 @@ async fn apply_plan(
             )
             .await;
         }
+    }
+    if !links.is_empty() {
+        applied += Box::pin(apply_links(
+            &args,
+            &planned,
+            &links,
+            internal,
+            &claim,
+            cancellation,
+            (&mut created, &mut failures),
+        ))
+        .await;
     }
     let staged = {
         let _no_cancel = no_cancel();
@@ -1001,9 +1720,28 @@ async fn apply_plan(
 /// another entry (case-insensitive); and a non-zero `entry_id` used by another
 /// entry — `0` means "not correlating this entry" and may repeat. Fields a kind
 /// does not carry are normalised rather than rejected: a directory stores no size
-/// and no address, and a link stores no size. A link's target is not resolved
-/// here, so an entry naming a revision that cannot be read is accepted and only
-/// fails when something later reads through it.
+/// and no address, and a link stores no size.
+///
+/// A `LINK` entry adds the link node and its row in the tree's link list together,
+/// so the commit records the link. The link exposes the whole linked repository.
+/// Where the tree already mounts the repository, the link takes the branch and link
+/// flags of those mounts, and the entry must pin their revision; elsewhere it
+/// follows the branch of the revision holding it and carries no link flags. Entries
+/// linking one repository must pin one revision. The checks read the revision each
+/// linked repository is pinned at, once per batch, and reject, besides, a link
+/// naming the zero repository or pinning the zero revision, a link pinning a
+/// revision the store does not hold, a link the link list has no room for, as
+/// `OVERSIZED`, and a link into the tree's own repository. Where the tree mounts
+/// the linked repository nowhere yet, they also reject a link reaching through
+/// links a revision the store does not hold or one that links the tree's repository
+/// ([`plan_links`]). The checks do not compare a link's repository with the
+/// repository of the revision it pins: the local store finds a revision by its hash
+/// alone, so a link pinning a revision of another repository passes them where the
+/// local store holds that revision. A link entry whose name a link staged for
+/// deletion holds restores that link with its new target and registers its row as
+/// for a new link. The links are added after the other entries, under the tree's
+/// moves permit, in a task the call waits for, so a call dropped part way still
+/// registers the row of each link it added ([`apply_links`]).
 ///
 /// A name that is not valid UTF-8 never reaches the verb: the entry point checks
 /// every string the call carries and rejects the call before dispatching it, so
@@ -1030,13 +1768,18 @@ async fn apply_plan(
 /// the same name under the same parent each validate before either applies, so
 /// both can succeed and leave duplicate siblings that commit later rejects.
 /// Batch adds that may collide into one call, which does reject the duplicate.
+/// Two calls linking one repository at different revisions, or with different
+/// branches or link flags, likewise both succeed, and the commit then refuses the
+/// rows that disagree.
 ///
 /// Concurrency across parents covers initializing and publishing a node, not
 /// allocating its slot: slot allocation is serialized per loaded tree, so a
 /// large batch allocates one node at a time however its parents are spread.
 ///
 /// A cancel stops the call while it waits for a commit on the handle, before it checks the next
-/// entry or the next child of a parent it reads, and before the next level or entry it would start.
+/// entry or the next child of a parent it reads, before it reads the next link node of the tree
+/// mounting a repository a link entry links, before it checks the folder a link exposes, while it
+/// waits for the moves permit to add its links, and before the next level or entry it would start.
 /// Stopped while it waits for the commit or checks the entries, it reports every entry cancelled
 /// and leaves the tree untouched. Stopped after the checks, it waits for the entries it started,
 /// which run to their end and report their own outcome, reports each other entry cancelled, or
@@ -1052,29 +1795,24 @@ pub fn add(
     dispatch_call(globals, args, callback, add_impl)
 }
 
-/// Plan and apply one batch. Split out of the dispatcher closure so the batch
-/// terminal fires on every path the batch can take, including an early return.
-async fn add_batch(
+/// Plan and apply one batch of `lore_revision_tree_add` or `lore_revision_tree_link_add`. Split
+/// out of the dispatcher closure so the batch terminal fires on every path the batch can take,
+/// including an early return.
+pub(crate) async fn add_batch<A: NodeAdds>(
     internal: Arc<RevisionTreeInternal>,
-    args: LoreRevisionTreeAddArgs,
+    args: A,
 ) -> Result<(), AddError> {
     let args = Arc::new(args);
-    if args.entries.is_empty() {
+    if args.entries().is_empty() {
         return Ok(());
     }
     let context = internal.repository_context.clone();
     let Ok(claim) = unless_cancelled(internal.claim_shared()).await else {
-        return Err(cancel_adds(args.entries.as_slice()));
+        return Err(cancel_adds(&*args));
     };
     let cancellation = CancellationCheck::current();
-    let planned = plan_entries(
-        claim.state(),
-        &context,
-        args.entries.as_slice(),
-        &cancellation,
-    )
-    .await?;
-    apply_plan(args.clone(), claim, context, &cancellation, planned).await
+    let plan = plan_entries(claim.state(), &context, &*args, &cancellation).await?;
+    apply_plan(args.clone(), &internal, claim, context, &cancellation, plan).await
 }
 
 async fn add_impl(

@@ -32,6 +32,7 @@ use crate::call::test_support::Recorded;
 use crate::call::test_support::complete_message;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
+use crate::revision_tree::support::add_bare_link_node;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::assert_entries_then_batch_then_complete;
 use crate::revision_tree::support::batch_outcomes;
@@ -40,6 +41,7 @@ use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::release;
 use crate::revision_tree::support::set_mode_bits;
 use crate::revision_tree::support::stored_mode;
+use crate::revision_tree::support::unread_link_target;
 
 /// Call-level id every test batch is submitted under, distinct from the
 /// per-entry ids so the two cannot be confused in an assertion.
@@ -230,7 +232,7 @@ async fn modify_rejects_a_directory_and_a_link() {
     let (handle, store_handle_id) = load_handle("modify-kinds", partition).await;
 
     let directory = seed(handle, "dir", LoreNodeType::Directory, Address::default()).await;
-    let link = seed(handle, "link", LoreNodeType::Link, address(3, file_id())).await;
+    let link = add_bare_link_node(handle, ROOT_NODE, "link", unread_link_target()).await;
 
     for (node_id, kind) in [(directory, "directory"), (link, "link")] {
         let before = fetch_node_info(handle, node_id).await;

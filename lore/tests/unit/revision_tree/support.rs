@@ -19,6 +19,9 @@ use lore::revision_tree::delete::LoreRevisionTreeDeleteEntry;
 use lore::revision_tree::delete::delete;
 use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
+use lore::revision_tree::link_add::LoreRevisionTreeLinkAddArgs;
+use lore::revision_tree::link_add::LoreRevisionTreeLinkAddEntry;
+use lore::revision_tree::link_add::link_add;
 use lore::revision_tree::link_list::LoreRevisionTreeLinkListArgs;
 use lore::revision_tree::link_list::link_list;
 use lore::revision_tree::list_children::LoreRevisionTreeListChildrenArgs;
@@ -61,9 +64,11 @@ use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::Ext;
+use lore_revision::state::LinkReference;
 use lore_revision::state::Mark;
 use lore_revision::state::NameChange;
 use lore_revision::state::State;
+use lore_storage::hash::hash_string;
 
 use crate::call::test_support::Recorded;
 use crate::call::test_support::recording_callback;
@@ -395,7 +400,7 @@ pub(crate) async fn commit_on_new_branch(handle: LoreRevisionTree) -> Hash {
 
 /// Adds `entry` alone to the tree behind `handle` through the add verb, and returns the node id it
 /// reports. Panics unless the add succeeds.
-async fn add_one(handle: LoreRevisionTree, entry: LoreRevisionTreeAddEntry) -> NodeID {
+pub(crate) async fn add_one(handle: LoreRevisionTree, entry: LoreRevisionTreeAddEntry) -> NodeID {
     let entry_id = entry.entry_id;
     let (sink, callback) = recording_callback();
     let status = add(
@@ -447,38 +452,187 @@ pub(crate) async fn seed(
     .await
 }
 
-/// Adds the link node `name` under `parent` of the tree behind `handle` through the add verb,
-/// mounting the folder `source` of `revision` of `repository`, and returns its node id. Panics
-/// unless the add succeeds.
-pub(crate) async fn add_link_node(
+/// Adds the link node `name` under `parent` of the tree behind `handle`, mounting the folder
+/// `source` of `revision` of `repository`, through the State alone, as a writer that keeps no link
+/// list writes it: with no row, and reading nothing of the linked repository. Answers its node id.
+pub(crate) async fn add_bare_link_node(
     handle: LoreRevisionTree,
     parent: NodeID,
     name: &str,
     (repository, revision, source): (RepositoryId, Hash, NodeID),
 ) -> NodeID {
-    let node_id = add_one(
-        handle,
-        LoreRevisionTreeAddEntry {
-            entry_id: 1,
-            parent_node_id: parent,
-            parent_entry_index: 0,
-            name: LoreString::from_str(name),
-            kind: LoreNodeType::Link as u32,
-            mode: 0,
-            size: 0,
-            address: Address {
-                hash: revision,
-                context: Context::from(repository),
-            },
+    let (state, context) = handle_state(handle);
+    let node = Node {
+        flags: NodeFlags::Link.bits(),
+        name_hash: hash_string(name),
+        child: source,
+        address: Address {
+            hash: revision,
+            context: Context::from(repository),
         },
+        ..Default::default()
+    };
+    LORE_CONTEXT
+        .scope(
+            setup_execution(LoreGlobalArgs::default(), None),
+            async move {
+                state
+                    .node_add_staged(context, parent, node, name)
+                    .await
+                    .expect("adding the link node must succeed")
+            },
+        )
+        .await
+}
+
+/// A link target no store holds, for a link node a test adds with no row through
+/// [`add_bare_link_node`].
+pub(crate) fn unread_link_target() -> (RepositoryId, Hash, NodeID) {
+    (
+        RepositoryId::from([0x5eu8; 16]),
+        Hash::from_u64(1),
+        ROOT_NODE,
+    )
+}
+
+/// The record the tree behind `handle` holds for `node_id`.
+pub(crate) async fn stored_node(handle: LoreRevisionTree, node_id: NodeID) -> Node {
+    let (state, repository) = handle_state(handle);
+    state
+        .node(repository, node_id)
+        .await
+        .expect("the node must be readable")
+}
+
+/// A revision of a linked repository, committed on the store the tests link it from: the folder
+/// `src` holding the file `lib.rs`, and the file `readme`, with the node ids each has in it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LinkedRepository {
+    pub(crate) repository: RepositoryId,
+    pub(crate) revision: Hash,
+    pub(crate) src: NodeID,
+    pub(crate) readme: NodeID,
+}
+
+/// Commits, on `store`, a revision of `repository` as [`LinkedRepository`] describes it, through a
+/// revision tree of its own, and answers it. Each call commits another revision.
+pub(crate) async fn commit_linked_repository(
+    store: LoreStore,
+    repository: RepositoryId,
+) -> LinkedRepository {
+    let handle = load_tree(store, repository).await;
+    let src = seed(handle, ROOT_NODE, "src", LoreNodeType::Directory).await;
+    seed(handle, src, "lib.rs", LoreNodeType::File).await;
+    let readme = seed(handle, ROOT_NODE, "readme", LoreNodeType::File).await;
+    let revision = commit_on_new_branch(handle).await;
+    rt_handle::unregister(handle);
+    LinkedRepository {
+        repository,
+        revision,
+        src,
+        readme,
+    }
+}
+
+/// A link entry of the add verb, `entry_id`, adding the link `name` under `parent` that pins
+/// `revision` of `repository`.
+pub(crate) fn link_entry(
+    entry_id: u64,
+    parent: NodeID,
+    name: &str,
+    (repository, revision): (RepositoryId, Hash),
+) -> LoreRevisionTreeAddEntry {
+    LoreRevisionTreeAddEntry {
+        entry_id,
+        parent_node_id: parent,
+        parent_entry_index: 0,
+        name: LoreString::from_str(name),
+        kind: LoreNodeType::Link as u32,
+        mode: 0,
+        size: 0,
+        address: Address {
+            hash: revision,
+            context: Context::from(repository),
+        },
+    }
+}
+
+/// An entry of the link add verb, `entry_id`, adding the link `name` under `parent` that pins
+/// `linked`, follows `branch` with `flags` and exposes `source`.
+pub(crate) fn link_add_entry(
+    entry_id: u64,
+    parent: NodeID,
+    name: &str,
+    linked: &LinkedRepository,
+    (branch, flags, source): (BranchId, u32, NodeID),
+) -> LoreRevisionTreeLinkAddEntry {
+    LoreRevisionTreeLinkAddEntry {
+        entry_id,
+        parent_node_id: parent,
+        name: LoreString::from_str(name),
+        repository: linked.repository,
+        revision: linked.revision,
+        branch,
+        flags,
+        source_node_id: source,
+    }
+}
+
+/// The batch id [`run_add`] and [`run_link_add`] submit under.
+pub(crate) const ADD_BATCH_ID: u64 = 720;
+
+/// Adds `entries` to the tree behind `handle` as the batch [`ADD_BATCH_ID`], and returns the
+/// status and the events.
+pub(crate) async fn run_add(
+    handle: LoreRevisionTree,
+    entries: Vec<LoreRevisionTreeAddEntry>,
+) -> (i32, Recorded) {
+    let (sink, callback) = recording_callback();
+    let status = add(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeAddArgs {
+            batch_id: ADD_BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(entries),
+        },
+        callback,
     )
     .await;
-    let (state, context) = handle_state(handle);
-    let block = state
-        .block(context, NodeBlock::index(node_id))
-        .await
-        .expect("the block must be readable");
-    block.write_for_tests().node(Node::index(node_id)).child = source;
+    (status, take_recorded(&sink))
+}
+
+/// Adds the links `entries` to the tree behind `handle` through `link_add`, as the batch
+/// [`ADD_BATCH_ID`], and returns the status and the events.
+pub(crate) async fn run_link_add(
+    handle: LoreRevisionTree,
+    entries: Vec<LoreRevisionTreeLinkAddEntry>,
+) -> (i32, Recorded) {
+    let (sink, callback) = recording_callback();
+    let status = link_add(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeLinkAddArgs {
+            batch_id: ADD_BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(entries),
+        },
+        callback,
+    )
+    .await;
+    (status, take_recorded(&sink))
+}
+
+/// Adds the link `entry` alone to the tree behind `handle` through `link_add`, and returns the node
+/// id it reports. Panics unless the add succeeds.
+pub(crate) async fn link_add_one(
+    handle: LoreRevisionTree,
+    entry: LoreRevisionTreeLinkAddEntry,
+) -> NodeID {
+    let entry_id = entry.entry_id;
+    let (status, events) = run_link_add(handle, vec![entry]).await;
+    assert_eq!(status, 0, "the link add must succeed, got {events:?}");
+    let (node_id, error_code) =
+        add_outcome(&events, entry_id).expect("the link add must report the node");
+    assert_eq!(error_code, LoreErrorCode::None, "got {events:?}");
     node_id
 }
 
@@ -525,6 +679,30 @@ pub(crate) async fn register_link_row(
             },
         )
         .await;
+}
+
+/// Registers in the link list of the tree behind `handle`, in one edit, a row of a repository no
+/// test links at each of `nodes`.
+pub(crate) async fn fill_link_list(handle: LoreRevisionTree, nodes: std::ops::Range<u32>) {
+    let (state, context) = handle_state(handle);
+    let rows: Vec<LinkReference> = nodes
+        .map(|node| {
+            LinkReference::new(
+                RepositoryId::from([0x4eu8; 16]),
+                BranchId::default(),
+                Hash::from_u64(1),
+                node,
+                0,
+            )
+        })
+        .collect();
+    LORE_CONTEXT
+        .scope(
+            setup_execution(LoreGlobalArgs::default(), None),
+            state.link_register(context, &rows),
+        )
+        .await
+        .expect("filling the link list");
 }
 
 /// Every row of the link list of the tree behind `handle`, in list order, as
@@ -632,9 +810,10 @@ pub(crate) async fn run_link_list(handle: LoreRevisionTree, id: u64) -> (i32, Re
     (status, take_recorded(&sink))
 }
 
-/// The links of a revision the fixture commits: `vendor/lib`, exposing folder 7 of its pin and
-/// following an explicit branch without auto-follow, and `tools`, exposing the whole of its
-/// repository and following the branch of the revision holding it.
+/// The links of a revision the fixture commits: `vendor/lib`, exposing the folder `src` of its pin,
+/// `lib_source`, and following an explicit branch without auto-follow, and `tools`, exposing the
+/// whole of its repository and following the branch of the revision holding it. Each pins a
+/// revision of its repository committed on the same store ([`commit_linked_repository`]).
 pub(crate) struct LinkedRevision {
     pub(crate) store: LoreStore,
     pub(crate) partition: Partition,
@@ -642,45 +821,56 @@ pub(crate) struct LinkedRevision {
     pub(crate) vendor: NodeID,
     pub(crate) lib: NodeID,
     pub(crate) tools: NodeID,
+    pub(crate) lib_source: NodeID,
     pub(crate) lib_row: (RepositoryId, Hash, BranchId),
     pub(crate) tools_row: (RepositoryId, Hash, BranchId),
 }
 
 /// Commits, on a new in-memory store named `label`, a revision holding the links
-/// [`LinkedRevision`] describes and a file, each link registered in the link list as `lore link
-/// add` registers it, and answers it with the handle that committed it, which then is that
-/// revision.
+/// [`LinkedRevision`] describes and a file, `lib` added through `link_add` and `tools` through the
+/// add verb, and answers it with the handle that committed it, which then is that revision.
 pub(crate) async fn linked_revision(
     label: &str,
     partition: Partition,
 ) -> (LinkedRevision, LoreRevisionTree) {
     let (handle, store_handle_id) = load_handle(label, partition).await;
-    let lib_row = (
-        RepositoryId::from([0xa1u8; 16]),
-        Hash::from_u64(0xa1),
-        BranchId::from([0xb1u8; 16]),
-    );
-    let tools_row = (
-        RepositoryId::from([0xa2u8; 16]),
-        Hash::from_u64(0xa2),
-        BranchId::default(),
-    );
-    let vendor = seed(handle, ROOT_NODE, "vendor", LoreNodeType::Directory).await;
-    let lib = add_link_node(handle, vendor, "lib", (lib_row.0, lib_row.1, 7)).await;
-    let tools = add_link_node(
-        handle,
-        ROOT_NODE,
-        "tools",
-        (tools_row.0, tools_row.1, ROOT_NODE),
-    )
-    .await;
-    seed(handle, ROOT_NODE, "a.txt", LoreNodeType::File).await;
-    register_link_row(handle, lib, lib_row, LinkFlags::DisableAutoFollow).await;
-    register_link_row(handle, tools, tools_row, LinkFlags::NoFlags).await;
-    let revision = commit_on_new_branch(handle).await;
     let store = LoreStore {
         handle_id: store_handle_id,
     };
+    let lib_repository = commit_linked_repository(store, RepositoryId::from([0xa1u8; 16])).await;
+    let tools_repository = commit_linked_repository(store, RepositoryId::from([0xa2u8; 16])).await;
+    let lib_row = (
+        lib_repository.repository,
+        lib_repository.revision,
+        BranchId::from([0xb1u8; 16]),
+    );
+    let tools_row = (
+        tools_repository.repository,
+        tools_repository.revision,
+        BranchId::default(),
+    );
+    let vendor = seed(handle, ROOT_NODE, "vendor", LoreNodeType::Directory).await;
+    let lib = link_add_one(
+        handle,
+        LoreRevisionTreeLinkAddEntry {
+            entry_id: 1,
+            parent_node_id: vendor,
+            name: LoreString::from_str("lib"),
+            repository: lib_row.0,
+            revision: lib_row.1,
+            branch: lib_row.2,
+            flags: LinkFlags::DisableAutoFollow.bits(),
+            source_node_id: lib_repository.src,
+        },
+    )
+    .await;
+    let tools = add_one(
+        handle,
+        link_entry(1, ROOT_NODE, "tools", (tools_row.0, tools_row.1)),
+    )
+    .await;
+    seed(handle, ROOT_NODE, "a.txt", LoreNodeType::File).await;
+    let revision = commit_on_new_branch(handle).await;
     (
         LinkedRevision {
             store,
@@ -689,6 +879,7 @@ pub(crate) async fn linked_revision(
             vendor,
             lib,
             tools,
+            lib_source: lib_repository.src,
             lib_row,
             tools_row,
         },

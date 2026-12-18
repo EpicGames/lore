@@ -212,6 +212,7 @@ pub enum LoreCommand {
     RevisionGraphRevisionFindValue(
         crate::revision_graph::revision_find::LoreRevisionGraphRevisionFindValueArgs,
     ),
+    RevisionTreeLinkAdd(crate::revision_tree::link_add::LoreRevisionTreeLinkAddArgs),
 }
 
 impl LoreCommand {

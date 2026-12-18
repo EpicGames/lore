@@ -42,12 +42,15 @@ use crate::call::test_support::complete_message;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
 use crate::revision_tree::support::DELETE_BATCH_ID;
-use crate::revision_tree::support::add_link_node;
+use crate::revision_tree::support::add_bare_link_node;
+use crate::revision_tree::support::add_one;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::added_nodes;
 use crate::revision_tree::support::assert_entries_then_batch_then_complete;
 use crate::revision_tree::support::batch_outcomes;
 use crate::revision_tree::support::children_of;
+use crate::revision_tree::support::commit_linked_repository;
+use crate::revision_tree::support::link_entry;
 use crate::revision_tree::support::link_events;
 use crate::revision_tree::support::link_rows;
 use crate::revision_tree::support::linked_revision;
@@ -63,6 +66,8 @@ use crate::revision_tree::support::run_link_list;
 use crate::revision_tree::support::seed;
 use crate::revision_tree::support::set_mode_bits;
 use crate::revision_tree::support::settle;
+use crate::revision_tree::support::stored_node;
+use crate::revision_tree::support::unread_link_target;
 
 /// Call-level id every test batch is submitted under, distinct from the
 /// per-entry ids so the two cannot be confused in an assertion.
@@ -230,7 +235,7 @@ async fn delete_removes_a_link_without_descending_into_it() {
     let partition = Partition::from([0x44u8; 16]);
     let (handle, store_handle_id) = load_handle("delete-link", partition).await;
 
-    let link = seed(handle, ROOT_NODE, "link", LoreNodeType::Link).await;
+    let link = add_bare_link_node(handle, ROOT_NODE, "link", unread_link_target()).await;
     settle(handle, &[link]).await;
 
     let (status, events) = run_delete(handle, vec![entry(10, link)]).await;
@@ -1342,7 +1347,7 @@ async fn a_deleted_added_link_reads_as_a_freed_id() {
     let partition = Partition::from([0xd7u8; 16]);
     let (handle, store_handle_id) = load_handle("delete-added-link-reads-freed", partition).await;
 
-    let link = seed(handle, ROOT_NODE, "lib", LoreNodeType::Link).await;
+    let link = add_bare_link_node(handle, ROOT_NODE, "lib", unread_link_target()).await;
     let (status, events) = run_delete(handle, vec![entry(10, link)]).await;
     assert_eq!(status, 0, "deleting the added link must succeed");
     assert_eq!(delete_outcomes(&events), vec![(10, 1, LoreErrorCode::None)]);
@@ -2228,7 +2233,7 @@ async fn deleting_links_reached_over_several_tasks_takes_every_row_out_of_the_li
     let mut links = Vec::new();
     for name in ["a", "b", "c", "d"] {
         let directory = seed(handle, outer, name, LoreNodeType::Directory).await;
-        let link = add_link_node(handle, directory, "lib", mount).await;
+        let link = add_bare_link_node(handle, directory, "lib", mount).await;
         tracked.extend([directory, link]);
         links.push(link);
     }
@@ -2236,10 +2241,10 @@ async fn deleting_links_reached_over_several_tasks_takes_every_row_out_of_the_li
     for name in ["p", "q"] {
         let directory = seed(handle, ROOT_NODE, name, LoreNodeType::Directory).await;
         tracked.push(directory);
-        added.push(add_link_node(handle, directory, "lib", mount).await);
+        added.push(add_bare_link_node(handle, directory, "lib", mount).await);
     }
     settle(handle, &tracked).await;
-    let kept = add_link_node(handle, ROOT_NODE, "kept", mount).await;
+    let kept = add_bare_link_node(handle, ROOT_NODE, "kept", mount).await;
     for &node in links.iter().chain(&added).chain([&kept]) {
         register_link_row(handle, node, pin, LinkFlags::NoFlags).await;
     }
@@ -2297,9 +2302,10 @@ async fn deleting_a_link_this_handle_added_takes_its_row_out_of_the_link_list() 
         load_handle("delete-added-link-row", Partition::from([0xe4u8; 16])).await;
     let repository = RepositoryId::from([0xd1u8; 16]);
     let pin = (repository, Hash::from_u64(0xd1), BranchId::default());
-    let added = add_link_node(handle, ROOT_NODE, "added", (repository, pin.1, ROOT_NODE)).await;
-    let kept = add_link_node(handle, ROOT_NODE, "kept", (repository, pin.1, ROOT_NODE)).await;
-    let bare = add_link_node(handle, ROOT_NODE, "bare", (repository, pin.1, ROOT_NODE)).await;
+    let added =
+        add_bare_link_node(handle, ROOT_NODE, "added", (repository, pin.1, ROOT_NODE)).await;
+    let kept = add_bare_link_node(handle, ROOT_NODE, "kept", (repository, pin.1, ROOT_NODE)).await;
+    let bare = add_bare_link_node(handle, ROOT_NODE, "bare", (repository, pin.1, ROOT_NODE)).await;
     register_link_row(handle, added, pin, LinkFlags::NoFlags).await;
     register_link_row(handle, kept, pin, LinkFlags::NoFlags).await;
 
@@ -2327,9 +2333,10 @@ async fn deleting_an_added_directory_takes_the_rows_of_the_links_it_holds_out_of
     let pin = (repository, Hash::from_u64(0xd2), BranchId::default());
     let outer = seed(handle, ROOT_NODE, "outer", LoreNodeType::Directory).await;
     let inner = seed(handle, outer, "inner", LoreNodeType::Directory).await;
-    let shallow = add_link_node(handle, outer, "shallow", (repository, pin.1, ROOT_NODE)).await;
-    let deep = add_link_node(handle, inner, "deep", (repository, pin.1, ROOT_NODE)).await;
-    let kept = add_link_node(handle, ROOT_NODE, "kept", (repository, pin.1, ROOT_NODE)).await;
+    let shallow =
+        add_bare_link_node(handle, outer, "shallow", (repository, pin.1, ROOT_NODE)).await;
+    let deep = add_bare_link_node(handle, inner, "deep", (repository, pin.1, ROOT_NODE)).await;
+    let kept = add_bare_link_node(handle, ROOT_NODE, "kept", (repository, pin.1, ROOT_NODE)).await;
     for node in [shallow, deep, kept] {
         register_link_row(handle, node, pin, LinkFlags::NoFlags).await;
     }
@@ -2374,38 +2381,67 @@ async fn a_link_list_the_delete_cannot_read_fails_the_entry_whose_row_it_holds()
     release(committer, linked.store.handle_id);
 }
 
-/// A link node a delete staged for deletion, restored through `add`, comes back without its row:
-/// the row left the link list with the deletion and the add writes none, so the link isn't listed.
+/// A link node a delete staged for deletion, restored through `add` at another revision, comes back
+/// with its row: the add pins the new revision on the row and the node, exposes the whole linked
+/// repository, and the link is listed and committed.
 #[tokio::test]
-async fn a_deleted_link_restored_through_add_has_no_row() {
+async fn a_deleted_link_restored_through_add_gets_its_row_back() {
     let (linked, committer) =
         linked_revision("delete-restored-link-row", Partition::from([0xe7u8; 16])).await;
     let handle = load_tree_at(linked.store, linked.partition, linked.revision).await;
-    let (status, events) = run_delete(handle, vec![entry(10, linked.tools)]).await;
+    let (status, events) = run_delete(handle, vec![entry(10, linked.lib)]).await;
     assert_eq!(status, 0, "deleting the link must succeed, got {events:?}");
+    let moved = commit_linked_repository(linked.store, linked.lib_row.0).await;
+    assert_ne!(moved.revision, linked.lib_row.1, "a revision of its own");
 
-    let restored = add_link_node(
+    let restored = add_one(
         handle,
-        ROOT_NODE,
-        "tools",
-        (linked.tools_row.0, linked.tools_row.1, ROOT_NODE),
+        link_entry(11, linked.vendor, "lib", (moved.repository, moved.revision)),
     )
     .await;
 
-    assert_eq!(restored, linked.tools, "the add restores the staged node");
+    assert_eq!(restored, linked.lib, "the add restores the staged node");
     assert_eq!(
-        node_kind_and_staged_action(handle, linked.tools).await,
+        node_kind_and_staged_action(handle, linked.lib).await,
         (
-            linked.tools,
+            linked.lib,
             LoreNodeType::Link as u32,
             LoreNodeStagedAction::Modify as u32
         ),
     );
+    let node = stored_node(handle, linked.lib).await;
     assert_eq!(
-        link_row_nodes(handle).await,
-        vec![(linked.lib_row.0, linked.lib)]
+        (node.address.hash, node.child),
+        (moved.revision, ROOT_NODE),
+        "the node pins the new revision and exposes the whole repository"
     );
-    assert_eq!(listed_links(handle).await, vec![linked.lib]);
+    let rows = vec![
+        (
+            linked.tools_row.0,
+            linked.tools,
+            linked.tools_row.1,
+            BranchId::default(),
+            0,
+        ),
+        (
+            moved.repository,
+            linked.lib,
+            moved.revision,
+            BranchId::default(),
+            0,
+        ),
+    ];
+    assert_eq!(link_rows(handle).await, rows);
+    assert_eq!(listed_links(handle).await, vec![linked.tools, linked.lib]);
+
+    let committed = run_commit(handle, 62).await;
+    let reloaded = load_tree_at(linked.store, linked.partition, committed).await;
+    assert_eq!(
+        link_rows(reloaded).await,
+        rows,
+        "the commit records the row"
+    );
+    rt_handle::unregister(reloaded);
     rt_handle::unregister(handle);
     release(committer, linked.store.handle_id);
 }

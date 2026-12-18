@@ -302,6 +302,95 @@ mod support {
             sink.lock().unwrap()
         );
     }
+
+    /// Open an in-memory store, commit on it a revision of `linked` holding one directory, and
+    /// load an empty revision tree handle of `repository` on it. Answers the handle and the
+    /// address a link entry pinning that revision carries.
+    pub(super) async fn load_handle_beside_linked(
+        repository: Partition,
+        linked: Partition,
+    ) -> (LoreRevisionTree, Address) {
+        use lore::revision_tree::add::LoreRevisionTreeAddArgs;
+        use lore::revision_tree::add::LoreRevisionTreeAddEntry;
+        use lore::revision_tree::add::add;
+        use lore::revision_tree::commit::LoreRevisionTreeCommitArgs;
+        use lore::revision_tree::commit::LoreRevisionTreeCommitOptions;
+        use lore::revision_tree::commit::commit;
+        use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetArgs;
+        use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetEntry;
+        use lore::revision_tree::metadata_set::metadata_set;
+        use lore_base::types::Context;
+        use lore_revision::interface::LoreArray;
+        use lore_revision::interface::LoreNodeType;
+        use lore_revision::interface::LoreString;
+        use lore_revision::metadata::BRANCH;
+        use lore_revision::node::ROOT_NODE;
+
+        let store = open_store().await;
+        let target = load_on(store, linked, Hash::default()).await;
+        let (sink, callback) = make_sink();
+        let status = add(
+            LoreGlobalArgs::default(),
+            LoreRevisionTreeAddArgs {
+                batch_id: CALL_ID,
+                handle: target,
+                entries: LoreArray::from_vec(vec![LoreRevisionTreeAddEntry {
+                    entry_id: 1,
+                    parent_node_id: ROOT_NODE,
+                    name: LoreString::from_str("src"),
+                    kind: LoreNodeType::Directory as u32,
+                    ..Default::default()
+                }]),
+            },
+            callback,
+        )
+        .await;
+        assert_eq!(status, 0, "got {:?}", sink.lock().unwrap());
+        let (sink, callback) = make_sink();
+        let status = metadata_set(
+            LoreGlobalArgs::default(),
+            LoreRevisionTreeMetadataSetArgs {
+                batch_id: CALL_ID,
+                handle: target,
+                entries: LoreArray::from_vec(vec![LoreRevisionTreeMetadataSetEntry {
+                    entry_id: 1,
+                    key: LoreString::from_str(BRANCH),
+                    value: LoreMetadata::Context(Context::from(uuid::Uuid::now_v7())),
+                }]),
+            },
+            callback,
+        )
+        .await;
+        assert_eq!(status, 0, "got {:?}", sink.lock().unwrap());
+        let (sink, callback) = make_sink();
+        let status = commit(
+            LoreGlobalArgs::default(),
+            LoreRevisionTreeCommitArgs {
+                id: CALL_ID,
+                handle: target,
+                options: LoreRevisionTreeCommitOptions::default(),
+            },
+            callback,
+        )
+        .await;
+        let events = sink.lock().unwrap().clone();
+        assert_eq!(status, 0, "committing must succeed, got {events:?}");
+        let revision = events
+            .iter()
+            .find_map(|event| match event {
+                Captured::CommitComplete(id, revision, _, _) if *id == CALL_ID => Some(*revision),
+                _ => None,
+            })
+            .expect("the commit terminal must fire");
+        close_handle(target).await;
+        (
+            load_on(store, repository, Hash::default()).await,
+            Address {
+                hash: revision,
+                context: Context::from(linked),
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1085,11 +1174,16 @@ mod add_tests {
     /// children it resolves to.
     #[tokio::test]
     async fn add_rejects_a_link_parent_that_list_children_resolves() {
-        let handle = load_handle(Partition::from([0xBBu8; 16])).await;
+        let (handle, target) =
+            load_handle_beside_linked(Partition::from([0xBBu8; 16]), Partition::from([0xBCu8; 16]))
+                .await;
 
         let (status, events) = run_add(
             handle,
-            vec![entry(1, ROOT_NODE, "target", LoreNodeType::Link)],
+            vec![LoreRevisionTreeAddEntry {
+                address: target,
+                ..entry(1, ROOT_NODE, "target", LoreNodeType::Link)
+            }],
         )
         .await;
         assert_eq!(status, 0, "got {events:?}");
@@ -1570,7 +1664,9 @@ mod modify_tests {
     /// the apply phase fails the test.
     #[tokio::test]
     async fn modify_rejects_unknown_unallocated_and_non_file_targets() {
-        let handle = load_handle(Partition::from([0xC5u8; 16])).await;
+        let (handle, target) =
+            load_handle_beside_linked(Partition::from([0xC5u8; 16]), Partition::from([0xC6u8; 16]))
+                .await;
         let directory = seed(
             handle,
             ROOT_NODE,
@@ -1579,14 +1675,7 @@ mod modify_tests {
             Address::default(),
         )
         .await;
-        let link = seed(
-            handle,
-            ROOT_NODE,
-            "link",
-            LoreNodeType::Link,
-            address(3, file_id()),
-        )
-        .await;
+        let link = seed(handle, ROOT_NODE, "link", LoreNodeType::Link, target).await;
 
         for (node_id, what) in [
             (INVALID_NODE, "the invalid sentinel"),

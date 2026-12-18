@@ -154,8 +154,9 @@ pub enum NameChange<'a> {
 /// a directory to another parent or moves through [`State::node_move_staged`].
 pub struct MovesPermit<'a> {
     _permit: tokio::sync::SemaphorePermit<'a>,
-    /// The State whose permit this is, which [`State::node_move_staged`] compares with its own.
-    state: &'a State,
+    /// The State whose permit this is, which [`State::node_move_staged`] and
+    /// [`State::node_restore_holding`] compare with their own.
+    pub(super) state: &'a State,
 }
 
 /// Its release, recorded for the scheduler as its take is, and in the log.
@@ -475,7 +476,9 @@ impl State {
     /// The State's moves permit, waiting for it: held, no other holder moves a directory to another
     /// parent or moves through [`Self::node_move_staged`]. A C API move or delete takes it once for
     /// its whole batch, after its shared claim (Locks), and a C API add once per restore of a node
-    /// below an added directory ([`Self::node_restore`]), its call holding the shared claim.
+    /// below an added directory ([`Self::node_restore`]) and once for the links of its batch,
+    /// restoring a link under it through [`Self::node_restore_holding`], its call holding the
+    /// shared claim.
     pub async fn moves_permit(&self) -> Result<MovesPermit<'_>, StateError> {
         // Taking the permit orders its holders, so the scheduler must not reorder two takes.
         #[cfg(feature = "state-hooks")]

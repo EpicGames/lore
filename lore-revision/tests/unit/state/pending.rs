@@ -491,6 +491,43 @@ async fn a_staged_modify_refused_marks_nothing() {
     .await;
 }
 
+/// A restore for a caller holding the moves permit takes back a node below an added directory,
+/// which a restore that takes the permit itself would wait for, under the permit the caller holds.
+#[tokio::test]
+async fn a_restore_holding_the_moves_permit_takes_back_a_node_below_an_added_directory() {
+    with_state(|repository, state| async move {
+        let d = added(&state, &repository, ROOT_NODE, directory("d"), "d").await;
+        let b = add(&state, &repository, d, file("b"), "b").await;
+        state
+            .node_mark(&repository, b, DELETED)
+            .await
+            .expect("b's deletion");
+        let content = Content {
+            mode: 0o644,
+            size: 3,
+            ..Content::default()
+        };
+        let permit = state.moves_permit().await.expect("the moves permit");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.node_restore_holding(&repository, b, &content, &permit),
+        )
+        .await
+        .expect("the restore takes no second permit")
+        .expect("b restores below the added directory");
+
+        drop(permit);
+        let node = record(&state, &repository, b).await;
+        assert!(
+            node.is_staged_modify() && node.is_dirty_modify(),
+            "{:x}",
+            node.flags
+        );
+    })
+    .await;
+}
+
 /// A restore refuses a node whose parent is staged for deletion, under the parent's lock, and
 /// takes one back below a live parent, marked in the same write.
 #[tokio::test]

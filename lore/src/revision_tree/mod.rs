@@ -18,6 +18,7 @@ pub mod commit;
 pub mod delete;
 pub mod handle;
 pub mod info;
+pub mod link_add;
 pub mod link_list;
 pub mod list_children;
 pub mod load;

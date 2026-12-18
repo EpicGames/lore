@@ -13,7 +13,7 @@ use lore_revision::link::LinkFlags;
 use lore_revision::node::ROOT_NODE;
 
 use crate::call::test_support::complete_statuses;
-use crate::revision_tree::support::add_link_node;
+use crate::revision_tree::support::add_bare_link_node;
 use crate::revision_tree::support::link_events;
 use crate::revision_tree::support::linked_revision;
 use crate::revision_tree::support::load_handle;
@@ -47,7 +47,7 @@ async fn link_list_reports_each_link_the_loaded_revision_holds() {
                 linked.lib_row.1,
                 linked.lib_row.2,
                 LinkFlags::DisableAutoFollow.bits(),
-                7,
+                linked.lib_source,
                 LoreErrorCode::None,
             ),
             (
@@ -113,7 +113,7 @@ async fn link_list_passes_over_a_row_whose_node_is_not_a_live_link() {
     let file = seed(handle, ROOT_NODE, "file.txt", LoreNodeType::File).await;
     register_link_row(handle, file, mounted, LinkFlags::NoFlags).await;
 
-    let other = add_link_node(
+    let other = add_bare_link_node(
         handle,
         ROOT_NODE,
         "other",
@@ -122,7 +122,7 @@ async fn link_list_passes_over_a_row_whose_node_is_not_a_live_link() {
     .await;
     register_link_row(handle, other, mounted, LinkFlags::NoFlags).await;
 
-    let staged = add_link_node(
+    let staged = add_bare_link_node(
         handle,
         ROOT_NODE,
         "staged",
@@ -144,7 +144,7 @@ async fn link_list_passes_over_a_row_whose_node_is_not_a_live_link() {
     );
     register_link_row(handle, staged, mounted, LinkFlags::NoFlags).await;
 
-    let discarded = add_link_node(
+    let discarded = add_bare_link_node(
         handle,
         ROOT_NODE,
         "discarded",
@@ -165,8 +165,9 @@ async fn link_list_passes_over_a_row_whose_node_is_not_a_live_link() {
     );
     register_link_row(handle, discarded, mounted, LinkFlags::NoFlags).await;
 
-    add_link_node(handle, ROOT_NODE, "bare", (mounted.0, mounted.1, ROOT_NODE)).await;
-    let live = add_link_node(handle, ROOT_NODE, "live", (mounted.0, mounted.1, ROOT_NODE)).await;
+    add_bare_link_node(handle, ROOT_NODE, "bare", (mounted.0, mounted.1, ROOT_NODE)).await;
+    let live =
+        add_bare_link_node(handle, ROOT_NODE, "live", (mounted.0, mounted.1, ROOT_NODE)).await;
     register_link_row(handle, live, mounted, LinkFlags::NoFlags).await;
 
     let (status, events) = run_link_list(handle, 33).await;

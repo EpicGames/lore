@@ -773,6 +773,40 @@ async fn a_command_carrying_an_address_survives_the_wire() {
     }
 }
 
+/// A link add reaches the service with every field of each entry: the repository, the revision,
+/// the branch, the flags and the folder it exposes.
+#[tokio::test]
+async fn revision_tree_link_add_batch_survives_the_wire() {
+    use lore::revision_tree::link_add::LoreRevisionTreeLinkAddArgs;
+    use lore::revision_tree::link_add::LoreRevisionTreeLinkAddEntry;
+
+    let args = LoreRevisionTreeLinkAddArgs {
+        batch_id: 901,
+        handle: LoreRevisionTree { handle_id: 6 },
+        entries: LoreArray::from_vec(vec![LoreRevisionTreeLinkAddEntry {
+            entry_id: 2,
+            parent_node_id: 3,
+            name: LoreString::from_str("lib"),
+            repository: Partition::from([0x41u8; 16]),
+            revision: Hash::from([0x42u8; 32]),
+            branch: Context::from([0x43u8; 16]),
+            flags: 1,
+            source_node_id: 7,
+        }]),
+    };
+
+    match relayed(LoreCommand::RevisionTreeLinkAdd(args.clone())) {
+        LoreCommand::RevisionTreeLinkAdd(read_back) => {
+            assert_eq!(
+                (read_back.batch_id, read_back.handle),
+                (args.batch_id, args.handle)
+            );
+            assert_eq!(read_back.entries.as_slice(), args.entries.as_slice());
+        }
+        _ => panic!("Unexpected command"),
+    }
+}
+
 /// A batch verb reaches the service as an array of entries rather than a flat
 /// argument set, so every entry field has to survive the wire — including the
 /// address bytes, which no other command carries in an array element.

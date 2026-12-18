@@ -167,7 +167,7 @@ pub(crate) async fn update(
     }
 
     let holders = chain.holder_ids();
-    link::refuse_link_into_holder(&link, &holders, &link_path).await?;
+    link::refuse_link_into_holder(&link, &holders, link_path.as_str()).await?;
     let link_state = State::deserialize(link.clone(), link_revision)
         .await
         .forward_with::<LinkError, _>(unreachable)?;
@@ -175,7 +175,7 @@ pub(crate) async fn update(
         &link,
         &link_state,
         &holders,
-        &link_path,
+        link_path.as_str(),
     ))
     .await?;
 

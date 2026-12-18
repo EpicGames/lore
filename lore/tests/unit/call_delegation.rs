@@ -255,6 +255,26 @@ fn a_batch_entry_name_that_is_not_utf8_is_rejected() {
     assert!(!handler_ran, "the verb must not run on a rejected call");
 }
 
+/// A link add entry's name, reached only by descending into the entry type.
+#[test]
+fn a_link_add_entry_name_that_is_not_utf8_is_rejected() {
+    let args = lore::revision_tree::link_add::LoreRevisionTreeLinkAddArgs {
+        batch_id: 1,
+        handle: lore::revision_tree::handle::LoreRevisionTree::INVALID,
+        entries: lore_revision::interface::LoreArray::from_vec(vec![
+            lore::revision_tree::link_add::LoreRevisionTreeLinkAddEntry {
+                name: invalid_utf8(),
+                ..Default::default()
+            },
+        ]),
+    };
+
+    let (status, handler_ran) = dispatch(&LoreGlobalArgs::default(), &args);
+
+    assert_eq!(status, rejected_status());
+    assert!(!handler_ran, "the verb must not run on a rejected call");
+}
+
 /// Each text field of a branch metadata set: an entry's key, an entry's value under the string tag,
 /// which the check reaches only through the value's tag, and a key to remove. The same set with
 /// valid text reaches the verb.

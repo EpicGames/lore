@@ -912,9 +912,11 @@ pub async fn apply_plan(
 /// No added subtree is checked again after the marks: an added directory the check did not see,
 /// added since, holds only added nodes. A tracked node stands below an added directory only where
 /// a move put it or a restore took it back, and each takes the State's moves permit: a move
-/// in `move_batch` (`move_node.rs`) before its plan, and a restore below an added directory in
-/// `State::restore_ordered` (lore-revision's `state/node/rewrite.rs`). This call holds the permit
-/// from before its plan to after its last change ([`delete_batch`]).
+/// in `move_batch` (`move_node.rs`) before its plan, a restore below an added directory in
+/// `State::restore_ordered` (lore-revision's `state/node/rewrite.rs`), and the restore of a link
+/// in `add_links` (`add.rs`). This call holds the permit from before its plan to after its last
+/// change ([`delete_batch`]), so the links an add adds under it land with their rows before or
+/// after the batch.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -1034,8 +1036,8 @@ async fn check_entries(
 /// child still staged for deletion, since a restore cannot know which of them the
 /// caller wants, so each has to be added back in turn. A discarded node is not
 /// restorable — its id is gone, and adding the name again creates a new node. A
-/// link node restored so has no row in the link list: its row left the list with
-/// the deletion, and the add writes none.
+/// link node restored so comes back with its row in the link list, as the add
+/// pins it.
 ///
 /// The call as a whole reports on `RevisionTreeBatchComplete`, carrying the
 /// call's own `batch_id` and firing exactly once — after any per-entry
@@ -1100,9 +1102,10 @@ async fn check_entries(
 /// with it, and one after is refused. A restore of a node below an added
 /// directory, which stands there only once a move put it there, waits for the
 /// permit instead: landing first, it makes the added subtree mixed, so the
-/// delete's entry fails with `INTERNAL` and changes nothing. The batch runs
-/// in a task the call waits for, so a call dropped part way still finishes its
-/// batch, and reports nothing.
+/// delete's entry fails with `INTERNAL` and changes nothing. An add adds its links
+/// under the permit as well, each link node with its row, so the delete finds each
+/// link with its row or neither. The batch runs in a task the call waits for, so a
+/// call dropped part way still finishes its batch, and reports nothing.
 ///
 /// A cancel stops the call while it waits for a commit on the handle, while it waits for the
 /// moves permit, and while it checks the entries and their subtrees. Stopped there, it removes

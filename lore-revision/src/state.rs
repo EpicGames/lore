@@ -1544,6 +1544,25 @@ pub(crate) enum LinkPinAgreement {
 }
 
 impl LinkReference {
+    /// The row registering the link of `repository` at `local_node`, pinned at `signature` on the
+    /// stored `branch` with `flags` ([`LinkFlags`]).
+    pub fn new(
+        repository: RepositoryId,
+        branch: BranchId,
+        signature: Hash,
+        local_node: NodeID,
+        flags: u32,
+    ) -> Self {
+        Self {
+            repository,
+            branch,
+            signature,
+            local_node,
+            flags,
+            unused: 0,
+        }
+    }
+
     pub fn resolve_branch(&self, parent_branch: BranchId) -> BranchId {
         if self.branch.is_zero() {
             parent_branch
@@ -4476,7 +4495,7 @@ impl State {
     }
 
     /// Whether this tree holds a live node of `node_type` at `id`: one in use and not `Discarded`.
-    pub(crate) async fn holds_node(
+    pub async fn holds_node(
         &self,
         repository: &Arc<RepositoryContext>,
         id: NodeID,
@@ -7420,6 +7439,68 @@ impl State {
             Ok(())
         })
         .await
+    }
+
+    /// Registers each of `rows`, replacing the row of its repository and local node where the
+    /// registry holds one, in one edit under one hold of the lock, the rows `rows` adds appended in
+    /// order. A batch that would take the registry past [`MAX_LINK_COUNT`] links is refused as
+    /// [`Oversized`], registering none. Every repository of `rows` is noted for the next save to
+    /// check its rows agree ([`Self::check_link_rows_agree`]).
+    ///
+    /// One edit for the batch: [`Self::link_add`] per row reads every row of the registry for each.
+    pub async fn link_register(
+        &self,
+        repository: Arc<RepositoryContext>,
+        rows: &[LinkReference],
+    ) -> Result<(), StateError> {
+        let loaded = match self.unedited_link_list(repository) {
+            Some(read) => read.await?,
+            None => Vec::new(),
+        };
+        let mut keys: Vec<(RepositoryId, NodeID, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.repository, row.local_node, index))
+            .collect();
+        keys.sort_unstable();
+        let mut replaced = vec![false; rows.len()];
+
+        let mut runtime = self.runtime_write();
+        let runtime = &mut *runtime;
+        let link_list = runtime.link_list.get_or_insert(loaded);
+        let mut replacements = Vec::new();
+        for (at, link) in link_list.iter().enumerate() {
+            if let Ok(found) = keys.binary_search_by(|&(repository, local_node, _)| {
+                (repository, local_node).cmp(&(link.repository, link.local_node))
+            }) {
+                let index = keys[found].2;
+                replacements.push((at, index));
+                replaced[index] = true;
+            }
+        }
+        let added = replaced.iter().filter(|replaced| !**replaced).count();
+        if link_list.len() + added > MAX_LINK_COUNT {
+            return Err(StateError::from(Oversized {
+                context: format!("link count limit reached: {MAX_LINK_COUNT}"),
+            }));
+        }
+        for (at, index) in replacements {
+            link_list[at] = rows[index];
+        }
+        link_list.extend(
+            rows.iter()
+                .zip(&replaced)
+                .filter(|(_, replaced)| !**replaced)
+                .map(|(row, _)| *row),
+        );
+        for (index, &(linked, ..)) in keys.iter().enumerate() {
+            if (index == 0 || keys[index - 1].0 != linked)
+                && !runtime.link_touched.contains(&linked)
+            {
+                runtime.link_touched.push(linked);
+            }
+        }
+        Ok(())
     }
 
     pub async fn link_update(

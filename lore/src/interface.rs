@@ -10522,47 +10522,76 @@ pub extern "C" fn lore_revision_tree_node_path_async(
 
 pub type LoreRevisionTreeAddArgs = crate::revision_tree::add::LoreRevisionTreeAddArgs;
 
-/// Add a batch of nodes to a loaded revision tree. An entry parents onto an existing
-/// node or onto an earlier entry, so one call builds a subtree. Every entry is
-/// checked before any node is created, so one bad entry rejects the call and creates
-/// nothing; the reason names the offending entry's batch index, which a caller
-/// leaving `entry_id` at zero has no other way to identify. The entry and the call
-/// report `LORE_ERROR_CODE_OVERSIZED` for a name longer than a node name may be, and
-/// `LORE_ERROR_CODE_INVALID_ARGUMENTS` for any other bad entry. A failure after those
-/// checks pass fails its entry with the code of the State's failure, and the call
-/// with `LORE_ERROR_CODE_INTERNAL`, and may leave part of the batch created. An entry
-/// the tree gave up on under load, in its checks or after, reports
-/// `LORE_ERROR_CODE_SLOW_DOWN` instead. An entry parented onto a failed entry reports that
-/// entry's code. The
-/// load is heavy concurrent change on the handle, or a store asking the tree to slow
-/// down, and a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN` where
-/// every failed entry did, cancelled entries aside.
+/// Add a batch of nodes to a loaded revision tree. An entry parents onto an existing node or onto
+/// an earlier entry, so one call builds a subtree. Every entry is checked before any node is
+/// created, so one bad entry rejects the call and creates nothing; the reason names the offending
+/// entry's batch index, which a caller leaving `entry_id` at zero has no other way to identify. The
+/// entry and the call report `LORE_ERROR_CODE_OVERSIZED` for a name longer than a node name may be
+/// and for a link the tree's link list has no room for, and `LORE_ERROR_CODE_INVALID_ARGUMENTS` for
+/// any other bad entry. A failure after those checks pass fails its entry with the code of the
+/// State's failure, and the call with `LORE_ERROR_CODE_INTERNAL`, and may leave part of the batch
+/// created. An entry the tree gave up on under load, in its checks or after, reports
+/// `LORE_ERROR_CODE_SLOW_DOWN` instead. An entry parented onto a failed entry reports that entry's
+/// code. The load is heavy concurrent change on the handle, or a store asking the tree to slow
+/// down, and a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN` where every failed
+/// entry did, cancelled entries aside.
 ///
 /// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
-/// while it checks the entries, and before the next entry it would add. The call then adds no more
-/// entries, waits for the entries it started, which run to their end and report their own results,
-/// and reports each entry it did not start with `LORE_ERROR_CODE_CANCELLED` on its
-/// `LORE_EVENT_REVISION_TREE_ADD_COMPLETE`, an entry parented onto a failed entry with that entry's
-/// code. The batch and the call report the code they report for an entry that failed otherwise
-/// where one did, `LORE_ERROR_CODE_INTERNAL` where none did and staging a moved directory fails,
-/// and `LORE_ERROR_CODE_CANCELLED` otherwise. A call stopped while it waits for the commit or
-/// checks the entries leaves the tree untouched, and a call stopped later, even before it adds an
-/// entry, stages the moves queued on the handle. A call that had started every entry reports its
-/// own status. The entries in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`,
-/// including the wait of an entry that restores a node below an added directory for a
-/// `lore_revision_tree_delete` or `lore_revision_tree_move` on the handle to end. So does staging
-/// the moves of directories moved on the handle that the climbs of added entries, of this call or
-/// another, queued, which first waits for such a delete or move to end and runs to its end. The
-/// tree then holds exactly the entries reported added, never one without its parent, as after the
-/// same call made with only those entries, and the handle stays usable. Apart from content its
-/// reads fetch from the remote into the local store, the call changes nothing on disk. To finish
-/// the batch, a caller adds the entries reported cancelled, naming the parent of one whose parent
-/// was added by the node id that parent's event gave.
+/// while it checks the entries, while it waits for the handle's moves permit to add its links, and
+/// before the next entry it would add. The call then adds no more entries, waits for the entries it
+/// started, which run to their end and report their own results, and reports each entry it did not
+/// start with `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_ADD_COMPLETE`, an entry
+/// parented onto a failed entry with that entry's code. The batch and the call report the code they
+/// report for an entry that failed otherwise where one did, `LORE_ERROR_CODE_INTERNAL` where none
+/// did and staging a moved directory fails, and `LORE_ERROR_CODE_CANCELLED` otherwise. A call
+/// stopped while it waits for the commit or checks the entries leaves the tree untouched, and a
+/// call stopped later, even before it adds an entry, stages the moves queued on the handle. A call
+/// that had started every entry reports its own status. The entries in flight bound the time from
+/// the cancel to `LORE_EVENT_COMPLETE`, including the wait of an entry that restores a node below
+/// an added directory for a `lore_revision_tree_delete` or `lore_revision_tree_move` on the handle
+/// to end. So does staging the moves of directories moved on the handle that the climbs of added
+/// entries, of this call or another, queued, which first waits for such a delete or move to end and
+/// runs to its end. Where no entry failed otherwise, the tree then holds exactly the entries reported
+/// added, never one without its parent, as after the same call made with only those entries. The
+/// handle stays usable. Apart from content its reads fetch from the remote into the local store,
+/// the call changes nothing on disk. To finish the batch, a caller adds the entries reported
+/// cancelled, naming the parent of one whose parent was added by the node id that parent's event
+/// gave.
 ///
-/// A link entry's target revision is not resolved here, so a link naming a
-/// revision that cannot be read is accepted and fails only when something later
-/// reads through it. Entries under separate parents are created concurrently,
-/// but allocating a node slot is serialized per loaded tree.
+/// A link entry adds the link node and its row in the tree's link list together, so
+/// `lore_revision_tree_link_list` reports the link and the commit records it, for push and branch
+/// creation to follow. Its `address` holds the revision the link pins as its hash and the linked
+/// repository as its context, and the link exposes the whole linked repository. Where the tree
+/// already mounts that repository, the link takes the branch and link flags of those mounts, and
+/// the entry must pin their revision; elsewhere the link follows the branch of the revision holding
+/// it and carries no link flags. A row of the link list whose node is not a link, such as one a
+/// revision written by an earlier release holds, is no mount: an entry whose link differs from that
+/// row in revision, branch or link flags passes the checks, and `lore_revision_tree_commit` then
+/// fails with `LORE_ERROR_CODE_INTERNAL`, its error detail carrying the message of
+/// `LORE_ERROR_CODE_LINK_PINS_DIVERGE`. Where the tree's mounts of one repository disagree, as a
+/// revision written before they had to agree can hold them, an entry that agrees with the first of
+/// those mounts in the link list passes the checks, and `lore_revision_tree_commit` then fails the
+/// same way. The checks do not compare a link's repository with the repository of the revision it
+/// pins: the local store finds a revision by its hash alone, so an entry pinning a revision of
+/// another repository passes them where the local store holds that revision. Entries linking one
+/// repository must pin one revision. The checks read the revision a link pins, once per linked
+/// repository, and reject an entry naming the zero repository or pinning the zero revision, one
+/// pinning a revision the store does not hold, and one linking the tree's own repository. Where the
+/// tree does not mount the linked repository yet, they also follow the links of the pinned
+/// revision, and of the revisions those reach, and reject an entry reaching a revision the store
+/// does not hold or one that links the tree's repository. A revision they cannot read for another
+/// reason rejects the batch with the code of the read on the entry, and the call with
+/// `LORE_ERROR_CODE_INTERNAL`, or `LORE_ERROR_CODE_SLOW_DOWN` where the store asked the read to
+/// slow down. A link entry whose name a link staged for deletion holds restores that link with its
+/// new target, its row registered as for a new link. A batch adds its links after its other
+/// entries, one after another, under the handle's moves permit, which a `lore_revision_tree_delete`
+/// or `lore_revision_tree_move` holds for its batch, so a delete finds each link with its row or
+/// neither. A link list that cannot be written then fails each link the batch added, which stays in
+/// the tree without its row. A link whose restore lands and then fails while the call marks the
+/// folders above it changed, such as on a slow-down or a block that cannot be read, also stays in
+/// the tree without its row, pinning the new revision and keeping the node id of the folder it
+/// exposed before, read in the revision it now pins. Entries under separate parents are created
+/// concurrently, but allocating a node slot is serialized per loaded tree.
 ///
 /// A revision tree does not support content stored with its holes skipped
 /// (`skip_holes` on `lore_storage_put_file` or `lore_storage_put_file_resolved`),
@@ -10585,29 +10614,89 @@ pub extern "C" fn lore_revision_tree_add(
 /// Add a batch of nodes to a loaded revision tree (async variant).
 ///
 /// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
-/// while it checks the entries, and before the next entry it would add. The call then adds no more
-/// entries, waits for the entries it started, which run to their end and report their own results,
-/// and reports each entry it did not start with `LORE_ERROR_CODE_CANCELLED` on its
-/// `LORE_EVENT_REVISION_TREE_ADD_COMPLETE`, an entry parented onto a failed entry with that entry's
-/// code. The batch and the call report the code they report for an entry that failed otherwise
-/// where one did, `LORE_ERROR_CODE_INTERNAL` where none did and staging a moved directory fails,
-/// and `LORE_ERROR_CODE_CANCELLED` otherwise. A call stopped while it waits for the commit or
-/// checks the entries leaves the tree untouched, and a call stopped later, even before it adds an
-/// entry, stages the moves queued on the handle. A call that had started every entry reports its
-/// own status. The entries in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`,
-/// including the wait of an entry that restores a node below an added directory for a
-/// `lore_revision_tree_delete` or `lore_revision_tree_move` on the handle to end. So does staging
-/// the moves of directories moved on the handle that the climbs of added entries, of this call or
-/// another, queued, which first waits for such a delete or move to end and runs to its end. The
-/// tree then holds exactly the entries reported added, never one without its parent, as after the
-/// same call made with only those entries, and the handle stays usable. Apart from content its
-/// reads fetch from the remote into the local store, the call changes nothing on disk. To finish
-/// the batch, a caller adds the entries reported cancelled, naming the parent of one whose parent
-/// was added by the node id that parent's event gave.
+/// while it checks the entries, while it waits for the handle's moves permit to add its links, and
+/// before the next entry it would add. The call then adds no more entries, waits for the entries it
+/// started, which run to their end and report their own results, and reports each entry it did not
+/// start with `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_ADD_COMPLETE`, an entry
+/// parented onto a failed entry with that entry's code. The batch and the call report the code they
+/// report for an entry that failed otherwise where one did, `LORE_ERROR_CODE_INTERNAL` where none
+/// did and staging a moved directory fails, and `LORE_ERROR_CODE_CANCELLED` otherwise. A call
+/// stopped while it waits for the commit or checks the entries leaves the tree untouched, and a
+/// call stopped later, even before it adds an entry, stages the moves queued on the handle. A call
+/// that had started every entry reports its own status. The entries in flight bound the time from
+/// the cancel to `LORE_EVENT_COMPLETE`, including the wait of an entry that restores a node below
+/// an added directory for a `lore_revision_tree_delete` or `lore_revision_tree_move` on the handle
+/// to end. So does staging the moves of directories moved on the handle that the climbs of added
+/// entries, of this call or another, queued, which first waits for such a delete or move to end and
+/// runs to its end. Where no entry failed otherwise, the tree then holds exactly the entries reported
+/// added, never one without its parent, as after the same call made with only those entries. The
+/// handle stays usable. Apart from content its reads fetch from the remote into the local store,
+/// the call changes nothing on disk. To finish the batch, a caller adds the entries reported
+/// cancelled, naming the parent of one whose parent was added by the node id that parent's event
+/// gave.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_add_async(
     globals: &LoreGlobalArgs,
     args: &LoreRevisionTreeAddArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
+pub type LoreRevisionTreeLinkAddArgs = crate::revision_tree::link_add::LoreRevisionTreeLinkAddArgs;
+
+/// Add a batch of links to a loaded revision tree, each with the revision it pins, the branch it
+/// follows, its link flags and the folder it exposes as its entry gives them. The call is
+/// `lore_revision_tree_add` with every entry a link whose row in the tree's link list the entry
+/// gives rather than takes by default: each link node and its row are added together, under the
+/// same checks, atomicity and reports, each entry on `LORE_EVENT_REVISION_TREE_ADD_COMPLETE` and
+/// the call on `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`. An entry's parent is an existing
+/// directory. Beyond the checks the add makes of a link entry, an entry is rejected with
+/// `LORE_ERROR_CODE_INVALID_ARGUMENTS` where its link flags hold a bit other than bit 0, where its
+/// `source_node_id` is not a folder of the revision it pins, and where the tree already mounts its
+/// repository, or another entry of the batch links it, with another revision, branch or link
+/// flags. As for the add, a row of the link list whose node is not a link is no mount: an entry
+/// whose revision, branch or link flags differ from that row's passes the checks, and
+/// `lore_revision_tree_commit` then fails with `LORE_ERROR_CODE_INTERNAL`, its error detail
+/// carrying the message of `LORE_ERROR_CODE_LINK_PINS_DIVERGE`. As for the add too, where the
+/// tree's mounts of one repository disagree, an entry that agrees with the first of those mounts in
+/// the link list passes the checks, and `lore_revision_tree_commit` then fails the same way. As for
+/// the add, an entry pinning a revision of another repository than it names passes the checks
+/// where the local store holds that revision.
+///
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// while it checks the entries, while it waits for the handle's moves permit, and before the next
+/// entry it would add. Stopped while it waits for the commit or checks the entries, the call adds
+/// nothing and reports every entry with `LORE_ERROR_CODE_CANCELLED`. Stopped later, it adds no more
+/// links, registers the rows of those it added, reports each entry it did not start with
+/// `LORE_ERROR_CODE_CANCELLED`, and stages the moves queued on the handle, as
+/// `lore_revision_tree_add` does; the batch and the call report as the add's do. Where no entry
+/// failed otherwise, the tree then holds exactly the links reported added, each with its row. The
+/// handle stays usable. Apart from content its reads fetch from the remote into the local store,
+/// the call changes nothing on disk.
+///
+/// | Terminal event                            | Payload                                          | Notes                                                    |
+/// |-------------------------------------------|--------------------------------------------------|----------------------------------------------------------|
+/// | `LORE_EVENT_REVISION_TREE_ADD_COMPLETE`   | `lore_revision_tree_add_complete_event_data_t`   | One per entry, carrying its `entry_id`                    |
+/// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE` | `lore_revision_tree_batch_complete_event_data_t` | Exactly one, carrying the `batch_id` and the call's outcome |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_revision_tree_link_add(
+    globals: &LoreGlobalArgs,
+    args: &LoreRevisionTreeLinkAddArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Add a batch of links to a loaded revision tree (async variant).
+///
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// while it checks the entries, while it waits for the handle's moves permit, and before the next
+/// entry it would add, as it stops `lore_revision_tree_link_add`.
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_revision_tree_link_add_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreRevisionTreeLinkAddArgs,
     callback: LoreEventCallbackConfig,
 ) {
     run_asynchronously(globals, args, callback, dispatch_command);
@@ -10630,18 +10719,19 @@ pub type LoreRevisionTreeDeleteArgs = crate::revision_tree::delete::LoreRevision
 /// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
 /// while it waits for the handle's moves permit, which another `lore_revision_tree_delete` or a
 /// `lore_revision_tree_move` holds for its batch, a `lore_revision_tree_add` while it restores a
-/// node below an added directory, and an add or a `lore_revision_tree_modify` while it stages
-/// moves, and while it checks the entries and their subtrees. Stopped there, the call removes
-/// nothing and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
-/// `LORE_EVENT_REVISION_TREE_DELETE_COMPLETE`, an entry whose subtree check had failed with that
-/// failure's code. The batch and the call report the code they report for an entry that failed
-/// otherwise where one did, and `LORE_ERROR_CODE_CANCELLED` otherwise. Once it starts to remove,
-/// the call takes no cancel: it removes the whole batch, stages the moves of directories moved on
-/// the handle that the climbs of this call or another queued, and every entry, the batch and the
-/// call report what they report with no cancel. The subtrees the batch removes and those moves
-/// bound the time from the cancel to `LORE_EVENT_COMPLETE`. The handle stays usable, and apart from
-/// content its reads fetch from the remote into the local store, the call changes nothing on disk.
-/// To finish a cancelled batch, a caller makes the call again.
+/// node below an added directory, an add or a `lore_revision_tree_link_add` while it adds its
+/// links, and an add, a link add or a `lore_revision_tree_modify` while it stages moves, and while
+/// it checks the entries and their subtrees. Stopped there, the call removes nothing and reports
+/// each entry with `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_DELETE_COMPLETE`,
+/// an entry whose subtree check had failed with that failure's code. The batch and the call report
+/// the code they report for an entry that failed otherwise where one did, and
+/// `LORE_ERROR_CODE_CANCELLED` otherwise. Once it starts to remove, the call takes no cancel: it
+/// removes the whole batch, stages the moves of directories moved on the handle that the climbs of
+/// this call or another queued, and every entry, the batch and the call report what they report
+/// with no cancel. The subtrees the batch removes and those moves bound the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. The handle stays usable, and apart from content its reads fetch from the
+/// remote into the local store, the call changes nothing on disk. To finish a cancelled batch, a
+/// caller makes the call again.
 ///
 /// A node the loaded revision holds is **staged** for deletion and stays in the
 /// tree: it keeps its name and its place among its siblings, still lists through
@@ -10662,10 +10752,9 @@ pub type LoreRevisionTreeDeleteArgs = crate::revision_tree::delete::LoreRevision
 /// replaces it, as on `lore_revision_tree_modify`. Only the named node comes back
 /// — restoring a directory leaves its children staged for deletion, so each has to
 /// be added back in turn. An added node that left the tree is not restorable:
-/// adding its name again creates a new node. A link node restored so has no row in
-/// the link list: its row left the list with the deletion, and the add writes none,
-/// so `lore_revision_tree_link_list` doesn't report it and the commit doesn't
-/// register it.
+/// adding its name again creates a new node. A link node restored so comes back with
+/// its row in the link list, pinned as the add gives it, so
+/// `lore_revision_tree_link_list` reports it and the commit registers it.
 ///
 /// Each entry's subtree is checked before any of it is staged: an added directory
 /// in it holding a live node the loaded revision holds, moved there, fails the
@@ -10680,9 +10769,10 @@ pub type LoreRevisionTreeDeleteArgs = crate::revision_tree::delete::LoreRevision
 /// whole batch has been walked. The root cannot be deleted, and an entry whose
 /// ancestor another entry deletes is rejected rather than removed twice.
 ///
-/// A delete or move call waits for any other delete or move call on the same handle
-/// to finish, so they apply one after the other, each checking its entries against
-/// the tree the one before left.
+/// A delete or move call waits for any other delete or move call on the same handle to finish, so
+/// they apply one after the other, each checking its entries against the tree the one before left.
+/// An add or a `lore_revision_tree_link_add` waits for such a call before it adds its links, and
+/// such a call waits for those links.
 ///
 /// | Terminal event                              | Payload                                           | Notes                                                    |
 /// |---------------------------------------------|---------------------------------------------------|----------------------------------------------------------|
@@ -10702,18 +10792,19 @@ pub extern "C" fn lore_revision_tree_delete(
 /// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
 /// while it waits for the handle's moves permit, which another `lore_revision_tree_delete` or a
 /// `lore_revision_tree_move` holds for its batch, a `lore_revision_tree_add` while it restores a
-/// node below an added directory, and an add or a `lore_revision_tree_modify` while it stages
-/// moves, and while it checks the entries and their subtrees. Stopped there, the call removes
-/// nothing and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
-/// `LORE_EVENT_REVISION_TREE_DELETE_COMPLETE`, an entry whose subtree check had failed with that
-/// failure's code. The batch and the call report the code they report for an entry that failed
-/// otherwise where one did, and `LORE_ERROR_CODE_CANCELLED` otherwise. Once it starts to remove,
-/// the call takes no cancel: it removes the whole batch, stages the moves of directories moved on
-/// the handle that the climbs of this call or another queued, and every entry, the batch and the
-/// call report what they report with no cancel. The subtrees the batch removes and those moves
-/// bound the time from the cancel to `LORE_EVENT_COMPLETE`. The handle stays usable, and apart from
-/// content its reads fetch from the remote into the local store, the call changes nothing on disk.
-/// To finish a cancelled batch, a caller makes the call again.
+/// node below an added directory, an add or a `lore_revision_tree_link_add` while it adds its
+/// links, and an add, a link add or a `lore_revision_tree_modify` while it stages moves, and while
+/// it checks the entries and their subtrees. Stopped there, the call removes nothing and reports
+/// each entry with `LORE_ERROR_CODE_CANCELLED` on its `LORE_EVENT_REVISION_TREE_DELETE_COMPLETE`,
+/// an entry whose subtree check had failed with that failure's code. The batch and the call report
+/// the code they report for an entry that failed otherwise where one did, and
+/// `LORE_ERROR_CODE_CANCELLED` otherwise. Once it starts to remove, the call takes no cancel: it
+/// removes the whole batch, stages the moves of directories moved on the handle that the climbs of
+/// this call or another queued, and every entry, the batch and the call report what they report
+/// with no cancel. The subtrees the batch removes and those moves bound the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. The handle stays usable, and apart from content its reads fetch from the
+/// remote into the local store, the call changes nothing on disk. To finish a cancelled batch, a
+/// caller makes the call again.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_delete_async(
     globals: &LoreGlobalArgs,
@@ -10749,12 +10840,13 @@ pub type LoreRevisionTreeModifyArgs = crate::revision_tree::modify::LoreRevision
 /// to `LORE_EVENT_COMPLETE`. So does staging the moves of directories moved on the handle that the
 /// climbs of rewritten entries, of this call or another, queued, which runs to its end and first
 /// waits for the handle's moves permit, which a `lore_revision_tree_delete` or
-/// `lore_revision_tree_move` holds for its batch, an add holds while it restores a node, and an add
-/// or a modify while it stages such moves. Where no entry failed otherwise and the staging
-/// succeeded, the tree then holds exactly the entries reported rewritten, as after the same call
-/// made with only those entries. The handle stays usable. Apart from content its reads fetch from
-/// the remote into the local store, the call changes nothing on disk. To finish the batch, a
-/// caller rewrites the entries reported cancelled.
+/// `lore_revision_tree_move` holds for its batch, an add holds while it restores a node, an add or
+/// a `lore_revision_tree_link_add` while it adds its links, and an add, a link add or a modify
+/// while it stages such moves. Where no entry failed otherwise and the staging succeeded, the tree
+/// then holds exactly the entries reported rewritten, as after the same call made with only those
+/// entries. The handle stays usable. Apart from content its reads fetch from the remote into the
+/// local store, the call changes nothing on disk. To finish the batch, a caller rewrites the
+/// entries reported cancelled.
 ///
 /// Only a file is modifiable: a directory's size and address are derived at
 /// commit and a link's address is its target. A zero `address.context` preserves
@@ -10800,12 +10892,13 @@ pub extern "C" fn lore_revision_tree_modify(
 /// to `LORE_EVENT_COMPLETE`. So does staging the moves of directories moved on the handle that the
 /// climbs of rewritten entries, of this call or another, queued, which runs to its end and first
 /// waits for the handle's moves permit, which a `lore_revision_tree_delete` or
-/// `lore_revision_tree_move` holds for its batch, an add holds while it restores a node, and an add
-/// or a modify while it stages such moves. Where no entry failed otherwise and the staging
-/// succeeded, the tree then holds exactly the entries reported rewritten, as after the same call
-/// made with only those entries. The handle stays usable. Apart from content its reads fetch from
-/// the remote into the local store, the call changes nothing on disk. To finish the batch, a
-/// caller rewrites the entries reported cancelled.
+/// `lore_revision_tree_move` holds for its batch, an add holds while it restores a node, an add or
+/// a `lore_revision_tree_link_add` while it adds its links, and an add, a link add or a modify
+/// while it stages such moves. Where no entry failed otherwise and the staging succeeded, the tree
+/// then holds exactly the entries reported rewritten, as after the same call made with only those
+/// entries. The handle stays usable. Apart from content its reads fetch from the remote into the
+/// local store, the call changes nothing on disk. To finish the batch, a caller rewrites the
+/// entries reported cancelled.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_modify_async(
     globals: &LoreGlobalArgs,
@@ -10833,9 +10926,10 @@ pub type LoreRevisionTreeMoveArgs = crate::revision_tree::move_node::LoreRevisio
 ///
 /// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
 /// while it waits for the handle's moves permit, which another move or a
-/// `lore_revision_tree_delete` holds for its batch, an add holds while it restores a node, and an
-/// add or a modify while it stages moves, and while it checks the entries. Stopped there, the call
-/// moves nothing and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
+/// `lore_revision_tree_delete` holds for its batch, an add holds while it restores a node, an add
+/// or a `lore_revision_tree_link_add` while it adds its links, and an add, a link add or a modify
+/// while it stages moves, and while it checks the entries. Stopped there, the call moves nothing
+/// and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
 /// `LORE_EVENT_REVISION_TREE_MOVE_COMPLETE`, and so do the batch and the call. Once its first entry
 /// applies, the call takes no cancel: the apply runs to its end, moving the whole batch and staging
 /// the moves of directories moved on the handle that its moves or another call's queued, and every
@@ -10886,9 +10980,10 @@ pub extern "C" fn lore_revision_tree_move(
 ///
 /// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
 /// while it waits for the handle's moves permit, which another move or a
-/// `lore_revision_tree_delete` holds for its batch, an add holds while it restores a node, and an
-/// add or a modify while it stages moves, and while it checks the entries. Stopped there, the call
-/// moves nothing and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
+/// `lore_revision_tree_delete` holds for its batch, an add holds while it restores a node, an add
+/// or a `lore_revision_tree_link_add` while it adds its links, and an add, a link add or a modify
+/// while it stages moves, and while it checks the entries. Stopped there, the call moves nothing
+/// and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
 /// `LORE_EVENT_REVISION_TREE_MOVE_COMPLETE`, and so do the batch and the call. Once its first entry
 /// applies, the call takes no cancel: the apply runs to its end, moving the whole batch and staging
 /// the moves of directories moved on the handle that its moves or another call's queued, and every

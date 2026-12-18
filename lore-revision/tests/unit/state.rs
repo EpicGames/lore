@@ -2154,6 +2154,201 @@ async fn a_removal_takes_every_row_it_selects_out_of_the_link_list() {
     assert_eq!(rows, vec![(link_id(2), 3), (link_id(1), 4)]);
 }
 
+/// A registration of several rows in one edit replaces the row of a repository and node the
+/// registry holds, appends the others in order, and leaves the other rows as they were.
+#[tokio::test]
+async fn a_registration_replaces_the_rows_it_holds_and_appends_the_others() {
+    with_state(|repository, state| async move {
+        for (link, node) in [(1, 2), (2, 3)] {
+            state
+                .link_add(
+                    repository.clone(),
+                    link_id(link),
+                    BranchId::default(),
+                    Hash::from([link; 32]),
+                    node,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("adding a link");
+        }
+        let branch = BranchId::from([7u8; 16]);
+        let flags = LinkFlags::DisableAutoFollow.bits();
+
+        state
+            .link_register(
+                repository.clone(),
+                &[
+                    LinkReference::new(link_id(3), branch, Hash::from([3u8; 32]), 5, flags),
+                    LinkReference::new(link_id(1), branch, Hash::from([9u8; 32]), 2, flags),
+                    LinkReference::new(link_id(3), branch, Hash::from([3u8; 32]), 6, flags),
+                ],
+            )
+            .await
+            .expect("registering the rows");
+
+        let rows: Vec<(RepositoryId, NodeID, Hash, BranchId, u32)> = state
+            .link_list(repository)
+            .await
+            .expect("reading the registry")
+            .iter()
+            .map(|row| {
+                (
+                    row.repository(),
+                    row.local_node(),
+                    row.signature(),
+                    row.branch(),
+                    row.flags(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (link_id(1), 2, Hash::from([9u8; 32]), branch, flags),
+                (link_id(2), 3, Hash::from([2u8; 32]), BranchId::default(), 0),
+                (link_id(3), 5, Hash::from([3u8; 32]), branch, flags),
+                (link_id(3), 6, Hash::from([3u8; 32]), branch, flags),
+            ]
+        );
+    })
+    .await;
+}
+
+/// A registration notes every repository it registers a row of, so a save of a changed tree refuses
+/// the rows of one it leaves disagreeing on their flags.
+#[tokio::test]
+async fn a_registration_leaving_a_repositorys_rows_disagreeing_is_refused_on_save() {
+    with_state(|repository, state| async move {
+        let mounted = add(&state, &repository, ROOT_NODE, file("mounted"), "mounted").await;
+        state
+            .link_add(
+                repository.clone(),
+                link_id(1),
+                BranchId::default(),
+                Hash::from([1u8; 32]),
+                mounted,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a link");
+        let state = reload(&state, &repository).await;
+        let added = add(&state, &repository, ROOT_NODE, file("added"), "added").await;
+        state
+            .link_register(
+                repository.clone(),
+                &[LinkReference::new(
+                    link_id(1),
+                    BranchId::default(),
+                    Hash::from([1u8; 32]),
+                    added,
+                    LinkFlags::DisableAutoFollow.bits(),
+                )],
+            )
+            .await
+            .expect("registering the row");
+
+        let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
+        let refused = state
+            .serialize(repository, &token)
+            .await
+            .expect_err("the rows disagree");
+        assert!(refused.is_link_pins_diverge(), "{refused}");
+    })
+    .await;
+}
+
+/// A registration on a registry at its row limit registers a row replacing one the registry
+/// holds, the registry keeping its count.
+#[tokio::test]
+async fn a_registration_on_a_full_registry_replaces_a_row_it_holds() {
+    with_state(|repository, state| async move {
+        let limit = lore_revision::state::MAX_LINK_COUNT;
+        let rows: Vec<LinkReference> = (0..limit as u32)
+            .map(|node| {
+                LinkReference::new(link_id(1), BranchId::default(), Hash::default(), node, 0)
+            })
+            .collect();
+        state
+            .link_register(repository.clone(), &rows)
+            .await
+            .expect("filling the registry");
+        let replacing = LinkReference::new(
+            link_id(1),
+            BranchId::default(),
+            Hash::default(),
+            0,
+            LinkFlags::DisableAutoFollow.bits(),
+        );
+
+        state
+            .link_register(repository.clone(), &[replacing])
+            .await
+            .expect("replacing a row of a full registry");
+
+        let registry = state
+            .link_list(repository)
+            .await
+            .expect("reading the registry");
+        assert_eq!(registry.len(), limit);
+        assert_eq!(
+            (registry[0].local_node(), registry[0].flags()),
+            (0, LinkFlags::DisableAutoFollow.bits())
+        );
+    })
+    .await;
+}
+
+/// A registration that would take the registry past its row limit is refused as oversized, and
+/// registers none of its rows: neither those it appends nor the one it would replace.
+#[tokio::test]
+async fn a_registration_past_the_row_limit_registers_nothing() {
+    with_state(|repository, state| async move {
+        let held = (link_id(2), u32::MAX - 1);
+        state
+            .link_add(
+                repository.clone(),
+                held.0,
+                BranchId::default(),
+                Hash::default(),
+                held.1,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a link");
+        let replacing = LinkReference::new(
+            held.0,
+            BranchId::default(),
+            Hash::default(),
+            held.1,
+            LinkFlags::DisableAutoFollow.bits(),
+        );
+        let rows: Vec<LinkReference> = std::iter::once(replacing)
+            .chain(
+                (0..lore_revision::state::MAX_LINK_COUNT as u32).map(|node| {
+                    LinkReference::new(link_id(1), BranchId::default(), Hash::default(), node, 0)
+                }),
+            )
+            .collect();
+
+        let refused = state
+            .link_register(repository.clone(), &rows)
+            .await
+            .expect_err("past the limit");
+
+        assert!(refused.is_oversized(), "{refused}");
+        let registry: Vec<(RepositoryId, NodeID, u32)> = state
+            .link_list(repository)
+            .await
+            .expect("reading the registry")
+            .iter()
+            .map(|row| (row.repository(), row.local_node(), row.flags()))
+            .collect();
+        assert_eq!(registry, vec![(held.0, held.1, LinkFlags::NoFlags.bits())]);
+    })
+    .await;
+}
+
 /// Replacing the row of a link the registry doesn't hold fails as not found, and leaves the
 /// registry as it was.
 #[tokio::test]

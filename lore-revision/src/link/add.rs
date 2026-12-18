@@ -111,7 +111,7 @@ pub async fn add(
     )
     .await?;
     let holders = chain.holder_ids();
-    link::refuse_link_into_holder(&link, &holders, &link_path).await?;
+    link::refuse_link_into_holder(&link, &holders, link_path.as_str()).await?;
 
     let innermost_mounts = chain
         .innermost_mounts()
@@ -343,7 +343,7 @@ pub async fn add(
                     &link,
                     &link_state,
                     &holders,
-                    &link_path,
+                    link_path.as_str(),
                 ))
                 .await
             }

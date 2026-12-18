@@ -15,6 +15,12 @@
 //! branch from the remote, each time committing nothing; cancelled once it starts to free and
 //! write, it commits. An add waiting behind a commit that holds the handle stops at a cancel.
 //!
+//! The link add is swept, on a tree mounting one of the repositories it links, and cancelled while
+//! it waits for the moves permit to add its links, adding none: stopped at a check, it holds
+//! exactly the links it reports added, each with its row in the link list. It waits for the permit
+//! before it adds a link, and dropped while it waits it still adds every link with its row once the
+//! permit is given back.
+//!
 //! The reads, a path resolution, a node path, a node record, a revision record, a metadata get
 //! falling back to the revision and a listing through a link, are swept and cancelled while they
 //! wait for their handle, each time reporting the cancel and answering as before when made again.
@@ -33,6 +39,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 use lore::interface::LoreEventCallback;
@@ -50,6 +57,9 @@ use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
 use lore::revision_tree::info::LoreRevisionTreeInfoArgs;
 use lore::revision_tree::info::info;
+use lore::revision_tree::link_add::LoreRevisionTreeLinkAddArgs;
+use lore::revision_tree::link_add::LoreRevisionTreeLinkAddEntry;
+use lore::revision_tree::link_add::link_add;
 use lore::revision_tree::list_children::LoreRevisionTreeListChildrenArgs;
 use lore::revision_tree::list_children::list_children;
 use lore::revision_tree::load::LoreRevisionTreeLoadArgs;
@@ -83,6 +93,7 @@ use lore_base::cancellation::test_util::start_sweep_with;
 use lore_base::error::Cancelled;
 use lore_base::runtime::processor_count;
 use lore_base::types::Address;
+use lore_base::types::BranchId;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
@@ -95,6 +106,7 @@ use lore_revision::interface::LoreMetadata;
 use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
+use lore_revision::link::LinkFlags;
 use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::Node;
@@ -102,6 +114,7 @@ use lore_revision::node::NodeBlock;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
+use lore_revision::state::MAX_LINK_COUNT;
 use lore_transport::test_util::held_protocol::HeldProtocol;
 use lore_transport::test_util::held_protocol::register_scheme;
 use lore_transport::test_util::revision_server::Reply;
@@ -115,12 +128,18 @@ use super::distinct_sites;
 use super::within_ten_seconds;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
+use crate::revision_tree::support::LinkedRepository;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::assert_entries_then_batch_then_complete;
 use crate::revision_tree::support::batch_outcomes;
 use crate::revision_tree::support::children_of;
+use crate::revision_tree::support::commit_linked_repository;
 use crate::revision_tree::support::dirty_move;
+use crate::revision_tree::support::fill_link_list;
 use crate::revision_tree::support::handle_state;
+use crate::revision_tree::support::link_add_entry;
+use crate::revision_tree::support::link_add_one;
+use crate::revision_tree::support::link_rows;
 use crate::revision_tree::support::listed_children;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::load_tree;
@@ -130,6 +149,7 @@ use crate::revision_tree::support::release;
 use crate::revision_tree::support::run_commit;
 use crate::revision_tree::support::set_branch;
 use crate::revision_tree::support::settle;
+use crate::revision_tree::support::stored_node;
 use crate::revision_tree::support::trees_on;
 
 /// The repository every tree of these tests is loaded for.
@@ -354,7 +374,13 @@ async fn free_slots(handle: LoreRevisionTree) -> usize {
 /// The code each entry of the batch reported, by entry id from 1. Takes the events, and asserts that
 /// each entry reported once, then the one batch terminal reporting `batch`, then `COMPLETE`.
 fn entry_codes(events: &Recorded, batch: LoreErrorCode) -> Vec<LoreErrorCode> {
-    codes_of(events, BATCH.len(), batch, |event| match event {
+    add_codes(events, BATCH.len(), batch)
+}
+
+/// The code each of `count` entries of an add or a link add reported, by entry id from 1, as
+/// [`codes_of`] reads them.
+fn add_codes(events: &Recorded, count: usize, batch: LoreErrorCode) -> Vec<LoreErrorCode> {
+    codes_of(events, count, batch, |event| match event {
         LoreEvent::RevisionTreeAddComplete(data) => Some((data.entry_id, data.error_code)),
         _ => None,
     })
@@ -2376,10 +2402,7 @@ async fn an_add_cancelled_while_a_commit_holds_its_handle_adds_nothing() {
     assert_eq!(status, Cancelled.ffi_code());
     assert_completed_once(&events, status);
     assert_eq!(
-        codes_of(&events, 1, LoreErrorCode::Cancelled, |event| match event {
-            LoreEvent::RevisionTreeAddComplete(data) => Some((data.entry_id, data.error_code)),
-            _ => None,
-        }),
+        add_codes(&events, 1, LoreErrorCode::Cancelled),
         [LoreErrorCode::Cancelled],
         "the entry is reported cancelled"
     );
@@ -2523,21 +2546,776 @@ async fn a_commit_cancelled_while_it_reads_the_branch_it_starts_reports_the_canc
     release(handle, store_handle_id);
 }
 
+/// The source of [`ADD_FILE`], where the link add checks and waits.
+const ADD_SOURCE: &str = include_str!("../../../src/revision_tree/add.rs");
+
+/// How many entries the swept link add has: the restore of the deleted link `old`, the link `a`
+/// of the same repository exposing its folder `src`, and the link `m` of another repository.
+const LINK_ENTRIES: usize = 3;
+
+/// The checks of the link add of [`link_batch`] on a tree of [`link_tree`] run to its end: before
+/// each entry it plans, before each child of the root it reads and at its end, twice, before each
+/// link it checks and before it checks the folder each exposes, before it waits for the moves
+/// permit, and before each link it adds.
+const LINK_CHECKS: usize = LINK_ENTRIES + 2 * 2 + 2 * LINK_ENTRIES + 1 + LINK_ENTRIES;
+
+/// A tree loaded on a new store named `label`, with the store's handle id, the two repositories
+/// the swept link add links, committed on the store, and the link node `old`. The tree holds,
+/// committed, `old`, linking the first repository, and `old` is then staged for deletion.
+async fn link_tree(label: &str) -> (LoreRevisionTree, u64, [LinkedRepository; 2], NodeID) {
+    let (handle, store_handle_id) = load_handle(label, Partition::from(REPOSITORY)).await;
+    let store = lore::storage::handle::LoreStore {
+        handle_id: store_handle_id,
+    };
+    let lib = commit_linked_repository(store, Partition::from([0x7du8; 16])).await;
+    let tools = commit_linked_repository(store, Partition::from([0x7eu8; 16])).await;
+    let old = link_add_one(
+        handle,
+        link_add_entry(
+            1,
+            ROOT_NODE,
+            "old",
+            &lib,
+            (BranchId::from(LINK_BRANCH), 0, ROOT_NODE),
+        ),
+    )
+    .await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+    run_commit(handle, 1).await;
+    let status = delete(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeDeleteArgs {
+            batch_id: 1,
+            handle,
+            entries: LoreArray::from_vec(vec![LoreRevisionTreeDeleteEntry {
+                entry_id: 1,
+                node_id: old,
+            }]),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(status, 0, "the delete");
+    (handle, store_handle_id, [lib, tools], old)
+}
+
+/// The branch every link of the swept link add follows.
+const LINK_BRANCH: [u8; 16] = [0x7f; 16];
+
+/// The entries of the swept link add, by entry id from 1, for the repositories of [`link_tree`],
+/// each following [`LINK_BRANCH`]; the link of the second repository does not auto-follow.
+fn link_batch(linked: &[LinkedRepository; 2]) -> Vec<LoreRevisionTreeLinkAddEntry> {
+    let [lib, tools] = linked;
+    let branch = BranchId::from(LINK_BRANCH);
+    let no_follow = LinkFlags::DisableAutoFollow.bits();
+    vec![
+        link_add_entry(1, ROOT_NODE, "old", lib, (branch, 0, ROOT_NODE)),
+        link_add_entry(2, ROOT_NODE, "a", lib, (branch, 0, lib.src)),
+        link_add_entry(3, ROOT_NODE, "m", tools, (branch, no_follow, ROOT_NODE)),
+    ]
+}
+
+/// The link `t`, which mounts the second repository of [`link_tree`] as the link `m` of
+/// [`link_batch`] does.
+fn mount_entry(tools: &LinkedRepository) -> LoreRevisionTreeLinkAddEntry {
+    let no_follow = LinkFlags::DisableAutoFollow.bits();
+    link_add_entry(
+        4,
+        ROOT_NODE,
+        "t",
+        tools,
+        (BranchId::from(LINK_BRANCH), no_follow, ROOT_NODE),
+    )
+}
+
+/// A tree as [`link_tree`] makes it that also holds the link [`mount_entry`] adds, so the link `m`
+/// of [`link_batch`] links a repository the tree mounts.
+async fn mounted_link_tree(label: &str) -> (LoreRevisionTree, u64, [LinkedRepository; 2], NodeID) {
+    let (handle, store_handle_id, linked, old) = link_tree(label).await;
+    link_add_one(handle, mount_entry(&linked[1])).await;
+    (handle, store_handle_id, linked, old)
+}
+
+/// The checks of the swept link add, of [`link_batch`] on a tree of [`mounted_link_tree`], run to
+/// its end: those [`LINK_CHECKS`] counts, one more in each of the two walks of the root's children,
+/// before the link `t`, and one before it reads `t`, the tree's mount of the repository `m` links.
+const MOUNTED_LINK_CHECKS: usize = LINK_CHECKS + 2 + 1;
+
+/// The link add of `entries` to `handle`, carrying `token`.
+fn link_add_with(
+    handle: LoreRevisionTree,
+    entries: Vec<LoreRevisionTreeLinkAddEntry>,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    link_add(
+        LoreGlobalArgs {
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        LoreRevisionTreeLinkAddArgs {
+            batch_id: BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(entries),
+        },
+        callback,
+    )
+}
+
+/// The names of the children of a root not staged for deletion, and the row of each link of its
+/// link list, as `(name of its node, repository, revision, branch, flags)`, sorted.
+type LiveLinks = (
+    BTreeSet<String>,
+    Vec<(String, Partition, Hash, Context, u32)>,
+);
+
+/// The [`LiveLinks`] of the tree of `handle`.
+async fn live_links(handle: LoreRevisionTree) -> LiveLinks {
+    let children = listed_children(handle, ROOT_NODE).await;
+    let live = children
+        .iter()
+        .filter(|child| child.staged_action != LoreNodeStagedAction::Delete as u32)
+        .map(|child| child.name.as_str().to_string())
+        .collect();
+    let name_of = |node: NodeID| {
+        children
+            .iter()
+            .find(|child| child.node_id == node)
+            .map(|child| child.name.as_str().to_string())
+            .expect("a row names a child of the root")
+    };
+    let mut rows: Vec<_> = link_rows(handle)
+        .await
+        .into_iter()
+        .map(|(repository, node, revision, branch, flags)| {
+            (name_of(node), repository, revision, branch, flags)
+        })
+        .collect();
+    rows.sort_unstable();
+    (live, rows)
+}
+
+/// The live children and rows [`live_links`] reads of a tree holding the links of `entries` whose
+/// `applied` says so.
+fn expected_links(entries: &[LoreRevisionTreeLinkAddEntry], applied: &[bool]) -> LiveLinks {
+    let added = entries.iter().zip(applied).filter(|(_, applied)| **applied);
+    let live = added
+        .clone()
+        .map(|(entry, _)| entry.name.as_str().to_string())
+        .collect();
+    let mut rows: Vec<_> = added
+        .map(|(entry, _)| {
+            (
+                entry.name.as_str().to_string(),
+                entry.repository,
+                entry.revision,
+                entry.branch,
+                entry.flags,
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    (live, rows)
+}
+
+/// The live children and rows [`live_links`] reads of a tree of [`mounted_link_tree`] holding,
+/// beside its link `t`, the links of `entries` whose `applied` says so.
+fn expected_mounted_links(
+    tools: &LinkedRepository,
+    entries: &[LoreRevisionTreeLinkAddEntry],
+    applied: &[bool],
+) -> LiveLinks {
+    let mut links = vec![mount_entry(tools)];
+    links.extend_from_slice(entries);
+    let mut added = vec![true];
+    added.extend_from_slice(applied);
+    expected_links(&links, &added)
+}
+
+/// The link add makes the checks it is documented to, on a tree mounting one of the repositories it
+/// links, and stopped at each of them reports each entry once, its own result or the cancel, then
+/// the batch terminal and `COMPLETE` with the cancelled status. The tree then holds exactly the
+/// links reported added, each with its row, the restore of a link reported cancelled leaving it
+/// staged for deletion, and a link add of the entries reported cancelled and a commit on the handle
+/// succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_add_stopped_at_each_check_holds_exactly_the_links_it_reports_added() {
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+
+    let (handle, store_handle_id, linked, old) =
+        mounted_link_tree("check-sweep-link-add-count").await;
+    let entries = link_batch(&linked);
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = link_add_with(handle, entries.clone(), token, callback).await;
+    end_sweep(&counting);
+    assert_eq!(status, 0, "the link add run to its end");
+    assert_completed_once(&events, 0);
+    let codes = add_codes(&events, LINK_ENTRIES, LoreErrorCode::None);
+    assert_eq!(codes, [LoreErrorCode::None; LINK_ENTRIES]);
+    assert_eq!(
+        live_links(handle).await,
+        expected_mounted_links(&linked[1], &entries, &[true; LINK_ENTRIES])
+    );
+    assert_eq!(
+        by_file(&counting.sites()),
+        BTreeMap::from([(ADD_FILE.to_string(), MOUNTED_LINK_CHECKS)]),
+        "the link add checks where it is documented to"
+    );
+    release(handle, store_handle_id);
+
+    for stop in 1..=MOUNTED_LINK_CHECKS {
+        let (handle, store_handle_id, linked, restored) =
+            mounted_link_tree(&format!("check-sweep-link-add-stop-{stop}")).await;
+        assert_eq!(restored, old, "each tree numbers its nodes alike");
+        let entries = link_batch(&linked);
+        let sweep = start_sweep(&within, stop);
+        let (events, callback) = recording_callback();
+        let status = link_add_with(handle, entries.clone(), token, callback).await;
+        end_sweep(&sweep);
+        assert!(sweep.stopped_at().is_some(), "stopped at check {stop}");
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at check {stop}");
+        assert_completed_once(&events, status);
+        let codes = add_codes(&events, LINK_ENTRIES, LoreErrorCode::Cancelled);
+        assert!(
+            codes
+                .iter()
+                .all(|code| matches!(code, LoreErrorCode::None | LoreErrorCode::Cancelled)),
+            "an entry reports its own result or the cancel, stopped at check {stop}: {codes:?}"
+        );
+        assert!(
+            codes.contains(&LoreErrorCode::Cancelled),
+            "an entry is reported cancelled, stopped at check {stop}"
+        );
+        let applied: Vec<bool> = codes
+            .iter()
+            .map(|code| *code == LoreErrorCode::None)
+            .collect();
+        assert_eq!(
+            live_links(handle).await,
+            expected_mounted_links(&linked[1], &entries, &applied),
+            "the tree holds exactly the links reported added, stopped at check {stop}"
+        );
+
+        let rest: Vec<_> = entries
+            .iter()
+            .zip(&applied)
+            .filter(|(_, applied)| !**applied)
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        let (events, callback) = recording_callback();
+        assert_eq!(
+            link_add_with(handle, rest, 0, callback).await,
+            0,
+            "a link add of the cancelled entries succeeds, stopped at check {stop}: {:?}",
+            take_recorded(&events)
+        );
+        assert_eq!(
+            live_links(handle).await,
+            expected_mounted_links(&linked[1], &entries, &[true; LINK_ENTRIES]),
+            "stopped at check {stop}"
+        );
+        run_commit(handle, 2).await;
+        release(handle, store_handle_id);
+    }
+    lore::cancel::destroy(token);
+}
+
+/// A link add waiting for the tree's moves permit, which a delete or a move holds for its batch,
+/// stops at a cancel, reports every entry cancelled and adds no link, and the link add made again
+/// once the permit is given back adds every link with its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_add_cancelled_while_another_call_holds_the_moves_permit_adds_no_link() {
+    let (handle, store_handle_id, linked, _) = link_tree("check-sweep-link-add-permit").await;
+    let entries = link_batch(&linked);
+    let before = live_links(handle).await;
+    let (state, _) = handle_state(handle);
+    let permit = state.moves_permit().await.expect("the moves permit");
+    let token = lore::cancel::create();
+    let queued = Queued::sweep_from(token, LINK_PERMIT_WAIT);
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(link_add_with(handle, entries.clone(), token, callback));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel_at(),
+        wait_site(
+            ADD_FILE,
+            ADD_SOURCE,
+            "unless_cancelled(state.moves_permit())"
+        ),
+        "the link add waits for the moves permit"
+    );
+    let status = within_ten_seconds(call).await;
+    drop(permit);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    let codes = add_codes(&events, LINK_ENTRIES, LoreErrorCode::Cancelled);
+    assert_eq!(
+        codes,
+        [LoreErrorCode::Cancelled; LINK_ENTRIES],
+        "every entry is reported cancelled"
+    );
+    assert_eq!(
+        live_links(handle).await,
+        before,
+        "the link add adds nothing"
+    );
+
+    let (events, callback) = recording_callback();
+    assert_eq!(
+        link_add_with(handle, entries.clone(), 0, callback).await,
+        0,
+        "got {:?}",
+        take_recorded(&events)
+    );
+    assert_eq!(
+        live_links(handle).await,
+        expected_links(&entries, &[true; LINK_ENTRIES])
+    );
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// The check or wait of the swept link add at which it waits for the moves permit: counted after
+/// every check before it.
+const LINK_PERMIT_WAIT: usize = LINK_CHECKS - LINK_ENTRIES + 1;
+
+/// A link add of [`link_batch`], a restore and two new links, waits for the tree's moves permit,
+/// which a delete or a move holds for its batch, before it adds any: while the permit is held the
+/// tree holds none of their rows. Once the permit is given back, the call adds every link with its
+/// row and succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_add_waits_for_the_moves_permit_to_add_its_links() {
+    let (handle, store_handle_id, linked, _) = link_tree("check-sweep-link-add-waits").await;
+    let entries = link_batch(&linked);
+    let before = live_links(handle).await;
+    let (state, _) = handle_state(handle);
+    let permit = state.moves_permit().await.expect("the moves permit");
+    let token = lore::cancel::create();
+    let queued = Queued::sweep_from(token, LINK_PERMIT_WAIT);
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(link_add_with(handle, entries.clone(), token, callback));
+    queued.waiting().await;
+    end_sweep(&queued.sweep);
+    assert_eq!(
+        site_of(queued.sweep.stopped_at()),
+        wait_site(
+            ADD_FILE,
+            ADD_SOURCE,
+            "unless_cancelled(state.moves_permit())"
+        ),
+        "the link add waits for the moves permit"
+    );
+    assert_eq!(live_links(handle).await, before, "no link while it waits");
+
+    drop(permit);
+    assert_eq!(within_ten_seconds(call).await, 0, "the link add succeeds");
+    assert_completed_once(&events, 0);
+    assert_eq!(
+        live_links(handle).await,
+        expected_links(&entries, &[true; LINK_ENTRIES])
+    );
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// The check of the link add of [`link_batch`] it makes before it joins its handle to add its
+/// links: counted after every check before it.
+const LINK_JOIN_CHECK: usize = LINK_CHECKS - LINK_ENTRIES;
+
+/// A link add whose handle a close marks invalid once the entries are checked, before the links
+/// are added, fails each link with `INTERNAL` and adds none, and the handle made valid again then
+/// adds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_add_whose_handle_closes_before_it_adds_its_links_fails_each_link() {
+    let (handle, store_handle_id, linked, _) = link_tree("check-sweep-link-add-closed").await;
+    let entries = link_batch(&linked);
+    let before = live_links(handle).await;
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let closing = internal.clone();
+    let sweep = start_sweep_with(&within, LINK_JOIN_CHECK, move |_| {
+        closing.invalid.store(true, Ordering::SeqCst);
+    });
+    let (events, callback) = recording_callback();
+    let status = link_add_with(handle, entries.clone(), token, callback).await;
+    end_sweep(&sweep);
+    internal.invalid.store(false, Ordering::SeqCst);
+    assert!(sweep.stopped_at().is_some(), "the add reaches the check");
+    assert_eq!(status, Internal::FFI_CODE);
+    assert_completed_once(&events, status);
+    assert_eq!(
+        add_codes(&events, LINK_ENTRIES, LoreErrorCode::Internal),
+        [LoreErrorCode::Internal; LINK_ENTRIES],
+        "every link fails"
+    );
+    assert_eq!(
+        live_links(handle).await,
+        before,
+        "the link add adds nothing"
+    );
+
+    let (events, callback) = recording_callback();
+    assert_eq!(
+        link_add_with(handle, entries.clone(), 0, callback).await,
+        0,
+        "got {:?}",
+        take_recorded(&events)
+    );
+    assert_eq!(
+        live_links(handle).await,
+        expected_links(&entries, &[true; LINK_ENTRIES])
+    );
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// A link add dropped while it waits for the tree's moves permit still adds every link with its
+/// row once the permit is given back: its links run in a task the call waits for, which a dropped
+/// call leaves running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_add_dropped_while_it_waits_for_the_moves_permit_still_adds_its_links() {
+    let (handle, store_handle_id, linked, _) = link_tree("check-sweep-link-add-dropped").await;
+    let entries = link_batch(&linked);
+    let (state, _) = handle_state(handle);
+    let permit = state.moves_permit().await.expect("the moves permit");
+    let token = lore::cancel::create();
+    let queued = Queued::sweep_from(token, LINK_PERMIT_WAIT);
+    let call = lore_base::lore_spawn!(link_add_with(handle, entries.clone(), token, None));
+    queued.waiting().await;
+    end_sweep(&queued.sweep);
+
+    call.abort();
+    assert!(
+        call.await.is_err_and(|error| error.is_cancelled()),
+        "the call is dropped"
+    );
+    drop(permit);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while link_rows(handle).await.len() < LINK_ENTRIES {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the dropped call registers its rows, after every link node");
+    assert_eq!(
+        live_links(handle).await,
+        expected_links(&entries, &[true; LINK_ENTRIES]),
+        "every link lands, each with its row"
+    );
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// The check or wait at which a link add of one link under the root of [`link_tree`] waits for the
+/// moves permit: after its check of the entry, the two of its walk of the root's children, its
+/// check of the link, its check before it checks the folder the link exposes and its check before
+/// it adds its links.
+const ONE_LINK_PERMIT_WAIT: usize = 1 + 2 + 1 + 1 + 1 + 1;
+
+/// Runs a link add of each of `links`, one link under the root of [`link_tree`] by entry id 1, on
+/// `handle`, starting the next once the one before waits for the tree's moves permit, which this
+/// holds meanwhile, then gives the permit back, and answers each call's status and events, in
+/// order.
+async fn link_adds_queued_on_the_moves_permit(
+    handle: LoreRevisionTree,
+    links: Vec<LoreRevisionTreeLinkAddEntry>,
+) -> Vec<(i32, Recorded)> {
+    let (state, _) = handle_state(handle);
+    let permit = state.moves_permit().await.expect("the moves permit");
+    let mut calls = Vec::with_capacity(links.len());
+    for link in links {
+        let token = lore::cancel::create();
+        let queued = Queued::sweep_from(token, ONE_LINK_PERMIT_WAIT);
+        let (events, callback) = recording_callback();
+        let call = lore_base::lore_spawn!(link_add_with(handle, vec![link], token, callback));
+        queued.waiting().await;
+        end_sweep(&queued.sweep);
+        assert_eq!(
+            site_of(queued.sweep.stopped_at()),
+            wait_site(
+                ADD_FILE,
+                ADD_SOURCE,
+                "unless_cancelled(state.moves_permit())"
+            ),
+            "the link add waits for the moves permit"
+        );
+        calls.push((call, events, token));
+    }
+    drop(permit);
+    let mut outcomes = Vec::with_capacity(calls.len());
+    for (call, events, token) in calls {
+        outcomes.push((within_ten_seconds(call).await, events));
+        lore::cancel::destroy(token);
+    }
+    outcomes
+}
+
+/// The index in `statuses` of the one call that succeeded, and that of the other, which failed
+/// with `LORE_ERROR_CODE_INTERNAL`.
+fn one_succeeded(statuses: [i32; 2]) -> (usize, usize) {
+    let won = statuses
+        .iter()
+        .position(|status| *status == 0)
+        .expect("one call succeeds");
+    let lost = 1 - won;
+    assert_eq!(
+        statuses[lost],
+        LoreErrorCode::Internal as i32,
+        "the other fails"
+    );
+    (won, lost)
+}
+
+/// The code of the one entry `events` report on `RevisionTreeAddComplete`, of a call that failed.
+fn failed_link_code(events: &Recorded) -> LoreErrorCode {
+    add_codes(events, 1, LoreErrorCode::Internal)[0]
+}
+
+/// Two link adds restoring the deleted link `old` of [`link_tree`], each to a target of its own,
+/// both checked before either adds: one restores it, and the other, finding it restored, fails its
+/// entry and leaves the link with the target, the folder and the row of the restore that landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_restore_refused_leaves_the_restored_link_as_it_is() {
+    let (handle, store_handle_id, [lib, tools], old) =
+        link_tree("check-sweep-link-restore-race").await;
+    let branch = BranchId::from(LINK_BRANCH);
+    let restores = vec![
+        link_add_entry(1, ROOT_NODE, "old", &lib, (branch, 0, lib.src)),
+        link_add_entry(1, ROOT_NODE, "old", &tools, (branch, 0, ROOT_NODE)),
+    ];
+
+    let outcomes = link_adds_queued_on_the_moves_permit(handle, restores.clone()).await;
+
+    let (won, lost) = one_succeeded([outcomes[0].0, outcomes[1].0]);
+    assert_eq!(
+        failed_link_code(&outcomes[lost].1),
+        LoreErrorCode::InvalidArguments
+    );
+    let winner = &restores[won];
+    let node = stored_node(handle, old).await;
+    assert_eq!(
+        (node.address.hash, node.address.context, node.child),
+        (
+            winner.revision,
+            Context::from(winner.repository),
+            winner.source_node_id
+        ),
+        "the link keeps the target and the folder of the restore that landed"
+    );
+    assert_eq!(
+        link_rows(handle).await,
+        vec![(
+            winner.repository,
+            old,
+            winner.revision,
+            winner.branch,
+            winner.flags
+        )]
+    );
+    run_commit(handle, 2).await;
+    release(handle, store_handle_id);
+}
+
+/// Two link adds checked against a link list with room for one more link, both checked before
+/// either adds: one registers its row, and the other, whose row the full list refuses, fails its
+/// entry as `OVERSIZED` and leaves its link node in the tree without its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_whose_row_the_full_link_list_refuses_stays_without_its_row() {
+    let (handle, store_handle_id, [lib, _], _) = link_tree("check-sweep-link-list-full").await;
+    fill_link_list(handle, 0..MAX_LINK_COUNT as u32 - 1).await;
+    let branch = BranchId::from(LINK_BRANCH);
+    let links = vec![
+        link_add_entry(1, ROOT_NODE, "x", &lib, (branch, 0, ROOT_NODE)),
+        link_add_entry(1, ROOT_NODE, "y", &lib, (branch, 0, ROOT_NODE)),
+    ];
+
+    let outcomes = link_adds_queued_on_the_moves_permit(handle, links.clone()).await;
+
+    let (won, lost) = one_succeeded([outcomes[0].0, outcomes[1].0]);
+    assert_eq!(
+        failed_link_code(&outcomes[lost].1),
+        LoreErrorCode::Oversized
+    );
+    let children = listed_children(handle, ROOT_NODE).await;
+    let node_of = |link: &LoreRevisionTreeLinkAddEntry| {
+        children
+            .iter()
+            .find(|child| child.name.as_str() == link.name.as_str())
+            .map(|child| child.node_id)
+            .expect("the link node is in the tree")
+    };
+    let rows = link_rows(handle).await;
+    assert_eq!(rows.len(), MAX_LINK_COUNT);
+    let row_nodes: Vec<NodeID> = rows
+        .iter()
+        .filter(|row| row.0 == lib.repository)
+        .map(|row| row.1)
+        .collect();
+    let (won_node, lost_node) = (node_of(&links[won]), node_of(&links[lost]));
+    assert_eq!(
+        row_nodes,
+        vec![won_node],
+        "the refused link {lost_node} has no row"
+    );
+    release(handle, store_handle_id);
+}
+
+/// The file and line of `site`, a site a sweep stopped at.
+fn site_of(site: Option<&'static std::panic::Location<'static>>) -> (String, u32) {
+    let site = site.expect("the sweep stopped");
+    (site.file().replace('\\', "/"), site.line())
+}
+
+/// A tree loaded on a new store named `label`, with the store's handle id and a committed revision
+/// of a repository it links.
+async fn nested_link_tree(label: &str) -> (LoreRevisionTree, u64, LinkedRepository) {
+    let (handle, store_handle_id) = load_handle(label, Partition::from(REPOSITORY)).await;
+    let store = lore::storage::handle::LoreStore {
+        handle_id: store_handle_id,
+    };
+    let lib = commit_linked_repository(store, Partition::from([0x7du8; 16])).await;
+    (handle, store_handle_id, lib)
+}
+
+/// The swept add of the directory `vendor` and of the link `lib` below it, pinning `lib`, by entry
+/// id from 1.
+fn nested_link_batch(lib: &LinkedRepository) -> Vec<LoreRevisionTreeAddEntry> {
+    vec![
+        entry(1, (ROOT_NODE, 0), "vendor", LoreNodeType::Directory),
+        LoreRevisionTreeAddEntry {
+            mode: 0,
+            address: Address {
+                hash: lib.revision,
+                context: Context::from(lib.repository),
+            },
+            ..entry(2, (INVALID_NODE, 0), "lib", LoreNodeType::Link)
+        },
+    ]
+}
+
+/// The checks of the add of [`nested_link_batch`] run to its end: before each of its two entries it
+/// plans, at the end of the root's children, of which it holds none, before the link it checks,
+/// before it checks the folder the link exposes, before its one level and the directory it adds,
+/// before it waits for the moves permit, and before the link it adds.
+const NESTED_LINK_CHECKS: usize = 2 + 1 + 1 + 1 + 2 + 1 + 1;
+
+/// An add of a directory and a link below it makes the checks it is documented to, and stopped at
+/// each of them reports each entry once, its own result or the cancel, the link cancelled wherever
+/// the directory is, and the tree then holds exactly the entries reported added, the link with its
+/// row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_stopped_at_each_check_cancels_a_link_below_a_cancelled_directory() {
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+
+    let (handle, store_handle_id, lib) = nested_link_tree("check-sweep-nested-link-count").await;
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = add_with(handle, nested_link_batch(&lib), token, callback).await;
+    end_sweep(&counting);
+    assert_eq!(
+        status,
+        0,
+        "the add run to its end: {:?}",
+        take_recorded(&events)
+    );
+    assert_eq!(
+        by_file(&counting.sites()),
+        BTreeMap::from([(ADD_FILE.to_string(), NESTED_LINK_CHECKS)]),
+        "the add checks where it is documented to"
+    );
+    release(handle, store_handle_id);
+
+    for stop in 1..=NESTED_LINK_CHECKS {
+        let (handle, store_handle_id, lib) =
+            nested_link_tree(&format!("check-sweep-nested-link-stop-{stop}")).await;
+        let sweep = start_sweep(&within, stop);
+        let (events, callback) = recording_callback();
+        let status = add_with(handle, nested_link_batch(&lib), token, callback).await;
+        end_sweep(&sweep);
+        assert!(sweep.stopped_at().is_some(), "stopped at check {stop}");
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at check {stop}");
+        let codes = add_codes(&events, 2, LoreErrorCode::Cancelled);
+        let added: Vec<bool> = codes
+            .iter()
+            .map(|code| {
+                assert!(
+                    matches!(code, LoreErrorCode::None | LoreErrorCode::Cancelled),
+                    "stopped at check {stop}: {codes:?}"
+                );
+                *code == LoreErrorCode::None
+            })
+            .collect();
+        assert!(
+            added[0] || !added[1],
+            "a link below a cancelled directory is cancelled, stopped at check {stop}"
+        );
+        let root = listed_children(handle, ROOT_NODE).await;
+        let children: Vec<String> = root
+            .iter()
+            .map(|child| child.name.as_str().to_string())
+            .collect();
+        assert_eq!(
+            children,
+            if added[0] {
+                vec!["vendor".to_string()]
+            } else {
+                Vec::new()
+            },
+            "stopped at check {stop}"
+        );
+        let links: Vec<NodeID> = match root.first() {
+            Some(vendor) => listed_children(handle, vendor.node_id)
+                .await
+                .iter()
+                .map(|child| child.node_id)
+                .collect(),
+            None => Vec::new(),
+        };
+        let rows: Vec<_> = links
+            .iter()
+            .map(|&node| (lib.repository, node, lib.revision, BranchId::default(), 0))
+            .collect();
+        assert_eq!(
+            links.len(),
+            usize::from(added[1]),
+            "stopped at check {stop}"
+        );
+        assert_eq!(
+            link_rows(handle).await,
+            rows,
+            "the link is added with its row, or not at all, stopped at check {stop}"
+        );
+        release(handle, store_handle_id);
+    }
+    lore::cancel::destroy(token);
+}
+
 /// The name of the link [`read_tree`] adds under the root.
 const LINK: &str = "lnk";
 
-/// A tree as [`seeded_tree`] makes it, with a link [`LINK`] under the root to the revision the tree
-/// is on, whose root holds `base` and [`DELETED`]. Answers the handle, the store's handle id, the
-/// node of `base`, the node of `base`'s child `x`, and the node of the link.
+/// A tree as [`seeded_tree`] makes it, with a link [`LINK`] under the root to a revision of another
+/// repository committed on its store, whose root holds `src` and `readme`. Answers the handle, the
+/// store's handle id, the node of `base`, the node of `base`'s child `x`, and the node of the link.
 async fn read_tree(label: &str) -> (LoreRevisionTree, u64, NodeID, NodeID, NodeID) {
     let (handle, store_handle_id, base) = seeded_tree(label).await;
-    let revision = handle_state(handle).0.revision();
+    let store = LoreStore {
+        handle_id: store_handle_id,
+    };
+    let linked = commit_linked_repository(store, Partition::from([0x7du8; 16])).await;
     let link = added(
         handle,
         vec![LoreRevisionTreeAddEntry {
             address: Address {
-                hash: revision,
-                context: Context::from(Partition::from(REPOSITORY)),
+                hash: linked.revision,
+                context: Context::from(linked.repository),
             },
             ..entry(1, (ROOT_NODE, 0), LINK, LoreNodeType::Link)
         }],
@@ -3212,7 +3990,7 @@ fn begin_code(event: &LoreEvent) -> Option<LoreErrorCode> {
     }
 }
 
-/// The children of the root of the revision [`LINK`] points to: `base` and [`DELETED`].
+/// The children of the root of the revision [`LINK`] points to: `src` and `readme`.
 const LINKED_CHILDREN: usize = 2;
 
 /// The checks of the listing through [`LINK`] before its header: before it reads the link's node,

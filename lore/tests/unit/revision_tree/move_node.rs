@@ -41,6 +41,7 @@ use crate::call::test_support::complete_message;
 use crate::call::test_support::completes;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
+use crate::revision_tree::support::add_bare_link_node;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::added_nodes;
 use crate::revision_tree::support::batch_outcomes;
@@ -54,6 +55,7 @@ use crate::revision_tree::support::set_branch;
 use crate::revision_tree::support::set_mode_bits;
 use crate::revision_tree::support::settle;
 use crate::revision_tree::support::stored_mode;
+use crate::revision_tree::support::unread_link_target;
 
 /// Call-level id every test batch is submitted under, distinct from the
 /// per-entry ids so the two cannot be confused in an assertion.
@@ -295,7 +297,7 @@ async fn move_moves_a_link_as_one_node() {
     let (handle, store_handle_id) = load_handle("move-link", partition).await;
 
     let destination = seed(handle, ROOT_NODE, "dst", LoreNodeType::Directory).await;
-    let link = seed(handle, ROOT_NODE, "link", LoreNodeType::Link).await;
+    let link = add_bare_link_node(handle, ROOT_NODE, "link", unread_link_target()).await;
     settle(handle, &[destination, link]).await;
 
     let (status, events) = run_move(handle, vec![entry(10, link, destination, "link")]).await;
@@ -321,7 +323,7 @@ async fn move_rejects_a_link_destination() {
     let partition = Partition::from([0x78u8; 16]);
     let (handle, store_handle_id) = load_handle("move-link-destination", partition).await;
 
-    let link = seed(handle, ROOT_NODE, "link", LoreNodeType::Link).await;
+    let link = add_bare_link_node(handle, ROOT_NODE, "link", unread_link_target()).await;
     let node_id = seed(handle, ROOT_NODE, "data.bin", LoreNodeType::File).await;
     settle(handle, &[link, node_id]).await;
 

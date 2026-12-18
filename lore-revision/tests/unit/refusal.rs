@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 //! Lookups and commands whose remote refuses the caller fail with the refusal.
 
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
@@ -73,7 +72,6 @@ use lore_revision::revision::history::require_remote_latest;
 use lore_revision::revision::restore::RestoreOptions;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
-use lore_revision::util::path::RelativePath;
 use lore_storage::StoreError;
 use lore_storage::test_util::HookedStore;
 use lore_storage::test_util::StoreCall;
@@ -2320,12 +2318,11 @@ async fn a_link_cycle_check_skips_a_repository_refusing_the_caller() {
             )
             .await
             .expect("adding a link");
-        let mount = RelativePath::from_str("mount").expect("a path");
-
-        refuse_link_cycle(&link, &state, &[linked_repository()], &mount)
+        let refused = refuse_link_cycle(&link, &state, &[linked_repository()], "mount")
             .await
             .expect_err("a holder linked directly is refused");
-        refuse_link_cycle(&link, &state, &[], &mount)
+        assert!(refused.is_invalid_arguments(), "{refused}");
+        refuse_link_cycle(&link, &state, &[], "mount")
             .await
             .expect("the refusing repository is skipped");
     })

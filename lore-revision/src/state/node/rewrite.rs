@@ -25,6 +25,7 @@ use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::state::Mark;
+use crate::state::MovesPermit;
 use crate::state::State;
 use crate::state::StateError;
 #[cfg(feature = "state-hooks")]
@@ -500,7 +501,8 @@ impl State {
     /// land in some order. A node below an added directory, where a tracked node stands
     /// only once a move put it there, is restored under the State's moves permit, which a C API
     /// delete holds from its check of an added subtree to its detach, so a caller must not hold
-    /// the permit itself: tokio's semaphore is not reentrant. A parent a delete detached since
+    /// the permit itself, tokio's semaphore not being reentrant: one holding it restores through
+    /// [`Self::node_restore_holding`]. A parent a delete detached since
     /// ends the climb, the restore having come first. [`SlowDown`] where the node's parent keeps
     /// changing.
     #[allow(clippy::manual_async_fn)]
@@ -528,6 +530,28 @@ impl State {
         }
     }
 
+    /// [`Self::node_restore`] of `node` for a caller holding the State's moves permit, `permit`,
+    /// which a node below an added directory is restored under as well, so the restore and the
+    /// caller's other changes under the permit land together before or after a C API delete or
+    /// move.
+    pub async fn node_restore_holding(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        node: NodeID,
+        content: &Content,
+        permit: &MovesPermit<'_>,
+    ) -> Result<(), StateError> {
+        debug_assert!(
+            std::ptr::eq(permit.state, self),
+            "a restore under another State's moves permit"
+        );
+        if !node.is_valid_node_id() {
+            return Err(invalid_rewrite_id(Rewrite::Restore));
+        }
+        let parent = self.restore_permitted(repository, node, content).await?;
+        climb_from(self, repository, parent, MODIFIED).await
+    }
+
     /// [`Self::restore_below`] of `node`, below an added directory, under the moves permit.
     async fn restore_ordered(
         &self,
@@ -536,11 +560,23 @@ impl State {
         content: &Content,
     ) -> Result<NodeID, StateError> {
         let permit = self.moves_permit().await?;
-        let restored = self
-            .restore_below(repository, node, content, Some(MODIFIED), true)
-            .await;
+        let restored = self.restore_permitted(repository, node, content).await;
         drop(permit);
-        match restored? {
+        restored
+    }
+
+    /// [`Self::restore_below`] of `node` for a caller holding the moves permit, answering its
+    /// parent.
+    async fn restore_permitted(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        node: NodeID,
+        content: &Content,
+    ) -> Result<NodeID, StateError> {
+        match self
+            .restore_below(repository, node, content, Some(MODIFIED), true)
+            .await?
+        {
             Restored::Below(parent) => Ok(parent),
             Restored::AddedParent => Err(StateError::internal(
                 "a restore under the moves permit asked for the permit",

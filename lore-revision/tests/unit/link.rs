@@ -1476,8 +1476,7 @@ async fn closes_a_cycle(
     let state = State::deserialize(context.clone(), pin)
         .await
         .expect("reading the pinned revision");
-    let mount = RelativePath::from_str("mount").expect("a valid path");
-    match refuse_link_cycle(&context, &state, holders, &mount).await {
+    match refuse_link_cycle(&context, &state, holders, "mount").await {
         Ok(()) => false,
         Err(err) => {
             assert!(err.is_invalid_arguments(), "{err:?}");

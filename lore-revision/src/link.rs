@@ -1451,12 +1451,12 @@ impl LinkWalk {
     }
 }
 
-/// Refuses mounting `link` at `mount` below `holders`, the repositories holding the mount, where
-/// it is one of them.
-pub(crate) async fn refuse_link_into_holder(
+/// Refuses mounting `link` at `mount`, which the refusal names, below `holders`, the repositories
+/// holding the mount, where it is one of them.
+pub async fn refuse_link_into_holder(
     link: &Arc<RepositoryContext>,
     holders: &[RepositoryId],
-    mount: &RelativePath,
+    mount: &str,
 ) -> Result<(), LinkError> {
     if holders.contains(&link.id) {
         return Err(link_cycle(mount, std::slice::from_ref(link)).await);
@@ -1464,18 +1464,18 @@ pub(crate) async fn refuse_link_into_holder(
     Ok(())
 }
 
-/// Refuses mounting `state`, a revision of `link`, at `mount` below `holders` where a revision
-/// reached from it through its links, followed or not, up to `MAX_LINK_DEPTH` deep, links one of
-/// them. A linked repository that refuses the caller is skipped, with what only it links.
+/// Refuses mounting `state`, a revision of `link`, at `mount`, which the refusal names, below
+/// `holders` where a revision reached from it through its links, followed or not, up to
+/// `MAX_LINK_DEPTH` deep, links one of them. A linked repository that refuses the caller is
+/// skipped, with what only it links.
 ///
 /// Unlike [`collect_with_context`], it follows links that don't auto-follow and links back to the
 /// root of the walk, and reads no mount paths.
-#[lore_macro::test_pub]
-pub(crate) async fn refuse_link_cycle(
+pub async fn refuse_link_cycle(
     link: &Arc<RepositoryContext>,
     state: &State,
     holders: &[RepositoryId],
-    mount: &RelativePath,
+    mount: &str,
 ) -> Result<(), LinkError> {
     // Each revision read, with the position of the one linking it, to name the loop.
     let mut trail: Vec<(Arc<RepositoryContext>, Option<usize>)> = vec![(link.clone(), None)];
@@ -1530,12 +1530,10 @@ pub(crate) async fn refuse_link_cycle(
                 trail.push((context.clone(), Some(holder)));
                 let position = trail.len() - 1;
                 async move {
-                    let Some(state) = skip_denied(
-                        (linked, mount.as_str()),
-                        State::deserialize(context.clone(), pin),
-                    )
-                    .await
-                    .forward_with::<LinkError, _>(|| unreachable(linked))?
+                    let Some(state) =
+                        skip_denied((linked, mount), State::deserialize(context.clone(), pin))
+                            .await
+                            .forward_with::<LinkError, _>(|| unreachable(linked))?
                     else {
                         return Ok((position, Vec::new()));
                     };
@@ -1554,7 +1552,7 @@ pub(crate) async fn refuse_link_cycle(
 
 /// The refusal of a link at `mount` closing `cycle`, the repositories from the one it links to the
 /// one it links into itself.
-async fn link_cycle(mount: &RelativePath, cycle: &[Arc<RepositoryContext>]) -> LinkError {
+async fn link_cycle(mount: &str, cycle: &[Arc<RepositoryContext>]) -> LinkError {
     let labels = futures::future::join_all(cycle.iter().map(repository_label)).await;
     let repeated = labels.last().map_or("", String::as_str);
     let reason = if labels.len() > 1 {
