@@ -48,7 +48,7 @@ Edge cases belong in unit tests. The smoke test covers the happy path only.
 
 ### Build profile
 
-Build and run tests on the `release` profile, one test or a full suite alike. It compiles incrementally, and one build serves every test run. While iterating on a change, run only the tests it touches: a unit test by its test binary and name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
+Build and run tests on the `release` profile, one test or a full suite alike. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and one build serves every test run. Its code runs slower than that of `release-lto`, the shipped build's profile. While iterating on a change, run only the tests it touches: a unit test by its test binary and name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
 
 ```bash
 # One unit test, or the tests a name matches

@@ -29,7 +29,9 @@ cargo build
 
 `cargo build -p lore-capi` builds the C library, `liblore.so` and `liblore.a`, and its header `lore.h`. Building only the `lore` crate, the CLI or the server doesn't build it.
 
-On x86_64 Linux, a binary or library built with `--release` keeps part of its debug information in `.dwo` files in the target directory. Where they can't be read, as on another machine or after `cargo clean`, a stack trace shows file and line but not inlined frames. Each incremental build adds the `.dwo` files of the code it compiles and removes none, so the target directory grows until `cargo clean`. Published releases are built with the `release-lto` profile, which keeps all debug information in the binary.
+`--release` builds with the `release` profile, which tests and local builds use. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. Published releases are built with the `release-lto` profile, which optimizes across the whole program.
+
+On x86_64 Linux, a binary or library built with `--release` keeps part of its debug information in `.dwo` files in the target directory. Where they can't be read, as on another machine or after `cargo clean`, a stack trace shows file and line but not inlined frames. Each incremental build adds the `.dwo` files of the code it compiles and removes none, so the target directory grows until `cargo clean`. A `release-lto` build keeps all debug information in the binary.
 
 ### Stamp a build version
 

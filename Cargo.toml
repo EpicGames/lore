@@ -271,7 +271,7 @@ zerocopy = { version = "0.8.26", features = [
 [profile.dev]
 debug = "line-tables-only"
 
-# Fast build suitable for local development
+# Tests and local builds. It builds faster than the shipped `release-lto`, and its code runs slower.
 [profile.release]
 debug = "line-tables-only"
 # On x86_64 Linux, rustc keeps most of each crate's debug information in `.dwo` files in the target
@@ -282,13 +282,12 @@ debug = "line-tables-only"
 split-debuginfo = "unpacked"
 incremental = true
 debug-assertions = true
-
-# Faster to build than the `release` profile, for rapid iteration when debugging
-[profile.iteration]
-inherits = "release"
+# Off, even the thin link-time optimization that rustc applies by default across the code
+# generation units of each crate: with that, a crate rebuilt after an edit generates about half of
+# its units again or more. `release-lto` sets its own. See ADR-00066.
 lto = "off"
 
-# The actual release build
+# The shipped binaries' build
 [profile.release-lto]
 inherits = "release"
 incremental = false

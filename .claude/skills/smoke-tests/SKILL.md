@@ -22,7 +22,7 @@ All workers in a run share a single `loreserver` launched by `gw0`; secondary wo
 
 ### Build Mode (optional, `debug` or `release`)
 
-Pass the literal token `debug` or `release` to set the Cargo build profile. If omitted, the mode is `release`, for a filtered run and a full run alike, as `docs/developing/code-standards/testing.md` describes in *Build profile*: the release profile compiles incrementally, and one build serves every test run.
+Pass the literal token `debug` or `release` to set the Cargo build profile. If omitted, the mode is `release`, for a filtered run and a full run alike, as `docs/developing/code-standards/testing.md` describes in *Build profile*: the release profile compiles incrementally and without link-time optimization, and one build serves every test run.
 
 ### Test Filter (optional)
 
