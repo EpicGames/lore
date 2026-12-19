@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! What a process logs when it reports its runtime, shared by the test binaries that build one.
+//! What a process logs when it reports its runtime, shared by the tests that build one.
 use lore_base::log::LoreLogLevel;
 use parking_lot::Mutex;
 

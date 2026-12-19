@@ -19,7 +19,7 @@
 //! A benchmark prints the fastest and the median time of a call, in microseconds, for each side of
 //! a comparison; its doc says what each side reads. The allocation report counts with the
 //! `allocount.c` interposer preloaded and the system allocator selected, as
-//! `lore-revision/tests/path_allocations.rs` does, and prints no figure without them:
+//! `lore-revision/tests/standalone/path_allocations.rs` does, and prints no figure without them:
 //!
 //! ```text
 //! gcc -shared -fPIC -O2 -o /tmp/libcount.so scripts/allocations/allocount.c

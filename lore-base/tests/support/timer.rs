@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Checks on the timer a runtime keeps, shared by the test binaries that build a core runtime.
+//! Checks on the timer a runtime keeps, shared by the tests that build a core runtime.
 use std::pin::Pin;
 use std::sync::mpsc::RecvTimeoutError;
 use std::task::Context;

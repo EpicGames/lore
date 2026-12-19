@@ -3,8 +3,8 @@
 //! The crate's tests that can share a process, as one integration-test binary.
 //!
 //! They link the library as an ordinary dependency instead of compiling it a
-//! second time in test mode. A test that needs a process of its own goes in a
-//! separate `tests/*.rs` file instead.
+//! second time in test mode. A test that needs a process of its own goes in the
+//! `tests/standalone/` binary instead.
 
 mod auth;
 mod branch;
@@ -14,8 +14,12 @@ mod cancel;
 mod check_sweep;
 mod close_race;
 mod file;
+mod file_write;
+mod in_memory;
 mod log;
+mod metadata;
 mod remote;
+mod remote_message;
 mod repository;
 mod revision;
 mod revision_graph;
@@ -25,7 +29,7 @@ mod service;
 mod shared_store;
 mod spawn_inventory;
 mod storage;
-#[path = "../test_util.rs"]
+#[path = "../support/test_util.rs"]
 mod test_util;
 
 /// Held by each test that listens on or connects to this process's service socket. The name is

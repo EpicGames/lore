@@ -4,7 +4,7 @@
 //! The filter workload the benchmarks share.
 //!
 //! Lives under `tests/support/` so cargo does not build it as a test target of
-//! its own; each benchmark pulls it in with `#[path]`.
+//! its own; the standalone binary's `main.rs` declares it with `#[path]`.
 
 #![allow(dead_code)]
 

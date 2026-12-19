@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """What a view change costs, against the clone it replaces.
 
-Reports rather than asserts, for the reason `lore-revision/tests/path_allocations.rs`
+Reports rather than asserts, for the reason `lore-revision/tests/standalone/path_allocations.rs`
 gives: the numbers are measurements to compare across changes, and a threshold
 would either be loose enough to catch nothing or tight enough to break on an
 unrelated change somewhere else in the client.

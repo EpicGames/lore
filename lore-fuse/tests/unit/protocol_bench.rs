@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! Protocol benchmarks and the zero-message-open measurement (spec: "Protocol layer",
-//! "Performance targets"). The per-opcode zero-allocation assertion is `tests/protocol_bench.rs`.
+//! "Performance targets"). The per-opcode zero-allocation assertion is `tests/standalone/protocol_bench.rs`.
 
 use std::io::Read as _;
 use std::path::PathBuf;

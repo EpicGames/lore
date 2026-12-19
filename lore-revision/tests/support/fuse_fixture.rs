@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT
 //! Shared fixture for FUSE provider tests: a committed, disk-backed `State`
 //! built from a small file tree, using the `stage` + `commit_boxed` pattern
-//! at `tests/path_allocations.rs`.
+//! at `tests/standalone/path_allocations.rs`.
 //!
-//! Mounted by path into the unit binary and into the FUSE binaries that need a process of their
-//! own; each mounts `tests/helper.rs` as `crate::helper`, whose fixtures this re-exports.
+//! Mounted by path into the unit binary and into the standalone binary; each mounts
+//! `tests/support/helper.rs` as `crate::helper`, whose fixtures this re-exports.
 #![allow(dead_code)]
 
 use std::path::PathBuf;

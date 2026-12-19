@@ -222,7 +222,7 @@ The trust model does not change for on-disk instances. For SWFS:
 - The mount serves content from the local immutable store, which verifies what it reads as it does for any other read. A user writing into the mount writes into SWFS's write directory and never into Lore's stores.
 - SWFS calls into Lore through C callbacks (`handle_redirect!` in `api_interface.rs`). Each callback looks up its interface by handle, enters the `HandleGate`, and dereferences raw pointers that SWFS provides. The safety of those dereferences depends on SWFS honoring the contracts in `swfs.h`. A misbehaving driver is inside the trust boundary, as any kernel driver is. A close never frees the handle under a callback: `HandleGate` (`lore-revision/src/fs/swfs/handle_gate.rs`) keeps the native handle open for every call and callback in progress, and refuses new ones once a close begins.
 - Mount paths and SWFS paths are parsed through `MountPath` and `SwfsPath` (`swfs/paths.rs`) before being resolved against the `State`. A path that names no node resolves to nothing, not to a host path.
-- Lore refuses to delete or move an SWFS instance in a way that would remove a mounted instance's `.lore` out from under it (`lore-revision/tests/instance_delete_swfs_guard.rs`).
+- Lore refuses to delete or move an SWFS instance in a way that would remove a mounted instance's `.lore` out from under it (`lore-revision/tests/standalone/instance_delete_swfs_guard.rs`).
 
 ## Privacy Considerations
 

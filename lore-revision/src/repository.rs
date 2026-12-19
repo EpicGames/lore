@@ -916,7 +916,7 @@ pub struct RepositoryContextCreationArgs {
 
 /// Stops the flush [`RepositoryContext::try_spawn_post_command_flush`] spawns, once armed, before
 /// it flushes anything, whichever task or thread spawned it. Process-wide, so a test that arms it
-/// runs in a binary of its own.
+/// runs in a process of its own.
 #[cfg(feature = "test-util")]
 pub static POST_COMMAND_FLUSH: std::sync::LazyLock<crate::test_util::ArmedPause> =
     std::sync::LazyLock::new(crate::test_util::ArmedPause::default);

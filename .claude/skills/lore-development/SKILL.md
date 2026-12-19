@@ -38,7 +38,7 @@ Follow the standards in [Guidance](#guidance) that apply to the code.
 1. Run `cargo check` and `cargo +nightly fmt --all` after each meaningful edit.
 2. Read `testing.md` before building or running any test, and build and run tests as it describes.
 3. Write the tests with the code, as `testing.md` describes in *What a change tests*. A fix must start with a test that fails without it.
-4. Put Rust unit tests in the crate's `tests/unit/`, not an inline `#[cfg(test)]` module, and give a test its own `tests/*.rs` binary only when it needs its own process. Reach a private item only through the crate's `test-util` feature, usually with `#[lore_macro::test_pub]`, as `testing.md` describes.
+4. Put Rust unit tests in the crate's `tests/unit/`, not an inline `#[cfg(test)]` module, and put a test in the crate's `tests/standalone/` binary, starting with `lore_base::own_process!()`, only when it needs its own process. Reach a private item only through the crate's `test-util` feature, usually with `#[lore_macro::test_pub]`, as `testing.md` describes.
 5. Validate the finished work with the full unit test suite, run as `testing.md` describes, and `cargo clippy --all-targets -- -D warnings --no-deps`.
 6. After building, run `lore status --scan` over the whole tree. A build rewrites tracked files such as `Cargo.lock`, and CI fails a change that leaves them out.
 7. For a change to async code, read `async-futures.md` §10. You must measure the change against the base as it describes, and report the results in the commit message.

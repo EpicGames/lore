@@ -16,7 +16,7 @@ mod branch;
 #[path = "../support/branch_races.rs"]
 mod branch_races;
 /// The fixtures the crate's process-isolated tests include, shared with these.
-#[path = "../helper.rs"]
+#[path = "../support/helper.rs"]
 mod helper;
 mod orders;
 /// The repositories and ids of the races, shared with the unit tests.

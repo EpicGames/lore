@@ -75,6 +75,8 @@ lore-base = { path = ".", features = ["test-util"] }
 # round-trip through.
 bitcode = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true, features = ["std"] }
+# `#[serial]` over an async test, which `own_process!` names through the function it wraps.
+serial_test = { workspace = true }
 
 [build-dependencies]
 cc = "1.2.32"

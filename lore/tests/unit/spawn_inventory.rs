@@ -87,6 +87,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-base/src/runtime.rs", "runtime_flush_guarded_unless_cancelled", "runtime_spawn_guarded", Form::Direct, 1, Library),
     ("lore-base/src/runtime.rs", "runtime_shutdown_timeout", "Builder::new()", Form::Direct, 1, Library),
     ("lore-base/src/runtime.rs", "shutdown_block_on", "Builder::new()", Form::Direct, 1, Library),
+    ("lore-base/src/test_util/own_process.rs", "run_in_child_forwarding", "thread::spawn", Form::Direct, 2, Library),
     ("lore-credential/src/token_store.rs", "secret_from_secure_store", "lore_spawn_blocking!", Form::Direct, 1, Call),
     ("lore-credential/src/token_store.rs", "set_secret_in_store", "lore_spawn_blocking!", Form::Direct, 2, Call),
     ("lore-fuse/src/dispatch.rs", "defer", "lore_spawn!", Form::Direct, 1, Call),

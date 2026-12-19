@@ -6,8 +6,8 @@ edition = "2024"
 publish = false
 
 [lib]
-# The generated bindings hold no unit tests; the suites in tests/ are their own
-# targets. Set this back to build a harness for unit tests.
+# The generated bindings hold no unit tests; the suites are in tests/unit/, a
+# target of its own. Set this back to build a harness for unit tests.
 test = false
 
 [dependencies]

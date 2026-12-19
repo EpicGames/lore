@@ -219,7 +219,7 @@ first, lose the socket and leave dead endpoints.
   FLUSH, FSYNC, FSYNCDIR, FALLOCATE. RENAME and RENAME2 reach one `rename` method; RENAME passes
   flags 0.
   - A WRITE payload is a slice of the request buffer; dispatching a WRITE allocates nothing
-    (`tests/mount_read_write.rs`, `write_dispatch_allocates_nothing_after_warmup`).
+    (`tests/standalone/mount_read_write.rs`, `write_dispatch_allocates_nothing_after_warmup`).
   - The write-family `Filesystem` methods default to `default_errno`: `EROFS`, `ENOSYS` for
     FLUSH, FSYNC and FSYNCDIR, `EINVAL` for READLINK (`src/filesystem.rs`). The provider
     answers them from the filesystem State and `write/`, or with those defaults when it has no
@@ -583,7 +583,7 @@ State is rebuilt at every mount.
   three quarters of the budget (`evict`, `write.rs`); FORGET closes the inode's
   (`take_forgotten`, `write.rs`). READ and WRITE of an open local file allocate nothing
   (`read_and_write_of_an_open_local_file_allocate_zero`,
-  `lore-revision/tests/fuse_allocations.rs`).
+  `lore-revision/tests/standalone/fuse_allocations.rs`).
 - **WRITE.** A WRITE to a local file brackets its host write with the inode's write generation,
   one add before and one after, under the inode's read guard, having checked there that the
   inode is still local and its descriptor the cached one (`host_write`, `write.rs`); otherwise
@@ -827,10 +827,11 @@ State is rebuilt at every mount.
   `write/` answers `NotSupported` (`FuseOperation::writable`, `operation.rs`).
 - **Desktop trash.** GNOME's `gvfsd-trash` treats every lore mount as a volume of its own and looks
   up `.Trash` and `.Trash-<uid>` in its root (`loading_a_fuse_instance_never_enters_the_mount`,
-  `lore-revision/tests/fuse_mount/needs_fuse.rs`), and any file created there, which a debug build's unmount
-  invalidates again. A file-manager delete in a FUSE instance may therefore create `.Trash-<uid>` at
-  the repository root, where status shows it; an ordinary instance uses `~/.local/share/Trash`. The
-  `x-gvfs-notrash` mount option would opt out, but `fusermount3` fails to set it (lore-9fr).
+  `lore-revision/tests/standalone/fuse_mount/needs_fuse.rs`), and any file created there, which a
+  debug build's unmount invalidates again. A file-manager delete in a FUSE instance may therefore
+  create `.Trash-<uid>` at the repository root, where status shows it; an ordinary instance uses
+  `~/.local/share/Trash`. The `x-gvfs-notrash` mount option would opt out, but `fusermount3` fails
+  to set it (lore-9fr).
 - **STATFS** adds the size of the file system holding `write/` and reports its free blocks and
   inodes (`statfs_with_local`, `write.rs`).
 
@@ -1083,7 +1084,7 @@ dropped on FORGET, and evicted by CLOCK when all inodes together exceed 64 MiB. 
 and decoded once, and later READs inside it copy from memory. A file of one fragment keeps nothing:
 each READ loads it. A READ the caches serve whole finishes before its first await, and allocates
 nothing (`hot_read_of_an_uncompressed_fragmented_file_allocates_zero`,
-`lore-revision/tests/fuse_allocations.rs`).
+`lore-revision/tests/standalone/fuse_allocations.rs`).
 
 **Parallel leaf loads.** What a READ still needs loads side by side: one job runs inline, several
 run as tasks in a `JoinSet`. Tasks own their buffers, so a deadline or INTERRUPT that drops the
@@ -1502,7 +1503,7 @@ figures include cloning (1.9-2.1 s). Seconds:
 
 ### Milestone 3
 
-**Warm LOOKUP while the tree changes.** These are the `lore-revision/tests/fuse_lookup_latency.rs` tests at r1531:
+**Warm LOOKUP while the tree changes.** These are the `lore-revision/tests/standalone/fuse_lookup_latency.rs` tests at r1531:
 - the build: release, pinned to the P-cores (`taskset -c 0-11`), with `LORE_QUIET_MACHINE=1`;
 - the workload: 2,000 LOOKUPs of names in one of four 2,000-entry directories;
 - the runs: three, each gated on a quiet machine, on 2026-10-02.
@@ -1524,7 +1525,7 @@ The budget is p50 < 20 µs and p99 < 100 µs. The tests:
 - **Under writes and during a sync, the tail is listing rebuilds.** A LOOKUP that lands on a listing a RENAME, a copy-up or a swap dropped waits 1.0-1.8 ms for the rebuild. Without those LOOKUPs, during a sync's p99 is 34-57 µs. The chain log (lore-dev) removed these rebuilds; see Milestone 3 follow-ups below.
 - **Among creates, the tail is the attached-since walk.** A name attached since its listing was built is found through the State's block lookup.
 
-**Allocations per request** (`create_unlink_and_rename_stay_within_their_budget`, `lore-revision/tests/fuse_allocations.rs`, r1531):
+**Allocations per request** (`create_unlink_and_rename_stay_within_their_budget`, `lore-revision/tests/standalone/fuse_allocations.rs`, r1531):
 - CREATE allocates 5, UNLINK 6 and RENAME 2, each exactly its budget.
 - CREATE allocates the same over a tree that records file metadata
   (`create_over_a_tree_recording_file_metadata_stays_within_its_budget`).
@@ -1595,7 +1596,7 @@ After each step the FUSE instance matched an ordinary one byte for byte, and eac
 - a conflicting merge leaving markers, its resolve refused while they stay, then resolved, committed and pushed;
 - a service restart remounting with a local edit kept.
 
-**Allocations per request** (`lore-revision/tests/fuse_allocations.rs`, r1624, 300 runs under load):
+**Allocations per request** (`lore-revision/tests/standalone/fuse_allocations.rs`, r1624, 300 runs under load):
 - CREATE 4 (budget 5) and RENAME at most 2 (budget 2): the copy-up gates' shards are sized at open (lore-8kr).
 - UNLINK by case (lore-udt):
 
@@ -1607,7 +1608,7 @@ After each step the FUSE instance matched an ordinary one byte for byte, and eac
 
 - Warm LOOKUP, GETATTR, READDIRPLUS and READ allocate nothing.
 
-**Warm LOOKUP while the tree changes, with the chain log** (lore-dev), at r1580. The tests are the same as above (`lore-revision/tests/fuse_lookup_latency.rs`), run with `bench/m2/latency.sh`, three runs through `bench/m3/quiet-run.sh` on 2026-10-03.
+**Warm LOOKUP while the tree changes, with the chain log** (lore-dev), at r1580. The tests are the same as above (`lore-revision/tests/standalone/fuse_lookup_latency.rs`), run with `bench/m2/latency.sh`, three runs through `bench/m3/quiet-run.sh` on 2026-10-03.
 
 | Case | p50 | p99 | p99 of LOOKUPs that met no listing rebuild | LOOKUPs that met a rebuild |
 |---|---|---|---|---|

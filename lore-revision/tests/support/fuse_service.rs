@@ -3,9 +3,11 @@
 //! Real-mount helpers shared by the FUSE service tests: a service-like mount manager, FUSE
 //! instances on a shared store, an OS twin to commit from, and mount-table probes.
 //!
-//! Mounted by `tests/fuse_mount.rs`, beside `crate::helper` and `crate::fuse_test_util`, whose
-//! fixtures and probes this re-exports. Tests take `SERIAL`: they share the process-wide
-//! `MountManagerState` and the `LORE_GLOBAL_PATH` override.
+//! Declared by `tests/standalone/main.rs` for `fuse_mount`, beside `crate::helper` and
+//! `crate::fuse_test_util`, whose fixtures and probes this re-exports. Tests take `SERIAL`, which
+//! orders the tests of one process: they would share the process-wide `MountManagerState` and the
+//! `LORE_GLOBAL_PATH` override. Each runs in a process of its own (`own_process!`), so in a normal
+//! run `SERIAL` never waits.
 #![allow(dead_code)]
 
 use std::os::unix::fs::MetadataExt as _;
@@ -48,7 +50,7 @@ pub const REMOTE_URL: &str = "lore://fuse-mount-test.invalid/repository";
 pub fn use_private_global_dir() {
     GLOBAL_DIR.get_or_init(|| {
         let dir = TempDir::new("lore-fuse-mount-global-");
-        // SAFETY: every test in this binary holds `SERIAL` while this runs, and nothing in this
+        // SAFETY: every test of this process holds `SERIAL` while this runs, and nothing in this
         // process reads the environment concurrently with the first call.
         unsafe { std::env::set_var("LORE_GLOBAL_PATH", dir.path()) };
         dir

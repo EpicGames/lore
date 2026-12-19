@@ -66,6 +66,10 @@ lore-fuse = { path = "../lore-fuse" }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 lore-fuse = { path = "../lore-fuse", features = ["test-util"] }
 
+# `#[serial(swfs_mount)]`, which keeps the standalone tests that mount SWFS one at a time.
+[target.'cfg(all(target_family = "windows", target_arch = "x86_64"))'.dev-dependencies]
+serial_test = { workspace = true }
+
 [[example]]
 name = "state_bench"
 path = "examples/state_bench/main.rs"

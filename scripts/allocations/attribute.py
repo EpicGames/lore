@@ -6,16 +6,20 @@ those frames as instruction pointers relative to the load base. A size of u64::M
 free.
 
 A test brackets the work it measures by allocating a block of size 0xABCD either side of it
-(see `mark_window` in `lore-revision/tests/path_allocations.rs`), because the fixture around
+(see `mark_window` in `lore-revision/tests/standalone/path_allocations.rs`), because the fixture around
 the work allocates far more than the work does. Records between the first two markers are the
 ones being measured.
 
 Each allocation is charged to the shallowest frame in `lore-revision/src` that is not the
 allocator itself, which is the line that asked for the memory:
 
-    LORE_ALLOCATOR=tracking LORE_SCAN_FILES=200 \
-        target/debug/deps/path_allocations-<hash> a_scan_of_an_unchanged_tree --test-threads=1
-    python3 scripts/allocations/attribute.py allocations.dmp target/debug/deps/path_allocations-<hash> 200
+    test=path_allocations::tests::a_scan_of_an_unchanged_tree_reports_its_allocations
+    LORE_ALLOCATOR=tracking LORE_SCAN_FILES=200 LORE_TEST_OWN_PROCESS=$test \
+        target/debug/deps/standalone-<hash> $test --exact --ignored
+    python3 scripts/allocations/attribute.py allocations.dmp target/debug/deps/standalone-<hash> 200
+
+(`LORE_TEST_OWN_PROCESS`, naming the test, runs it in place rather than in a child process, so
+one process writes the dump.)
 
 Needs a debug build: a release build inlines the walk into anonymous async frames that carry
 no usable line. It also needs `MAX_CALLSTACK_FRAMES` in `lore-base/src/allocator/tracking.rs`

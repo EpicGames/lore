@@ -5,6 +5,7 @@ mod access_recorder;
 mod allocations;
 mod attr;
 mod bench;
+mod bench_summary;
 mod clock;
 mod clone;
 mod counts;
@@ -32,7 +33,7 @@ mod vs_ext4_bench;
 mod write;
 mod write_mount;
 
-// Fixtures shared with the FUSE binaries that need a process of their own.
+// Fixtures shared with the FUSE tests that need a process of their own.
 #[path = "../../../support/bench_stats.rs"]
 mod bench_stats;
 #[path = "../../../support/fuse_fixture.rs"]

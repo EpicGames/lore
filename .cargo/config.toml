@@ -111,7 +111,7 @@ LORE_USE_SERVICE = "0"
 # remembering it, which is the failure this guards against — `LORE_SERVICE_SOCKET`
 # was added for exactly this and the first Rust test to call `stop` still went to
 # the default. A target that runs concurrently with another names its own on top
-# of this, as `lore/tests/service_api.rs` does.
+# of this, as `lore/tests/standalone/service_api.rs` does.
 #
 # Applies to `cargo run` too, and should: the binary cargo just built is not the
 # one a machine's service is running, so sharing a socket would have it served by

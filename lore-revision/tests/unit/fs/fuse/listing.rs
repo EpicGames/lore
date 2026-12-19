@@ -378,7 +378,7 @@ fn placeholder_address(marker: u64) -> Address {
 /// A repository over the same stores, path, id and instance id as `fixture`'s,
 /// but with `globs` loaded into the view slot instead of an empty default.
 ///
-/// Inlines what `tests/helper.rs`'s `test_filter_context` does, since that
+/// Inlines what `tests/support/helper.rs`'s `test_filter_context` does, since that
 /// helper takes a `&TestRepository` and `fuse_fixture::committed` does not
 /// hand one back (it consumes it building `FuseFixture`). A leading `!`
 /// re-includes, exactly as it does in an authored view file.

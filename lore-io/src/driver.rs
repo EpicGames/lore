@@ -32,7 +32,7 @@
 //! binds a concrete type and the call inlines as any inherent method would; no vtable exists on
 //! this path.
 //!
-//! What the arms cannot check is behaviour, which is what `tests/conformance.rs` is for: adding a
+//! What the arms cannot check is behaviour, which is what `tests/unit/conformance.rs` is for: adding a
 //! backend to its `drivers()` list runs every case against it.
 use std::fs::File;
 use std::path::Path;

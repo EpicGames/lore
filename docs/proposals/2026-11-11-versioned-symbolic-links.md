@@ -412,7 +412,7 @@ Before each operation, confirm with a separate check that no directory above the
 
 ### Junctions for directory targets on Windows
 
-Without the privilege, write a junction for a directory target, since Windows creates one without a privilege ([`conformance.rs`](../../lore-io/tests/conformance.rs)), and a sentinel only for a file target.
+Without the privilege, write a junction for a directory target, since Windows creates one without a privilege ([`conformance.rs`](../../lore-io/tests/unit/conformance.rs)), and a sentinel only for a file target.
 
 *Rejected because:* a junction stores an absolute path: its reparse data has no flag for a relative one, where a symbolic link's has ([`REPARSE_DATA_BUFFER`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_reparse_data_buffer)). After a plain copy, a restore or a change of drive letter, a junction leads into another instance, as when a build farm copies one prepared working tree to each agent, which breaks Goal 3 for every tool but Lore. Keeping junctions pointing into their own instance would mean re-creating them whenever an instance is registered at a new path, by `lore repository update-path`, an instance move or a copy-on-write instance clone: a walk of the tree at every registration, even one with no symbolic links, amendments to both of those proposals, and ordering against commands running in the instance. Build tools that canonicalize paths would also see the instance's absolute location. A later proposal can add junctions if Windows machines without Developer Mode turn out to need directory symbolic links.
 

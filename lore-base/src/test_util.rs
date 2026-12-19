@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 //! Temporary directories and files for the tests, [`file_identity`], which tells a file written in
 //! place from one replaced, [`CLOSED_PORT`], a loopback port that refuses connections, and
-//! [`allocations`], the process's allocation count where an interposer counts them.
+//! [`allocations`], the process's allocation count where an interposer counts them, and
+//! [`own_process`], which runs a test in a process of its own.
 //!
 //! [`TempDir`], and [`TempFile`] for a single file, are the only way a test asks
 //! for scratch space on disk. Names carry a random suffix, so a test is isolated
@@ -24,6 +25,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+
+pub mod own_process;
 
 /// The environment variable that keeps test directories on disk.
 pub const KEEP_TEST_DATA_VAR: &str = "LORE_KEEP_TEST_DATA";

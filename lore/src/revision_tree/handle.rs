@@ -293,7 +293,7 @@ pub(crate) fn lookup(handle: LoreRevisionTree) -> Option<Arc<RevisionTreeInterna
 /// Test-only helper: whether `handle` is still registered. `#[doc(hidden)]` keeps it
 /// out of the public surface, mirroring `storage::handle::immutable_for_test`.
 ///
-/// `lore/tests/shutdown.rs` reads the registry directly because no verb can report on
+/// `lore/tests/standalone/shutdown.rs` reads the registry directly because no verb can report on
 /// it once `lore::shutdown` has taken the runtimes down.
 #[doc(hidden)]
 pub fn is_registered_for_test(handle: LoreRevisionTree) -> bool {

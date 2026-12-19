@@ -30,7 +30,7 @@ cargo build --release -p lore-client > "$M2_OUT/final-$tag-release.log" 2>&1 \
 { mkdir -p "$(dirname "$bin")" && cp target/release/lore "$bin"; } || { note "copy failed"; exit 1; }
 note "binary $bin at $(lore history 1 --oneline --offline 2> /dev/null | head -1)"
 # Built here, so latency.sh's own build inside the quiet run finds it current.
-cargo test --release -p lore-revision --test fuse_lookup_latency --no-run \
+cargo test --release -p lore-revision --test standalone --no-run \
     > "$M2_OUT/final-$tag-latency-build.log" 2>&1 || { note "latency build failed"; exit 1; }
 
 for i in 1 2 3; do

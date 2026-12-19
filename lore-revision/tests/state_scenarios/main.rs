@@ -31,7 +31,7 @@ mod hazards;
     unused_imports,
     reason = "shared with the unit tests, which use what these scenarios do not"
 )]
-#[path = "../helper.rs"]
+#[path = "../support/helper.rs"]
 mod helper;
 mod hooks;
 mod invariants;

@@ -14,7 +14,7 @@ source "$(dirname "$0")/common.sh"
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 out="$M2_OUT/latency-${1:-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$out"
-(cd "$root" && cargo test --release -p lore-revision --test fuse_lookup_latency --no-run) \
+(cd "$root" && cargo test --release -p lore-revision --test standalone --no-run) \
     > "$out/build.log" 2>&1 || { echo "build failed: $out/build.log"; exit 1; }
 binary=$(sed -n 's/.*Executable .*(\(.*\))$/\1/p' "$out/build.log" | tail -1)
 # Cargo prints the path relative to the workspace, or absolute when the target directory is outside it.

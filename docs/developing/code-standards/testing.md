@@ -7,7 +7,7 @@ This document defines the standard patterns for testing across the Lore codebase
 | Type | Location | Framework | Purpose |
 | --- | --- | --- | --- |
 | **Unit tests** | `tests/unit/` in each crate | Rust/tokio | Module-level testing |
-| **Standalone tests** | `tests/<name>.rs` in each crate | Rust/tokio | Tests that need a process of their own |
+| **Standalone tests** | `tests/standalone/` in each crate | Rust/tokio | Tests that need a process of their own |
 | **Smoke tests** | `scripts/test/` | Python/pytest | CLI and server testing |
 | **Load tests** | Internal infrastructure | Internal harness | Performance testing |
 
@@ -130,7 +130,16 @@ Set `[lib] test = false` in the crate's `Cargo.toml` once no inline test is left
 
 ### One binary, unless a test needs its own process
 
-All tests in `tests/unit/` share one process, as the tests of an inline module do. A test that needs a process of its own goes in a separate `tests/<name>.rs` file, which cargo builds as its own binary: one that changes process-wide state other tests would observe, or that exercises process-level behavior such as the library's shutdown. Keep these few. Every file directly in `tests/` is another binary to compile and link, and none of that is cached.
+All tests in `tests/unit/` share one process, as the tests of an inline module do. A test that needs a process of its own goes in the crate's `tests/standalone/` binary: one that changes process-wide state other tests would observe, or that exercises process-level behavior such as the library's shutdown. It starts with `lore_base::own_process!()`, which a test that mounts FUSE puts after `lore_fuse::skip_without_fuse!()`. The macro runs the test in a child process of that binary that runs it alone, and the test passes or fails as the child does (`lore_base::test_util::own_process`). A test that returns a value names the value to return once the child has passed, as in `own_process!(Ok(()))`, and the macro is not for a `#[should_panic]` test. The binary's harness is the standard one, so it lists, filters and runs tests as any test binary does, and its tests run side by side, each in its own child. A module of the binary holds the tests of one concern, and its documentation says what process-wide state or behavior they need the process for. Keep these few.
+
+Don't add a file directly to `tests/`. Every such file is another binary to compile and link against the whole workspace below the crate, and none of that is cached. A fixture shared by several modules goes in `tests/support/`, and the binary's `main.rs` declares it once.
+
+```bash
+# One test of a crate's standalone binary, or the tests of one of its modules
+cargo test --release -p lore --test standalone service_api::
+```
+
+Every process of the binary runs its constructors. A `#[ctor::ctor]` that sets process-wide state for the tests of one module returns at once unless `lore_base::test_util::own_process::runs_test_of(module_path!())` says the process runs one of them. A test that starts the binary again to run another test names it with `own_process::test_in(module_path!(), "<test>")`.
 
 ### Test helpers
 
@@ -265,8 +274,8 @@ async fn test_with_isolated_state() {
 
 **Key files:**
 
-- `lore-revision/tests/helper.rs` — `test_store_create()`, `setup_test_execution()`.
-- `lore-revision/tests/<name>.rs` — Tests that need a process of their own, each its own binary.
+- `lore-revision/tests/support/helper.rs` — `test_store_create()`, `setup_test_execution()`.
+- `lore-revision/tests/standalone/` — Tests that need a process of their own, each run in a process of its own.
 - `lore-integration-tests/` — Tests against real infrastructure, without mocking
 
 ### Scratch space on disk
@@ -312,7 +321,7 @@ the Rust equivalent of the smoke tests' `--keep-test-data`. The prefix is all
 there is to identify one afterwards, so give it the test's name wherever several
 tests in a module would otherwise share it.
 
-A test that moves the external root needs its global directory and its targets on one volume, outside any Lore working tree, on a file system the move reads as local and durable. It makes them in the base `lore_io::test_util::verified_scratch_base` finds, through `verified_temp_dir` in `lore-revision/tests/helper.rs`, or with the `verified_volume` marker in the smoke tests: the system temp directory where it qualifies, else the build's temp directory, else `lore-test-scratch` beside the outermost working tree that holds the build. The last lies outside pytest's base temp directory, so the session sweep doesn't reach it: the process that chose it removes it once empty as it exits, a Rust test binary only on Unix. Where no candidate qualifies, the test fails, naming each.
+A test that moves the external root needs its global directory and its targets on one volume, outside any Lore working tree, on a file system the move reads as local and durable. It makes them in the base `lore_io::test_util::verified_scratch_base` finds, through `verified_temp_dir` in `lore-revision/tests/support/helper.rs`, or with the `verified_volume` marker in the smoke tests: the system temp directory where it qualifies, else the build's temp directory, else `lore-test-scratch` beside the outermost working tree that holds the build. The last lies outside pytest's base temp directory, so the session sweep doesn't reach it: the process that chose it removes it once empty as it exits, a Rust test binary only on Unix. Where no candidate qualifies, the test fails, naming each.
 
 In the Rust tests a candidate qualifies wherever it lies outside every working tree, whatever its file system, and the base is a directory of the test process's own inside it, which the process trusts from then on through `lore_io::test_util::trust_scratch`. That arms the test point `lore_io::test_util::is_trusted_scratch`: the base reads as local, and passes the rule on a new root's parent and the rule that a root is the user's alone. The tests therefore run under any umask, on any file system that passes the capability probe of a move. A test of the locality check or of those rules uses a path outside the base: `/dev/shm` for a file system Lore hasn't verified, or a `TempDir` whose access the test sets. On Windows the process leaves its base behind, empty, as it does `lore-test-scratch`. The smoke tests run the shipped binary, which has no test point, so on Linux their candidate also has to be on a file system Lore verifies.
 
@@ -454,11 +463,12 @@ service process, so the client relaying to it blocks until the per-test timeout
 kills the worker. A machine without the driver should deselect the tests with
 `-m "smoke and not swfs"`.
 
-The Rust tests that mount SWFS, such as `lore-revision/tests/swfs_freeze.rs`,
+The Rust tests that mount SWFS, such as those in `lore-revision/tests/standalone/swfs_freeze.rs`,
 compile for Windows x86-64 only and have the same two preconditions. A machine
 without the driver sets `LORE_TEST_NO_SWFS=1`, and they return at once, passing
 without testing anything. A new Rust test that mounts SWFS must check
-that variable first.
+that variable before it mounts, and takes `#[serial_test::serial(swfs_mount)]` so that the
+tests of the binary mount one at a time.
 
 ### Running the FUSE tests
 
@@ -646,5 +656,5 @@ Wall-clock benchmarks on a shared machine vary by more than the regressions wort
 8. **Mark tests** with `@pytest.mark.smoke` for smoke test runs.
 9. **Use `offline=True`** for operations that don't need the server.
 10. **Feature-gate integration tests** that require external dependencies.
-11. **Put Rust unit tests in `tests/unit/`**, with `[lib] test = false`. Give a test its own `tests/*.rs` binary only when it needs its own process, and reach private items only through the `test-util` feature, usually with `#[lore_macro::test_pub]`.
+11. **Put Rust unit tests in `tests/unit/`**, with `[lib] test = false`. Put a test in `tests/standalone/`, starting with `lore_base::own_process!()`, only when it needs its own process, and reach private items only through the `test-util` feature, usually with `#[lore_macro::test_pub]`.
 12. **Build and run tests on a release build**, one test or a full suite, unit and smoke alike (see [Build profile](#build-profile)).

@@ -253,7 +253,7 @@ Cold, the two backends tie on the 64 KiB phase — both saturate a SATA SSD at 4
 - `lore-io/src/file.rs::IoFile`, `::OpenOptions` — the positional handle operations.
 - `lore-io/src/dir.rs::DirStream`, `::DirEntry` — the chunked listing and what an entry describes.
 - `lore-io/src/find.rs::Search` — the Windows directory search, and how a find record becomes an entry.
-- `lore-io/tests/conformance.rs` — the semantic reference every backend must satisfy; new backends join the `drivers` list.
+- `lore-io/tests/unit/conformance.rs` — the semantic reference every backend must satisfy; new backends join the `drivers` list.
 - `lore-io/examples/bench.rs` — the comparison against `spawn_blocking` and against `tokio::fs`, one engine per process. Results, protocol and experiments are in `lore-io/BENCHMARKS.md`, alongside `examples/pool-sweep.sh` for the cap sweep and `examples/build-ab.sh` for an A/B of two builds.
 - `lore-base/src/runtime.rs` — the core and net runtime accessors and the thread budget the engine is sized against.
 

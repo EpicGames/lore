@@ -199,7 +199,7 @@ The release profile keeps debug assertions, so checks wanted only under test sit
 
 ### Measurement
 
-A change can cost instructions without failing any test, so the node operations are measured as well as tested. Two benchmarks drive them the way their callers do: `state_bench` in `lore-revision/examples/` for the served, swap, discard and `Unserved` workloads, and `revision_tree_bench` in `lore/examples/` for the C API's verbs. Both refuse to build with `state-hooks`. Under `perf stat` they count instructions across each workload's operations alone, and a change to the module is compared workload by workload against a baseline revision. `state_bench --sizes` reports the sizes of the main records, tests assert size budgets for the futures of block lookups, and `lore-revision/tests/fuse_allocations.rs` holds the per-request allocation budgets of the VFS provider for Linux.
+A change can cost instructions without failing any test, so the node operations are measured as well as tested. Two benchmarks drive them the way their callers do: `state_bench` in `lore-revision/examples/` for the served, swap, discard and `Unserved` workloads, and `revision_tree_bench` in `lore/examples/` for the C API's verbs. Both refuse to build with `state-hooks`. Under `perf stat` they count instructions across each workload's operations alone, and a change to the module is compared workload by workload against a baseline revision. `state_bench --sizes` reports the sizes of the main records, tests assert size budgets for the futures of block lookups, and `lore-revision/tests/standalone/fuse_allocations.rs` holds the per-request allocation budgets of the VFS provider for Linux.
 
 ### Trade-offs
 

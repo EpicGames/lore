@@ -17,19 +17,13 @@ name = "integration"
 path = "tests/integration.rs"
 required-features = ["integration_tests"]
 
-# Its own target rather than a module of the suite: it installs a process-wide GC event sink
-# provider, which takes the first registration and would otherwise race the suite's own.
-# Needs no service from compose.yaml, so it is not behind `integration_tests`.
+# The tests that need a process of their own, each run in a child process of this binary: those
+# of a process-wide GC event sink provider, which takes the first registration and would otherwise
+# race the suite's own, and those of `LORE_STORE_RETAIN`, which a process reads once. They need no
+# service from compose.yaml, so they are not behind `integration_tests`.
 [[test]]
-name = "store_gc_trigger"
-path = "tests/store_gc_trigger_test.rs"
-
-# Its own target: whether a process retains its stores is read once per process, so each test
-# runs in a copy of this binary started with `LORE_STORE_RETAIN` set or removed. Needs no service
-# from compose.yaml, so it is not behind `integration_tests`.
-[[test]]
-name = "store_retention"
-path = "tests/store_retention_test.rs"
+name = "standalone"
+path = "tests/standalone/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }

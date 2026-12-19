@@ -1205,4 +1205,4 @@ operation and is faster, so syscall count cannot be what separates them.
   replacing `std::fs` and `tokio::fs`.
 - `docs/proposals/2026-07-24-tokio-runtime-split-and-async-io.md` — the enhancement proposal this
   crate implements, including the thread-budget arithmetic these benchmarks validate.
-- `lore-io/tests/conformance.rs` — the semantic suite every backend passes.
+- `lore-io/tests/unit/conformance.rs` — the semantic suite every backend passes.

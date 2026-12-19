@@ -6,7 +6,7 @@
 //! Mounting needs the `EpicVFS` driver running, and hangs without it, so a machine without the
 //! driver sets `LORE_TEST_NO_SWFS`, which skips the test, as `-m "not swfs"` does the smoke
 //! tests. The mount manager, through which SWFS's callbacks find their mount, is made once in a
-//! process, so a binary holds one test that mounts through this fixture.
+//! process, so each test that mounts through this fixture runs in a process of its own.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
