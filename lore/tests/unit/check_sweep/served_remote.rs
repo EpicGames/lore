@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! A remote that serves the repositories of instances this process holds open, for the sweeps of
-//! the clone call.
+//! the clone call and of the merge family on an instance with a link.
 
 use std::path::Path;
 use std::sync::Arc;

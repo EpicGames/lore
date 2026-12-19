@@ -51,11 +51,13 @@ use lore_revision::runtime::Cancellation;
 use lore_revision::util::path::RelativePath;
 
 use super::Recorded;
+use super::add_and_commit_link;
 use super::assert_completed_once;
 use super::by_file;
 use super::distinct_sites;
 use super::globals_at;
 use super::instance_file;
+use super::online_at;
 use super::served_remote::ServedRecords;
 use super::served_remote::ServedRemote;
 use super::served_remote::serve;
@@ -273,15 +275,6 @@ struct Scanned {
     revision: Hash,
     local_latest: Hash,
     changed: BTreeSet<String>,
-}
-
-/// The globals of a call on the instance at `root` that reaches the remote, as calls on an instance
-/// a clone call did not prepare for working offline do.
-fn online_at(root: &Path) -> LoreGlobalArgs {
-    LoreGlobalArgs {
-        repository_path: root.display().to_string().into(),
-        ..LoreGlobalArgs::default()
-    }
 }
 
 /// What a status with scan reports of the instance at `root`, whose revision holds the files of
@@ -1020,20 +1013,7 @@ async fn served_source_with_link(root: &Path) -> ServedRemote {
     linked_instance(&linked, "linked").await;
     let remote = serve(&[(&source, "source"), (&linked, "linked")]).await;
     super::name_the_remote_at(&source, &remote.server);
-    let added = lore::link::add(
-        online_at(&source),
-        lore::link::LoreLinkAddArgs {
-            link: "linked".into(),
-            link_path: in_tree(&source, LINK),
-            source_path: "/".into(),
-            pin: format!("{}@1", lore_revision::branch::DEFAULT_DEFAULT_NAME).into(),
-            disable_branching: 1,
-        },
-        None,
-    )
-    .await;
-    assert_eq!(added, 0, "add the link");
-    stage_and_commit(&source, "the link").await;
+    add_and_commit_link(&source, LINK, true).await;
     remote
 }
 

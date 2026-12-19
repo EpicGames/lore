@@ -18,10 +18,12 @@
 //! call with no token, the listing of the working tree, a status with scan, the abort of a merge
 //! left in progress, and a stage and commit of a new file. A new process makes the same calls on a
 //! copy of the instance taken where the run left it, and each call reports there what it reports in
-//! this process. After a cancelled run, the swept call made again succeeds.
+//! this process. After a cancelled run, the swept call made again succeeds. The sweeps on an
+//! instance with a link, whose calls reach a remote, are in [`link`].
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::panic::Location;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,18 +32,21 @@ use std::sync::Mutex;
 use lore::interface::LoreArray;
 use lore::interface::LoreEventCallback;
 use lore::interface::LoreString;
+use lore_base::cancellation::test_util::Sweep;
 use lore_base::cancellation::test_util::end_sweep;
 use lore_base::cancellation::test_util::start_sweep;
 use lore_base::cancellation::test_util::start_sweep_at;
 use lore_base::error::Cancelled;
 use lore_base::test_util::TempDir;
+use lore_base::types::BranchId;
 use lore_base::types::Hash;
+use lore_base::types::RepositoryId;
 use lore_error_set::FfiError;
 use lore_revision::errors::UnhandledError;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::runtime::Cancellation;
 
-use super::PASSES;
 use super::assert_completed_once;
 use super::by_file;
 use super::copy_directory;
@@ -50,13 +55,21 @@ use super::distinct_sites;
 use super::flushed;
 use super::globals_at;
 use super::globals_with_token;
+use super::name_the_remote_at;
+use super::online_at;
+use super::served_remote::serve;
 use super::stage_and_commit;
+use super::stop_once_at_each;
 use super::working_tree;
 use super::write;
 use crate::call::test_support::recording_callback;
 
+mod link;
+
 /// The branch the sweeps merge into the default branch.
 const FEATURE: &str = "feature";
+/// The path at which the instance of the link sweeps mounts its linked repository.
+const LINK: &str = "lib";
 /// The file both branches change in the instance with a conflict.
 const BOTH: &str = "dir0/file0.txt";
 /// The file of several fragments the branch the sweeps merge rewrites, and its size: past the size
@@ -68,6 +81,10 @@ const LISTED_SIZE: usize = 640 * 1024;
 const NEW_PROCESS_INSTANCE: &str = "LORE_SWEEP_MERGE_NEW_PROCESS_INSTANCE";
 const NEW_PROCESS_CALL: &str = "LORE_SWEEP_MERGE_NEW_PROCESS_CALL";
 const NEW_PROCESS_REPORT: &str = "LORE_SWEEP_MERGE_NEW_PROCESS_REPORT";
+/// The variable naming, to a new process of this binary, the repositories the remote of the
+/// sweep's online calls serves, a line each of the name it serves one under and the path of the
+/// instance holding it, empty where the calls run offline.
+const NEW_PROCESS_SERVED: &str = "LORE_SWEEP_MERGE_NEW_PROCESS_SERVED";
 /// The test a new process of this binary runs.
 const NEW_PROCESS_TEST: &str = "check_sweep::merge::later_calls_in_a_new_process";
 
@@ -94,10 +111,10 @@ struct Diverged {
     main: Hash,
 }
 
-/// Switches the instance at `root` to `branch` at its latest revision.
-async fn switch(root: &Path, branch: &str) {
+/// Switches the instance `globals` name to `branch` at its latest revision.
+async fn switch(globals: LoreGlobalArgs, branch: &str) {
     let switched = lore::branch::switch(
-        globals_at(root),
+        globals,
         lore::branch::LoreBranchSwitchArgs {
             branch: branch.into(),
             revision: LoreString::default(),
@@ -110,10 +127,26 @@ async fn switch(root: &Path, branch: &str) {
     assert_eq!(switched, 0, "switch to {branch}");
 }
 
-/// An instance at `root` whose default branch and [`FEATURE`] each changed files after the
-/// revision [`FEATURE`] was made from. With `conflicting`, both changed [`BOTH`].
-async fn diverged_instance(root: &Path, conflicting: bool) -> Diverged {
-    crate::call::new_local_repository(root).await;
+/// Creates [`FEATURE`] on the instance `globals` name, with the branch ID `id` names, or a new one
+/// where `id` is empty.
+async fn create_feature(globals: LoreGlobalArgs, id: LoreString) {
+    let created = lore::branch::create(
+        globals,
+        lore::branch::LoreBranchCreateArgs {
+            branch: FEATURE.into(),
+            category: LoreString::default(),
+            id,
+            scope: LoreString::default(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(created, 0, "create the branch");
+}
+
+/// Writes the files of the revision [`FEATURE`] is made from in the working tree at `root`: a file
+/// in each of four directories, and [`LISTED`].
+fn write_base(root: &Path) {
     for index in 0..4 {
         write(
             root,
@@ -122,33 +155,45 @@ async fn diverged_instance(root: &Path, conflicting: bool) -> Diverged {
         );
     }
     write(root, LISTED, content_of_fragments(1, LISTED_SIZE));
-    stage_and_commit(root, "base").await;
-    let created = lore::branch::create(
-        globals_at(root),
-        lore::branch::LoreBranchCreateArgs {
-            branch: FEATURE.into(),
-            category: LoreString::default(),
-            id: LoreString::default(),
-            scope: LoreString::default(),
-        },
-        None,
-    )
-    .await;
-    assert_eq!(created, 0, "create the branch");
-    switch(root, FEATURE).await;
+}
+
+/// Writes the changes [`FEATURE`] makes in the working tree at `root`: one file changed, one added
+/// and [`LISTED`] rewritten, and, where `conflicting`, [`BOTH`] changed.
+fn write_feature_changes(root: &Path, conflicting: bool) {
     write(root, "dir1/file1.txt", "feature 1");
     write(root, "dir5/added.txt", "feature added");
     write(root, LISTED, content_of_fragments(2, LISTED_SIZE));
     if conflicting {
         write(root, BOTH, "feature 0");
     }
-    stage_and_commit(root, "feature").await;
-    let feature = super::latest_revision(root).await;
-    switch(root, lore_revision::branch::DEFAULT_DEFAULT_NAME).await;
+}
+
+/// Writes the changes the default branch makes after [`FEATURE`] is made in the working tree at
+/// `root`: one file changed, and, where `conflicting`, [`BOTH`] changed otherwise.
+fn write_main_changes(root: &Path, conflicting: bool) {
     write(root, "dir2/file2.txt", "main 2");
     if conflicting {
         write(root, BOTH, "main 0");
     }
+}
+
+/// An instance at `root` whose default branch and [`FEATURE`] each changed files after the
+/// revision [`FEATURE`] was made from. With `conflicting`, both changed [`BOTH`].
+async fn diverged_instance(root: &Path, conflicting: bool) -> Diverged {
+    crate::call::new_local_repository(root).await;
+    write_base(root);
+    stage_and_commit(root, "base").await;
+    create_feature(globals_at(root), LoreString::default()).await;
+    switch(globals_at(root), FEATURE).await;
+    write_feature_changes(root, conflicting);
+    stage_and_commit(root, "feature").await;
+    let feature = super::latest_revision(root).await;
+    switch(
+        globals_at(root),
+        lore_revision::branch::DEFAULT_DEFAULT_NAME,
+    )
+    .await;
+    write_main_changes(root, conflicting);
     stage_and_commit(root, "main").await;
     let main = super::latest_revision(root).await;
     Diverged { feature, main }
@@ -200,6 +245,11 @@ enum SweptCall {
         ignore_links: bool,
         no_commit: bool,
     },
+    /// A merge of [`FEATURE`] into the default branch of the link at [`LINK`] alone, committed or
+    /// left staged.
+    MergeLink {
+        no_commit: bool,
+    },
     CherryPick {
         revision: Hash,
     },
@@ -209,6 +259,8 @@ enum SweptCall {
     MergeRestart,
     StageMerge,
     MergeAbort,
+    /// The abort of the merge of the link at [`LINK`] alone.
+    MergeAbortLink,
     MergeResolve,
     MergeResolveMine,
     MergeUnresolve,
@@ -231,19 +283,15 @@ impl SweptCall {
             } => {
                 lore::branch::merge_start(
                     globals,
-                    lore::branch::LoreBranchMergeStartArgs {
-                        branch: FEATURE.into(),
-                        message: "merge".into(),
-                        no_commit: no_commit.into(),
-                        link: LoreString::default(),
-                        ignore_links: ignore_links.into(),
-                        inherit_metadata: LoreArray::default(),
-                        link_paths: LoreArray::default(),
-                        link_messages: LoreArray::default(),
-                        metadata_keys: LoreArray::default(),
-                        metadata_values: LoreArray::default(),
-                        metadata_formats: LoreArray::default(),
-                    },
+                    merge_start_args(LoreString::default(), ignore_links, no_commit),
+                    callback,
+                )
+                .await
+            }
+            SweptCall::MergeLink { no_commit } => {
+                lore::branch::merge_start(
+                    globals,
+                    merge_start_args(LINK.into(), false, no_commit),
                     callback,
                 )
                 .await
@@ -292,6 +340,17 @@ impl SweptCall {
                 .await
             }
             SweptCall::MergeAbort => abort(globals, callback).await,
+            SweptCall::MergeAbortLink => {
+                lore::branch::merge_abort(
+                    globals,
+                    lore::branch::LoreBranchMergeAbortArgs {
+                        link: LINK.into(),
+                        ignore_links: 0,
+                    },
+                    callback,
+                )
+                .await
+            }
             SweptCall::MergeResolve => {
                 lore::branch::merge_resolve(
                     globals,
@@ -363,6 +422,7 @@ impl SweptCall {
                 u8::from(ignore_links),
                 u8::from(no_commit)
             ),
+            SweptCall::MergeLink { no_commit } => format!("merge-link {}", u8::from(no_commit)),
             SweptCall::CherryPick { revision } => format!("cherry-pick {revision}"),
             SweptCall::Revert { revision } => format!("revert {revision}"),
             other => format!("{other:?}"),
@@ -376,6 +436,9 @@ impl SweptCall {
                 ignore_links: parts[1] == "1",
                 no_commit: parts[2] == "1",
             },
+            "merge-link" => SweptCall::MergeLink {
+                no_commit: parts[1] == "1",
+            },
             "cherry-pick" => SweptCall::CherryPick {
                 revision: parts[1].parse().expect("a revision"),
             },
@@ -385,6 +448,7 @@ impl SweptCall {
             "MergeRestart" => SweptCall::MergeRestart,
             "StageMerge" => SweptCall::StageMerge,
             "MergeAbort" => SweptCall::MergeAbort,
+            "MergeAbortLink" => SweptCall::MergeAbortLink,
             "MergeResolve" => SweptCall::MergeResolve,
             "MergeResolveMine" => SweptCall::MergeResolveMine,
             "MergeUnresolve" => SweptCall::MergeUnresolve,
@@ -411,6 +475,29 @@ impl SweptCall {
     }
 }
 
+/// The arguments of a merge of [`FEATURE`] into the instance's branch, of the link at `link` alone
+/// where `link` names one, of the instance's repository alone where `ignore_links`, and committed
+/// unless `no_commit`.
+fn merge_start_args(
+    link: LoreString,
+    ignore_links: bool,
+    no_commit: bool,
+) -> lore::branch::LoreBranchMergeStartArgs {
+    lore::branch::LoreBranchMergeStartArgs {
+        branch: FEATURE.into(),
+        message: "merge".into(),
+        no_commit: no_commit.into(),
+        link,
+        ignore_links: ignore_links.into(),
+        inherit_metadata: LoreArray::default(),
+        link_paths: LoreArray::default(),
+        link_messages: LoreArray::default(),
+        metadata_keys: LoreArray::default(),
+        metadata_values: LoreArray::default(),
+        metadata_formats: LoreArray::default(),
+    }
+}
+
 /// Aborts the merge in progress on the instance `globals` name.
 async fn abort(globals: LoreGlobalArgs, callback: LoreEventCallback) -> i32 {
     lore::branch::merge_abort(
@@ -434,26 +521,56 @@ async fn revert_abort(globals: LoreGlobalArgs, callback: LoreEventCallback) -> i
     .await
 }
 
-/// The records of the instance at `root` a status without scan reports, and its working tree.
+/// The records of the instance at `root` a status without scan reports, its links as a link
+/// listing reports them, and its working tree, the files of the links' mounts included.
 #[derive(Clone, Debug, PartialEq)]
 struct InstanceState {
     branch: String,
     revision: Hash,
     staged: Hash,
     local_latest: Hash,
+    links: Vec<LinkRow>,
     tree: BTreeMap<String, u64>,
+}
+
+/// A link of an instance: where it mounts which repository, the branch it reads, whether it
+/// follows the branch of the repository holding it, the revision it pins and its flags.
+#[derive(Clone, Debug, PartialEq)]
+struct LinkRow {
+    path: String,
+    repository: RepositoryId,
+    branch: BranchId,
+    tracking: bool,
+    revision: Hash,
+    flags: u32,
 }
 
 impl InstanceState {
     /// What the state holds that a call run in another copy of the instance leaves alike: the
-    /// branch, the working tree, whether anything is staged, and whether the revision moved from
-    /// `from`. A revision a call commits differs between two copies by the time it records.
-    fn outcome(&self, from: Hash) -> Outcome {
+    /// branch, the working tree, whether anything is staged, whether the revision moved from that
+    /// of `before`, and each link with whether its pin moved from the one it has in `before`. A
+    /// revision a call commits differs between two copies by the time it records.
+    fn outcome(&self, before: &InstanceState) -> Outcome {
         Outcome {
             branch: self.branch.clone(),
             tree: self.tree.clone(),
             staged: !self.staged.is_zero() && self.staged != self.revision,
-            moved: self.revision != from,
+            moved: self.revision != before.revision,
+            links: self
+                .links
+                .iter()
+                .map(|link| LinkOutcome {
+                    path: link.path.clone(),
+                    repository: link.repository,
+                    branch: link.branch,
+                    tracking: link.tracking,
+                    moved: before
+                        .links
+                        .iter()
+                        .find(|held| held.path == link.path)
+                        .is_none_or(|held| held.revision != link.revision),
+                })
+                .collect(),
         }
     }
 }
@@ -464,6 +581,18 @@ struct Outcome {
     branch: String,
     tree: BTreeMap<String, u64>,
     staged: bool,
+    moved: bool,
+    links: Vec<LinkOutcome>,
+}
+
+/// What [`InstanceState::outcome`] answers of a link: its row without the revision it pins, and
+/// whether the pin moved.
+#[derive(Clone, Debug, PartialEq)]
+struct LinkOutcome {
+    path: String,
+    repository: RepositoryId,
+    branch: BranchId,
+    tracking: bool,
     moved: bool,
 }
 
@@ -499,8 +628,33 @@ async fn instance_state(root: &Path) -> InstanceState {
         revision: reported.revision,
         staged: reported.revision_staged,
         local_latest: reported.revision_local,
+        links: links(root).await,
         tree: digests(&working_tree(root)),
     }
+}
+
+/// The links of the instance at `root`, staged or current, as a link listing reports them.
+async fn links(root: &Path) -> Vec<LinkRow> {
+    let (events, callback) = recording_callback();
+    let status =
+        lore::link::list(globals_at(root), lore::link::LoreLinkListArgs {}, callback).await;
+    assert_eq!(status, 0, "the listing of the links");
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::LinkEntry(link) => Some(LinkRow {
+                path: link.link_path.to_string(),
+                repository: link.link,
+                branch: link.branch,
+                tracking: link.tracking != 0,
+                revision: link.revision,
+                flags: link.flags,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The files a status with scan of the instance at `root` reports, each with its action.
@@ -559,9 +713,9 @@ async fn carried(root: &Path) -> Option<(Hash, Hash)> {
 }
 
 /// What the fixed set of later calls reports: the files a status with scan reports, the status of
-/// the swept call made with no token, what the working tree and the records hold then, the files
-/// a status with scan then reports, the status of the abort of a merge left in progress, and the
-/// number of the revision a stage and commit of a new file commits.
+/// the swept call made with no token, what the working tree, the records and the links hold then,
+/// the files a status with scan then reports, the status of the abort of a merge left in progress,
+/// and the number of the revision a stage and commit of a new file commits.
 #[derive(Debug, PartialEq)]
 struct LaterCalls {
     scanned_before: BTreeSet<(String, u32)>,
@@ -572,14 +726,20 @@ struct LaterCalls {
     committed: u64,
 }
 
-/// Makes the fixed set of later calls on the instance at `root`.
-async fn later_calls(root: &Path, call: SweptCall) -> LaterCalls {
+/// Makes the fixed set of later calls on the instance at `root`, the swept call and the abort of
+/// what it leaves in progress online where `online`, and the others offline.
+async fn later_calls(root: &Path, call: SweptCall, online: bool) -> LaterCalls {
+    let swept_globals = if online {
+        online_at(root)
+    } else {
+        globals_at(root)
+    };
     let scanned_before = scanned(root).await;
-    let from = instance_state(root).await.revision;
-    let status = call.run(globals_at(root), None).await;
-    let state = instance_state(root).await.outcome(from);
+    let before = instance_state(root).await;
+    let status = call.run(swept_globals.clone(), None).await;
+    let state = instance_state(root).await.outcome(&before);
     let scanned_after = scanned(root).await;
-    let aborted = call.finish(globals_at(root)).await;
+    let aborted = call.finish(swept_globals).await;
     write(root, "later.txt", "a later call");
     stage_and_commit(root, "later").await;
     let (events, callback) = recording_callback();
@@ -611,16 +771,22 @@ async fn later_calls(root: &Path, call: SweptCall) -> LaterCalls {
 }
 
 /// What the fixed set of later calls reports in a new process of this binary, made on a copy of
-/// the instance at `root` as it stands.
-fn reported_by_a_new_process(root: &Path, call: SweptCall) -> String {
+/// the instance at `root` as it stands, where `served` names the repositories of the remote the
+/// online calls reach, as [`MergeSweep::served`] does.
+fn reported_by_a_new_process(root: &Path, call: SweptCall, served: &[(&Path, &str)]) -> String {
     let copies = TempDir::new("lore-check-sweep-merge-copy-");
     let copy = copies.path().join("instance");
     copy_directory(root, &copy);
     let report = copies.path().join("report");
+    let served: String = served
+        .iter()
+        .map(|(source, name)| format!("{name}\t{}\n", source.display()))
+        .collect();
     let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
         .args([NEW_PROCESS_TEST, "--exact", "--ignored", "--nocapture"])
         .env(NEW_PROCESS_INSTANCE, &copy)
         .env(NEW_PROCESS_CALL, call.line())
+        .env(NEW_PROCESS_SERVED, served)
         .env(NEW_PROCESS_REPORT, &report)
         .output()
         .expect("run a new process of this binary");
@@ -634,19 +800,90 @@ fn reported_by_a_new_process(root: &Path, call: SweptCall) -> String {
 }
 
 /// Run by a new process of this binary that [`reported_by_a_new_process`] starts, and by no
-/// other run.
+/// other run. Where the sweep's calls reach a remote, the process serves copies of the instances
+/// holding the repositories that remote serves, and names its own remote as the remote of the
+/// instance.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "the new process of the merge sweeps, which starts it"]
 async fn later_calls_in_a_new_process() {
-    let (Ok(root), Ok(call), Ok(report)) = (
+    let (Ok(root), Ok(call), Ok(served), Ok(report)) = (
         std::env::var(NEW_PROCESS_INSTANCE),
         std::env::var(NEW_PROCESS_CALL),
+        std::env::var(NEW_PROCESS_SERVED),
         std::env::var(NEW_PROCESS_REPORT),
     ) else {
         return;
     };
-    let reported = later_calls(Path::new(&root), SweptCall::parse(&call)).await;
+    let root = Path::new(&root);
+    let sources = TempDir::new("lore-check-sweep-merge-sources-");
+    let served: Vec<(PathBuf, &str)> = served
+        .lines()
+        .map(|line| {
+            let (name, source) = line.split_once('\t').expect("a name and a path");
+            let copy = sources.path().join(name);
+            copy_directory(Path::new(source), &copy);
+            (copy, name)
+        })
+        .collect();
+    let online = !served.is_empty();
+    let _remote = if online {
+        let named: Vec<(&Path, &str)> = served
+            .iter()
+            .map(|(copy, name)| (copy.as_path(), *name))
+            .collect();
+        let remote = serve(&named).await;
+        name_the_remote_at(root, &remote.server);
+        Some(remote)
+    } else {
+        None
+    };
+    let reported = later_calls(root, SweptCall::parse(&call), online).await;
     std::fs::write(report, format!("{reported:?}")).expect("write the report");
+}
+
+/// The files a call checks or waits in: with how many times it does so there run to its end, at
+/// how many of the stops the sweep makes there the call ends as cancelled, the others lying where
+/// the call takes no cancel, and at how many of those it leaves the record of the dirty marks the
+/// call carries to its commit.
+struct Checks {
+    counted: &'static [(&'static str, usize)],
+    cancelled: &'static [(&'static str, usize)],
+    carried: &'static [(&'static str, usize)],
+}
+
+/// A sweep of a call of the merge family: the instance each run starts from a copy of, the call it
+/// stops, where the call checks, and the repositories of the remote its calls reach, each by the
+/// path of the instance holding it and the name it is served under, none where they run offline.
+struct MergeSweep<'a> {
+    template: &'a Path,
+    call: SweptCall,
+    checks: Checks,
+    served: &'a [(&'a Path, &'a str)],
+}
+
+impl MergeSweep<'_> {
+    /// The globals of the swept call on the instance at `root`, carrying `token`: online where the
+    /// sweep's calls reach a remote.
+    fn globals(&self, root: &Path, token: u32) -> LoreGlobalArgs {
+        if self.served.is_empty() {
+            globals_with_token(root, token)
+        } else {
+            LoreGlobalArgs {
+                cancel_token: token,
+                ..online_at(root)
+            }
+        }
+    }
+}
+
+/// A stop of a sweep: the site it stopped the call at, whether the call ended as cancelled, whether
+/// it left the record of the dirty marks it carries to its commit, and how many links it reported
+/// skipped.
+struct Stopped {
+    site: &'static Location<'static>,
+    cancelled: bool,
+    carrying: bool,
+    skipped: usize,
 }
 
 /// A copy of the instance at `template`, in a directory of its own.
@@ -657,41 +894,48 @@ fn copy_of(template: &Path) -> (TempDir, PathBuf) {
     (directory, root)
 }
 
-/// The files a call checks or waits in: with how many times it does so there run to its end, at
-/// how many of the sites there a stop ends the call as cancelled, the others lying where the call
-/// takes no cancel, and at how many of those a stop leaves the record of the dirty marks the call
-/// carries to its commit.
-struct Checks {
-    counted: &'static [(&'static str, usize)],
-    cancelled: &'static [(&'static str, usize)],
-    carried: &'static [(&'static str, usize)],
+/// How many links `events` report skipped.
+fn skipped_links(events: &super::Recorded) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event, LoreEvent::BranchMergeLinkSkipped(_)))
+        .count()
 }
 
-/// Sweeps `call` on copies of the instance at `template`, which checks as `checks` says.
-async fn sweep_merge(template: &Path, call: SweptCall, checks: Checks) {
-    flushed(template).await;
+/// Runs the call of `sweep` to its end with no token on a copy of its instance, and then with
+/// `token`, counting its checks and waits, which lie as the sweep's checks say, and answers what
+/// the first run left, where the second checked, in the order counted, and how many links the first
+/// run reported skipped.
+async fn count_merge(
+    sweep: &MergeSweep<'_>,
+    token: u32,
+) -> (InstanceState, Vec<&'static Location<'static>>, usize) {
     assert_eq!(
-        carried(template).await,
+        carried(sweep.template).await,
         None,
         "the instance carries no dirty marks"
     );
-    let (_done_directory, done_root) = copy_of(template);
+    flushed(sweep.template).await;
+    let (_done_directory, done_root) = copy_of(sweep.template);
     let (events, callback) = recording_callback();
     assert_eq!(
-        call.run(globals_at(&done_root), callback).await,
+        sweep.call.run(sweep.globals(&done_root, 0), callback).await,
         0,
         "the call succeeds"
     );
     assert_completed_once(&events, 0);
+    let skipped = skipped_links(&events);
     let done = instance_state(&done_root).await;
 
-    let token = lore::cancel::create();
     let within = lore::cancel::find(token).expect("the token exists");
-    let (_counting_directory, counting_root) = copy_of(template);
+    let (_counting_directory, counting_root) = copy_of(sweep.template);
     let counting = start_sweep(&within, 0);
     let (events, callback) = recording_callback();
-    let counted_status = call
-        .run(globals_with_token(&counting_root, token), callback)
+    let counted_status = sweep
+        .call
+        .run(sweep.globals(&counting_root, token), callback)
         .await;
     end_sweep(&counting);
     assert_eq!(counted_status, 0, "the call succeeds with a token");
@@ -699,89 +943,132 @@ async fn sweep_merge(template: &Path, call: SweptCall, checks: Checks) {
     let counted = counting.sites();
     assert_eq!(
         by_file(&counted),
-        checks
+        sweep
+            .checks
             .counted
             .iter()
             .map(|&(file, count)| (file.to_string(), count))
             .collect(),
         "the call checks where it is documented to"
     );
-    let sites = distinct_sites(&counted);
+    (done, counted, skipped)
+}
 
-    let mut stopped = BTreeSet::new();
-    let mut cancelled = Vec::new();
-    let mut carrying = Vec::new();
-    for _ in 0..PASSES {
-        for (site, &location) in &sites {
-            if stopped.contains(site) {
-                continue;
-            }
-            let (_run_directory, root) = copy_of(template);
-            let before = instance_state(&root).await;
-            let sweep = start_sweep_at(&within, location);
-            let (events, callback) = recording_callback();
-            let status = call.run(globals_with_token(&root, token), callback).await;
-            end_sweep(&sweep);
-            assert_completed_once(&events, status);
-            let after = instance_state(&root).await;
-            flushed(&root).await;
+/// Runs the call of `sweep` on a copy of its instance, carrying `token`, under the sweep `start`
+/// starts over the token's cancellation, and answers where that stopped it, `None` where it did
+/// not. A call not stopped completes with its own status. A call stopped where it takes no cancel
+/// completes with its own status and leaves what `done`, the instance the call left run to its
+/// end, holds; a call stopped where it takes a cancel completes as cancelled and leaves the
+/// instance's records, links and working tree as they were, apart from any record of the dirty
+/// marks it carries from its revision. Nothing of the call changes the instance once it completed.
+/// After a stop the fixed set of later calls reports here what it reports in a new process, and
+/// the swept call made again after a cancel succeeds.
+async fn stop_merge(
+    sweep: &MergeSweep<'_>,
+    token: u32,
+    done: &InstanceState,
+    start: impl FnOnce(&Cancellation) -> Arc<Sweep>,
+) -> Option<Stopped> {
+    let within = lore::cancel::find(token).expect("the token exists");
+    let (_run_directory, root) = copy_of(sweep.template);
+    let before = instance_state(&root).await;
+    let sweep_of_the_run = start(&within);
+    let (events, callback) = recording_callback();
+    let status = sweep.call.run(sweep.globals(&root, token), callback).await;
+    end_sweep(&sweep_of_the_run);
+    assert_completed_once(&events, status);
+    let after = instance_state(&root).await;
+    flushed(&root).await;
+    let stop = sweep_of_the_run.stopped_at();
+    assert_eq!(
+        instance_state(&root).await,
+        after,
+        "nothing of the call runs once it completed, stopped at {stop:?}"
+    );
+    let Some(site) = stop else {
+        assert_eq!(status, 0, "a call not stopped reports its own status");
+        return None;
+    };
+    let mut carrying = false;
+    if status == 0 {
+        assert_eq!(
+            after.outcome(&before),
+            done.outcome(&before),
+            "a call stopped at {site} goes on"
+        );
+    } else {
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
+        assert_eq!(
+            after, before,
+            "a call stopped at {site} changes nothing else"
+        );
+        if let Some((current, _)) = carried(&root).await {
             assert_eq!(
-                instance_state(&root).await,
-                after,
-                "nothing of the call runs once it completed, stopped at {site}"
+                current, before.revision,
+                "a call stopped at {site} carries the dirty marks from its revision"
             );
-            if sweep.stopped_at().is_none() {
-                assert_eq!(status, 0, "a call not stopped reports its own status");
-                continue;
-            }
-            stopped.insert(site.clone());
-            if status == 0 {
-                assert_eq!(
-                    after.outcome(before.revision),
-                    done.outcome(before.revision),
-                    "a call stopped at {site} goes on"
-                );
-            } else {
-                assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
-                assert_eq!(
-                    after, before,
-                    "a call stopped at {site} changes nothing else"
-                );
-                if let Some((current, _)) = carried(&root).await {
-                    assert_eq!(
-                        current, before.revision,
-                        "a call stopped at {site} carries the dirty marks from its revision"
-                    );
-                    carrying.push(location);
-                }
-                cancelled.push(location);
-            }
-            let in_a_new_process = reported_by_a_new_process(&root, call);
-            let in_this_process = later_calls(&root, call).await;
-            if status != 0 {
-                assert_eq!(
-                    in_this_process.call, 0,
-                    "the call made again after a stop at {site} succeeds"
-                );
-            }
-            assert_eq!(
-                format!("{in_this_process:?}"),
-                in_a_new_process,
-                "later calls after a stop at {site} report what they report in a new process"
-            );
-        }
-        if stopped.len() == sites.len() {
-            break;
+            carrying = true;
         }
     }
-    lore::cancel::destroy(token);
-    let never: Vec<_> = sites
-        .keys()
-        .filter(|site| !stopped.contains(*site))
-        .collect();
-    assert!(never.is_empty(), "never stopped at {never:#?}");
+    let online = !sweep.served.is_empty();
+    flushed(&root).await;
+    let in_a_new_process = reported_by_a_new_process(&root, sweep.call, sweep.served);
+    let in_this_process = later_calls(&root, sweep.call, online).await;
+    if status != 0 {
+        assert_eq!(
+            in_this_process.call, 0,
+            "the call made again after a stop at {site} succeeds"
+        );
+    }
     assert_eq!(
-        by_file(&cancelled),
+        format!("{in_this_process:?}"),
+        in_a_new_process,
+        "later calls after a stop at {site} report what they report in a new process"
+    );
+    Some(Stopped {
+        site,
+        cancelled: status != 0,
+        carrying,
+        skipped: skipped_links(&events),
+    })
+}
+
+/// Stops the call of `sweep`, carrying `token`, once at each of `sites` ([`stop_merge`]), and
+/// answers the stops.
+async fn stop_merge_once_at_each(
+    sweep: &MergeSweep<'_>,
+    token: u32,
+    done: &InstanceState,
+    sites: &BTreeMap<String, &'static Location<'static>>,
+) -> Vec<Stopped> {
+    let mut stops = Vec::new();
+    stop_once_at_each(sites, async |location| {
+        let stop = stop_merge(sweep, token, done, |within| {
+            start_sweep_at(within, location)
+        })
+        .await?;
+        let site = stop.site.to_string();
+        stops.push(stop);
+        Some(site)
+    })
+    .await;
+    stops
+}
+
+/// Asserts that `stops`, each the site of a stop with whether it ended the call as cancelled and
+/// whether it left the record of the dirty marks the call carries, take a cancel and leave that
+/// record at as many sites in each file as `checks` says.
+fn assert_stops(
+    checks: &Checks,
+    stops: impl Iterator<Item = (&'static Location<'static>, bool, bool)> + Clone,
+) {
+    let where_cancelled: Vec<_> = stops
+        .clone()
+        .filter(|&(_, cancelled, _)| cancelled)
+        .map(|(site, ..)| site)
+        .collect();
+    assert_eq!(
+        by_file(&where_cancelled),
         checks
             .cancelled
             .iter()
@@ -789,8 +1076,12 @@ async fn sweep_merge(template: &Path, call: SweptCall, checks: Checks) {
             .collect(),
         "the call takes a cancel where it is documented to, and no other"
     );
+    let where_carrying: Vec<_> = stops
+        .filter(|&(.., carrying)| carrying)
+        .map(|(site, ..)| site)
+        .collect();
     assert_eq!(
-        by_file(&carrying),
+        by_file(&where_carrying),
         checks
             .carried
             .iter()
@@ -798,6 +1089,71 @@ async fn sweep_merge(template: &Path, call: SweptCall, checks: Checks) {
             .collect(),
         "a stop leaves the carry of the dirty marks at the sites after the call stores it"
     );
+}
+
+/// Sweeps `call` offline on copies of the instance at `template`, which checks as `checks` says,
+/// stopping it once at each site it checks or waits at.
+async fn sweep_merge(template: &Path, call: SweptCall, checks: Checks) {
+    let sweep = MergeSweep {
+        template,
+        call,
+        checks,
+        served: &[],
+    };
+    let token = lore::cancel::create();
+    let (done, counted, _) = count_merge(&sweep, token).await;
+    let stops = stop_merge_once_at_each(&sweep, token, &done, &distinct_sites(&counted)).await;
+    lore::cancel::destroy(token);
+    assert_stops(
+        &sweep.checks,
+        stops
+            .iter()
+            .map(|stop| (stop.site, stop.cancelled, stop.carrying)),
+    );
+}
+
+/// Sweeps the call of `sweep` at each of its checks and waits, however many lie at one site, as
+/// the checks of a linked repository's tree share their sites with those of the tree holding it:
+/// stops it once at each place in the order counted, and then once at each site none of those
+/// stops reached, as the order can differ from run to run. The call stops at each place, and takes
+/// a cancel at the places up to a point and at none after it, which, in the order counted, lie as
+/// the sweep's checks say; a stop at a site no place reached takes a cancel only where the site
+/// lies among those places. Answers the places counted and the stops at them, in that order, and
+/// how many links the call run to its end reported skipped.
+async fn sweep_merge_at_each_check(
+    sweep: MergeSweep<'_>,
+) -> (Vec<&'static Location<'static>>, Vec<Stopped>, usize) {
+    let token = lore::cancel::create();
+    let (done, counted, skipped) = count_merge(&sweep, token).await;
+    let mut stops = Vec::new();
+    for position in 1..=counted.len() {
+        let stop = stop_merge(&sweep, token, &done, |within| start_sweep(within, position)).await;
+        stops.push(stop.expect("each run checks as often as the counted one"));
+    }
+    let taken = stops.iter().take_while(|stop| stop.cancelled).count();
+    assert!(
+        stops[taken..].iter().all(|stop| !stop.cancelled),
+        "the call takes a cancel up to a point and at no place after it"
+    );
+    assert_stops(
+        &sweep.checks,
+        counted
+            .iter()
+            .zip(&stops)
+            .map(|(&site, stop)| (site, stop.cancelled, stop.carrying)),
+    );
+    let mut unreached = distinct_sites(&counted);
+    unreached.retain(|site, _| !stops.iter().any(|stop| stop.site.to_string() == *site));
+    let (before, after) = counted.split_at(taken);
+    for stop in stop_merge_once_at_each(&sweep, token, &done, &unreached).await {
+        assert!(
+            if stop.cancelled { before } else { after }.contains(&stop.site),
+            "the call stopped at {} takes a cancel where the places counted there do",
+            stop.site
+        );
+    }
+    lore::cancel::destroy(token);
+    (counted, stops, skipped)
 }
 
 /// Where a merge of every link checks: the merged branch's history and the common ancestor, the

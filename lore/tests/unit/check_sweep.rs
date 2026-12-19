@@ -96,6 +96,14 @@ fn globals_with_token(root: &std::path::Path, token: u32) -> LoreGlobalArgs {
     }
 }
 
+/// [`globals_at`] for a call that reaches the instance's remote.
+fn online_at(root: &std::path::Path) -> LoreGlobalArgs {
+    LoreGlobalArgs {
+        offline: 0,
+        ..globals_at(root)
+    }
+}
+
 /// An instance at `root` with three revisions, each of which adds or changes a few files.
 async fn instance_with_changes(root: &std::path::Path) {
     crate::call::new_local_repository(root).await;
@@ -1016,6 +1024,26 @@ fn name_the_remote_at(root: &std::path::Path, url: &str) {
         .map(|line| format!("{line}\n"))
         .collect();
     std::fs::write(&config, format!("remote_url = \"{url}\"\n{rest}")).expect("name the remote");
+}
+
+/// Adds a link at `link_path` below the instance at `root` to the root of the repository its remote
+/// serves as `linked`, pinned at the first revision of that repository's default branch, through
+/// the remote, with branching disabled where `disable_branching`, and commits it.
+async fn add_and_commit_link(root: &std::path::Path, link_path: &str, disable_branching: bool) {
+    let added = lore::link::add(
+        online_at(root),
+        lore::link::LoreLinkAddArgs {
+            link: "linked".into(),
+            link_path: root.join(link_path).display().to_string().as_str().into(),
+            source_path: "/".into(),
+            pin: format!("{}@1", lore_revision::branch::DEFAULT_DEFAULT_NAME).into(),
+            disable_branching: disable_branching.into(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(added, 0, "add the link");
+    stage_and_commit(root, "the link").await;
 }
 
 /// Names a remote of the instance at `root` that answers every branch query with `latest` as the
