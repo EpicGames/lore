@@ -1422,7 +1422,9 @@ async fn checked(instance: &TestRepository, paths: &[&str]) -> Arc<State> {
     staged(instance, signature).await
 }
 
-/// Records the time the working tree's `path` holds, as a sync records the files it writes.
+/// Records the time the working tree's `path` holds, as a sync records the files it writes,
+/// however recently it was written: a commit leaves a file written in the tick of the filesystem
+/// clock it reads as it begins with no record.
 async fn recorded(instance: &TestRepository, path: &str) {
     let mtime = lore_revision::util::fs::file_mtime(
         &std::fs::metadata(instance.path.join(path)).expect("the file's metadata"),
@@ -1744,7 +1746,7 @@ async fn checking_records_of_a_directory_clears_a_matching_mark_beside_a_kept_on
 /// A directory whose last N children, in the order it holds them, are marked dirty behind N clean
 /// ones, all matching their records, is checked in a few steps through its children per child at
 /// most, where reading its children again for each cleared file reads the N clean ones each time,
-/// N² steps, and has every mark in it cleared, its own with them.
+/// N² steps, and leaves no child marked, nor itself.
 #[tokio::test]
 async fn checking_records_of_a_wide_directory_steps_through_each_child_a_few_times_at_most() {
     with_instance(|instance| async move {
@@ -1784,7 +1786,7 @@ async fn checking_records_of_a_wide_directory_steps_through_each_child_a_few_tim
         )
         .await
         .expect("the dirty marks");
-        for path in &marked {
+        for path in &files {
             recorded(&instance, path).await;
         }
 
@@ -1793,7 +1795,7 @@ async fn checking_records_of_a_wide_directory_steps_through_each_child_a_few_tim
         let steps = steps_on_this_thread() - before;
         assert!(steps < 12 * N as u64, "the check took {steps} steps");
         let staged = stored_staged(&instance).await;
-        for path in marked.iter().map(String::as_str).chain(["d"]) {
+        for path in files.iter().map(String::as_str).chain(["d"]) {
             let node = node_at(&instance, &staged, path).await;
             assert!(!node.is_dirty(), "{path}: flags {:#x}", node.flags);
         }
@@ -1802,9 +1804,10 @@ async fn checking_records_of_a_wide_directory_steps_through_each_child_a_few_tim
 }
 
 /// A directory whose last N subdirectories, in the order it holds them, each hold one file marked
-/// dirty that matches its record, behind N subdirectories holding nothing marked, is checked in a
-/// few steps through its children per child at most, where each subdirectory clearing the marks
-/// above it reads the N unmarked ones each time, N² steps, and has every mark in it cleared.
+/// dirty, behind N subdirectories each holding one file not marked, every file matching its
+/// record, is checked in a few steps through its children per child at most, where each
+/// subdirectory clearing the marks above it reads the N unmarked ones each time, N² steps, and
+/// leaves no file marked, nor a subdirectory that held a marked one, nor itself.
 #[tokio::test]
 async fn checking_records_of_a_directory_of_directories_steps_through_each_child_a_few_times_at_most()
  {
@@ -1849,7 +1852,7 @@ async fn checking_records_of_a_directory_of_directories_steps_through_each_child
         )
         .await
         .expect("the dirty marks");
-        for path in &marked {
+        for path in &files {
             recorded(&instance, path).await;
         }
 
@@ -1858,7 +1861,7 @@ async fn checking_records_of_a_directory_of_directories_steps_through_each_child
         let steps = steps_on_this_thread() - before;
         assert!(steps < 24 * N as u64, "the check took {steps} steps");
         let staged = stored_staged(&instance).await;
-        for path in marked
+        for path in files
             .iter()
             .chain(&subdirectories)
             .map(String::as_str)
