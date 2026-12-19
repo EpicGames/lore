@@ -44,7 +44,7 @@ unsafe extern "C" {
     ) -> *mut std::ffi::c_void;
     fn rpfree(ptr: *mut std::ffi::c_void);
     fn rpmalloc_heap_acquire() -> *mut std::ffi::c_void;
-    fn rpmalloc_heap_release(heap: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn rpmalloc_heap_release(heap: *mut std::ffi::c_void);
     fn rpmalloc_heap_aligned_alloc(
         heap: *mut std::ffi::c_void,
         align: usize,
@@ -60,7 +60,6 @@ unsafe extern "C" {
         ptr: *mut std::ffi::c_void,
         align: usize,
         new_size: usize,
-        old_size: usize,
         flags: u32,
     ) -> *mut std::ffi::c_void;
     fn rpmalloc_heap_free(heap: *mut std::ffi::c_void, ptr: *mut std::ffi::c_void);
@@ -70,6 +69,21 @@ unsafe extern "C" {
     pub(super) fn rpmalloc_thread_idle_begin();
     pub(super) fn rpmalloc_thread_idle_end();
     pub(super) fn rpmalloc_reap_idle_heaps(min_idle_ms: u32, max_heaps: u32) -> usize;
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+unsafe extern "C" {
+    /// Initializes rpmalloc with `enable_thp` set if the binary invoked
+    /// [`rpmalloc_enable_thp!`](crate::rpmalloc_enable_thp), and does nothing otherwise. Must run
+    /// before rpmalloc's first use, which is the first allocation through the global allocator:
+    /// the dedicated heaps are acquired only by code that runs after it.
+    pub(super) fn lore_rpmalloc_initialize();
+    /// Returns non-zero if the binary invoked [`rpmalloc_enable_thp!`](crate::rpmalloc_enable_thp).
+    #[cfg(feature = "test-util")]
+    pub(super) fn lore_rpmalloc_thp_requested() -> std::ffi::c_int;
+    /// Returns the `enable_thp` of rpmalloc's configuration.
+    #[cfg(feature = "test-util")]
+    pub(super) fn lore_rpmalloc_thp_in_use() -> std::ffi::c_int;
 }
 
 pub(crate) struct RpmallocAllocator;
@@ -183,6 +197,9 @@ unsafe impl GlobalAlloc for RpmallocHeapAllocator {
             let mut heap = self.lock_heap();
             if heap.is_null() {
                 *heap = rpmalloc_heap_acquire();
+                if heap.is_null() {
+                    return std::ptr::null_mut();
+                }
             }
             rpmalloc_heap_aligned_alloc(*heap, layout.align(), layout.size())
         };
@@ -210,6 +227,9 @@ unsafe impl GlobalAlloc for RpmallocHeapAllocator {
             let mut heap = self.lock_heap();
             if heap.is_null() {
                 *heap = rpmalloc_heap_acquire();
+                if heap.is_null() {
+                    return std::ptr::null_mut();
+                }
             }
             rpmalloc_heap_aligned_zalloc(*heap, layout.align(), layout.size())
         };
@@ -225,13 +245,15 @@ unsafe impl GlobalAlloc for RpmallocHeapAllocator {
             let mut heap = self.lock_heap();
             if heap.is_null() {
                 *heap = rpmalloc_heap_acquire();
+                if heap.is_null() {
+                    return std::ptr::null_mut();
+                }
             }
             rpmalloc_heap_aligned_realloc(
                 *heap,
                 ptr.cast::<std::ffi::c_void>(),
                 layout.align(),
                 new_size,
-                0,
                 0,
             )
         };

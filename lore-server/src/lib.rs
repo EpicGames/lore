@@ -29,3 +29,5 @@ mod correlation;
 pub mod correlation;
 #[cfg(feature = "test-util")]
 pub mod test_util;
+
+pub use lore_base::rpmalloc_enable_thp;

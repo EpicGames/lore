@@ -79,21 +79,37 @@ static void rpfree_aligned_nothrow(void* p, size_t align, rp_nothrow_t t) { (voi
 
 #endif
 
-extern inline void* RPMALLOC_CDECL rpvalloc(size_t size) {
-	return rpaligned_alloc(os_page_size, size);
+// Initialize the allocator unless done, for the functions reading the page size, which can be the first call into the
+// allocator of the process
+static void
+rpoverride_initialize(void) {
+	if (UNEXPECTED(atomic_load_explicit(&global_rpmalloc_init_state, memory_order_acquire) != RPMALLOC_INIT_DONE))
+		rpmalloc_initialize(0);
 }
 
+// The alignment of valloc and pvalloc, the system page as with glibc, initializing the allocator first as valloc or
+// pvalloc can be the first allocation of the process. With huge pages os_page_size is the huge page size, an alignment
+// the aligned allocation refuses
+static size_t
+rpvalloc_page_size(void) {
+	rpoverride_initialize();
+	return os_system_page_size;
+}
+
+extern inline void* RPMALLOC_CDECL rpvalloc(size_t size) {
+	return rpaligned_alloc(rpvalloc_page_size(), size);
+}
+
+// A size above HUGE_BLOCK_SIZE_LIMIT fails before the rounding up to the page size, which would wrap around
 extern inline void* RPMALLOC_CDECL
 rppvalloc(size_t size) {
-	const size_t page_size = os_page_size;
-	const size_t aligned_size = ((size + page_size - 1) / page_size) * page_size;
-#if ENABLE_VALIDATE_ARGS
-	if (aligned_size < size) {
-		errno = EINVAL;
+	if (size > HUGE_BLOCK_SIZE_LIMIT) {
+		errno = ENOMEM;
 		return 0;
 	}
-#endif
-	return rpaligned_alloc(os_page_size, aligned_size);
+	const size_t page_size = rpvalloc_page_size();
+	const size_t aligned_size = ((size + page_size - 1) / page_size) * page_size;
+	return rpaligned_alloc(page_size, aligned_size);
 }
 
 extern inline void* RPMALLOC_CDECL
@@ -103,21 +119,60 @@ rpreallocarray(void* ptr, size_t count, size_t size) {
 		errno = ENOMEM;
 		return 0;
 	}
-#if ENABLE_VALIDATE_ARGS
-	if (total >= MAX_ALLOC_SIZE) {
-		errno = EINVAL;
-		return 0;
-	}
-#endif
 	return rprealloc(ptr, total);
 }
 
+// Failure of reallocf, which frees the block keeping the errno of the failed reallocation. Out of line, so the
+// reallocation of reallocf saves no more registers than the call it makes
+static NOINLINE void*
+rpreallocf_fail(void* ptr) {
+	int error = errno;
+	rpfree(ptr);
+	errno = error;
+	return 0;
+}
+
+// Reallocation of reallocf for a block that does not fit, which frees the block when it fails. Out of line, so the fit
+// path of reallocf saves no registers
+static NOINLINE void*
+rpreallocf_move(void* ptr, size_t size) {
+	void* block = heap_reallocate_block(get_thread_heap(), ptr, size, 0, 0);
+	if (UNEXPECTED(!block && ptr))
+		return rpreallocf_fail(ptr);
+	return block;
+}
+
+// The reallocf of the BSDs and Apple platforms, a reallocation that frees the block and returns null when it fails, so
+// a caller assigning the result to its only pointer to the block does not leak it. A null block is an allocation, and
+// a size of zero reallocates as realloc does, keeping a block that fits, so the block is only freed on a failure. A
+// block that fits is returned as rprealloc returns it
+extern inline void* RPMALLOC_CDECL
+rpreallocf(void* ptr, size_t size) {
+	if (EXPECTED(ptr != 0)) {
+		page_t* page = block_get_page(ptr);
+		if (EXPECTED((page->page_type <= PAGE_LARGE) && ((size_t)page->block_size >= size)))
+			return ptr;
+	}
+	return rpreallocf_move(ptr, size);
+}
+
+// The size an allocation of the given size by the calling thread rounds up to, the usable size of a new block of that
+// size. A huge size is rounded up as its mapping is, to the page size or, for the transparent huge pages of the heap,
+// to the huge page size where that adds at most an eighth, so the allocator is initialized first, as this can be the
+// first call into it. A size above HUGE_BLOCK_SIZE_LIMIT, which every allocation fails, is returned as it is, the
+// rounding up would wrap around. A size up to 1KiB takes its size class as the allocation does
 extern inline size_t RPMALLOC_CDECL
 rpmalloc_good_size(size_t size) {
+	if (size <= (SMALL_GRANULARITY * 64))
+		return global_size_class[get_size_class_tiny(size)].block_size;
+	if (size > HUGE_BLOCK_SIZE_LIMIT)
+		return size;
 	uint32_t size_class = get_size_class(size);
 	if (size_class < SIZE_CLASS_COUNT)
 		return global_size_class[size_class].block_size;
-	return get_page_aligned_size(size + HUGE_HEADER_SIZE) - HUGE_HEADER_SIZE;
+	rpoverride_initialize();
+	int thp = ((heap_huge_advice(get_thread_heap()) & HUGE_ADVICE_THP) != 0);
+	return get_huge_aligned_size(size + HUGE_HEADER_SIZE, thp) - HUGE_HEADER_SIZE;
 }
 
 extern inline int RPMALLOC_CDECL
@@ -159,7 +214,7 @@ rpreallocarr(void* ptrp, size_t count, size_t size) {
 extern inline void* RPMALLOC_CDECL malloc(size_t size) { return rpmalloc(size); }
 extern inline void* RPMALLOC_CDECL calloc(size_t count, size_t size) { return rpcalloc(count, size); }
 extern inline void* RPMALLOC_CDECL realloc(void* ptr, size_t size) { return rprealloc(ptr, size); }
-extern inline void* RPMALLOC_CDECL reallocf(void* ptr, size_t size) { return rprealloc(ptr, size); }
+extern inline void* RPMALLOC_CDECL reallocf(void* ptr, size_t size) { return rpreallocf(ptr, size); }
 extern inline void* RPMALLOC_CDECL aligned_alloc(size_t alignment, size_t size) { return rpaligned_alloc(alignment, size); }
 extern inline void* RPMALLOC_CDECL memalign(size_t alignment, size_t size) { return rpmemalign(alignment, size); }
 extern inline int RPMALLOC_CDECL posix_memalign(void** memptr, size_t alignment, size_t size) { return rpposix_memalign(memptr, alignment, size); }
@@ -198,45 +253,24 @@ extern void _ZdlPvRKSt9nothrow_t(void* p, rp_nothrow_t t); void RPDEFVIS _ZdlPvR
 extern void _ZdaPvRKSt9nothrow_t(void* p, rp_nothrow_t t); void RPDEFVIS _ZdaPvRKSt9nothrow_t(void* p, rp_nothrow_t t) { (void)sizeof(t); rpfree(p); }
 extern void _ZdlPvSt11align_val_tRKSt9nothrow_t(void* p, size_t align, rp_nothrow_t t); void RPDEFVIS _ZdlPvSt11align_val_tRKSt9nothrow_t(void* p, size_t align, rp_nothrow_t t) { (void)sizeof(align); (void)sizeof(t); rpfree(p); }
 extern void _ZdaPvSt11align_val_tRKSt9nothrow_t(void* p, size_t align, rp_nothrow_t t); void RPDEFVIS _ZdaPvSt11align_val_tRKSt9nothrow_t(void* p, size_t align, rp_nothrow_t t) { (void)sizeof(align); (void)sizeof(t); rpfree(p); }
-#if ARCH_64BIT
-// 64-bit operators new and new[], normal and aligned
-extern void* _Znwm(uint64_t size); void* RPDEFVIS _Znwm(uint64_t size) { return rpmalloc(size); }
-extern void* _Znam(uint64_t size); void* RPDEFVIS _Znam(uint64_t size) { return rpmalloc(size); }
-extern void* _Znwmm(uint64_t size, uint64_t align); void* RPDEFVIS _Znwmm(uint64_t size, uint64_t align) { return rpaligned_alloc(align, size); }
-extern void* _Znamm(uint64_t size, uint64_t align); void* RPDEFVIS _Znamm(uint64_t size, uint64_t align) { return rpaligned_alloc(align, size); }
-extern void* _ZnwmSt11align_val_t(uint64_t size, uint64_t align); void* RPDEFVIS _ZnwmSt11align_val_t(uint64_t size, uint64_t align) { return rpaligned_alloc(align, size); }
-extern void* _ZnamSt11align_val_t(uint64_t size, uint64_t align); void* RPDEFVIS _ZnamSt11align_val_t(uint64_t size, uint64_t align) { return rpaligned_alloc(align, size); }
-extern void* _ZnwmRKSt9nothrow_t(uint64_t size, rp_nothrow_t t); void* RPDEFVIS _ZnwmRKSt9nothrow_t(uint64_t size, rp_nothrow_t t) { (void)sizeof(t); return rpmalloc(size); }
-extern void* _ZnamRKSt9nothrow_t(uint64_t size, rp_nothrow_t t); void* RPDEFVIS _ZnamRKSt9nothrow_t(uint64_t size, rp_nothrow_t t) { (void)sizeof(t); return rpmalloc(size); }
-extern void* _ZnwmSt11align_val_tRKSt9nothrow_t(uint64_t size, uint64_t align, rp_nothrow_t t); void* RPDEFVIS _ZnwmSt11align_val_tRKSt9nothrow_t(uint64_t size, uint64_t align, rp_nothrow_t t) { (void)sizeof(t); return rpaligned_alloc(align, size); }
-extern void* _ZnamSt11align_val_tRKSt9nothrow_t(uint64_t size, uint64_t align, rp_nothrow_t t); void* RPDEFVIS _ZnamSt11align_val_tRKSt9nothrow_t(uint64_t size, uint64_t align, rp_nothrow_t t) { (void)sizeof(t); return rpaligned_alloc(align, size); }
-// 64-bit operators sized delete and delete[], normal and aligned
-extern void _ZdlPvm(void* p, uint64_t size); void RPDEFVIS _ZdlPvm(void* p, uint64_t size) { rpfree(p); (void)sizeof(size); }
-extern void _ZdaPvm(void* p, uint64_t size); void RPDEFVIS _ZdaPvm(void* p, uint64_t size) { rpfree(p); (void)sizeof(size); }
-extern void _ZdlPvSt11align_val_t(void* p, uint64_t align); void RPDEFVIS _ZdlPvSt11align_val_t(void* p, uint64_t align) { rpfree(p); (void)sizeof(align); }
-extern void _ZdaPvSt11align_val_t(void* p, uint64_t align); void RPDEFVIS _ZdaPvSt11align_val_t(void* p, uint64_t align) { rpfree(p); (void)sizeof(align); }
-extern void _ZdlPvmSt11align_val_t(void* p, uint64_t size, uint64_t align); void RPDEFVIS _ZdlPvmSt11align_val_t(void* p, uint64_t size, uint64_t align) { rpfree(p); (void)sizeof(size); (void)sizeof(align); }
-extern void _ZdaPvmSt11align_val_t(void* p, uint64_t size, uint64_t align); void RPDEFVIS _ZdaPvmSt11align_val_t(void* p, uint64_t size, uint64_t align) { rpfree(p); (void)sizeof(size); (void)sizeof(align); }
-#else
-// 32-bit operators new and new[], normal and aligned
-extern void* _Znwj(uint32_t size); void* RPDEFVIS _Znwj(uint32_t size) { return rpmalloc(size); }
-extern void* _Znaj(uint32_t size); void* RPDEFVIS _Znaj(uint32_t size) { return rpmalloc(size); }
-extern void* _Znwjj(uint32_t size, uint32_t align); void* RPDEFVIS _Znwjj(uint32_t size, uint32_t align) { return rpaligned_alloc(align, size); }
-extern void* _Znajj(uint32_t size, uint32_t align); void* RPDEFVIS _Znajj(uint32_t size, uint32_t align) { return rpaligned_alloc(align, size); }
-extern void* _ZnwjSt11align_val_t(size_t size, size_t align); void* RPDEFVIS _ZnwjSt11align_val_t(size_t size, size_t align) { return rpaligned_alloc(align, size); }
-extern void* _ZnajSt11align_val_t(size_t size, size_t align); void* RPDEFVIS _ZnajSt11align_val_t(size_t size, size_t align) { return rpaligned_alloc(align, size); }
-extern void* _ZnwjRKSt9nothrow_t(size_t size, rp_nothrow_t t); void* RPDEFVIS _ZnwjRKSt9nothrow_t(size_t size, rp_nothrow_t t) { (void)sizeof(t); return rpmalloc(size); }
-extern void* _ZnajRKSt9nothrow_t(size_t size, rp_nothrow_t t); void* RPDEFVIS _ZnajRKSt9nothrow_t(size_t size, rp_nothrow_t t) { (void)sizeof(t); return rpmalloc(size); }
-extern void* _ZnwjSt11align_val_tRKSt9nothrow_t(size_t size, size_t align, rp_nothrow_t t); void* RPDEFVIS _ZnwjSt11align_val_tRKSt9nothrow_t(size_t size, size_t align, rp_nothrow_t t) { (void)sizeof(t); return rpaligned_alloc(align, size); }
-extern void* _ZnajSt11align_val_tRKSt9nothrow_t(size_t size, size_t align, rp_nothrow_t t); void* RPDEFVIS _ZnajSt11align_val_tRKSt9nothrow_t(size_t size, size_t align, rp_nothrow_t t) { (void)sizeof(t); return rpaligned_alloc(align, size); }
-// 32-bit operators sized delete and delete[], normal and aligned
-extern void _ZdlPvj(void* p, uint64_t size); void RPDEFVIS _ZdlPvj(void* p, uint64_t size) { rpfree(p); (void)sizeof(size); }
-extern void _ZdaPvj(void* p, uint64_t size); void RPDEFVIS _ZdaPvj(void* p, uint64_t size) { rpfree(p); (void)sizeof(size); }
-extern void _ZdlPvSt11align_val_t(void* p, uint32_t align); void RPDEFVIS _ZdlPvSt11align_val_t(void* p, uint64_t a) { rpfree(p); (void)sizeof(align); }
-extern void _ZdaPvSt11align_val_t(void* p, uint32_t align); void RPDEFVIS _ZdaPvSt11align_val_t(void* p, uint64_t a) { rpfree(p); (void)sizeof(align); }
-extern void _ZdlPvjSt11align_val_t(void* p, uint32_t size, uint32_t align); void RPDEFVIS _ZdlPvjSt11align_val_t(void* p, uint64_t size, uint64_t align) { rpfree(p); (void)sizeof(size); (void)sizeof(a); }
-extern void _ZdaPvjSt11align_val_t(void* p, uint32_t size, uint32_t align); void RPDEFVIS _ZdaPvjSt11align_val_t(void* p, uint64_t size, uint64_t align) { rpfree(p); (void)sizeof(size); (void)sizeof(a); }
-#endif
+// Operators new and new[], normal and aligned. size_t is unsigned long on every Apple target, mangled as m
+extern void* _Znwm(size_t size); void* RPDEFVIS _Znwm(size_t size) { return rpmalloc(size); }
+extern void* _Znam(size_t size); void* RPDEFVIS _Znam(size_t size) { return rpmalloc(size); }
+extern void* _Znwmm(size_t size, size_t align); void* RPDEFVIS _Znwmm(size_t size, size_t align) { return rpaligned_alloc(align, size); }
+extern void* _Znamm(size_t size, size_t align); void* RPDEFVIS _Znamm(size_t size, size_t align) { return rpaligned_alloc(align, size); }
+extern void* _ZnwmSt11align_val_t(size_t size, size_t align); void* RPDEFVIS _ZnwmSt11align_val_t(size_t size, size_t align) { return rpaligned_alloc(align, size); }
+extern void* _ZnamSt11align_val_t(size_t size, size_t align); void* RPDEFVIS _ZnamSt11align_val_t(size_t size, size_t align) { return rpaligned_alloc(align, size); }
+extern void* _ZnwmRKSt9nothrow_t(size_t size, rp_nothrow_t t); void* RPDEFVIS _ZnwmRKSt9nothrow_t(size_t size, rp_nothrow_t t) { (void)sizeof(t); return rpmalloc(size); }
+extern void* _ZnamRKSt9nothrow_t(size_t size, rp_nothrow_t t); void* RPDEFVIS _ZnamRKSt9nothrow_t(size_t size, rp_nothrow_t t) { (void)sizeof(t); return rpmalloc(size); }
+extern void* _ZnwmSt11align_val_tRKSt9nothrow_t(size_t size, size_t align, rp_nothrow_t t); void* RPDEFVIS _ZnwmSt11align_val_tRKSt9nothrow_t(size_t size, size_t align, rp_nothrow_t t) { (void)sizeof(t); return rpaligned_alloc(align, size); }
+extern void* _ZnamSt11align_val_tRKSt9nothrow_t(size_t size, size_t align, rp_nothrow_t t); void* RPDEFVIS _ZnamSt11align_val_tRKSt9nothrow_t(size_t size, size_t align, rp_nothrow_t t) { (void)sizeof(t); return rpaligned_alloc(align, size); }
+// Operators sized delete and delete[], normal and aligned
+extern void _ZdlPvm(void* p, size_t size); void RPDEFVIS _ZdlPvm(void* p, size_t size) { rpfree(p); (void)sizeof(size); }
+extern void _ZdaPvm(void* p, size_t size); void RPDEFVIS _ZdaPvm(void* p, size_t size) { rpfree(p); (void)sizeof(size); }
+extern void _ZdlPvSt11align_val_t(void* p, size_t align); void RPDEFVIS _ZdlPvSt11align_val_t(void* p, size_t align) { rpfree(p); (void)sizeof(align); }
+extern void _ZdaPvSt11align_val_t(void* p, size_t align); void RPDEFVIS _ZdaPvSt11align_val_t(void* p, size_t align) { rpfree(p); (void)sizeof(align); }
+extern void _ZdlPvmSt11align_val_t(void* p, size_t size, size_t align); void RPDEFVIS _ZdlPvmSt11align_val_t(void* p, size_t size, size_t align) { rpfree(p); (void)sizeof(size); (void)sizeof(align); }
+extern void _ZdaPvmSt11align_val_t(void* p, size_t size, size_t align); void RPDEFVIS _ZdaPvmSt11align_val_t(void* p, size_t size, size_t align) { rpfree(p); (void)sizeof(size); (void)sizeof(align); }
 #endif
 #endif
 
@@ -266,9 +300,9 @@ __attribute__ ((section("__DATA, __interpose"))) = {
 	MAC_INTERPOSE_PAIR(rpfree_size_aligned, _ZdaPvmSt11align_val_t),
 	//libc entry points
 	MAC_INTERPOSE_PAIR(rpmalloc, malloc),
-	MAC_INTERPOSE_PAIR(rpmalloc, calloc),
+	MAC_INTERPOSE_PAIR(rpcalloc, calloc),
 	MAC_INTERPOSE_PAIR(rprealloc, realloc),
-	MAC_INTERPOSE_PAIR(rprealloc, reallocf),
+	MAC_INTERPOSE_PAIR(rpreallocf, reallocf),
 	MAC_INTERPOSE_PAIR(rpvalloc, valloc),
 #if defined(__MAC_10_15) && __MAC_OS_X_VERSION_MIN_REQUIRED >= __MAC_10_15
 	MAC_INTERPOSE_PAIR(rpaligned_alloc, aligned_alloc),
@@ -347,7 +381,7 @@ void _ZdaPvjSt11align_val_t(void* p, size_t n, size_t a) RPALIAS(rpfree_size_ali
 void* malloc(size_t size) RPALIAS(rpmalloc)
 void* calloc(size_t count, size_t size) RPALIAS(rpcalloc)
 void* realloc(void* ptr, size_t size) RPALIAS(rprealloc)
-void* reallocf(void* ptr, size_t size) RPALIAS(rprealloc)
+void* reallocf(void* ptr, size_t size) RPALIAS(rpreallocf)
 void* aligned_alloc(size_t alignment, size_t size) RPALIAS(rpaligned_alloc)
 void* memalign(size_t alignment, size_t size) RPALIAS(rpmemalign)
 int posix_memalign(void** memptr, size_t alignment, size_t size) RPALIAS(rpposix_memalign)

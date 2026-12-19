@@ -188,11 +188,21 @@ pub struct Cli {
     pub env: Option<String>,
 }
 
+/// The runtime the server runs on, sized for serving as `settings.tokio` configures it (see
+/// [`serving_runtime`]). Runs before anything else in the server builds a runtime, since each is
+/// sized once.
+#[lore_macro::test_pub]
+fn server_runtime(settings: &Settings) -> tokio::runtime::Handle {
+    serving_runtime(settings.tokio.clone())
+}
+
 /// Entry point for the Lore server.
 ///
 /// Both the base `loreserver` binary and derived server binaries call this
 /// function after configuring their [`ServerConfig`] with plugins, hooks,
-/// and resource detectors.
+/// and resource detectors. A derived binary invokes
+/// `lore_server::rpmalloc_enable_thp!()` at its root, as `loreserver` does, so
+/// that the allocator backs its small allocations with transparent huge pages.
 ///
 /// This function:
 /// 1. Loads settings from the configuration files
@@ -209,14 +219,6 @@ pub struct Cli {
 /// // Base server with no plugins
 /// lore_server::server::server_main(ServerConfig::default()).unwrap();
 /// ```
-/// The runtime the server runs on, sized for serving as `settings.tokio` configures it (see
-/// [`serving_runtime`]). Runs before anything else in the server builds a runtime, since each is
-/// sized once.
-#[lore_macro::test_pub]
-fn server_runtime(settings: &Settings) -> tokio::runtime::Handle {
-    serving_runtime(settings.tokio.clone())
-}
-
 pub fn server_main(config: ServerConfig) -> Result<()> {
     set_fallback_user_agent_product("lore-server".to_string());
     assume_server_policies();

@@ -176,8 +176,76 @@ fn default_allocator() -> &'static (dyn GlobalAlloc + Sync) {
     if system_allocator_selected() {
         &STANDARD_ALLOCATOR
     } else {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            rpmalloc::lore_rpmalloc_initialize();
+        }
         RPMALLOC_SELECTED.store(true, Ordering::Relaxed);
         &rpmalloc::RPMALLOC_ALLOCATOR
+    }
+}
+
+/// Makes the binary that invokes it run rpmalloc with `enable_thp` set, so that rpmalloc also backs
+/// its small page spans with transparent huge pages where the system backs only the memory advised
+/// for them (mode "madvise"). Invoke it once, at the root of a binary crate. It has an effect only
+/// on Linux and Android, where rpmalloc supports transparent huge pages, and while rpmalloc is the
+/// global allocator, not under `LORE_ALLOCATOR=system` or an external allocator.
+///
+/// It defines the symbol `LORE_RPMALLOC_ENABLE_THP`, which lore-base looks up when the first
+/// allocation initializes rpmalloc. The symbol is resolved when the binary is linked, so a binary
+/// that doesn't invoke the macro runs rpmalloc with `enable_thp` unset, whatever else the same
+/// build links. A binary can't pass the configuration from `main` instead: the standard library
+/// allocates while it sets up the main thread, before `main` runs, and that allocation initializes
+/// rpmalloc.
+#[macro_export]
+macro_rules! rpmalloc_enable_thp {
+    () => {
+        #[unsafe(no_mangle)]
+        #[used]
+        static LORE_RPMALLOC_ENABLE_THP: u8 = 0;
+    };
+}
+
+/// What the process asked rpmalloc for and what rpmalloc reports, for the tests of
+/// [`rpmalloc_enable_thp!`](crate::rpmalloc_enable_thp).
+#[cfg(all(feature = "test-util", any(target_os = "linux", target_os = "android")))]
+pub mod test_util {
+    /// Whether the binary invoked [`rpmalloc_enable_thp!`](crate::rpmalloc_enable_thp).
+    pub fn transparent_huge_pages_requested() -> bool {
+        unsafe { super::rpmalloc::lore_rpmalloc_thp_requested() != 0 }
+    }
+
+    /// Whether rpmalloc is the global allocator.
+    pub fn rpmalloc_selected() -> bool {
+        super::rpmalloc_selected()
+    }
+
+    /// The `enable_thp` that rpmalloc's configuration reports, which after its initialization says
+    /// whether its small page spans use transparent huge pages.
+    pub fn rpmalloc_thp_in_use() -> bool {
+        unsafe { super::rpmalloc::lore_rpmalloc_thp_in_use() != 0 }
+    }
+
+    /// Whether the system backs with transparent huge pages only the memory advised for them (mode
+    /// "madvise") in this process, the mode in which rpmalloc's small page spans use them exactly
+    /// when `enable_thp` is set. Reads the modes rpmalloc reads at its initialization, and answers
+    /// `false` where it can't read them.
+    pub fn transparent_huge_pages_madvise_mode() -> bool {
+        const THP: &str = "/sys/kernel/mm/transparent_hugepage";
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        if unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } > 0 {
+            return false;
+        }
+        let huge_page_kib = read(&format!("{THP}/hpage_pmd_size"))
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(2 * 1024 * 1024)
+            / 1024;
+        let size_mode = read(&format!("{THP}/hugepages-{huge_page_kib}kB/enabled"));
+        if !size_mode.is_empty() && !size_mode.contains("[inherit]") {
+            return size_mode.contains("[madvise]");
+        }
+        read(&format!("{THP}/enabled")).contains("[madvise]")
     }
 }
 

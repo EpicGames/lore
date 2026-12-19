@@ -4,3 +4,5 @@
 mod counting;
 mod growvec;
 mod reap;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod thp;

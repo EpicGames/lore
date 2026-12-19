@@ -33,10 +33,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let rpmalloc_dir = native_dir.join("thirdparty").join("rpmalloc");
     println!("cargo:rerun-if-changed={}", rpmalloc_dir.display());
-    cc_builder
-        .clone()
-        .file(rpmalloc_dir.join("rpmalloc.c"))
-        .compile("rpmalloc");
+    let rpmalloc_thp = native_dir.join("rpmalloc_thp.c");
+    println!("cargo:rerun-if-changed={}", rpmalloc_thp.display());
+    let mut rpmalloc_builder = cc_builder.clone();
+    rpmalloc_builder.file(rpmalloc_dir.join("rpmalloc.c"));
+    if platform == "linux" || platform == "android" {
+        rpmalloc_builder.file(rpmalloc_thp);
+    }
+    rpmalloc_builder.compile("rpmalloc");
 
     Ok(())
 }
