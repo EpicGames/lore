@@ -182,10 +182,12 @@ class Side:
     def build(self, bench_name, workload=None):
         """Build the bench, with only `workload` in it where given, and return the binary. One
         codegen unit and no incremental compilation: with the release profile's many units, a
-        change to unrelated code repartitions them and moves a workload's count by up to 8%."""
+        change to unrelated code repartitions them and moves a workload's count by up to 8%. Debug
+        information stays in the binary: the next workload's build rewrites the `.dwo` files a kept
+        binary would read."""
         bench = BENCHES[bench_name]
         env = dict(os.environ, CARGO_TARGET_DIR=str(self.target), CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1",
-                   CARGO_PROFILE_RELEASE_INCREMENTAL="false")
+                   CARGO_PROFILE_RELEASE_INCREMENTAL="false", CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="off")
         # Read at build time by the benches: every other workload's code is left out.
         env.pop("STATE_BENCH_ONLY", None)
         if workload:

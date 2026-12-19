@@ -259,7 +259,8 @@ zerocopy = { version = "0.8.26", features = [
     "simd",
 ] }
 
-# Note: we currently control debug symbol splitting in .cargo/config.toml
+# Where a target's rustflags in .cargo/config.toml set split-debuginfo, they take precedence over
+# the profiles' setting.
 
 # Unoptimized builds, and the `test` profile that inherits from this one. Every
 # test target links the whole workspace, so full DWARF is copied into each of
@@ -273,6 +274,12 @@ debug = "line-tables-only"
 # Fast build suitable for local development
 [profile.release]
 debug = "line-tables-only"
+# On x86_64 Linux, rustc keeps most of each crate's debug information in `.dwo` files in the target
+# directory, and each binary keeps its line tables and the paths of those files. A binary run where
+# they can't be read, as on another machine or after `cargo clean`, reports file and line but not
+# inlined frames. An incremental build adds the `.dwo` files of the code it compiles and removes
+# none, so the target directory grows until `cargo clean`.
+split-debuginfo = "unpacked"
 incremental = true
 debug-assertions = true
 
@@ -288,6 +295,9 @@ incremental = false
 opt-level = 3
 # Full debug info more than doubles the memory of the fat-LTO links, and nearly doubles their time.
 debug = "line-tables-only"
+# Overrides `release`: the shipped binaries run away from their target directory, so they keep all
+# their debug information in the binary.
+split-debuginfo = "off"
 lto = "fat"
 codegen-units = 4
 debug-assertions = false

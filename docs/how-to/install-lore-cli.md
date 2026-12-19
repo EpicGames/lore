@@ -58,20 +58,20 @@ Pick this path to run a CLI built from your own checkout.
     From the Lore repository root:
 
     ```bash
-    cargo build --release -p lore-client --bin lore
+    cargo build --profile release-lto -p lore-client --bin lore
     ```
 
-    The compiled binary lands at `target/release/lore` (`target\release\lore.exe` on Windows). The first build compiles from source and may take several minutes.
+    `release-lto` is the profile published releases are built with. It optimizes across the whole program, so the build takes longer and needs more memory than a `--release` build. The compiled binary lands at `target/release-lto/lore` (`target\release-lto\lore.exe` on Windows).
 
 2. **Stamp a build version (optional).**
 
     A binary built from source reports its version as `<version>+local`, for example `0.10.1-nightly+local`. To give it a build name of your own, write the name into the binary:
 
     ```bash
-    cargo run --release -p lore-base --bin lore-stamp -- --build my-build target/release/lore
+    cargo run --release -p lore-base --bin lore-stamp -- --build my-build target/release-lto/lore
     ```
 
-    The binary then reports `0.10.1-nightly+my-build`. A build name holds letters, digits, and punctuation such as `.`, `-`, and `_`, but no spaces or slashes. On Windows, name `target\release\lore.exe`.
+    The binary then reports `0.10.1-nightly+my-build`. A build name holds letters, digits, and punctuation such as `.`, `-`, and `_`, but no spaces or slashes. On Windows, name `target\release-lto\lore.exe`.
 
 3. **Put `lore` on your PATH.**
 
@@ -85,14 +85,14 @@ Pick this path to run a CLI built from your own checkout.
     Using `/usr/local/bin` (no PATH changes needed):
 
     ```bash
-    sudo cp target/release/lore /usr/local/bin/lore
+    sudo cp target/release-lto/lore /usr/local/bin/lore
     ```
 
     Using `~/bin` instead (no `sudo` required):
 
     ```bash
     mkdir -p ~/bin
-    cp target/release/lore ~/bin/lore
+    cp target/release-lto/lore ~/bin/lore
     ```
 
     If you used `~/bin`, add it to your PATH. For zsh (the default on macOS):
@@ -116,7 +116,7 @@ Pick this path to run a CLI built from your own checkout.
 
     ```powershell
     New-Item -ItemType Directory -Force "$env:USERPROFILE\bin"
-    Copy-Item target\release\lore.exe "$env:USERPROFILE\bin\lore.exe"
+    Copy-Item target\release-lto\lore.exe "$env:USERPROFILE\bin\lore.exe"
     ```
 
     Add that directory to your PATH:

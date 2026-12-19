@@ -8,6 +8,10 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /build
 COPY . .
 
+# The image copies only the binary, so its debug information stays in it rather than in `.dwo`
+# files the `release` profile leaves in the target directory on x86_64 Linux.
+ENV CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=off
+
 # arm64 always builds Graviton3+/Neoverse V1-tuned.
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -128,8 +128,13 @@ def build(args):
         text=True,
     )
     members = [package["name"] for package in json.loads(metadata.stdout)["packages"]]
+    # Debug information stays in the binary: the next label's build rewrites the `.dwo` files a
+    # kept binary would read.
     environment = dict(
-        os.environ, CARGO_TARGET_DIR=str(OUT / "build"), CARGO_INCREMENTAL="0"
+        os.environ,
+        CARGO_TARGET_DIR=str(OUT / "build"),
+        CARGO_INCREMENTAL="0",
+        CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="off",
     )
     clean = [
         "cargo",
