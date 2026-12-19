@@ -16,6 +16,8 @@ use lore_base::types::BranchId;
 use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::branch::BranchError;
+use lore_revision::branch::merge::MergeScope;
+use lore_revision::branch::merge::MergeStartOptions;
 use lore_revision::errors::absent_unless_refused;
 use lore_revision::find;
 use lore_revision::find::FindError;
@@ -45,7 +47,9 @@ use lore_transport::test_util::revision_server::Reply;
 use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 use tokio::sync::Semaphore;
 
+use crate::helper::TempDir;
 use crate::helper::cancellable_test_execution;
+use crate::helper::committed_repository;
 use crate::helper::setup_test_execution;
 use crate::refusal::BranchQueryAnswer;
 use crate::refusal::CachedConnection;
@@ -54,6 +58,8 @@ use crate::refusal::RefusingProtocol;
 use crate::refusal::RefusingRevision;
 use crate::refusal::connected;
 use crate::refusal::context_with_remote;
+use crate::refusal::reopened_over;
+use crate::refusal::token_of;
 use crate::repository::repository_lock_tests::cancelled_at_its_first_wait;
 use crate::repository::repository_lock_tests::cancelled_at_its_first_wait_with;
 
@@ -163,12 +169,28 @@ fn a_lookup_lets_a_cancel_through() {
     ));
 }
 
+/// A remote whose connect never ends.
+fn never_connecting() -> RemoteState {
+    RemoteState::Pending(futures::FutureExt::shared(futures::FutureExt::boxed(
+        std::future::pending(),
+    )))
+}
+
 /// A context whose connect never ends, on in-memory stores that hold nothing.
 async fn waiting_for_its_connect() -> Arc<RepositoryContext> {
-    context_with_state(RemoteState::Pending(futures::FutureExt::shared(
-        futures::FutureExt::boxed(std::future::pending()),
-    )))
-    .await
+    context_with_state(never_connecting()).await
+}
+
+/// A committed instance opened again over a remote whose connect never ends, beside the
+/// directory that holds it.
+async fn instance_waiting_for_its_connect() -> (Arc<RepositoryContext>, TempDir) {
+    let (repository, tempdir) = LORE_CONTEXT
+        .scope(setup_test_execution(), committed_repository("", &[]))
+        .await;
+    (
+        reopened_over(&repository, &tempdir, never_connecting()),
+        tempdir,
+    )
 }
 
 /// A branch no store holds.
@@ -188,6 +210,53 @@ async fn a_cancel_stops_a_read_of_a_branch_latest_waiting_for_the_connect() {
         "{answer:?}"
     );
     assert!(one_wait_in(&sites, "repository.rs"), "{sites:?}");
+}
+
+/// **A cancel stops a merge's read of the latest of the branch it merges** that the local store
+/// lacks, while it waits for the connect to look the branch up on the remote, and the merge reads
+/// nothing more.
+#[tokio::test]
+async fn a_cancel_stops_a_merges_read_of_its_source_latest_waiting_for_the_connect() {
+    let repository = waiting_for_its_connect().await;
+    let (answer, sites) = cancelled_at_its_first_wait(branch::merge::resolve_merge_source(
+        &repository,
+        unknown_branch(),
+        unknown_branch(),
+        Hash::default(),
+    ))
+    .await;
+    assert!(answer.is_err_and(|err| err.is_cancelled()));
+    assert!(one_wait_in(&sites, "repository.rs"), "{sites:?}");
+}
+
+/// **A cancel stops a merge start's read of the latest of the branch it merges** that the local
+/// store lacks, while it waits for the connect, in each scope that reads it there, and the merge
+/// reads nothing more.
+#[tokio::test]
+async fn a_cancel_stops_a_merge_start_reading_its_source_latest_waiting_for_the_connect() {
+    for scope in [MergeScope::MainOnly, MergeScope::All] {
+        let (repository, _tempdir) = instance_waiting_for_its_connect().await;
+        let token = token_of(&repository);
+        let (answer, sites) = cancelled_at_its_first_wait(Box::pin(branch::merge::merge_start(
+            repository,
+            &token,
+            unknown_branch(),
+            MergeStartOptions {
+                message: String::new(),
+                link_messages: std::collections::HashMap::new(),
+                no_commit: true,
+                scope,
+                inherit_metadata: Default::default(),
+                metadata: Default::default(),
+            },
+        )))
+        .await;
+        assert!(
+            answer.as_ref().is_err_and(|err| err.is_cancelled()),
+            "{answer:?}"
+        );
+        assert!(one_wait_in(&sites, "repository.rs"), "{sites:?}");
+    }
 }
 
 /// **A cancel stops a read of a branch's metadata** that the local store lacks, while it waits for

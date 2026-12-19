@@ -645,7 +645,8 @@ async fn merge_repository(
 /// a merge into `source_branch` itself takes the remote latest, as the merge joins the two; a merge
 /// from another branch fails with [`MergeError::Divergent`]: neither latest is the one to take in.
 /// Where the walk of the remote latest's history fails to read a revision, the remote latest may
-/// hold the local latest, and a merge from another branch fails with that read's error.
+/// hold the local latest, and a merge from another branch fails with that read's error. A cancel
+/// of the call that stops the read of the local latest fails it with `Cancelled`.
 #[lore_macro::test_pub]
 async fn resolve_merge_source(
     repository: &Arc<RepositoryContext>,
@@ -653,9 +654,7 @@ async fn resolve_merge_source(
     current_branch: BranchId,
     current_signature: Hash,
 ) -> Result<MergeSource, MergeError> {
-    let latest_merge = branch::load_latest(repository.clone(), source_branch)
-        .await
-        .ok();
+    let latest_merge = merged_branch_latest(repository.clone(), source_branch).await?;
     lore_debug!("Local latest {latest_merge:?}");
     let latest_remote = if !execution_context().globals().offline() {
         let remote = repository
@@ -729,6 +728,22 @@ async fn resolve_merge_source(
         current_signature,
     )
     .await
+}
+
+/// The local latest of `branch`, the branch a merge takes in, as [`branch::load_latest`] reads it,
+/// `None` where the read fails. A cancel of the call that stops the read fails it with
+/// `Cancelled`.
+fn merged_branch_latest(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<Option<Hash>, MergeError>> {
+    branch::load_latest(repository, branch).map(|latest| {
+        absent_unless(
+            latest,
+            branch::BranchError::is_cancelled,
+            "loading the local latest of the merged branch",
+        )
+    })
 }
 
 /// The merge of `revision` on `source_branch` into `current_signature` on `current_branch`.
@@ -1076,9 +1091,8 @@ pub async fn merge_start(
             .await
         }
         MergeScope::MainOnly => {
-            let source_latest = branch::load_latest(repository.clone(), branch)
-                .await
-                .ok()
+            let source_latest = merged_branch_latest(repository.clone(), branch)
+                .await?
                 .unwrap_or_default();
             check_and_capture_dirty_for_merge(
                 repository.clone(),
@@ -1181,9 +1195,8 @@ pub async fn merge_start(
             // already the in-progress merge — the carry was stored on the
             // original `merge start`).
             if !is_resume {
-                let source_latest = branch::load_latest(repository.clone(), branch)
-                    .await
-                    .ok()
+                let source_latest = merged_branch_latest(repository.clone(), branch)
+                    .await?
                     .unwrap_or_default();
                 check_and_capture_dirty_for_merge(
                     repository.clone(),
@@ -2435,14 +2448,19 @@ enum MergedPin {
 }
 
 /// Whether `revision` of `link_context` holds `ancestor`: `ancestor` is on its first-parent
-/// history ([`branch::is_on_history_of`]), or is the common ancestor of the two that a merge of them
-/// resolves, which follows merges between their branches.
+/// history ([`branch::is_on_history_unless_cancelled`]), or is the common ancestor of the two that a
+/// merge of them resolves, which follows merges between their branches. A cancel of the call that
+/// stops the first-parent walk fails it with `Cancelled`.
+#[lore_macro::test_pub]
 async fn holds(
     link_context: &Arc<RepositoryContext>,
     revision: Hash,
     ancestor: Hash,
 ) -> Result<bool, MergeError> {
-    if branch::is_on_history_of(link_context, ancestor, revision).await {
+    if branch::is_on_history_unless_cancelled(link_context, ancestor, revision)
+        .await
+        .forward::<MergeError>("walking the history of a pin")?
+    {
         return Ok(true);
     }
     Box::pin(holds_through_merges(link_context, revision, ancestor)).await

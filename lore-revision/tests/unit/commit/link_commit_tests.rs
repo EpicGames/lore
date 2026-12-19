@@ -51,6 +51,7 @@ use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
 use crate::helper::cancellable_test_execution;
 use crate::helper::in_memory;
+use crate::helper::in_memory::child;
 use crate::refusal::context_with_remote;
 
 /// A link at `mount_path` to one repository, pinning `pin` on `branch`, held by the repository
@@ -611,28 +612,6 @@ async fn rolling_back_a_commit_restores_its_branches_and_keeps_one_moved_since()
             assert_eq!(latest(moved_since).await, other);
         })
         .await;
-}
-
-/// A revision of `repository` on `parent` adding `name`.
-async fn child(
-    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
-    parent: Hash,
-    name: &str,
-) -> Hash {
-    let state = if parent.is_zero() {
-        State::new()
-    } else {
-        in_memory::revision_state(repository, parent).await
-    };
-    in_memory::add(
-        &state,
-        repository.clone(),
-        ROOT_NODE,
-        in_memory::file(name),
-        name,
-    )
-    .await;
-    in_memory::commit(repository, &state, parent, in_memory::branch_id()).await
 }
 
 /// A commit through a link replaces a latest on the history of either revision it builds on, the

@@ -1672,6 +1672,17 @@ pub mod in_memory {
         }
     }
 
+    /// A revision of `repository` on `parent` adding `name`.
+    pub async fn child(repository: &Arc<RepositoryContext>, parent: Hash, name: &str) -> Hash {
+        let state = if parent.is_zero() {
+            State::new()
+        } else {
+            revision_state(repository, parent).await
+        };
+        add(&state, repository.clone(), ROOT_NODE, file(name), name).await;
+        commit(repository, &state, parent, branch_id()).await
+    }
+
     /// A revision of the repository `link_repository` holding `l.txt`.
     pub async fn linked_revision(
         repository: &Arc<RepositoryContext>,

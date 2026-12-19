@@ -55,6 +55,7 @@ use tokio::task::JoinSet;
 
 mod advance;
 mod carry;
+mod merge_pins;
 mod merge_source;
 mod push;
 mod races;
