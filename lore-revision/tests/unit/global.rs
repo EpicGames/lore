@@ -180,6 +180,11 @@ fn a_fully_populated_config_survives_a_round_trip() {
     swfs.prefetch_mode = Some(2);
     swfs.prefetch_max_jobs = Some(5);
     swfs.prefetch_spread = Some(false);
+    swfs.driver_cache_mb = Some(2048);
+    swfs.driver_cache_idle_minutes = Some(10);
+    swfs.driver_listing_cache_mb = Some(4096);
+    swfs.driver_listing_idle_seconds = Some(600);
+    swfs.mapped_write_notify_ms = Some(1000);
     config.auth.store = Some(AuthStore::Fallback);
     config.auth.path = Some("tokens".to_string());
 
@@ -202,6 +207,11 @@ fn a_fully_populated_config_survives_a_round_trip() {
                 prefetch_mode: 2,
                 prefetch_max_jobs: 5,
                 prefetch_spread: false,
+                driver_cache_mb: 2048,
+                driver_cache_idle_minutes: 10,
+                driver_listing_cache_mb: 4096,
+                driver_listing_idle_seconds: 600,
+                mapped_write_notify_ms: 1000,
             },
             Vec::new()
         )
@@ -243,7 +253,9 @@ fn swfs_settings_take_their_defaults_where_the_config_names_none() {
 fn swfs_settings_read_every_key_of_the_table() {
     let (settings, out_of_range) = swfs_settings_of(
         "mount_limit = 0\nnum_write_threads = 1\nnum_callback_threads = 0\nread_files = false\n\
-         prefetch_mode = 2\nprefetch_max_jobs = 0\nprefetch_spread = false\n",
+         prefetch_mode = 2\nprefetch_max_jobs = 0\nprefetch_spread = false\n\
+         driver_cache_mb = 1\ndriver_cache_idle_minutes = 1\ndriver_listing_cache_mb = 256\n\
+         driver_listing_idle_seconds = 5\nmapped_write_notify_ms = 1\n",
     );
     assert_eq!(
         settings,
@@ -255,6 +267,11 @@ fn swfs_settings_read_every_key_of_the_table() {
             prefetch_mode: 2,
             prefetch_max_jobs: 0,
             prefetch_spread: false,
+            driver_cache_mb: 1,
+            driver_cache_idle_minutes: 1,
+            driver_listing_cache_mb: 256,
+            driver_listing_idle_seconds: 5,
+            mapped_write_notify_ms: 1,
         }
     );
     assert_eq!(out_of_range, Vec::<&str>::new());
@@ -264,7 +281,9 @@ fn swfs_settings_read_every_key_of_the_table() {
 fn swfs_settings_take_the_ends_of_their_ranges() {
     let (settings, out_of_range) = swfs_settings_of(
         "mount_limit = 256\nnum_write_threads = 64\nnum_callback_threads = 64\n\
-         prefetch_max_jobs = 64\n",
+         prefetch_max_jobs = 64\ndriver_cache_mb = 65536\ndriver_cache_idle_minutes = 255\n\
+         driver_listing_cache_mb = 65536\ndriver_listing_idle_seconds = 86400\n\
+         mapped_write_notify_ms = 4294967295\n",
     );
     assert_eq!(
         settings,
@@ -273,6 +292,11 @@ fn swfs_settings_take_the_ends_of_their_ranges() {
             num_write_threads: 64,
             num_callback_threads: 64,
             prefetch_max_jobs: 64,
+            driver_cache_mb: 65536,
+            driver_cache_idle_minutes: 255,
+            driver_listing_cache_mb: 65536,
+            driver_listing_idle_seconds: 86400,
+            mapped_write_notify_ms: u32::MAX,
             ..SwfsSettings::default()
         }
     );
@@ -305,6 +329,69 @@ fn swfs_settings_outside_their_range_are_brought_into_it_and_named() {
             "prefetch_max_jobs",
             "mount_limit"
         ]
+    );
+}
+
+#[test]
+fn swfs_driver_settings_outside_their_range_are_brought_into_it_and_named() {
+    let (above, above_named) = swfs_settings_of(
+        "driver_cache_mb = 65537\ndriver_cache_idle_minutes = 256\n\
+         driver_listing_cache_mb = 65537\ndriver_listing_idle_seconds = 86401\n\
+         mapped_write_notify_ms = 4294967296\n",
+    );
+    let (below, below_named) =
+        swfs_settings_of("driver_listing_cache_mb = 255\ndriver_listing_idle_seconds = 4\n");
+    let (negative, negative_named) = swfs_settings_of(
+        "driver_cache_mb = -1\ndriver_cache_idle_minutes = -1\ndriver_listing_cache_mb = -1\n\
+         driver_listing_idle_seconds = -1\nmapped_write_notify_ms = -1\n",
+    );
+    let every_key = [
+        "driver_cache_mb",
+        "driver_cache_idle_minutes",
+        "driver_listing_cache_mb",
+        "driver_listing_idle_seconds",
+        "mapped_write_notify_ms",
+    ];
+
+    assert_eq!(
+        above,
+        SwfsSettings {
+            driver_cache_mb: 65536,
+            driver_cache_idle_minutes: 255,
+            driver_listing_cache_mb: 65536,
+            driver_listing_idle_seconds: 86400,
+            mapped_write_notify_ms: u32::MAX,
+            ..SwfsSettings::default()
+        }
+    );
+    assert_eq!(above_named, every_key);
+    assert_eq!(
+        below,
+        SwfsSettings {
+            driver_listing_cache_mb: 256,
+            driver_listing_idle_seconds: 5,
+            ..SwfsSettings::default()
+        }
+    );
+    assert_eq!(
+        below_named,
+        ["driver_listing_cache_mb", "driver_listing_idle_seconds"]
+    );
+    // A negative value leaves the driver its own, as 0 does, and is named.
+    assert_eq!(negative, SwfsSettings::default());
+    assert_eq!(negative_named, every_key);
+}
+
+/// 0 is below the range of each of these keys and is not brought into it: it is how a config
+/// says outright what leaving the key out says.
+#[test]
+fn swfs_driver_settings_of_zero_leave_the_driver_its_own_values() {
+    assert_eq!(
+        swfs_settings_of(
+            "driver_cache_mb = 0\ndriver_cache_idle_minutes = 0\ndriver_listing_cache_mb = 0\n\
+             driver_listing_idle_seconds = 0\nmapped_write_notify_ms = 0\n",
+        ),
+        (SwfsSettings::default(), Vec::new())
     );
 }
 

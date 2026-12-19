@@ -134,6 +134,22 @@ pub struct SwfsConfig {
     /// Whether, with `prefetch_mode` 1, a first read in a second directory of one parent fetches
     /// the small files of every listed directory below that parent.
     pub prefetch_spread: Option<bool>,
+    /// The driver's cache of a mount's file data, in MiB, at most 65536. 0 leaves the size to
+    /// SWFS. SWFS mounts nothing where it is more than half of the machine's physical memory.
+    pub driver_cache_mb: Option<i64>,
+    /// Minutes the driver keeps its cache of file data once nothing reads or writes the mount,
+    /// from 1 to 255, where 255 keeps it for as long as the mount stands. 0 leaves it at the
+    /// driver's one minute.
+    pub driver_cache_idle_minutes: Option<i64>,
+    /// How much the driver keeps of a mount's directory listings, in MiB, from 256 to 65536. 0
+    /// leaves it at the driver's 1024.
+    pub driver_listing_cache_mb: Option<i64>,
+    /// Seconds the driver keeps the listing of a directory nobody has open after its last use,
+    /// from 5 to 86400. 0 leaves it at the driver's 300.
+    pub driver_listing_idle_seconds: Option<i64>,
+    /// Milliseconds between the reports of a file's writes through a mapped view, which SWFS
+    /// takes as 1000 at least. 0 has only the file's first write since the last thaw reported.
+    pub mapped_write_notify_ms: Option<i64>,
     /// Keys this version doesn't know, with their values, written back on save.
     #[serde(flatten)]
     unknown_keys: toml::Table,
@@ -154,9 +170,22 @@ const SWFS_MAX_MOUNT_LIMIT: i64 = 256;
 const SWFS_MAX_THREADS: i64 = 64;
 /// The highest `SWFSInit::prefetch_mode`.
 const SWFS_MAX_PREFETCH_MODE: i64 = 2;
+/// The most MiB SWFS takes for the driver's cache of a mount's file data, and the driver for its
+/// cache of a mount's directory listings.
+const SWFS_MAX_DRIVER_CACHE_MB: i64 = 65536;
+/// The fewest MiB the driver takes for its cache of a mount's directory listings.
+const SWFS_MIN_DRIVER_LISTING_CACHE_MB: i64 = 256;
+/// The most minutes the driver takes for keeping its idle cache of file data: with it the cache is
+/// kept for as long as the mount stands.
+const SWFS_MAX_DRIVER_CACHE_IDLE_MINUTES: i64 = 255;
+/// The fewest seconds the driver takes for keeping an unused directory listing.
+const SWFS_MIN_DRIVER_LISTING_IDLE_SECONDS: i64 = 5;
+/// The most seconds the driver takes for keeping an unused directory listing.
+const SWFS_MAX_DRIVER_LISTING_IDLE_SECONDS: i64 = 86400;
 
 /// The `[service.swfs]` settings as the SWFS mounts of a service read them, each within the
-/// range SWFS takes.
+/// range SWFS takes on any machine. `driver_cache_mb` has a lower limit on a machine with less
+/// than 128 GiB of physical memory, which is not applied here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwfsSettings {
     /// The SWFS instances past which the service refuses another.
@@ -173,6 +202,16 @@ pub struct SwfsSettings {
     pub prefetch_max_jobs: c_int,
     /// `SWFSInit::prefetch_spread`.
     pub prefetch_spread: bool,
+    /// `SWFSInit::driver_cache_mb`.
+    pub driver_cache_mb: u32,
+    /// `SWFSInit::driver_cache_idle_minutes`.
+    pub driver_cache_idle_minutes: u32,
+    /// `SWFSInit::driver_listing_cache_mb`.
+    pub driver_listing_cache_mb: u32,
+    /// `SWFSInit::driver_listing_idle_seconds`.
+    pub driver_listing_idle_seconds: u32,
+    /// `SWFSInit::mapped_write_notify_ms`.
+    pub mapped_write_notify_ms: u32,
 }
 
 impl SwfsSettings {
@@ -216,6 +255,47 @@ impl SwfsSettings {
             SWFS_MAX_THREADS,
         );
         let mount_limit = within("mount_limit", config.mount_limit, 0, SWFS_MAX_MOUNT_LIMIT);
+        // 0 leaves a value to SWFS and the driver, and is the nearest end for a negative one, so
+        // that no value below a range turns on what the key was not asked to. Each range's upper
+        // end fits in 32 bits.
+        let mut driver = |key, value: Option<i64>, min: i64, max: i64| {
+            let value = value.unwrap_or(0);
+            let taken = if value <= 0 { 0 } else { value.clamp(min, max) };
+            if taken != value {
+                out_of_range.push(key);
+            }
+            taken as u32
+        };
+        let driver_cache_mb = driver(
+            "driver_cache_mb",
+            config.driver_cache_mb,
+            1,
+            SWFS_MAX_DRIVER_CACHE_MB,
+        );
+        let driver_cache_idle_minutes = driver(
+            "driver_cache_idle_minutes",
+            config.driver_cache_idle_minutes,
+            1,
+            SWFS_MAX_DRIVER_CACHE_IDLE_MINUTES,
+        );
+        let driver_listing_cache_mb = driver(
+            "driver_listing_cache_mb",
+            config.driver_listing_cache_mb,
+            SWFS_MIN_DRIVER_LISTING_CACHE_MB,
+            SWFS_MAX_DRIVER_CACHE_MB,
+        );
+        let driver_listing_idle_seconds = driver(
+            "driver_listing_idle_seconds",
+            config.driver_listing_idle_seconds,
+            SWFS_MIN_DRIVER_LISTING_IDLE_SECONDS,
+            SWFS_MAX_DRIVER_LISTING_IDLE_SECONDS,
+        );
+        let mapped_write_notify_ms = driver(
+            "mapped_write_notify_ms",
+            config.mapped_write_notify_ms,
+            1,
+            i64::from(u32::MAX),
+        );
         let settings = Self {
             mount_limit: mount_limit.map_or(default.mount_limit, |limit| limit as usize),
             num_write_threads: or(num_write_threads, default.num_write_threads),
@@ -224,6 +304,11 @@ impl SwfsSettings {
             prefetch_mode: or(prefetch_mode, default.prefetch_mode),
             prefetch_max_jobs: or(prefetch_max_jobs, default.prefetch_max_jobs),
             prefetch_spread: config.prefetch_spread.unwrap_or(default.prefetch_spread),
+            driver_cache_mb,
+            driver_cache_idle_minutes,
+            driver_listing_cache_mb,
+            driver_listing_idle_seconds,
+            mapped_write_notify_ms,
         };
         (settings, out_of_range)
     }
@@ -239,6 +324,9 @@ impl Default for SwfsSettings {
     /// threads and memory of its own in the service whether or not it is in use, its callback
     /// threads among them, and the driver's limit is machine-wide, which a count of the service's
     /// own mounts does not see.
+    ///
+    /// The driver's caches and its reports of mapped writes are left as SWFS and the driver have
+    /// them, which is what 0 asks for.
     fn default() -> Self {
         Self {
             mount_limit: 64,
@@ -248,6 +336,11 @@ impl Default for SwfsSettings {
             prefetch_mode: 1,
             prefetch_max_jobs: SWFS_MAX_THREADS as c_int,
             prefetch_spread: true,
+            driver_cache_mb: 0,
+            driver_cache_idle_minutes: 0,
+            driver_listing_cache_mb: 0,
+            driver_listing_idle_seconds: 0,
+            mapped_write_notify_ms: 0,
         }
     }
 }

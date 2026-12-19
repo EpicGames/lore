@@ -22,6 +22,11 @@ fn a_mount_asks_swfs_for_what_its_settings_say() {
         prefetch_mode: 2,
         prefetch_max_jobs: 7,
         prefetch_spread: false,
+        driver_cache_mb: 2048,
+        driver_cache_idle_minutes: 10,
+        driver_listing_cache_mb: 4096,
+        driver_listing_idle_seconds: 600,
+        mapped_write_notify_ms: 1000,
     });
 
     assert_eq!(
@@ -33,6 +38,16 @@ fn a_mount_asks_swfs_for_what_its_settings_say() {
             init.prefetch_spread,
         ),
         (3, 5, 2, 7, 0)
+    );
+    assert_eq!(
+        (
+            init.driver_cache_mb,
+            init.driver_cache_idle_minutes,
+            init.driver_listing_cache_mb,
+            init.driver_listing_idle_seconds,
+            init.mapped_write_notify_ms,
+        ),
+        (2048, 10, 4096, 600, 1000)
     );
     assert!(init.read_files.is_some());
 }

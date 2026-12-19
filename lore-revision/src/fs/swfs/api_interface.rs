@@ -779,6 +779,11 @@ mod swfs_impl {
                 prefetch_mode: settings.prefetch_mode,
                 prefetch_max_jobs: settings.prefetch_max_jobs,
                 prefetch_spread: c_int::from(settings.prefetch_spread),
+                driver_cache_mb: settings.driver_cache_mb,
+                driver_cache_idle_minutes: settings.driver_cache_idle_minutes,
+                driver_listing_cache_mb: settings.driver_listing_cache_mb,
+                driver_listing_idle_seconds: settings.driver_listing_idle_seconds,
+                mapped_write_notify_ms: settings.mapped_write_notify_ms,
                 // `dir_readahead` stays off. With it SWFS asks for listings nobody opened, and the
                 // mount's record of the listings SWFS holds, which says what a thaw describes,
                 // doesn't match what SWFS keeps: a sync that shrinks a file nobody has listed

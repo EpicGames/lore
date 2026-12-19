@@ -215,8 +215,15 @@ How the service mounts [SWFS](../glossary.md#swfs) instances, on Windows. Every 
 | `prefetch_mode` | integer, 0 to 2 | `1` | When SWFS fetches a directory's small files ahead of their first read: `0` never, `1` when the first of them is read, `2` also when the directory is listed. |
 | `prefetch_max_jobs` | integer, 0 to 64 | `64` | Directories whose files a mount fetches ahead at once. SWFS takes `0` as 16. |
 | `prefetch_spread` | boolean | `true` | Whether, with `prefetch_mode = 1`, a first read in a second directory of one parent fetches the small files of every listed directory below that parent. |
+| `driver_cache_mb` | integer, 0 to 65536 | `0` | The most memory the SWFS driver keeps of a mount's file data, in MiB. It is memory that cannot be paged out, taken at the mount's first read or write. With `0` SWFS sizes it from the machine's spare memory. A mount fails when this is more than half of the machine's physical memory. |
+| `driver_cache_idle_minutes` | integer, 0 to 255 | `0` | Minutes the driver keeps that file data once nothing reads or writes the mount, after which it frees all of it. `255` keeps it for as long as the instance is mounted. With `0` the driver frees it after one minute. |
+| `driver_listing_cache_mb` | integer, 0, or 256 to 65536 | `0` | The most memory the driver keeps of a mount's directory listings, in MiB. It is memory that cannot be paged out, taken as directories are listed and given back as they go unused. With `0` it is 1024, which holds about a million files and directories: a tree with more is listed from the service again each time something walks it. |
+| `driver_listing_idle_seconds` | integer, 0, or 5 to 86400 | `0` | Seconds the driver keeps the listing of a directory nobody has open after its last use. With `0` it is 300. |
+| `mapped_write_notify_ms` | integer, 0 to 4294967295 | `0` | Milliseconds between the reports Lore gets of a file's writes through a memory-mapped view, as a linker makes them. SWFS takes a value below 1000 as 1000. With `0` Lore is told of the file's first write since the last operation and not of the mapped writes after it, which don't move the file's write time. Needs `EpicVFS` 0.49.1. |
 
 Each mount keeps its threads and memory in the service whether or not it is in use, so `mount_limit` multiplies the thread counts: 66 threads a mount and 4,224 in all by default, and up to 128 a mount and 32,768 in all at the top of every range. The SWFS driver attaches 256 mounts across the whole machine, and a mount past that fails with an error that says the driver has no room, so leave room below 256 for other programs that mount through the driver.
+
+The driver's caches are each mount's own too, and nothing limits their sum: with `driver_cache_mb = 8192`, four mounts that are read from hold up to 32 GiB that the machine cannot page out, and with `driver_cache_idle_minutes = 255` they hold it until they are unmounted. A negative value for one of the five driver keys is taken as `0`. An `EpicVFS` driver that predates a key ignores it.
 
 ```toml
 [service.swfs]
