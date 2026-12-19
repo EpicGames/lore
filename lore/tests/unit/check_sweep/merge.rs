@@ -1158,11 +1158,13 @@ async fn sweep_merge_at_each_check(
 
 /// Where a merge of every link checks: the merged branch's history and the common ancestor, the
 /// three-way diff, the check before the links' skip events and the one before the apply, and, where
-/// it takes no cancel, between the fragments of the file it writes and of the file it commits.
+/// it takes no cancel, between the fragments of the file it writes, and in the commit it makes, the
+/// fragments of the file it commits included.
 const MERGE_START_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 2),
+        ("lore-revision/src/commit.rs", 18),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
         ("lore-storage/src/defragment.rs", 16),
@@ -1197,10 +1199,11 @@ const MERGE_ALONE_CHECKS: Checks = Checks {
 };
 
 /// Where a cherry-pick checks: the resolve of the revision, the three-way diff and the check before
-/// the apply, and, where it takes no cancel, between the fragments of the file it writes and of the
-/// file it commits.
+/// the apply, and, where it takes no cancel, between the fragments of the file it writes, and in the
+/// commit it makes, the fragments of the file it commits included.
 const CHERRY_PICK_CHECKS: Checks = Checks {
     counted: &[
+        ("lore-revision/src/commit.rs", 18),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/cherry_pick.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
@@ -1216,9 +1219,10 @@ const CHERRY_PICK_CHECKS: Checks = Checks {
 };
 
 /// Where a revert checks: the resolve of the revision, the three-way diff and the check before the
-/// apply.
+/// apply, and, where it takes no cancel, in the commit it makes.
 const REVERT_CHECKS: Checks = Checks {
     counted: &[
+        ("lore-revision/src/commit.rs", 13),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/revert.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
@@ -1352,6 +1356,7 @@ const MERGE_CARRYING_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 3),
+        ("lore-revision/src/commit.rs", 18),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
         ("lore-storage/src/defragment.rs", 16),
@@ -1438,6 +1443,7 @@ async fn the_sweep_stops_a_revert_before_it_applies() {
 const CHERRY_PICK_CARRYING_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/commit.rs", 18),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/cherry_pick.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
@@ -1480,6 +1486,7 @@ async fn the_sweep_stops_a_cherry_pick_carrying_dirty_marks_only_before_it_appli
 const REVERT_CARRYING_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/commit.rs", 13),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/revert.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),

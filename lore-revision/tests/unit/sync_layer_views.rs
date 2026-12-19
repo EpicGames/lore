@@ -54,11 +54,22 @@ use lore_revision::revision::sync::SyncOptions;
 use lore_revision::state::LayerMountInfo;
 use lore_revision::state::State;
 use lore_storage::StoreError;
+use lore_storage::test_util::HookedImmutableStore;
 use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::ImmutableCall;
 use lore_storage::test_util::StoreCall;
+use lore_transport::Connection;
+use lore_transport::ProtocolError;
 use serde::Serialize;
 
+use crate::commit::cancel_tests::Outcome;
+use crate::commit::cancel_tests::Records;
+use crate::commit::cancel_tests::outcome;
+use crate::commit::cancel_tests::sweep;
+use crate::commit::cancel_tests::swept;
 use crate::helper::*;
+use crate::refusal::BranchQueryAnswer;
+use crate::refusal::RefusingRevision;
 
 /// Where the instance mounts the layer.
 const MOUNT: &str = "mount";
@@ -115,6 +126,10 @@ const BESIDE: &str = "after";
 /// in place of that file.
 const LINK: &str = "lib";
 const MOUNT_IN_LINK: &str = "lib/src/Intermediate/sdk";
+/// Where the layer repository commits a link whose tree holds the file `src/Intermediate`, and
+/// that file.
+const SOURCE_LINK: &str = "vendor";
+const SOURCE_LINKED_FILE: &str = "vendor/src/Intermediate";
 /// A file the layer repository commits, and a second layer's mount in place of it.
 const SOURCE_INNER: &str = "inner";
 const NESTED_MOUNT: &str = "mount/inner/sdk";
@@ -166,6 +181,28 @@ impl Fixture {
         mount: &'static str,
         own_below_mount: Option<&str>,
     ) -> Self {
+        Self::create_over(immutable_store, mutable_store, mount, own_below_mount, None).await
+    }
+
+    /// [`Self::create`], the instance's remote answering every branch query with `latest` where
+    /// given.
+    async fn create_answering(
+        immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+        mutable_store: Arc<dyn lore_storage::MutableStore>,
+        latest: Option<Hash>,
+    ) -> Self {
+        Self::create_over(immutable_store, mutable_store, MOUNT, None, latest).await
+    }
+
+    /// [`Self::create_mounted_at`], the instance's remote answering every branch query with
+    /// `remote_latest` where given.
+    async fn create_over(
+        immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+        mutable_store: Arc<dyn lore_storage::MutableStore>,
+        mount: &'static str,
+        own_below_mount: Option<&str>,
+        remote_latest: Option<Hash>,
+    ) -> Self {
         let source = test_repository_create(
             immutable_store.clone(),
             mutable_store.clone(),
@@ -178,10 +215,23 @@ impl Fixture {
         test_file_write(source.path.join(SOURCE_DROPPED).as_path(), DROPPED_CONTENT);
         let layer_revision = test_commit_tree(&source, "Layer content").await.revision();
 
-        let instance = test_repository_create(
+        let instance_id = RepositoryId::from(uuid::Uuid::now_v7());
+        let remote = match remote_latest {
+            Some(latest) => Ok(Connection::detached_revision(
+                Vec::new(),
+                Ok(()),
+                instance_id,
+                Arc::new(RefusingRevision::answering(BranchQueryAnswer::Latest(
+                    latest,
+                ))),
+            )),
+            None => Err(ProtocolError::from(lore_base::error::NoRemote)),
+        };
+        let instance = test_repository_create_with_remote(
             immutable_store.clone(),
             mutable_store.clone(),
-            RepositoryId::from(uuid::Uuid::now_v7()),
+            instance_id,
+            remote,
         )
         .await;
         test_file_write(instance.path.join(OWN).as_path(), OWN_CONTENT);
@@ -348,6 +398,42 @@ impl Fixture {
             self.working(self.mount).join(SOURCE_STAGED).as_path(),
             STAGED_CONTENT,
         );
+    }
+
+    /// Commits in the layer repository a link mounted at [`SOURCE_LINK`] to the repository
+    /// `linked`, whose tree holds the file the layer repository reaches at [`SOURCE_LINKED_FILE`],
+    /// then stages an edit of that file, and pins both revisions in the layer set, with the mount
+    /// holding the layer's files and the edit.
+    async fn stage_link_edit_in_layer(&self, linked: RepositoryId) {
+        mount_intermediate_at(&self.source.repository, SOURCE_LINK, linked, true).await;
+        let file = self.source.path.join(SOURCE_LINKED_FILE);
+        std::fs::create_dir_all(file.parent().expect("The linked file's directory"))
+            .expect("Create directory failed");
+        test_file_write(file.as_path(), KEPT_CONTENT);
+        let current = test_commit(&self.source, "Linked").await.revision();
+        test_file_write(file.as_path(), EDITED_CONTENT);
+        lore_revision::file::stage::stage(
+            self.source.repository.clone(),
+            &self.source.write_token,
+            LoreArray::from_vec(vec![LoreString::from(&self.source.path)]),
+            lore_revision::stage::StageOptions {
+                scan: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Failed to stage in the layer repository");
+        let staged = lore_revision::instance::load_staged_revision(&self.source.repository)
+            .await
+            .expect("Failed to load the layer repository staged anchor")
+            .expect("A staged edit anchors a staged state");
+        self.save_layers(vec![self.mounted_layer(current, staged)])
+            .await;
+        self.materialize_mount();
+        let mounted = self.working(self.mount).join(SOURCE_LINKED_FILE);
+        std::fs::create_dir_all(mounted.parent().expect("The linked file's directory"))
+            .expect("Create directory failed");
+        test_file_write(mounted.as_path(), EDITED_CONTENT);
     }
 
     /// Writes the mount's files into the working tree, as a view admitting them leaves it.
@@ -2232,4 +2318,568 @@ async fn assert_a_failed_latest_read_stops_the_layer_commit(
         }))
         .await
         .expect("Test task failed");
+}
+
+/// A commit of the layer alone whose read of the branch the layer's revision records fails with
+/// `Cancelled` returns that failure with the layer's latest and pin as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_the_layer_whose_recorded_branch_read_is_cancelled_commits_nothing() {
+    assert_a_cancelled_recorded_branch_read_stops_the_layer_commit(|mount| CommitOptions {
+        layer: Some(mount.to_string()),
+        ..CommitOptions::new(String::from("Layer"))
+    })
+    .await;
+}
+
+/// A commit with only the layer staged whose read of the branch the layer's revision records fails
+/// with `Cancelled` returns that failure with the layer's latest and pin as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_a_staged_layer_whose_recorded_branch_read_is_cancelled_commits_nothing() {
+    assert_a_cancelled_recorded_branch_read_stops_the_layer_commit(|_| {
+        CommitOptions::new(String::from("Layer"))
+    })
+    .await;
+}
+
+/// Commits the instance with its layer staged, with the `options` the mount gives, each read of
+/// the metadata of the layer's revision failing with `Cancelled` as a read from the remote fails,
+/// through a context that reports a failed local read ([`RepositoryContext::strict_local_reads`]),
+/// and asserts the commit returns that failure with the layer repository's latest of the
+/// instance's branch and the layer's pin as they were.
+async fn assert_a_cancelled_recorded_branch_read_stops_the_layer_commit(
+    options: fn(&str) -> CommitOptions,
+) {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let cancelled = Arc::new(Mutex::new(None));
+    let watched = cancelled.clone();
+    let immutable_store: Arc<dyn lore_storage::ImmutableStore> =
+        HookedImmutableStore::wrap(immutable_store, move |call, _, address| {
+            if call == ImmutableCall::Get
+                && *watched.lock().expect("the watched blob") == Some(address.hash)
+            {
+                return Err(StoreError::from(Cancelled));
+            }
+            Ok(())
+        });
+
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let fixture = Fixture::create(immutable_store, mutable_store).await;
+            fixture.stage_in_layer().await;
+            let before = layer_records(&fixture).await;
+            let metadata = State::deserialize(fixture.source.repository.clone(), before.0)
+                .await
+                .expect("Failed to load the layer's revision")
+                .metadata_hash();
+            *cancelled.lock().expect("the watched blob") = Some(metadata);
+
+            let instance = &fixture.instance.repository;
+            let strict = Arc::new(
+                instance
+                    .to_filter_context(instance.filter.clone())
+                    .strict_local_reads(),
+            );
+            let committed = commit::commit_boxed(
+                strict,
+                &fixture.instance.write_token,
+                options(fixture.mount),
+            )
+            .await;
+            *cancelled.lock().expect("the watched blob") = None;
+
+            let error = committed.expect_err("The read of the layer's branch fails");
+            assert!(error.is_cancelled(), "{error}");
+            assert_eq!(layer_records(&fixture).await, before);
+        }))
+        .await
+        .expect("Test task failed");
+}
+
+/// The layer's pin, current and staged, and the layer repository's latest of the instance's
+/// branch, which a commit with the layer staged moves.
+async fn layer_records(fixture: &Fixture) -> (Hash, Hash, Option<Hash>) {
+    let layer = fixture.layer().await;
+    let (_, branch) =
+        lore_revision::instance::load_current_anchor_boxed(&fixture.instance.repository)
+            .await
+            .expect("Failed to load current anchor");
+    let latest = branch::load_latest_local(fixture.source.repository.clone(), branch)
+        .await
+        .ok();
+    (layer.current, layer.staged, latest)
+}
+
+/// Stages the instance's own file, edited.
+async fn stage_own_edit(fixture: &Fixture) {
+    let path = fixture.working(OWN);
+    test_file_write(path.as_path(), b"edited by the instance");
+    lore_revision::file::stage::stage(
+        fixture.instance.repository.clone(),
+        &fixture.instance.write_token,
+        LoreArray::from_vec(vec![LoreString::from(&path)]),
+        lore_revision::stage::StageOptions::default(),
+    )
+    .await
+    .expect("Failed to stage the instance's file");
+}
+
+/// What a commit with the instance's layer staged commits.
+#[derive(Clone, Copy)]
+enum Layered {
+    /// The instance's own file, edited and staged, and the layer.
+    WithOwnEdit,
+    /// The layer, the only change staged.
+    LayerOnly,
+    /// The layer alone, which the commit names.
+    LayerNamed,
+    /// The layer and, ahead of it, a layer mounted at [`FIRST_LAYER_MOUNT`] holding a staged file,
+    /// the only changes staged.
+    BehindAStagedLayer,
+    /// The layer and, ahead of it, a layer mounted at [`FIRST_LAYER_MOUNT`] whose staged tree holds
+    /// only a dirty mark and so nothing to commit, the only changes staged.
+    BehindAnEmptyLayer,
+}
+
+impl Layered {
+    /// The options of the commit, for the layer mounted at `mount`.
+    fn options(self, mount: &str) -> CommitOptions {
+        let options = CommitOptions::new(String::from("Layered"));
+        match self {
+            Self::LayerNamed => CommitOptions {
+                layer: Some(mount.to_string()),
+                ..options
+            },
+            Self::WithOwnEdit
+            | Self::LayerOnly
+            | Self::BehindAStagedLayer
+            | Self::BehindAnEmptyLayer => options,
+        }
+    }
+
+    /// Stages what the commit takes beside the fixture's layer, answering the repository of the
+    /// layer mounted ahead of it where there is one.
+    async fn stage_beside(self, fixture: &Fixture) -> Option<TestRepository> {
+        match self {
+            Self::WithOwnEdit => {
+                stage_own_edit(fixture).await;
+                None
+            }
+            Self::LayerOnly | Self::LayerNamed => None,
+            Self::BehindAStagedLayer => Some(mount_staged_first_layer(fixture).await),
+            Self::BehindAnEmptyLayer => Some(mount_empty_first_layer(fixture).await),
+        }
+    }
+
+    /// Asserts that a commit run to its end over `before` left `after`: the fixture's layer, the
+    /// last the instance mounts, committed, and what this commit stages beside it committed too,
+    /// or, where the layer ahead of it holds nothing to commit, that layer's staged record cleared.
+    fn assert_committed(self, before: &LayeredRecords, after: &LayeredRecords) {
+        let committed = |layer: usize| {
+            let (current, staged) = after.pins[layer];
+            assert_ne!(current, before.pins[layer].0, "the layer committed");
+            assert_eq!(staged, Hash::default(), "nothing is left staged");
+            assert_eq!(
+                after.latests[layer],
+                Some(current),
+                "the layer's revision is the latest"
+            );
+        };
+        committed(after.pins.len() - 1);
+        match self {
+            Self::WithOwnEdit => assert_ne!(
+                after.instance.current(),
+                before.instance.current(),
+                "the instance committed"
+            ),
+            Self::LayerOnly | Self::LayerNamed => {}
+            Self::BehindAStagedLayer => committed(0),
+            Self::BehindAnEmptyLayer => {
+                let current = before.pins[0].0;
+                assert_eq!(
+                    after.pins[0],
+                    (current, Hash::default()),
+                    "the first layer's staged record is cleared"
+                );
+                assert_eq!(after.latests[0], Some(current));
+            }
+        }
+    }
+}
+
+/// What a commit of the instance with its layers staged leaves as it was where it is cancelled or
+/// fails.
+#[derive(Debug, PartialEq)]
+struct LayeredRecords {
+    /// The instance's records, with the latest of its branch in each linked repository the test
+    /// names.
+    instance: Records,
+    /// The pin, current and staged, of each layer the instance mounts.
+    pins: Vec<(Hash, Hash)>,
+    /// The latest of the instance's branch in each layer repository the test names.
+    latests: Vec<Option<Hash>>,
+}
+
+impl LayeredRecords {
+    /// The records of `fixture`'s instance, with the latest of its branch in each of the layer
+    /// repositories `layers` and the linked repositories `linked`.
+    async fn of(
+        fixture: &Fixture,
+        layers: &[Arc<RepositoryContext>],
+        linked: &[RepositoryId],
+    ) -> Self {
+        let instance = Records::of(&fixture.instance.repository, linked).await;
+        let pins = layer::list(fixture.instance.repository.clone())
+            .await
+            .expect("Failed to read the layer set")
+            .iter()
+            .map(|layer| (layer.current, layer.staged))
+            .collect();
+        let (_, branch) =
+            lore_revision::instance::load_current_anchor_boxed(&fixture.instance.repository)
+                .await
+                .expect("Failed to load current anchor");
+        let mut latests = Vec::with_capacity(layers.len());
+        for repository in layers {
+            latests.push(
+                branch::load_latest_local(repository.clone(), branch)
+                    .await
+                    .ok(),
+            );
+        }
+        Self {
+            instance,
+            pins,
+            latests,
+        }
+    }
+}
+
+/// A commit of the instance with its layer staged, committing what `layered` says, stopped at
+/// `stop`. A cancelled commit leaves the instance's records, each layer's pin and each layer
+/// repository's latest as they were, and the commit made again commits what `layered` says. A
+/// committed one, cancelled once it published the instance's revision, or, where only layers are
+/// committed, the first committed layer's branch latest, has committed it too.
+async fn commit_with_a_staged_layer_stopped_at(stop: usize, layered: Layered) -> Outcome {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let fixture = Fixture::create(immutable_store, mutable_store).await;
+            fixture.stage_in_layer().await;
+            let ahead = layered.stage_beside(&fixture).await;
+            let layers: Vec<_> = ahead
+                .iter()
+                .chain([&fixture.source])
+                .map(|layer| layer.repository.clone())
+                .collect();
+            let before = LayeredRecords::of(&fixture, &layers, &[]).await;
+            let commit = commit::commit_boxed(
+                fixture.instance.repository.clone(),
+                &fixture.instance.write_token,
+                layered.options(fixture.mount),
+            );
+
+            let outcome = outcome(stop, swept(stop, commit).await);
+            if outcome == Outcome::Cancelled {
+                assert_eq!(LayeredRecords::of(&fixture, &layers, &[]).await, before);
+                commit::commit_boxed(
+                    fixture.instance.repository.clone(),
+                    &fixture.instance.write_token,
+                    layered.options(fixture.mount),
+                )
+                .await
+                .expect("The commit made again");
+            }
+            layered.assert_committed(&before, &LayeredRecords::of(&fixture, &layers, &[]).await);
+            outcome
+        }))
+        .await
+        .expect("Test task failed")
+}
+
+/// A commit of the instance with a staged layer stops at each check before the commit intent of
+/// the instance's revision, leaving every record as it was, and takes no cancel from there to its
+/// end, the commit of the layer, a walk with checks of its own, included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_with_a_staged_layer_stops_only_before_its_intent() {
+    let outcomes =
+        sweep(|stop| commit_with_a_staged_layer_stopped_at(stop, Layered::WithOwnEdit)).await;
+    assert!(outcomes.contains(&Outcome::Cancelled), "{outcomes:?}");
+    assert!(outcomes.contains(&Outcome::Committed), "{outcomes:?}");
+}
+
+/// A commit with only its layer staged stops at each check before the layer's branch latest,
+/// leaving every record as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_a_staged_layer_alone_stops_only_before_the_layers_branch_latest() {
+    let outcomes =
+        sweep(|stop| commit_with_a_staged_layer_stopped_at(stop, Layered::LayerOnly)).await;
+    assert!(outcomes.contains(&Outcome::Cancelled), "{outcomes:?}");
+}
+
+/// A commit naming the layer stops at each check before the layer's branch latest, leaving every
+/// record as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_naming_the_layer_stops_only_before_the_layers_branch_latest() {
+    let outcomes =
+        sweep(|stop| commit_with_a_staged_layer_stopped_at(stop, Layered::LayerNamed)).await;
+    assert!(outcomes.contains(&Outcome::Cancelled), "{outcomes:?}");
+}
+
+/// Where [`Layered::BehindAStagedLayer`] and [`Layered::BehindAnEmptyLayer`] mount the layer the
+/// commit takes first.
+const FIRST_LAYER_MOUNT: &str = "first";
+
+/// A layer repository holding [`SOURCE_KEPT`] committed, its revision stored as the latest of the
+/// instance's branch, and that revision.
+async fn first_layer_repository(fixture: &Fixture) -> (TestRepository, Hash) {
+    let first = test_repository_create(
+        fixture.immutable_store.clone(),
+        fixture.mutable_store.clone(),
+        RepositoryId::from(uuid::Uuid::now_v7()),
+    )
+    .await;
+    test_file_write(first.path.join(SOURCE_KEPT).as_path(), KEPT_CONTENT);
+    let first_revision = test_commit_tree(&first, "First layer").await.revision();
+    let (_, branch) =
+        lore_revision::instance::load_current_anchor_boxed(&fixture.instance.repository)
+            .await
+            .expect("Failed to load current anchor");
+    branch::store_latest(
+        first.repository.clone(),
+        branch,
+        Hash::default(),
+        first_revision,
+        BranchLatestStatus::Convergent,
+    )
+    .await
+    .expect("Failed to store the first layer repository's latest");
+    (first, first_revision)
+}
+
+/// Mounts `first` at [`FIRST_LAYER_MOUNT`], at `current` with `staged` staged, ahead of the
+/// fixture's layer, the mount holding [`SOURCE_KEPT`] and the directory of [`SOURCE_STAGED`].
+async fn mount_first_layer(fixture: &Fixture, first: &TestRepository, current: Hash, staged: Hash) {
+    let mount = fixture.working(FIRST_LAYER_MOUNT);
+    std::fs::create_dir_all(mount.join(SOURCE_DROPPED_DIRECTORY)).expect("Create directory failed");
+    test_file_write(mount.join(SOURCE_KEPT).as_path(), KEPT_CONTENT);
+    fixture
+        .save_layers(vec![
+            Layer {
+                target_path: FIRST_LAYER_MOUNT.to_string(),
+                source_path: String::new(),
+                repository: first.repository.id,
+                metadata: None,
+                current,
+                staged,
+            },
+            fixture.layer().await,
+        ])
+        .await;
+}
+
+/// Mounts at [`FIRST_LAYER_MOUNT`], ahead of the fixture's layer, a layer repository holding
+/// [`SOURCE_STAGED`] staged, with the mount holding it, and answers that repository.
+async fn mount_staged_first_layer(fixture: &Fixture) -> TestRepository {
+    let (first, first_revision) = first_layer_repository(fixture).await;
+    let staged_path = first.path.join(SOURCE_STAGED);
+    std::fs::create_dir_all(staged_path.parent().expect("A staged file's directory"))
+        .expect("Create directory failed");
+    test_file_write(staged_path.as_path(), STAGED_CONTENT);
+    lore_revision::file::stage::stage(
+        first.repository.clone(),
+        &first.write_token,
+        LoreArray::from_vec(vec![LoreString::from(&staged_path)]),
+        lore_revision::stage::StageOptions::default(),
+    )
+    .await
+    .expect("Failed to stage in the first layer repository");
+    let first_staged = lore_revision::instance::load_staged_revision(&first.repository)
+        .await
+        .expect("Failed to load the first layer repository staged anchor")
+        .expect("A staged file anchors a staged state");
+    mount_first_layer(fixture, &first, first_revision, first_staged).await;
+    test_file_write(
+        fixture
+            .working(FIRST_LAYER_MOUNT)
+            .join(SOURCE_STAGED)
+            .as_path(),
+        STAGED_CONTENT,
+    );
+    first
+}
+
+/// Mounts at [`FIRST_LAYER_MOUNT`], ahead of the fixture's layer, a layer repository whose staged
+/// tree holds only a dirty mark of [`SOURCE_KEPT`], and so nothing to commit, and answers that
+/// repository.
+async fn mount_empty_first_layer(fixture: &Fixture) -> TestRepository {
+    let (first, first_revision) = first_layer_repository(fixture).await;
+    let first_staged = lore_revision::file::dirty::dirty(
+        first.repository.clone(),
+        LoreArray::from_vec(vec![LoreString::from(&first.path.join(SOURCE_KEPT))]),
+    )
+    .await
+    .expect("Failed to mark the first layer repository's file dirty");
+    assert_ne!(
+        first_staged, first_revision,
+        "a dirty mark anchors a staged state"
+    );
+    mount_first_layer(fixture, &first, first_revision, first_staged).await;
+    first
+}
+
+/// A commit with a layer that has nothing to commit and a later one with staged changes, and
+/// nothing else, leaves the first layer's staged record set when it stops, in the later layer's
+/// walk included, and clears it once it commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_commit_of_an_empty_and_a_staged_layer_keeps_the_empty_layers_staged_record() {
+    let outcomes =
+        sweep(|stop| commit_with_a_staged_layer_stopped_at(stop, Layered::BehindAnEmptyLayer))
+            .await;
+    assert!(outcomes.contains(&Outcome::Cancelled), "{outcomes:?}");
+}
+
+/// A commit with two layers staged and nothing else stops at each check before the first layer's
+/// branch latest, leaving every record as it was, and takes no cancel from there to its end, the
+/// second layer's commit, a walk with checks of its own, included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_two_staged_layers_alone_stops_only_before_the_first_layers_branch_latest() {
+    let outcomes =
+        sweep(|stop| commit_with_a_staged_layer_stopped_at(stop, Layered::BehindAStagedLayer))
+            .await;
+    assert!(outcomes.contains(&Outcome::Cancelled), "{outcomes:?}");
+    assert!(outcomes.contains(&Outcome::Committed), "{outcomes:?}");
+}
+
+/// A commit of two layers alone, the first holding nothing to commit, whose clear of the first
+/// layer's staged record fails once the second layer's walk has committed a link in it, here as
+/// the layer set cannot be written, returns that failure with every record as it was: the branch
+/// the walk made and moved in the linked repository is taken back. Made again, the commit commits
+/// the second layer and moves the linked branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_clear_of_an_empty_layers_staged_record_moves_the_linked_branch_back() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let fixture = Fixture::create(immutable_store, mutable_store).await;
+            let linked = RepositoryId::from(uuid::Uuid::now_v7());
+            fixture.stage_link_edit_in_layer(linked).await;
+            let layered = Layered::BehindAnEmptyLayer;
+            let first = layered
+                .stage_beside(&fixture)
+                .await
+                .expect("A layer ahead of the fixture's");
+            let layers = [first.repository.clone(), fixture.source.repository.clone()];
+            let before = LayeredRecords::of(&fixture, &layers, &[linked]).await;
+            let unwritable = lore_revision::util::config::temp_path(
+                &layer::layer_config_path(&fixture.instance.repository).expect("Layer config path"),
+            );
+            std::fs::create_dir(&unwritable).expect("Create directory failed");
+
+            let error = commit::commit_boxed(
+                fixture.instance.repository.clone(),
+                &fixture.instance.write_token,
+                layered.options(fixture.mount),
+            )
+            .await
+            .expect_err("The layer set cannot be written");
+            assert!(error.is_internal(), "{error}");
+            assert_eq!(
+                LayeredRecords::of(&fixture, &layers, &[linked]).await,
+                before
+            );
+
+            std::fs::remove_dir(&unwritable).expect("Remove directory failed");
+            commit::commit_boxed(
+                fixture.instance.repository.clone(),
+                &fixture.instance.write_token,
+                layered.options(fixture.mount),
+            )
+            .await
+            .expect("The commit made again");
+            let after = LayeredRecords::of(&fixture, &layers, &[linked]).await;
+            layered.assert_committed(&before, &after);
+            assert_ne!(
+                after.instance.linked(),
+                before.instance.linked(),
+                "the linked branch moved"
+            );
+        }))
+        .await
+        .expect("Test task failed");
+}
+
+/// What the layer repository's latest of the instance's branch holds before a layer commit.
+#[derive(Clone, Copy)]
+enum PriorLatest {
+    /// No local latest, while the instance's remote answers a latest for every branch.
+    NoneHereButOnTheRemote,
+    /// A revision another writer stored as that latest.
+    MovedByAnotherWriter,
+}
+
+/// Commits the instance with its layer staged, the layer repository's latest of the instance's
+/// branch left as `prior` says, and asserts that the layer's revision is the one committed over
+/// the layer's pin, pinned and stored as that latest.
+async fn assert_a_layer_commit_over(prior: PriorLatest) {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let remote = matches!(prior, PriorLatest::NoneHereButOnTheRemote)
+                .then(|| Hash::from([0x7e; 32]));
+            let fixture = Fixture::create_answering(immutable_store, mutable_store, remote).await;
+            let latest = match prior {
+                PriorLatest::NoneHereButOnTheRemote => Hash::default(),
+                PriorLatest::MovedByAnotherWriter => Hash::from([0x3c; 32]),
+            };
+            let (_, branch) =
+                lore_revision::instance::load_current_anchor_boxed(&fixture.instance.repository)
+                    .await
+                    .expect("Failed to load current anchor");
+            branch::store_latest(
+                fixture.source.repository.clone(),
+                branch,
+                fixture.layer_revision,
+                latest,
+                BranchLatestStatus::Convergent,
+            )
+            .await
+            .expect("Failed to set the layer repository's latest");
+            fixture.stage_in_layer().await;
+
+            commit::commit_boxed(
+                fixture.instance.repository.clone(),
+                &fixture.instance.write_token,
+                CommitOptions::new(String::from("Layered")),
+            )
+            .await
+            .expect("The commit succeeds");
+
+            let (current, staged, stored) = layer_records(&fixture).await;
+            assert_eq!(staged, Hash::default());
+            assert_eq!(stored, Some(current), "the layer's revision is the latest");
+            let committed = State::deserialize(fixture.source.repository.clone(), current)
+                .await
+                .expect("Failed to load the layer's revision");
+            assert_eq!(committed.parent_self(), fixture.layer_revision);
+        }))
+        .await
+        .expect("Test task failed");
+}
+
+/// A commit with a staged layer whose repository holds no local latest of the instance's branch,
+/// while the remote answers a latest for every branch, stores the layer's revision as that latest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_commit_with_no_local_latest_stores_the_layers_revision() {
+    assert_a_layer_commit_over(PriorLatest::NoneHereButOnTheRemote).await;
+}
+
+/// A commit with a staged layer whose repository's latest of the instance's branch another writer
+/// moved stores the layer's revision as that latest over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_commit_over_a_latest_another_writer_moved_stores_the_layers_revision() {
+    assert_a_layer_commit_over(PriorLatest::MovedByAnotherWriter).await;
 }

@@ -23,6 +23,7 @@ use lore_revision::util::path::RelativePath;
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
 
+mod cancelled_commit;
 mod case_rename;
 mod deletion_walk;
 mod diff;

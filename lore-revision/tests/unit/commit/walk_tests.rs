@@ -21,6 +21,7 @@ use lore_revision::metadata::Metadata;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
+use lore_revision::runtime::CancellationCheck;
 use lore_revision::state::Mark;
 use lore_revision::state::RecordedModifiedTimes;
 use lore_revision::state::State;
@@ -444,6 +445,7 @@ impl WalkFixture {
             roots: Arc::new([(RelativePath::new(), ROOT_NODE)]),
             committed_links: Arc::default(),
             link_commits: Arc::default(),
+            cancellation: CancellationCheck::current(),
         });
         let result = commit_directory(walk, RelativePath::new(), ROOT_NODE, None).await;
         let mut sent = Vec::new();

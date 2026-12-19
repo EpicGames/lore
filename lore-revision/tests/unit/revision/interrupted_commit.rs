@@ -93,7 +93,7 @@ async fn intent(instance: &Instance) -> Hash {
 
 /// Stages a change to `a.txt` and commits it, answering the revision committed over, the staged
 /// revision the commit read and the revision committed.
-async fn commit_change(instance: &Instance) -> (Hash, Hash, Hash) {
+pub(super) async fn commit_change(instance: &Instance) -> (Hash, Hash, Hash) {
     let parent = current(instance).await;
     write(instance, "a.txt", "changed");
     stage(instance, &instance.path).await;
@@ -106,7 +106,7 @@ async fn commit_change(instance: &Instance) -> (Hash, Hash, Hash) {
 
 /// Leaves the anchors as a commit of `committed` cut short leaves them: its intent and the branch
 /// latest on disk, and the current and staged anchors on `current` and `staged`.
-async fn cut_short(instance: &Instance, committed: Hash, current: Hash, staged: Hash) {
+pub(super) async fn cut_short(instance: &Instance, committed: Hash, current: Hash, staged: Hash) {
     store_anchor_as_on_disk(instance, ANCHOR_COMMITTING, committed).await;
     store_anchor_as_on_disk(instance, ANCHOR_CURRENT, current).await;
     store_anchor_as_on_disk(instance, ANCHOR_STAGED, staged).await;

@@ -183,12 +183,14 @@ async fn made_online(root: &Path, call: SweptCall) {
 /// the check before the links' skip events, in the searches of the linked repository's history,
 /// in the history walks and three-way diffs of the linked repository's merge, and at the check
 /// before the apply; and, where it takes no cancel, in the search for the common ancestor and the
-/// diffs of the linked repository's merge it writes and realizes in the mount, and between the
-/// fragments of the file it writes and of the file it commits.
+/// diffs of the linked repository's merge it writes and realizes in the mount, between the
+/// fragments of the file it writes, and in the commit it makes, the fragments of the file it
+/// commits included.
 const MERGE_LINK_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 19),
         ("lore-revision/src/branch/merge.rs", 2),
+        ("lore-revision/src/commit.rs", 29),
         ("lore-revision/src/find.rs", 2),
         ("lore-revision/src/revision.rs", 4),
         ("lore-revision/src/state/diff.rs", 32),
@@ -224,11 +226,13 @@ async fn the_sweep_stops_a_merge_start_merging_a_link_before_it_applies() {
 /// Where a merge of the link alone checks: before the apply, each taking a cancel, in the search
 /// for the common ancestor and the three-way diff of the linked repository's merge, made twice, and
 /// at the check before the apply; and, where it takes no cancel, in the search for the common
-/// ancestor and the diffs of the merge it writes and realizes in the mount.
+/// ancestor and the diffs of the merge it writes and realizes in the mount, and in the commit it
+/// makes.
 const MERGE_LINK_ALONE_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 12),
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/commit.rs", 21),
         ("lore-revision/src/revision.rs", 3),
         ("lore-revision/src/state/diff.rs", 22),
     ],
@@ -293,11 +297,13 @@ fn assert_skipped_after_the_check(
 /// Where a merge of every link that skips the link checks: in the merged branch's history, the
 /// search for the common ancestor and the three-way diff, at the check before the links' skip
 /// events and at the one before the apply, each taking a cancel; and, where it takes no cancel,
-/// between the fragments of the file it writes and of the file it commits.
+/// between the fragments of the file it writes, and in the commit it makes, the fragments of the
+/// file it commits included.
 const MERGE_SKIPPING_A_LINK_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 7),
         ("lore-revision/src/branch/merge.rs", 2),
+        ("lore-revision/src/commit.rs", 19),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/state/diff.rs", 10),
         ("lore-storage/src/defragment.rs", 16),

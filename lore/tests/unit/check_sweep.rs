@@ -50,6 +50,7 @@ use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
 
 mod clone;
+mod commit;
 mod create;
 mod flush_and_gc;
 mod merge;

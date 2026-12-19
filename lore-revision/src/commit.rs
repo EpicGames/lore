@@ -85,6 +85,7 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::repository::verify::verify_state_for_commit;
 use crate::revision::sync;
+use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
 use crate::runtime::no_cancel;
 use crate::state;
@@ -629,6 +630,10 @@ pub(crate) async fn commit_with_metadata(
     .await
 }
 
+/// [`commit_with_metadata`] through `operation`.
+///
+/// A cancel of the call stops it at its start, before it loads the staged and current states to
+/// check the link messages and the staged links.
 async fn commit_with_metadata_in_operation(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
@@ -648,6 +653,7 @@ async fn commit_with_metadata_in_operation(
     let reporting = CommitReporting::from_globals();
     let _stats_report = reporting.report();
 
+    check_cancelled()?;
     if !options.link_messages.is_empty() {
         let (state_current, state_staged, _) =
             State::deserialize_current_and_staged(repository.clone())
@@ -709,6 +715,15 @@ async fn commit_with_metadata_in_operation(
 ///
 /// A staged revision with nothing to commit while a layer has changes, such as one holding only
 /// dirty nodes, stays staged as it is, and the layers commit.
+///
+/// A cancel of the call stops it before it loads the staged and current states, and while it
+/// commits the staged revision ([`commit_staged_revision`]). It takes no cancel from the commit
+/// intent of the revision to its end: the records of the revision, the modified-time records, the
+/// dirty paths marked again, the merge's dirty carry and the commit of each layer, a walk of the
+/// layer's staged changes each, run to their end. Where the staged revision commits nothing, it
+/// takes no cancel from the branch latest of the first layer it commits, and clears the staged
+/// record of each layer with nothing to commit only in a stretch that takes no cancel: that one,
+/// or one at its end where no layer commits.
 ///
 /// Its own future: inline, what it holds across its awaits would be reserved in the states of
 /// [`commit_with_metadata_in_operation`] that commit a link or a layer alone.
@@ -777,6 +792,7 @@ async fn commit_staged_with_layers(
         return Err(BranchAdvanced::SYNC.into());
     }
 
+    check_cancelled()?;
     let state_staged =
         State::deserialize_staged(repository.clone(), staged_revision, current_revision)
             .await
@@ -840,6 +856,8 @@ async fn commit_staged_with_layers(
     let left_out: Vec<NodeID> = pruned.left_out().collect();
     let mut left = LeftToMark::default();
 
+    let mut tail = None;
+    let mut nothing_to_commit = Vec::new();
     let mut signature = current_revision;
     if current_revision != staged_revision {
         lore_debug!(
@@ -874,6 +892,7 @@ async fn commit_staged_with_layers(
             };
             signature = committed;
 
+            tail = Some(no_cancel());
             if let Err(err) = finalize_commit(
                 repository.clone(),
                 &state_current,
@@ -997,31 +1016,42 @@ async fn commit_staged_with_layers(
                     layer.target_path
                 );
                 if !dry_run {
-                    layer::store_layer_staged(
-                        repository.clone(),
-                        token,
-                        layer.target_path.as_str(),
-                        layer.repository,
-                        Hash::default(),
-                    )
-                    .await
-                    .forward::<CommitError>("Failed to clear layer staged state")?;
+                    nothing_to_commit.push(layer);
+                }
+                if tail.is_some() {
+                    clear_layers_staged(&repository, token, &mut nothing_to_commit).await?;
                 }
                 continue;
             }
             Err(err) => return Err(err),
         };
-        let layer_branch = layer_state
-            .state_current
-            .branch(layer_repository.clone())
-            .await;
+        let layer_branch = match absent_unless::<_, _, CommitError>(
+            layer_state
+                .state_current
+                .recorded_branch(layer_repository.clone())
+                .await,
+            StateErrors::is_cancelled,
+            "reading the branch the layer's revision records",
+        ) {
+            Ok(branch) => branch.unwrap_or_default(),
+            Err(err) => {
+                link_commits.roll_back().await;
+                return Err(err);
+            }
+        };
 
+        tail.get_or_insert_with(no_cancel);
+        if let Err(err) = clear_layers_staged(&repository, token, &mut nothing_to_commit).await {
+            link_commits.roll_back().await;
+            return Err(err);
+        }
         if !dry_run {
             // Without this `layer::latest_revision` cannot reach the new
             // layer revision.
-            let layer_previous = branch::load_latest(layer_repository.clone(), current_branch)
-                .await
-                .unwrap_or_default();
+            let layer_previous =
+                branch::load_latest_local(layer_repository.clone(), current_branch)
+                    .await
+                    .unwrap_or_default();
             if let Err(err) = branch::store_latest(
                 layer_repository.clone(),
                 current_branch,
@@ -1061,7 +1091,33 @@ async fn commit_staged_with_layers(
         .send();
     }
 
+    if !nothing_to_commit.is_empty() {
+        tail.get_or_insert_with(no_cancel);
+        clear_layers_staged(&repository, token, &mut nothing_to_commit).await?;
+    }
+
     Ok(signature)
+}
+
+/// Clears the staged record of each layer in `layers`, which had nothing to commit, and empties
+/// `layers`.
+async fn clear_layers_staged(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    layers: &mut Vec<layer::Layer>,
+) -> Result<(), CommitError> {
+    for layer in layers.drain(..) {
+        layer::store_layer_staged(
+            repository.clone(),
+            token,
+            layer.target_path.as_str(),
+            layer.repository,
+            Hash::default(),
+        )
+        .await
+        .forward::<CommitError>("Failed to clear layer staged state")?;
+    }
+    Ok(())
 }
 
 /// Boxed version of [`commit_with_metadata`] for cross-crate use.
@@ -1083,6 +1139,10 @@ pub fn commit_with_metadata_boxed(
 ///
 /// The parent's staged anchor and tree state are NOT modified — layer pins
 /// live in `.urc/layer.toml`, not in the parent's revision tree.
+///
+/// A cancel of the call stops it before it loads the layer's states, and while it commits the
+/// layer's staged revision ([`commit_staged_revision`]). From the layer's branch latest to its end
+/// it takes no cancel.
 async fn commit_layer_only(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
@@ -1109,6 +1169,7 @@ async fn commit_layer_only(
             .into()
         })?;
 
+    check_cancelled()?;
     let layer_state = layer
         .deserialize_current_and_staged(repository.clone())
         .await
@@ -1134,10 +1195,15 @@ async fn commit_layer_only(
     // Mirrors the auto-bundle parent's branch-advanced check — if the layer's
     // branch latest pointer has moved past `layer.current`, the staged state
     // would create a divergent revision unless `--force` is set.
-    let layer_branch = layer_state
-        .state_current
-        .branch(layer_state.repository.clone())
-        .await;
+    let layer_branch = absent_unless::<_, _, CommitError>(
+        layer_state
+            .state_current
+            .recorded_branch(layer_state.repository.clone())
+            .await,
+        StateErrors::is_cancelled,
+        "reading the branch the layer's revision records",
+    )?
+    .unwrap_or_default();
     let layer_branch_latest = observed_latest(
         branch::load_latest_local(layer_state.repository.clone(), layer_branch).await,
     )?;
@@ -1184,11 +1250,7 @@ async fn commit_layer_only(
     )
     .await?;
 
-    let layer_branch = layer_state
-        .state_current
-        .branch(layer_state.repository.clone())
-        .await;
-
+    let _tail = no_cancel();
     if !globals.dry_run() {
         let stored = async {
             let layer_previous = observed_latest(
@@ -1250,6 +1312,11 @@ async fn commit_layer_only(
 ///
 /// A commit that fails before it stages the parent moves back every linked branch it moved
 /// ([`LinkCommits::roll_back`]).
+///
+/// A cancel of the call stops it before it loads the parent's states, and while it commits the
+/// link's staged revision ([`commit_staged_revision`]). From the link's branch latest to the
+/// parent's staged anchor it takes no cancel: the commit of each repository on the way to a nested
+/// link, a walk of its staged changes each, and the pins of the mounts run to their end.
 async fn commit_link_only(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
@@ -1290,6 +1357,7 @@ async fn commit_link_only_moving(
         .await
         .forward::<CommitError>("Failed to deserialize current anchor")?;
 
+    check_cancelled()?;
     // Load the parent's current state
     let state_parent_current = State::deserialize(repository.clone(), current_revision)
         .await
@@ -1512,6 +1580,7 @@ async fn commit_link_only_moving(
     )
     .await?;
 
+    let _tail = no_cancel();
     commit_link_finalize(
         link_commits,
         (&link_repository, link_branch),
@@ -2006,10 +2075,14 @@ async fn layer_commit_root(
         return Ok((ROOT_NODE, relative_path));
     }
 
-    let found = state_staged
-        .locate_node(repository.clone(), source_path)
-        .await
-        .unwrap_or_default();
+    let found = absent_unless::<_, _, CommitError>(
+        state_staged
+            .locate_node(repository.clone(), source_path)
+            .await,
+        StateErrors::is_cancelled,
+        "locating the layer's source path",
+    )?
+    .unwrap_or_default();
     if !found.is_valid() {
         return Err(CommitError::internal("Invalid subpath"));
     }
@@ -2031,6 +2104,10 @@ async fn layer_commit_root(
 /// It frees the slots left detached or in flight ([`State::node_sweep_detached`]) once
 /// [`commit_files_and_rehash`] has freed the nodes staged for deletion and before it serializes the
 /// committed state: nothing else frees such a slot, and a save writes it as it is.
+///
+/// A cancel of the call stops it in the walk, before the rehash and before it serializes the
+/// committed state. Every failure, a cancel included, waits for the fragment writes in flight and
+/// moves back each linked branch the commit moved ([`LinkCommits::roll_back`]).
 #[allow(clippy::too_many_arguments)]
 async fn commit_staged_revision(
     operation: &Arc<InstanceOperationImpl>,
@@ -2182,6 +2259,7 @@ async fn commit_staged_revision(
             .await
             .forward::<CommitError>("Failed to free the detached slots")?;
 
+        check_cancelled()?;
         // Serialize the new current state, its fresh blocks kept for the provider's settle
         let signature = state_staged
             .serialize_committed_keeping(repository.clone(), &token, |written| {
@@ -2337,6 +2415,11 @@ pub(crate) async fn clear_commit_intent(
 /// Reads one key where the commit intent is zero, which it is after every commit that ran to its
 /// end. The rest is a cold path, boxed: it runs only after a commit was cut short
 /// ([`complete_commit_cut_short`]).
+///
+/// A cancel of the call stops it while it reads what the intent names. From its first write to its
+/// end it takes no cancel: the current anchor, the staged anchor rebased onto the interrupted
+/// commit's revision, which grows with the staged changes and dirty paths it holds, the last sync
+/// and the cleared intent.
 pub(crate) async fn complete_interrupted_commit(
     repository: &Arc<RepositoryContext>,
 ) -> Result<(), CommitError> {
@@ -2422,6 +2505,7 @@ async fn complete_commit_cut_short(
             if dry_run {
                 return Ok(());
             }
+            let _write = no_cancel();
             return crate::instance::store_commit_intent(repository, Hash::default())
                 .await
                 .forward::<CommitError>("clearing the commit intent");
@@ -2437,6 +2521,7 @@ async fn complete_commit_cut_short(
         return Err(BranchAdvanced::SYNC.into());
     }
 
+    let _writes = no_cancel();
     lore_info!("Completing the interrupted commit of revision {intent}");
     with_operation(repository.file_system(), async |operation| {
         if operation.holds_state() {
@@ -3016,6 +3101,8 @@ pub(crate) async fn staged_for_deletion(
 /// records its change from the first parent ([`self_parent_delta`]), as every reader of a delta
 /// takes it: the staged changes are its change from the revision it was built on. The first
 /// parent's tree, read for that diff, is answered for the weave to read it once.
+///
+/// A cancel of the call fails it with `Cancelled` before it rehashes the directories.
 async fn rehash_and_record_delta(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -3023,6 +3110,7 @@ async fn rehash_and_record_delta(
     delta: Arc<parking_lot::RwLock<BytesMut>>,
     tracker: Arc<lore_storage::write_tracker::WriteTracker>,
 ) -> Result<StagedChanges, CommitError> {
+    check_cancelled()?;
     rehash_directory(repository.clone(), state.clone(), ROOT_NODE).await?;
 
     state
@@ -3648,6 +3736,8 @@ struct CommitWalk {
     /// the revision committed, for [`repin_committed_links`].
     committed_links: CommittedLinks,
     link_commits: Arc<LinkCommits>,
+    /// The call's cancellation, checked before each child of a directory the walk enters.
+    cancellation: CancellationCheck,
 }
 
 /// The nodes a commit's walks start at, each with its working-tree path.
@@ -3727,8 +3817,11 @@ impl LinkCommits {
     /// with the latest status it had, for a commit that fails before it publishes the revision
     /// pinning them: a push would otherwise publish revisions no parent pins. A branch moved since
     /// is left where it is. Then takes back each branch the commit made for a link following it.
+    ///
+    /// It takes no cancel: a check reached on the way would leave a linked branch moved.
     #[lore_macro::test_pub]
     pub(crate) async fn roll_back(&self) {
+        let _whole = no_cancel();
         let moved = std::mem::take(&mut *self.moved.lock());
         for moved in moved.into_iter().rev() {
             let status = if moved.divergent {
@@ -4055,6 +4148,7 @@ impl CommitWalk {
             roots: Arc::new([(RelativePath::new(), ROOT_NODE)]),
             committed_links: CommittedLinks::default(),
             link_commits: Arc::default(),
+            cancellation: CancellationCheck::current(),
         };
         (walk, file_rx)
     }
@@ -4096,6 +4190,7 @@ impl CommitWalk {
             roots: self.roots.clone(),
             committed_links: self.committed_links.clone(),
             link_commits: self.link_commits.clone(),
+            cancellation: self.cancellation.clone(),
         }
     }
 }
@@ -4308,12 +4403,14 @@ impl CommitFrame {
 
 /// Commits the staged children of `frame`'s directory from where it left off, and returns the first
 /// subdirectory past the walk's directory budget, entered, or `None` once every child is committed.
+/// A cancel of the call fails it with `Cancelled` before the next child.
 async fn commit_directory_entries(
     walk: &Arc<CommitWalk>,
     frame: &mut CommitFrame,
     tasks: &mut CommitTasks,
 ) -> Result<Option<CommitFrame>, CommitError> {
     loop {
+        walk.cancellation.check()?;
         let rest = {
             let Some((child_node_id, child_node, node_name)) =
                 frame
@@ -6401,6 +6498,10 @@ async fn join_commit_tasks(
     discovery
 }
 
+/// Commits each file `file_rx` receives in a task of its own, waiting for one while more than
+/// [`MAX_CONCURRENT_TASKS`] run, and answers the first failure once every task has finished.
+/// A cancel of the call stops it taking files: the files in flight are committed, and it fails
+/// with `Cancelled`.
 #[allow(clippy::too_many_arguments)]
 async fn commit_execute(
     operation: Arc<InstanceOperationImpl>,
@@ -6417,8 +6518,13 @@ async fn commit_execute(
     let mut commit_failure = None;
     let mut found = Vec::new();
     let missing = MissingPaths::of(gone.as_deref());
+    let cancellation = CancellationCheck::current();
 
     while let Some(file_to_commit) = file_rx.recv().await {
+        if let Err(cancelled) = cancellation.check() {
+            commit_failure = Some(cancelled.into());
+            break;
+        }
         lore_spawn!(
             tasks,
             crate::subtask!(commit_file(

@@ -123,7 +123,7 @@ fn commit_local(
     args: LoreRevisionCommitArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -168,7 +168,7 @@ fn commit_local(
             lore_revision::commit::commit_with_metadata_boxed(repository, &token, options, entries)
                 .await
         },
-    )
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,12 +257,13 @@ pub fn amend(
     dispatch_call(globals, args, callback, amend_local)
 }
 
+#[lore_macro::test_pub]
 fn amend_local(
     globals: LoreGlobalArgs,
     args: LoreRevisionAmendArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -274,7 +275,7 @@ fn amend_local(
             };
             lore_revision::revision::amend::amend_revision_boxed(repository, &token, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for retrieving metadata and file information for a revision.

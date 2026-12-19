@@ -6395,7 +6395,32 @@ pub type LoreRevisionCommitArgs = crate::revision::LoreRevisionCommitArgs;
 
 /// Commit staged files to create a new revision.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before it records that it publishes the revision it commits, as
+/// `lore_cancel` describes, and the call completes with `LORE_ERROR_CODE_CANCELLED`. The call stops
+/// while it waits for another call or process to let go of the instance or of one of its stores,
+/// before it first loads the staged and current revisions and again before it loads the revisions
+/// it commits, before each staged entry of the working tree it reads, before each file it stores
+/// and between the fragments of a large one, before it computes the addresses of the directories,
+/// and before it stores the revision's tree. A call that first finishes a commit an earlier process
+/// left interrupted also stops while it reads what that commit left; once it writes, it finishes
+/// that commit first. The files and fragments in flight are stored to their end first. A stopped
+/// call leaves the current revision, the staged changes and the branch's latest as they were, or as
+/// the interrupted commit it finished leaves them. The stores can hold fragments, trees, metadata
+/// and a revision that nothing refers to, and the fragments can be on the remote. The copies a
+/// merge left beside a resolved file can be removed. A linked repository whose revision the call
+/// committed, and announced with `LORE_EVENT_REVISION_COMMIT_REVISION`, has its branch moved back
+/// to the latest it replaced, unless another writer moved it since: its revision stays in the
+/// store, the modified times recorded for its files stay, and its other mounts can show its files.
+/// Once the call records that it publishes its revision, it takes no cancel and completes with its
+/// own status: it stores the branch's latest, the current and staged revisions and the modified
+/// times, marks the changes left unstaged again, and commits each staged layer, which takes as long
+/// as the layers' changes take. A call that commits staged layers alone takes no cancel once it
+/// makes the first layer's revision its branch's latest, a call that commits a layer alone once it
+/// makes that layer's revision its branch's latest, and a call that commits a link alone once it
+/// makes the link's revision its branch's latest, up to the parent's staged changes, the commit of
+/// each repository holding a nested link included. These, the files in flight and the waits bound
+/// the time from the cancel to `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take
+/// a cancel yet.
 ///
 /// # Events
 ///
@@ -6432,7 +6457,32 @@ pub extern "C" fn lore_revision_commit(
 
 /// Asynchronous version of `lore_revision_commit`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before it records that it publishes the revision it commits, as
+/// `lore_cancel` describes, and the call completes with `LORE_ERROR_CODE_CANCELLED`. The call stops
+/// while it waits for another call or process to let go of the instance or of one of its stores,
+/// before it first loads the staged and current revisions and again before it loads the revisions
+/// it commits, before each staged entry of the working tree it reads, before each file it stores
+/// and between the fragments of a large one, before it computes the addresses of the directories,
+/// and before it stores the revision's tree. A call that first finishes a commit an earlier process
+/// left interrupted also stops while it reads what that commit left; once it writes, it finishes
+/// that commit first. The files and fragments in flight are stored to their end first. A stopped
+/// call leaves the current revision, the staged changes and the branch's latest as they were, or as
+/// the interrupted commit it finished leaves them. The stores can hold fragments, trees, metadata
+/// and a revision that nothing refers to, and the fragments can be on the remote. The copies a
+/// merge left beside a resolved file can be removed. A linked repository whose revision the call
+/// committed, and announced with `LORE_EVENT_REVISION_COMMIT_REVISION`, has its branch moved back
+/// to the latest it replaced, unless another writer moved it since: its revision stays in the
+/// store, the modified times recorded for its files stay, and its other mounts can show its files.
+/// Once the call records that it publishes its revision, it takes no cancel and completes with its
+/// own status: it stores the branch's latest, the current and staged revisions and the modified
+/// times, marks the changes left unstaged again, and commits each staged layer, which takes as long
+/// as the layers' changes take. A call that commits staged layers alone takes no cancel once it
+/// makes the first layer's revision its branch's latest, a call that commits a layer alone once it
+/// makes that layer's revision its branch's latest, and a call that commits a link alone once it
+/// makes the link's revision its branch's latest, up to the parent's staged changes, the commit of
+/// each repository holding a nested link included. These, the files in flight and the waits bound
+/// the time from the cancel to `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take
+/// a cancel yet.
 ///
 /// # Events
 ///
@@ -6471,7 +6521,15 @@ pub type LoreRevisionAmendArgs = crate::revision::LoreRevisionAmendArgs;
 
 /// Amend the most recent revision with updated metadata.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before it loads the revision it amends, as `lore_cancel` describes, and
+/// the call completes with `LORE_ERROR_CODE_CANCELLED`. The call also stops while it waits for
+/// another call or process to let go of the instance or of one of its stores, and, where it first
+/// finishes a commit an earlier process left interrupted, while it reads what that commit left;
+/// once it writes, it finishes that commit first. A stopped call leaves the current revision, the
+/// branch's latest and its message as they were, or as the interrupted commit it finished leaves
+/// them, having written nothing of its own. Once the call records that it publishes the amended
+/// revision, it takes no cancel and completes with its own status. On a virtual instance the call
+/// does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6504,7 +6562,15 @@ pub extern "C" fn lore_revision_amend(
 
 /// Asynchronous version of `lore_revision_amend`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before it loads the revision it amends, as `lore_cancel` describes, and
+/// the call completes with `LORE_ERROR_CODE_CANCELLED`. The call also stops while it waits for
+/// another call or process to let go of the instance or of one of its stores, and, where it first
+/// finishes a commit an earlier process left interrupted, while it reads what that commit left;
+/// once it writes, it finishes that commit first. A stopped call leaves the current revision, the
+/// branch's latest and its message as they were, or as the interrupted commit it finished leaves
+/// them, having written nothing of its own. Once the call records that it publishes the amended
+/// revision, it takes no cancel and completes with its own status. On a virtual instance the call
+/// does not take a cancel yet.
 ///
 /// # Events
 ///
