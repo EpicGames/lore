@@ -477,6 +477,8 @@ Your revision hash will differ from `c7d1e8b3...`. Both working trees at revisio
 
 **Server not reachable.** Run `curl -i http://127.0.0.1:41339/health_check` (`curl.exe` on Windows). A healthy server returns `HTTP/1.1 200 OK`. If it doesn't respond, the `loreserver` process has stopped — re-run the install command from Step 1 to start it again, then check the health endpoint again.
 
+**`transport error` connecting to a server you run yourself.** Check the scheme in the remote URL matches how the server is configured: `lores://` requires the server to serve TLS and validates its certificate, while `lore://` connects without TLS. A `lores://` URL against a server without TLS fails with a generic transport error. See the `remote_url` entry in the [CLI config reference](../reference/lore-cli-config.md) for the two schemes.
+
 **Push rejected with a conflict.** If `lore push` reports the remote branch has moved, run `lore sync`, resolve any conflicts, commit, then push again.
 
 **`python3` not found.** On macOS/Linux, if `python3` isn't installed try `python -c "..."` with the same arguments, or `head -c 256 /dev/urandom > sample.bin`. Any binary-format file works; copy any small image or compiled artifact you have on hand if you prefer.
