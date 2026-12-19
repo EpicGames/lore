@@ -898,21 +898,10 @@ fn connect_channel_within_limit(
 }
 
 /// `Disconnected`, so the reconnect paths engage, for `remote` not reached for `reason`, which the
-/// trace keeps. An `https` remote is one the caller named `lores://`, which needs the server to
-/// serve TLS; a server that answers in plaintext fails the handshake with a bare transport error,
-/// so the trace also names the scheme mismatch to check.
-#[lore_macro::test_pub]
+/// trace keeps.
 fn unreached(remote: &str, reason: &dyn std::fmt::Display) -> ProtocolError {
     let mut disconnected = ProtocolError::from(lore_base::error::Disconnected);
     disconnected.push_context(format!("gRPC connection to {remote} failed: {reason}"));
-    if remote.starts_with("https://") {
-        disconnected.push_context(
-            "lores:// requires the server to serve TLS; if it does not, the scheme does not \
-             match the server. lore:// connects without TLS. See the remote_url entry in the \
-             CLI config reference for lores:// vs lore://."
-                .to_string(),
-        );
-    }
     disconnected
 }
 

@@ -676,30 +676,3 @@ fn the_authn_interceptor_falls_back_to_the_authorization_token() {
     );
     assert_eq!(authorization_header(GRPCAuth::default()), None);
 }
-
-/// A `lores://` remote that cannot be reached names the scheme mismatch to check: the server may
-/// not serve the TLS the scheme requires, which the transport error alone does not say.
-#[test]
-fn an_unreached_tls_remote_names_the_scheme_to_check() {
-    let error = unreached("https://127.0.0.1:41337", &"transport error");
-    assert!(error.is_disconnected(), "{error:?}");
-    assert!(
-        error.trace().locations().iter().any(|location| location
-            .context()
-            .is_some_and(|context| context.contains("lores:// requires the server to serve TLS"))),
-        "{error:?}"
-    );
-}
-
-/// A plaintext remote gets no TLS hint: there is no scheme mismatch to check.
-#[test]
-fn an_unreached_plaintext_remote_gets_no_tls_hint() {
-    let error = unreached("http://127.0.0.1:41337", &"transport error");
-    assert!(error.is_disconnected(), "{error:?}");
-    assert!(
-        error.trace().locations().iter().all(|location| location
-            .context()
-            .is_none_or(|context| !context.contains("lores://"))),
-        "{error:?}"
-    );
-}
