@@ -3,7 +3,8 @@
 //! Crash tests: a move, an adopt, an abandon or a takeover dropped at each of its phases, as a
 //! crash drops it, then recovered, against the row of the LEP's table each state falls in; and a
 //! command in another process that opens a store the final switch holds.
-// Fixtures plant and copy roots directly, outside any repository.
+// Fixtures plant and copy roots directly, outside any repository, and a test waits for its child
+// process on the test runtime's blocking pool.
 #![allow(clippy::disallowed_methods)]
 
 use std::path::Path;
@@ -376,7 +377,10 @@ async fn a_command_waits_for_the_final_switch() {
                 );
                 let _ = answer.send(true);
                 drop(steps);
-                return lore_base::lore_spawn_blocking!(move || child.wait_with_output())
+                // On the test runtime's blocking pool, not the core runtime's, which a small
+                // `LORE_MAX_THREADS` leaves one thread: held for the child's whole run, it
+                // would keep the move from finishing the switch the child waits for.
+                return tokio::task::spawn_blocking(move || child.wait_with_output())
                     .await
                     .expect("the wait")
                     .expect("the child ends");

@@ -15600,6 +15600,8 @@ impl HierarchyLevel {
                 Box::pin(state.collect_children_unsorted(repository.clone(), node, true, false))
                     .await?
             };
+            #[cfg(all(feature = "test-util", not(feature = "bench")))]
+            diff::test_util::listed(state, node, None).await;
             LevelChildren::Collected(CollectedChildren {
                 node,
                 children: collected.children.into_iter(),
@@ -15649,6 +15651,8 @@ impl CollectedChildren {
             else {
                 return Ok(None);
             };
+            #[cfg(all(feature = "test-util", not(feature = "bench")))]
+            diff::test_util::listed(&side.mapping.state, self.node, Some(child)).await;
             let index = NodeBlock::index(child);
             let block = match self.block.take() {
                 Some((held, block)) if held == index => block,

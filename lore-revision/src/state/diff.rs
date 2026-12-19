@@ -3133,9 +3133,10 @@ impl Settling {
     }
 }
 
-/// A test point in the walk of a State that changes under it: after the walk lists a directory it
-/// compares child by child, and before it reads each listed child. A bench build (`bench`) runs no
-/// hook, so the instruction gate counts the walk that ships.
+/// A test point in the walk of a State that changes under it: once the walk has listed a
+/// directory, and before it reads each listed child. A walk lists a directory it adds or deletes
+/// whole by collecting its children. A bench build (`bench`) runs no hook, so the instruction gate
+/// counts the walk that ships.
 #[cfg(feature = "test-util")]
 pub mod test_util {
     use std::sync::Arc;
@@ -3174,10 +3175,12 @@ pub mod test_util {
         }
     }
 
-    /// Runs `hook` in every diff walk to `state`, a State that changes under the walk, until the
-    /// guard is dropped: once the walk has listed a directory it compares child by child, which
-    /// excludes one it collects whole as added or deleted, and before it reads each listed
-    /// child. A second hook for one State panics.
+    /// Runs `hook` for `state`, a State that changes under a walk, until the guard is dropped. A
+    /// diff walk to `state` runs it once it has listed a directory it compares child by child, and
+    /// before it reads each listed child. Any walk of a served `state` runs it once it has
+    /// collected the children of a directory it adds or deletes whole, and before it reads each
+    /// collected child: a diff's own walk, or one that expands a subtree change. A second hook for
+    /// one State panics.
     pub fn set_listed_hook(state: &Arc<State>, hook: ListedHook) -> ListedHookGuard {
         let mut hooks = HOOKS.lock();
         assert!(
@@ -3189,10 +3192,10 @@ pub mod test_util {
         ListedHookGuard(state.clone())
     }
 
-    /// Runs the hook set for `state`, if any, with the directory `node` the walk has listed and
-    /// the listed child it reads next.
+    /// Runs the hook set for `state`, if any, with the directory `node` the walk has listed and the
+    /// listed child it reads next, if any.
     #[cfg(not(feature = "bench"))]
-    pub(super) async fn listed(state: &Arc<State>, node: NodeID, child: Option<NodeID>) {
+    pub(in crate::state) async fn listed(state: &Arc<State>, node: NodeID, child: Option<NodeID>) {
         if HOOKS_SET.load(Ordering::Relaxed) == 0 {
             return;
         }
