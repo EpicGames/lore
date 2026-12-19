@@ -47,8 +47,8 @@ that `cargo test` uses: tests ignore it, and the libraries are then built twice.
 - Bad, because the stress harnesses must report a panic as a failed run, since it no longer ends the
   process. `store_stress` reports a panic in a task spawned to outlive its operation as
   `spawned-panic`.
-- Neutral, because a server image built from source with `lore-server/Dockerfile` unwinds. A
-  production deployment uses the binary that CI builds with `release-lto`.
+- Neutral, because a server image built from source with `lore-server/Dockerfile` builds with
+  `release-lto`, as CI builds the binary of a production deployment, and so aborts.
 
 ## More Information
 

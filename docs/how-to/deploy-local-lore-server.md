@@ -248,7 +248,7 @@ The binary and Docker paths are mutually exclusive, and each is complete on its 
 
 1. **Build the image.**
 
-    This needs Docker (and WSL2 on Windows) and the Lore repository cloned locally. Building the image compiles the server, so it needs several GB of free RAM. From the repository root:
+    This needs Docker (and WSL2 on Windows) and the Lore repository cloned locally. Building the image compiles the server with `release-lto`, the profile of a published release, so it takes longer than a development build and can need up to about 16 GB of free RAM. From the repository root:
 
     ```bash
     docker build --platform linux/amd64 -f lore-server/Dockerfile -t lore-server .
