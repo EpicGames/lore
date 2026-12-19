@@ -192,6 +192,34 @@ pub async fn test_repository_create_with_remote(
     }
 }
 
+/// Whether `file` is the source of the resolution of a revision specifier.
+#[allow(dead_code)]
+pub fn in_the_resolve(file: &str) -> bool {
+    std::path::Path::new(file).ends_with(std::path::Path::new("src").join("revision.rs"))
+}
+
+/// Runs `body` on a fresh repository fixture, in the test store's execution context.
+#[allow(dead_code)]
+pub async fn with_fixture<F>(body: impl FnOnce(TestRepository) -> F + Send + 'static)
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let repository_id = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
+
+    #[allow(clippy::disallowed_methods)]
+    lore_base::runtime::runtime()
+        .spawn(
+            lore_base::runtime::LORE_CONTEXT.scope(execution, async move {
+                body(test_repository_create(immutable_store, mutable_store, repository_id).await)
+                    .await;
+            }),
+        )
+        .await
+        .expect("Test task failed");
+}
+
 /// A context over `instance`, holding its write token, whose view holds `globs` and whose ignore
 /// slot is empty, a leading `!` re-including as it does in a view file.
 ///

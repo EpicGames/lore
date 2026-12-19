@@ -170,3 +170,23 @@ where
 {
     absent_unless(result, refused_or_cancelled, context)
 }
+
+/// [`forward_refusal_or`] holding back a cancel of the call as well: `error` forwarded into
+/// `Target` when it is a refusal of the caller or a cancel, which keeps its variant there, and
+/// `otherwise(error)` when it is any other failure.
+#[track_caller]
+pub(crate) fn forward_refusal_or_cancel<Source, Target>(
+    error: Source,
+    context: &str,
+    otherwise: impl FnOnce(Source) -> Target,
+) -> Target
+where
+    Source: ErrorSet + FfiError,
+    Target: ErrorSet + Has<NotAuthenticated> + Has<NotAuthorized> + Has<Cancelled>,
+{
+    if error.ffi_code() != Cancelled::FFI_CODE {
+        return forward_refusal_or(error, context, otherwise);
+    }
+    let Err(target) = Err::<std::convert::Infallible, Source>(error).forward_any::<Target>(context);
+    target
+}

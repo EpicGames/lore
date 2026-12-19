@@ -192,10 +192,13 @@ pub(crate) async fn write_file(
         )
         .await
         .map_err(|err| {
-            forward_refusal_or(err, "resolving the revision", |_err| {
-                WriteError::from(RevisionNotFound {
-                    revision: revision.clone(),
-                })
+            forward_refusal_or_cancel(err, "resolving the revision", |err| {
+                WriteError::RevisionNotFound(
+                    RevisionNotFound {
+                        revision: revision.clone(),
+                    }
+                    .chain_err_from(err, "revision not found"),
+                )
             })
         })?;
         (resolved, Hash::default())

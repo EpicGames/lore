@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::future::Future;
 use std::io::Seek;
 use std::io::Write;
 use std::path::Path;
@@ -229,24 +228,6 @@ async fn assert_dry_run_reset_writes_nothing(
     let after = working_tree(&fixture.path);
     assert_ne!(after, before, "a reset of {paths:?} had nothing to change");
     after
-}
-
-/// Runs `body` on a fresh repository fixture, in the test store's execution context.
-async fn with_fixture<F>(body: impl FnOnce(TestRepository) -> F + Send + 'static)
-where
-    F: Future<Output = ()> + Send,
-{
-    let (immutable_store, mutable_store, execution) =
-        test_store_create().await.expect("Failed to create stores");
-    let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
-
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            body(test_repository_create(immutable_store, mutable_store, repository_id).await).await;
-        }))
-        .await
-        .expect("Test task failed");
 }
 
 /// A dry run reset of the root restores no modified or deleted file and purges no untracked
@@ -3822,6 +3803,78 @@ async fn a_plain_reset_over_two_spellings_of_a_directory_leaves_the_other_spelli
                 ("dir/b.txt", Some(b"b.txt")),
                 ("dir/c.txt", Some(b"c.txt")),
             ])
+        );
+    })
+    .await;
+}
+
+/// Resets `paths` of `fixture` to `revision` in a call that `call` cancels.
+async fn reset_to_in_call(
+    fixture: &TestRepository,
+    paths: &[&str],
+    revision: &str,
+    call: lore_revision::runtime::Cancellation,
+) -> Result<(), ResetError> {
+    LORE_CONTEXT
+        .scope(
+            cancellable_test_execution(call),
+            reset::reset(
+                fixture.repository.clone(),
+                &fixture.write_token,
+                LoreArray::from_vec(
+                    paths
+                        .iter()
+                        .map(|path| {
+                            LoreString::from(fixture.path.join(path).to_string_lossy().as_ref())
+                        })
+                        .collect(),
+                ),
+                LoreString::from(revision),
+                ResetOptions::default(),
+            ),
+        )
+        .await
+}
+
+/// A reset to a revision named by an offset from another, cancelled in the walk that resolves the
+/// offset, fails as cancelled and leaves the working tree as it was.
+#[tokio::test]
+async fn a_reset_cancelled_while_it_resolves_its_revision_fails_as_cancelled() {
+    use lore_base::cancellation::test_util;
+
+    with_fixture(async |fixture| {
+        let path = fixture.path.clone();
+        test_file_write(&path.join("file.txt"), b"first");
+        test_commit_tree(&fixture, "first").await;
+        test_file_write(&path.join("file.txt"), b"second");
+        let second = test_commit_tree(&fixture, "second").await.revision();
+        let revision = format!("{second}~1");
+
+        test_file_write(&path.join("file.txt"), b"local");
+        let call = lore_revision::runtime::Cancellation::new();
+        let counting = test_util::start_sweep(&call, 0);
+        let counted = reset_to_in_call(&fixture, &["file.txt"], &revision, call).await;
+        test_util::end_sweep(&counting);
+        assert!(counted.is_ok(), "{counted:?}");
+        let site = counting
+            .sites()
+            .into_iter()
+            .find(|site| in_the_resolve(site.file()))
+            .expect("the resolve checks");
+
+        test_file_write(&path.join("file.txt"), b"local");
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep_at(&call, site);
+        let stopped = reset_to_in_call(&fixture, &["file.txt"], &revision, call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            std::fs::read(path.join("file.txt")).expect("read the file"),
+            b"local"
         );
     })
     .await;

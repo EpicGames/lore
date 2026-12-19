@@ -6699,6 +6699,7 @@ mod resolve_through_the_remote {
     use std::path::PathBuf;
 
     use lore_base::error::BranchNotFound;
+    use lore_base::error::Cancelled;
     use lore_base::error::Disconnected;
     use lore_base::error::NotAuthenticated;
     use lore_base::error::NotAuthorized;
@@ -6980,6 +6981,32 @@ mod resolve_through_the_remote {
         })
         .await;
         assert!(differing.is_empty(), "{differing:#?}");
+    }
+
+    /// `lore file reset` to the last merge of a branch fails as cancelled where the lookup of the
+    /// branch on the remote ends cancelled, as a cancel ends the wait for the connect.
+    #[tokio::test]
+    async fn file_reset_to_last_merged_fails_as_cancelled_where_the_branch_lookup_ends_cancelled() {
+        let result = under_globals(globals(false), || async move {
+            let (_root, repository) =
+                instance_whose_connect_fails(ProtocolError::from(Cancelled)).await;
+            lore_revision::file::reset::reset_to_last_merged(
+                repository,
+                LoreArray::default(),
+                LoreString::from("refused"),
+                ResetMergeSide::default(),
+                ResetOptions::default(),
+            )
+            .await
+        })
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(lore_revision::file::reset::ResetError::Cancelled(_))
+            ),
+            "{result:?}"
+        );
     }
 }
 
