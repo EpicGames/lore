@@ -52,6 +52,49 @@ message RepositoryRenamed {
   string user_id = 3;
 }
 
+// An event published when the chain latests of unmergeable files in a scope
+// advance. It names the scope and the files by id, never by path. The files of
+// one change can arrive over several events.
+message LatestAdvanced {
+  // The 16-byte id of the scope.
+  bytes scope_id = 1;
+  // Each file whose chain latest advanced.
+  repeated LatestAdvancedFile files = 2;
+}
+
+// A file whose chain latest advanced.
+message LatestAdvancedFile {
+  // The file's 16-byte id.
+  bytes file_id = 1;
+  // The revision of the file's chain latest after it advanced.
+  bytes revision = 2;
+}
+
+// A lifecycle write of a scope.
+enum ScopeVerb {
+  // No verb is set. A publisher never sends it.
+  SCOPE_VERB_UNSPECIFIED = 0;
+  // The scope was created.
+  SCOPE_VERB_CREATE = 1;
+  // The scope was given another name.
+  SCOPE_VERB_RENAME = 2;
+  // The scope was archived.
+  SCOPE_VERB_ARCHIVE = 3;
+  // An archived scope was restored under a name.
+  SCOPE_VERB_RESTORE = 4;
+  // The scope was purged.
+  SCOPE_VERB_PURGE = 5;
+}
+
+// An event published when a lifecycle write changes a scope. It names the
+// scope by id, never by name.
+message ScopeChanged {
+  // The 16-byte id of the scope.
+  bytes scope_id = 1;
+  // The lifecycle write that changed the scope.
+  ScopeVerb verb = 2;
+}
+
 message ExtensionEvent {
   // Globally unique event identifier, e.g. `org.lore.security.compliance`
   string type = 1;
@@ -81,6 +124,8 @@ message Event {
     //  directly using the storage layer, rather than relying on an external notification system for coordination.
     Obliterate obliterate = 10;
     RepositoryRenamed repository_renamed = 11;
+    LatestAdvanced latest_advanced = 12;
+    ScopeChanged scope_changed = 13;
   }
 }
 

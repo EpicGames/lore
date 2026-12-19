@@ -4,10 +4,13 @@ use async_trait::async_trait;
 use lore_base::types::Address;
 use lore_base::types::Hash;
 use lore_base::types::LockResource;
+use lore_base::types::ScopeId;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use lore_revision::notification::LatestAdvancedFile;
 use lore_revision::notification::NotificationError;
 use lore_revision::notification::NotificationSender;
+use lore_revision::scope::ScopeVerb;
 
 mockall::mock! {
     pub NotificationSender {}
@@ -76,6 +79,20 @@ mockall::mock! {
             name: &str,
             previous_name: &str,
             user_id: &str,
+        );
+
+        async fn latest_advanced(
+            &self,
+            repository: RepositoryId,
+            scope_id: ScopeId,
+            files: &[LatestAdvancedFile],
+        );
+
+        async fn scope_changed(
+            &self,
+            repository: RepositoryId,
+            scope_id: ScopeId,
+            verb: ScopeVerb,
         );
     }
 }

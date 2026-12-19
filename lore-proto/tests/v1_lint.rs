@@ -8,6 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 
 const V1_PROTO_FILES: &[&str] = &[
+    "proto/lore/lock/v1/lock.proto",
     "proto/lore/model/v1/model.proto",
     "proto/lore/repository/v1/repository.proto",
     "proto/lore/revision/v1/revision.proto",

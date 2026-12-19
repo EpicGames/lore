@@ -1,0 +1,412 @@
+syntax = "proto3";
+
+package lore.lock.v1;
+
+// Causal lock service. Locks unmergeable files for a branch and a user, in the
+// scope of the branch. Every request goes to the repository
+// that owns its files, the one the request metadata names: the client resolves
+// links and routes each request, and the server resolves none. Files are named
+// by id, never by path.
+//
+// A refusal the RPCs document with a reason carries a `google.rpc.ErrorInfo`
+// (AIP-193) in the status details, as `lore/error/v1/error.proto` defines it:
+// `domain` `lore.error.v1`, `reason` the name of a `lore.error.v1.ErrorReason`
+// value, and, where the reason is about a request field, `metadata["field"]`
+// that field.
+//
+// Every RPC fails with `UNAVAILABLE`, which a client retries, when the server
+// can't reach a store the request needs, or a read from one fails in a way a
+// retry can clear. Every RPC fails with `INVALID_ARGUMENT`, a reason of
+// `ERROR_REASON_INVALID_FORMAT` and an `ErrorInfo` field naming the field, when
+// a set field that this file documents as a 16-byte id holds another length.
+//
+// A client uses this service only when `lore.environment.v1.Config.causal_locks`
+// is true.
+service CausalLockService {
+  // Run one lock transaction. The client sends `Open`, any number of
+  // `Entry` messages, at most one `EndOfEntries`, and `Confirm`. The server
+  // answers `Opened`, an `EntryResult` for each entry as it decides it, and
+  // after `Confirm`, a `NotTaken` for each batch of entries whose grant didn't
+  // hold, then `Confirmed`. No message of the stream grows with the number of
+  // entries the transaction takes. Closing the stream without `Confirm`
+  // cancels every reservation the transaction took.
+  //
+  // The server reads `Open` before it sends the stream's response headers, so
+  // a refusal at `Open` is the call's error. A client sends `Open` as it opens
+  // the stream; one that waits for the response headers before sending `Open`
+  // fails with `DEADLINE_EXCEEDED` once the idle timeout passes.
+  //
+  // Besides the failures every RPC has, the stream fails with:
+  // - `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, any message after `Confirm`, or an `AcquireRequest` that sets none of them.
+  // - `NOT_FOUND` at `Open` when `Open.branch`, or a set `Open.branch_from`, names no branch.
+  // - `PERMISSION_DENIED` at `Open` when the caller can't push to `Open.branch`, or, without `Owner` or `Admin`, sets `Open.override_indeterminate` or an `Open.owner` other than the caller.
+  // - `FAILED_PRECONDITION` at `Open` with a reason of `ERROR_REASON_MOVE_SOURCE` and an `ErrorInfo` field of `branch_from` when `Open.branch_from` names `Open.branch` itself or a branch in another scope.
+  // - `FAILED_PRECONDITION` with a reason of `ERROR_REASON_KEY_ORDER` for an `Entry` whose `file_id` doesn't sort above the previous entry's, compared as bytes.
+  // - `FAILED_PRECONDITION` with a reason of `ERROR_REASON_ENTRY_AFTER_END` for an `Entry` after `EndOfEntries`.
+  // - `RESOURCE_EXHAUSTED` with a reason of `ERROR_REASON_ENTRY_CAP` when the stream would pass the number of entries the server takes in one stream: at `Open` when `Open.entry_count` is over it, before anything is reserved, and otherwise at the first `Entry` past it. The `ErrorInfo`'s `metadata["cap"]` holds the cap, in decimal. A throttle carries no such reason.
+  // - `RESOURCE_EXHAUSTED` with no reason, a throttle a client retries: at `Open`, before anything is reserved, when the server already runs as many acquisitions as it takes at once; and mid-stream, when the store keeps shedding a reservation's write after the server's retries.
+  // - `FAILED_PRECONDITION` at `Confirm` with a reason of `ERROR_REASON_BRANCH_MOVED` when the content of a file the transaction reserved or moves differs between the branch's latest revision at `Open` and its latest revision at `Confirm`. An entry answered `already_held` isn't checked.
+  // - `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder. Either way the transaction ends holding nothing.
+  // - `DEADLINE_EXCEEDED` when neither side sends a message for the server's idle timeout.
+  rpc Acquire(stream AcquireRequest) returns (stream AcquireResponse);
+  // Renew the leases of locks a branch holds for the caller, for one branch
+  // per stream. Answers one `RenewResponse` for each file id of each request,
+  // as the server renews it, not necessarily in request order. A stream whose
+  // first request leaves `RenewRequest.branch` empty fails with
+  // `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
+  // an `ErrorInfo` field of `branch`. A later request that names a branch
+  // other than the first request's ends the stream with `INVALID_ARGUMENT` and
+  // no reason.
+  rpc Renew(stream RenewRequest) returns (stream RenewResponse);
+  // Release locks a branch holds, for one branch per stream. Answers one
+  // `ReleaseResponse` for each entry of each request, as the server releases
+  // it, not necessarily in request order, so an answered entry is final.
+  // `UNAVAILABLE` can follow entries already released: a client resends only
+  // the entries it got no answer for. `Renew` and `ForceRelease` are safe to
+  // repeat whole. A stream whose first request leaves `ReleaseRequest.branch`
+  // empty fails with `INVALID_ARGUMENT`, a reason of
+  // `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of
+  // `branch`. A later request that names a branch other than the first
+  // request's ends the stream with `INVALID_ARGUMENT` and no reason.
+  rpc Release(stream ReleaseRequest) returns (stream ReleaseResponse);
+  // Report the lock on each file, in one scope per stream. Answers one
+  // `StatusResponse` for each file id of each request. A stream whose first
+  // request leaves `StatusRequest.scope_id` empty fails with
+  // `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
+  // an `ErrorInfo` field of `scope_id`. A later request that names a scope
+  // other than the first request's ends the stream with `INVALID_ARGUMENT` and
+  // no reason.
+  rpc Status(stream StatusRequest) returns (stream StatusResponse);
+  // Stream the held locks a `QueryRequest` selects, one per message.
+  rpc Query(QueryRequest) returns (stream QueryResponse);
+  // Release locks whoever holds them: files in one scope, or every lock one
+  // user holds in the repository. Needs `Owner` or `Admin`. Answers a
+  // `ForceReleaseResponse` for each batch of locks the server releases, as it
+  // releases them. A batch holds at most the server's batch size of locks, all
+  // in one scope, so a scope's locks can span several batches. The server
+  // starts a new batch where a batch is full or the scope changes.
+  rpc ForceRelease(ForceReleaseRequest) returns (stream ForceReleaseResponse);
+}
+
+// One message of an `Acquire` stream from the client.
+message AcquireRequest {
+  oneof msg {
+    // Opens the transaction. Sent exactly once, first.
+    Open open = 1;
+    // A file to lock. Sent any number of times after `Open`, in strictly
+    // ascending order of `Entry.file_id`, compared as bytes.
+    Entry entry = 2;
+    // Ends the transaction and confirms its granted entries. Sent at most
+    // once, last.
+    Confirm confirm = 3;
+    // Says that no `Entry` follows. Sent at most once, after the last `Entry`.
+    EndOfEntries end_of_entries = 4;
+  }
+}
+
+// What an acquisition locks for, and against which revision its entries are
+// resolved. The server pins the latest revision of `branch` when it reads this,
+// and of `branch_from` where set.
+message Open {
+  // The 16-byte id of the branch that holds the locks. The caller needs the
+  // access a push to it needs.
+  bytes branch = 1;
+  // The revision the client resolved every `Entry.node_id` against. The server
+  // resolves an entry against it where the branch's pinned latest revision
+  // doesn't hold the entry's file at `node_id`.
+  bytes revision = 2;
+  // Grant an entry the caught-up check finds `INDETERMINATE`. Needs `Owner`
+  // or `Admin`.
+  bool override_indeterminate = 3;
+  // The user the locks are held for. A user other than the caller needs
+  // `Owner` or `Admin`. Empty takes the locks for the caller.
+  string owner = 4;
+  // The 16-byte id of another branch in the scope of `branch`. Each lock it
+  // holds for the caller on a granted entry's file moves to `branch` at
+  // `Confirm`.
+  // Empty moves no lock.
+  bytes branch_from = 5;
+  // How many `Entry` messages the client sends, which lets a server refuse a
+  // stream past its cap before it reserves anything. `0` declares no count.
+  uint32 entry_count = 6;
+}
+
+// A file, by its id and its node in a revision.
+message Entry {
+  // The file's 16-byte id, which it keeps across branches, renames and moves.
+  bytes file_id = 1;
+  // The file's node in the revision the client resolved it against: in an
+  // acquisition, `Open.revision`; in a release, the latest revision of
+  // `ReleaseRequest.branch` the client holds.
+  uint32 node_id = 2;
+}
+
+// Ends an acquisition. The server decides every entry it holds back, checks
+// that the branch didn't move on a file the transaction reserved or moves,
+// confirms each granted entry and moves each moved one, and answers the
+// `NotTaken` batches, then `Confirmed`.
+message Confirm {}
+
+// Says that the client has sent its last `Entry`. The server decides every
+// entry it holds back and sends each one's result.
+message EndOfEntries {}
+
+// One message of an `Acquire` stream from the server.
+message AcquireResponse {
+  oneof msg {
+    // The outcome of one entry. Sent once for each `Entry`, as the server
+    // decides it, and again where a retry after a yield changes it.
+    EntryResult result = 1;
+    // The end of the transaction. Sent exactly once, last, after `Confirm`
+    // and every `NotTaken`.
+    Confirmed confirmed = 2;
+    // The transaction's id. Sent exactly once, first.
+    Opened opened = 3;
+    // A batch of the entries whose grant didn't hold at `Confirm`. Sent after
+    // `Confirm`, before `Confirmed`, as many times as the entries need, and
+    // never empty.
+    NotTaken not_taken = 4;
+  }
+}
+
+// The answer to `Open`.
+message Opened {
+  // The transaction's 16-byte id, which the server assigns. Ids are
+  // time-ordered: the first 6 bytes hold the Unix time in milliseconds,
+  // big-endian, at which the server opened the transaction.
+  bytes transaction_id = 1;
+}
+
+// What an acquisition decided for one entry. A client reads the raw value of
+// an `Outcome` field and treats a value it doesn't know as a denial.
+enum Outcome {
+  // The acquisition can take the file's lock, which `Confirm` makes held by
+  // `Open.branch`.
+  GRANTED = 0;
+  // The file's lock is held, or reserved by another transaction, by a holder
+  // the acquisition can't take it from. `holder` and `holder_owner` name it.
+  CONTENTION = 1;
+  // The branch is behind the file's chain latest in the scope: its history of
+  // the file doesn't hold the content the chain latest records. `latest` names
+  // the chain latest's revision.
+  CHAIN_BEHIND = 2;
+  // The branch doesn't have the file.
+  NOT_IN_BRANCH = 3;
+  // The file isn't unmergeable. Only the original lock service locks
+  // mergeable files.
+  NOT_UNMERGEABLE = 4;
+  // The caught-up check reached its budget before it could place the branch
+  // as ahead of or behind the file's chain latest. `latest` names the chain
+  // latest's revision.
+  INDETERMINATE = 5;
+}
+
+// The outcome of one entry. A later result for the same file replaces an
+// earlier one.
+message EntryResult {
+  // The entry's 16-byte file id.
+  bytes file_id = 1;
+  // What the acquisition decided for the entry.
+  Outcome outcome = 2;
+  // The revision of the file's chain latest. Set where `outcome` or
+  // `strict_outcome` is `CHAIN_BEHIND` or `INDETERMINATE`.
+  bytes latest = 3;
+  // The 16-byte id of the scope the file's lock and chain latest are in. Set
+  // where `outcome` or `strict_outcome` is `CHAIN_BEHIND` or `INDETERMINATE`.
+  bytes scope_id = 4;
+  // The 16-byte id of the branch that holds the file's lock. Set with
+  // `CONTENTION` only.
+  bytes holder = 5;
+  // The user who holds the file's lock. Set with `holder`.
+  string holder_owner = 6;
+  // Whether the entry takes the lock `Open.branch_from` holds for the caller,
+  // which moves to `Open.branch` at `Confirm`.
+  bool moved = 7;
+  // With `moved`, whether the file's content on `Open.branch_from` matches
+  // neither the chain latest's content nor the content on `Open.branch`: an
+  // edit the lock's session hasn't concluded.
+  bool source_unconcluded = 8;
+  // The most recent off-protocol edit the file's chain latest records. Set
+  // with `GRANTED` on a file that has one.
+  OffProtocol off_protocol = 9;
+  // With `GRANTED` under advisory chain enforcement, the denial strict chain
+  // enforcement would have returned. `GRANTED` where strict chain enforcement
+  // grants too.
+  Outcome strict_outcome = 10;
+  // With `GRANTED`, whether `Open.branch` already holds the file's lock in the
+  // session the entry grants. The transaction writes nothing for the entry,
+  // and `Confirm` leaves the lock as it is.
+  bool already_held = 11;
+}
+
+// A change to an unmergeable file that landed without the protocol's approval.
+message OffProtocol {
+  // The revision that carried the change.
+  bytes revision = 1;
+  // The 16-byte id of the branch it landed on.
+  bytes branch = 2;
+  // When it landed, in Unix milliseconds.
+  uint64 at = 3;
+}
+
+// A batch of the entries whose grant didn't hold at `Confirm`. One batch
+// carries at most 1,024 file ids in its two lists together, about 18 KB.
+message NotTaken {
+  // The 16-byte file id of each moved entry whose lock didn't move.
+  repeated bytes not_moved = 1;
+  // The 16-byte file id of each granted entry the transaction couldn't
+  // confirm, whose reservation lapsed or was released first.
+  repeated bytes not_confirmed = 2;
+}
+
+// The end of an acquisition. Its counts tell a client how many file ids the
+// `NotTaken` batches before it carried.
+message Confirmed {
+  // How many locks the transaction confirmed or moved. An entry answered
+  // `already_held` isn't counted.
+  uint32 granted = 1;
+  // How many moved entries' locks didn't move, each named in a `NotTaken`
+  // batch's `not_moved`.
+  uint32 not_moved_count = 2;
+  // How many granted entries the transaction couldn't confirm, each named in a
+  // `NotTaken` batch's `not_confirmed`.
+  uint32 not_confirmed_count = 3;
+}
+
+// Files whose locks to renew. A `Renew` stream renews locks of one branch:
+// its first request names it, and the answers carry only the file id.
+message RenewRequest {
+  // The 16-byte id of the branch that holds the locks. Required in the
+  // stream's first request. Later requests leave it empty or repeat it.
+  bytes branch = 1;
+  // The 16-byte id of each file.
+  repeated bytes file_ids = 2;
+}
+
+// The renewal of one file's lock.
+message RenewResponse {
+  // The file's 16-byte id.
+  bytes file_id = 1;
+  // When the renewed lock expires, in Unix milliseconds. `0` where the branch
+  // doesn't hold the lock for the caller.
+  uint64 expires_at = 2;
+}
+
+// Locks to release. A `Release` stream releases locks of one branch: its
+// first request names it, and the answers carry only the file id.
+message ReleaseRequest {
+  // The 16-byte id of the branch that holds the locks. Required in the
+  // stream's first request. Later requests leave it empty or repeat it.
+  bytes branch = 1;
+  // The files whose locks to release. With `conclude`, the server reads each
+  // file's content at the latest revision of `branch` through `Entry.node_id`,
+  // and through the node the lock records where that node doesn't hold the
+  // file. Without `conclude`, `node_id` is unused.
+  repeated Entry entries = 2;
+  // Conclude each lock's session at the latest revision of `branch` rather
+  // than release it without concluding. Where that revision is behind the
+  // file's chain latest, strict chain enforcement keeps the lock and advisory
+  // chain enforcement concludes, and the response names the chain latest in
+  // `latest`. With `conclude`, an `Owner`, an `Admin` or a user with the
+  // conclude-on-behalf permission can release a lock `branch` holds for
+  // another user. A server that can't conclude, as before the repository's
+  // backfill completes, releases without concluding and answers `concluded`
+  // false.
+  bool conclude = 3;
+}
+
+// The release of one file's lock.
+message ReleaseResponse {
+  // The file's 16-byte id.
+  bytes file_id = 1;
+  // Whether the lock was released. False where the branch didn't hold it;
+  // where it held it for another user, unless `conclude` is set and the caller
+  // has `Owner`, `Admin` or the conclude-on-behalf permission; and where strict
+  // chain enforcement kept it, with `latest` set.
+  bool released = 2;
+  // Whether the server concluded the lock's session. False where it didn't
+  // conclude.
+  bool concluded = 3;
+  // The revision of the file's chain latest, where `conclude` found the latest
+  // revision of `branch` behind it. Empty otherwise.
+  bytes latest = 4;
+}
+
+// Files whose locks to report. A `Status` stream reads one scope: its first
+// request names it, and the answers carry only the file id.
+message StatusRequest {
+  // The 16-byte id of the scope the locks are in. Required in the stream's
+  // first request. Later requests leave it empty or repeat it.
+  bytes scope_id = 1;
+  // The 16-byte id of each file.
+  repeated bytes file_ids = 2;
+}
+
+// The lock on one file.
+message StatusResponse {
+  // The file's 16-byte id.
+  bytes file_id = 1;
+  // The 16-byte id of the branch that holds the lock. Empty where the file
+  // has no lock.
+  bytes holder = 2;
+  // The user who holds the lock. Set with `holder`.
+  string holder_owner = 3;
+  // When the lock came to `holder`, in Unix milliseconds: the time in the id
+  // of the transaction that took the lock, or that moved it there.
+  uint64 acquired_at = 4;
+  // Whether the lock is held. False where the transaction reserved it and
+  // hasn't confirmed it.
+  bool confirmed = 5;
+}
+
+// Which held locks to list: those every field set selects. With no field set,
+// the request lists every held lock in the repository. A reservation a
+// transaction hasn't confirmed isn't listed; `Status` reports it.
+message QueryRequest {
+  // The 16-byte id of a branch, to list the locks it holds.
+  bytes branch = 1;
+  // A user, to list the locks they hold.
+  string owner = 2;
+  // The 16-byte id of a scope, to list the locks in it.
+  bytes scope_id = 3;
+}
+
+// One lock a query lists.
+message QueryResponse {
+  // The file's 16-byte id.
+  bytes file_id = 1;
+  // The 16-byte id of the scope the lock is in.
+  bytes scope_id = 2;
+  // The 16-byte id of the branch that holds the lock.
+  bytes holder = 3;
+  // The user who holds the lock.
+  string holder_owner = 4;
+  // When the lock came to `holder`, in Unix milliseconds: the time in the id
+  // of the transaction that took the lock, or that moved it there.
+  uint64 acquired_at = 5;
+  // When the lock expires, in Unix milliseconds.
+  uint64 expires_at = 6;
+}
+
+// Locks to release whoever holds them: the locks on `file_ids` in the scope
+// `scope_id`, or every lock `owner` holds in the repository. A request that
+// sets `owner` with `file_ids` or `scope_id`, sets `file_ids` without
+// `scope_id`, or sets neither `file_ids` nor `owner`, fails with
+// `INVALID_ARGUMENT`.
+message ForceReleaseRequest {
+  // The 16-byte id of the scope of `file_ids`.
+  bytes scope_id = 1;
+  // The 16-byte id of each file whose lock to release.
+  repeated bytes file_ids = 2;
+  // A user, to release every lock they hold in the repository.
+  string owner = 3;
+}
+
+// One batch of the locks a force-release released, all in one scope. A
+// scope's locks can span several batches.
+message ForceReleaseResponse {
+  // The 16-byte id of each file whose lock the batch released.
+  repeated bytes file_ids = 1;
+  // The 16-byte id of the scope of every lock the batch lists.
+  bytes scope_id = 2;
+}

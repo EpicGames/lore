@@ -128,6 +128,69 @@ impl ::prost::Name for RepositoryRenamed {
         "/lore.notification.RepositoryRenamed".into()
     }
 }
+/// An event published when the chain latests of unmergeable files in a scope
+/// advance. It names the scope and the files by id, never by path. The files of
+/// one change can arrive over several events.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LatestAdvanced {
+    /// The 16-byte id of the scope.
+    #[prost(bytes = "bytes", tag = "1")]
+    pub scope_id: ::prost::bytes::Bytes,
+    /// Each file whose chain latest advanced.
+    #[prost(message, repeated, tag = "2")]
+    pub files: ::prost::alloc::vec::Vec<LatestAdvancedFile>,
+}
+impl ::prost::Name for LatestAdvanced {
+    const NAME: &'static str = "LatestAdvanced";
+    const PACKAGE: &'static str = "lore.notification";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lore.notification.LatestAdvanced".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lore.notification.LatestAdvanced".into()
+    }
+}
+/// A file whose chain latest advanced.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LatestAdvancedFile {
+    /// The file's 16-byte id.
+    #[prost(bytes = "bytes", tag = "1")]
+    pub file_id: ::prost::bytes::Bytes,
+    /// The revision of the file's chain latest after it advanced.
+    #[prost(bytes = "bytes", tag = "2")]
+    pub revision: ::prost::bytes::Bytes,
+}
+impl ::prost::Name for LatestAdvancedFile {
+    const NAME: &'static str = "LatestAdvancedFile";
+    const PACKAGE: &'static str = "lore.notification";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lore.notification.LatestAdvancedFile".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lore.notification.LatestAdvancedFile".into()
+    }
+}
+/// An event published when a lifecycle write changes a scope. It names the
+/// scope by id, never by name.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ScopeChanged {
+    /// The 16-byte id of the scope.
+    #[prost(bytes = "bytes", tag = "1")]
+    pub scope_id: ::prost::bytes::Bytes,
+    /// The lifecycle write that changed the scope.
+    #[prost(enumeration = "ScopeVerb", tag = "2")]
+    pub verb: i32,
+}
+impl ::prost::Name for ScopeChanged {
+    const NAME: &'static str = "ScopeChanged";
+    const PACKAGE: &'static str = "lore.notification";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lore.notification.ScopeChanged".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lore.notification.ScopeChanged".into()
+    }
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExtensionEvent {
     /// Globally unique event identifier, e.g. `org.lore.security.compliance`
@@ -158,7 +221,7 @@ pub struct Event {
     #[prost(bytes = "bytes", tag = "3")]
     pub repository: ::prost::bytes::Bytes,
     /// Event payload
-    #[prost(oneof = "event::Event", tags = "4, 5, 6, 7, 8, 9, 10, 11")]
+    #[prost(oneof = "event::Event", tags = "4, 5, 6, 7, 8, 9, 10, 11, 12, 13")]
     pub event: ::core::option::Option<event::Event>,
 }
 /// Nested message and enum types in `Event`.
@@ -184,6 +247,10 @@ pub mod event {
         Obliterate(super::Obliterate),
         #[prost(message, tag = "11")]
         RepositoryRenamed(super::RepositoryRenamed),
+        #[prost(message, tag = "12")]
+        LatestAdvanced(super::LatestAdvanced),
+        #[prost(message, tag = "13")]
+        ScopeChanged(super::ScopeChanged),
     }
 }
 impl ::prost::Name for Event {
@@ -224,6 +291,51 @@ impl ::prost::Name for PublishRequest {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lore.notification.PublishRequest".into()
+    }
+}
+/// A lifecycle write of a scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ScopeVerb {
+    /// No verb is set. A publisher never sends it.
+    Unspecified = 0,
+    /// The scope was created.
+    Create = 1,
+    /// The scope was given another name.
+    Rename = 2,
+    /// The scope was archived.
+    Archive = 3,
+    /// An archived scope was restored under a name.
+    Restore = 4,
+    /// The scope was purged.
+    Purge = 5,
+}
+impl ScopeVerb {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SCOPE_VERB_UNSPECIFIED",
+            Self::Create => "SCOPE_VERB_CREATE",
+            Self::Rename => "SCOPE_VERB_RENAME",
+            Self::Archive => "SCOPE_VERB_ARCHIVE",
+            Self::Restore => "SCOPE_VERB_RESTORE",
+            Self::Purge => "SCOPE_VERB_PURGE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SCOPE_VERB_UNSPECIFIED" => Some(Self::Unspecified),
+            "SCOPE_VERB_CREATE" => Some(Self::Create),
+            "SCOPE_VERB_RENAME" => Some(Self::Rename),
+            "SCOPE_VERB_ARCHIVE" => Some(Self::Archive),
+            "SCOPE_VERB_RESTORE" => Some(Self::Restore),
+            "SCOPE_VERB_PURGE" => Some(Self::Purge),
+            _ => None,
+        }
     }
 }
 /// Generated client implementations.

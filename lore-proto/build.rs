@@ -181,6 +181,16 @@ fn main() -> Result<()> {
         .protoc_arg("--experimental_allow_proto3_optional")
         .compile_with_config(config, &["./proto/lore/user/v1/user.proto"], &["./proto"])?;
 
+    // lore.lock.v1 — the causal lock service. Self-contained — declares its own messages
+    let mut config = tonic_prost_build::Config::new();
+    config.enable_type_names();
+    config.bytes(["."]);
+
+    tonic_prost_build::configure()
+        .out_dir(&output_dir)
+        .protoc_arg("--experimental_allow_proto3_optional")
+        .compile_with_config(config, &["./proto/lore/lock/v1/lock.proto"], &["./proto"])?;
+
     // lore.error.v1 — the ErrorInfo reasons of Lore's rejections.
     tonic_prost_build::configure()
         .out_dir(&output_dir)

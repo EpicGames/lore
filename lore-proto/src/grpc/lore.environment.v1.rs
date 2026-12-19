@@ -54,6 +54,11 @@ pub struct Config {
     /// lock-status request. `0` or absent means no advertised limit.
     #[prost(uint32, tag = "3")]
     pub max_lock_batch: u32,
+    /// Whether the server serves `lore.lock.v1.CausalLockService`. False, or
+    /// absent on a server that predates the field, means it doesn't: a client
+    /// uses `lore.lock.v1` only when this is true.
+    #[prost(bool, tag = "4")]
+    pub causal_locks: bool,
 }
 impl ::prost::Name for Config {
     const NAME: &'static str = "Config";

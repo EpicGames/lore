@@ -525,6 +525,12 @@ To take a file's lock for a branch and the authenticated user (`lore lock acquir
 
 See scope.
 
+### Lock transaction
+
+One acquisition of locks, under an ID the server assigns. It takes a reservation of each file's lock it can take, and names each lock the caller holds on another branch of the scope that it moves. It then either confirms, which makes its reservations held locks and moves the named locks to its branch, or ends without confirming, which cancels its reservations and moves nothing.
+
+Also see: reservation, lock (n).
+
 ### Lore
 
 The product, the system, the project, and the open-source project. Capital `L` when referring to any of these. Lowercase `lore` (in a code span) refers to the CLI binary or a command.
@@ -703,6 +709,12 @@ Also see: partition, repository instance, remote.
 A local working directory of a repository, with its own working tree, view filter and staged changes, identified by an ID in `.lore/instance`. Several instances can share one shared store, so content is fetched and stored only once. The closest Git analog is a worktree, but every instance is an equal peer; see [Run parallel instances over a shared store](how-to/run-parallel-instances-over-a-shared-store.md).
 
 Also see: shared store, working tree, Lore directory.
+
+### Reservation
+
+A file's lock that a lock transaction has taken and not yet confirmed. It's exclusive, as a held lock is, and lapses after 30 seconds by default unless the transaction confirms or cancels it first.
+
+Also see: lock transaction, lock (n).
 
 ### Reset
 

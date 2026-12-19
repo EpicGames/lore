@@ -59,6 +59,10 @@ message Config {
   // Maximum number of resources the server accepts in a single lock, unlock or
   // lock-status request. `0` or absent means no advertised limit.
   uint32 max_lock_batch = 3;
+  // Whether the server serves `lore.lock.v1.CausalLockService`. False, or
+  // absent on a server that predates the field, means it doesn't: a client
+  // uses `lore.lock.v1` only when this is true.
+  bool causal_locks = 4;
 }
 
 // The OpenID Connect provider clients log in at. An empty string means

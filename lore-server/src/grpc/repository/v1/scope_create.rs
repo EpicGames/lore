@@ -7,18 +7,19 @@ use lore_proto::lore::repository::v1::ScopeCreateRequest;
 use lore_proto::lore::repository::v1::ScopeCreateResponse;
 use lore_revision::scope;
 use lore_revision::scope::Refused;
+use lore_revision::scope::ScopeVerb;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 
-use super::scope::Verb;
 use super::scope::build_scope;
 use super::scope::count;
 use super::scope::refused_status;
 use super::scope::requested_scope_id;
 use super::scope::scope_context;
 use super::scope::scope_status;
+use super::scope::task_name;
 use crate::authnz::repository_authorizer::Action;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::forwarded_requests::CallerContext;
@@ -51,7 +52,7 @@ pub async fn handler(
 
     LORE_CONTEXT
         .scope(execution, async move {
-            let written = run_detached("scope create", {
+            let written = run_detached(task_name(ScopeVerb::Create), {
                 let instrument_provider = instrument_provider.clone();
                 async move {
                     let (verb, written) = match scope::create(
@@ -63,10 +64,11 @@ pub async fn handler(
                     )
                     .await
                     {
-                        Ok(Err(Refused::Archived)) => {
-                            (Verb::Restore, scope::restore(repository, id, &name).await)
-                        }
-                        written => (Verb::Create, written),
+                        Ok(Err(Refused::Archived)) => (
+                            ScopeVerb::Restore,
+                            scope::restore(repository, id, &name).await,
+                        ),
+                        written => (ScopeVerb::Create, written),
                     };
                     if matches!(written, Ok(Ok(_))) {
                         count(&instrument_provider, verb);

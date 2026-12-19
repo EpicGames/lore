@@ -11,19 +11,20 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::scope;
 use lore_revision::scope::ScopeId;
+use lore_revision::scope::ScopeVerb;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tracing::info;
 
-use super::scope::Verb;
 use super::scope::count;
 use super::scope::refuse_default;
 use super::scope::refused_status;
 use super::scope::requested_scope_id;
 use super::scope::scope_context;
 use super::scope::scope_status;
+use super::scope::task_name;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::FilterCancelledExt;
 use crate::grpc::RepositoryAdministration;
@@ -105,8 +106,8 @@ async fn require_purge_permission(
 /// ([`run_detached`]), so neither stops between its writes. A scope without metadata fails with
 /// `not_found` at the archive.
 ///
-/// A purge that completes counts as [`Verb::Purge`]. One that archived a live scope and then
-/// stopped, refused, failed or cancelled, counts as [`Verb::Archive`] and leaves the scope
+/// A purge that completes counts as [`ScopeVerb::Purge`]. One that archived a live scope and then
+/// stopped, refused, failed or cancelled, counts as [`ScopeVerb::Archive`] and leaves the scope
 /// archived. One that stopped after it marked the scope as being purged leaves it marked, which
 /// refuses a restore of the scope but not a branch create that keeps or inherits it, with some of
 /// its entries cleared; purging it again finishes it. One that archived nothing and stopped counts
@@ -124,7 +125,7 @@ fn purge<'a>(
 ) -> impl Future<Output = Result<(), Status>> + 'a {
     async move {
         let was_live = run_detached(
-            Verb::Archive.task_name(),
+            task_name(ScopeVerb::Archive),
             scope::archive(repository.clone(), id),
         )
         .await?
@@ -140,7 +141,7 @@ fn purge<'a>(
             }
         };
         run_detached(
-            Verb::Purge.task_name(),
+            task_name(ScopeVerb::Purge),
             remove(
                 repository,
                 id,
@@ -197,17 +198,17 @@ fn clear_archived(
     }
 }
 
-/// Counts in `instrument_provider` a purge that ended with `outcome`: as [`Verb::Purge`] where it
-/// completed, as [`Verb::Archive`] where it stopped after archiving the live scope, `was_live`,
-/// and not at all where it stopped having archived nothing.
+/// Counts in `instrument_provider` a purge that ended with `outcome`: as [`ScopeVerb::Purge`] where
+/// it completed, as [`ScopeVerb::Archive`] where it stopped after archiving the live scope,
+/// `was_live`, and not at all where it stopped having archived nothing.
 fn count_outcome(
     instrument_provider: &impl InstrumentProvider,
     was_live: bool,
     outcome: &Result<(), Status>,
 ) {
     match outcome {
-        Ok(()) => count(instrument_provider, Verb::Purge),
-        Err(_) if was_live => count(instrument_provider, Verb::Archive),
+        Ok(()) => count(instrument_provider, ScopeVerb::Purge),
+        Err(_) if was_live => count(instrument_provider, ScopeVerb::Archive),
         Err(_) => {}
     }
 }

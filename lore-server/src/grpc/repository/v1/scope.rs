@@ -12,6 +12,7 @@ use lore_revision::scope::Refused;
 use lore_revision::scope::Scope;
 use lore_revision::scope::ScopeError;
 use lore_revision::scope::ScopeId;
+use lore_revision::scope::ScopeVerb;
 use lore_revision::state::no_link_traversal;
 use lore_telemetry::InstrumentProvider;
 use opentelemetry::KeyValue;
@@ -34,41 +35,20 @@ use crate::util::setup_execution;
 /// that archived a live scope and then stopped, refused or failed, counts that archive.
 const LIFECYCLE: &str = "scope.lifecycle";
 
-/// A lifecycle write of a scope, the `verb` attribute of its count.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Verb {
-    Create,
-    Rename,
-    Archive,
-    Restore,
-    Purge,
-}
-
-impl Verb {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Create => "create",
-            Self::Rename => "rename",
-            Self::Archive => "archive",
-            Self::Restore => "restore",
-            Self::Purge => "purge",
-        }
-    }
-
-    /// The name of the task that makes the write.
-    pub(super) fn task_name(self) -> &'static str {
-        match self {
-            Self::Create => "scope create",
-            Self::Rename => "scope rename",
-            Self::Archive => "scope archive",
-            Self::Restore => "scope restore",
-            Self::Purge => "scope purge",
-        }
+/// The name of the task that makes the lifecycle write `verb`.
+pub(super) fn task_name(verb: ScopeVerb) -> &'static str {
+    match verb {
+        ScopeVerb::Create => "scope create",
+        ScopeVerb::Rename => "scope rename",
+        ScopeVerb::Archive => "scope archive",
+        ScopeVerb::Restore => "scope restore",
+        ScopeVerb::Purge => "scope purge",
     }
 }
 
-/// Counts a lifecycle write of `verb` that succeeded.
-pub(super) fn count(instrument_provider: &impl InstrumentProvider, verb: Verb) {
+/// Counts a lifecycle write of `verb` that succeeded, with the verb's name as its `verb`
+/// attribute.
+pub(super) fn count(instrument_provider: &impl InstrumentProvider, verb: ScopeVerb) {
     instrument_provider
         .counter(LIFECYCLE)
         .add(1, &[KeyValue::new("verb", verb.as_str())]);
@@ -198,7 +178,7 @@ pub(super) async fn administer<Written>(
     repository: Arc<RepositoryContext>,
     id: ScopeId,
     user_id: &str,
-    verb: Verb,
+    verb: ScopeVerb,
     instrument_provider: impl InstrumentProvider + Send + 'static,
     write: impl FnOnce() -> Written + Send + 'static,
 ) -> Result<model_v1::Scope, Status>
@@ -206,7 +186,7 @@ where
     Written: Future<Output = Result<Result<Scope, Refused>, ScopeError>> + Send + 'static,
 {
     require_scope_administration(authorizer, extensions, repository, id, user_id).await?;
-    let written = run_detached(verb.task_name(), async move {
+    let written = run_detached(task_name(verb), async move {
         let written = write().await;
         if matches!(written, Ok(Ok(_))) {
             count(&instrument_provider, verb);

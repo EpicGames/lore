@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use lore_base::error::NotAuthenticated;
 use lore_base::error::NotAuthorized;
+use lore_base::types::Context;
 use lore_base::types::LockResource;
+use lore_base::types::ScopeId;
 use lore_error_set::prelude::*;
 use lore_transport::Connection;
 use serde::Serialize;
@@ -24,6 +26,7 @@ use crate::lore::RepositoryId;
 use crate::lore_debug;
 use crate::repository::RepositoryContext;
 use crate::runtime::Cancellation;
+use crate::scope::ScopeVerb;
 
 #[error_set]
 pub enum NotificationError {
@@ -299,6 +302,15 @@ pub fn register_notification_service(id: &str, service: Arc<dyn NotificationServ
     notification_service_registry().insert(id.to_string(), service);
 }
 
+/// A file whose chain latest advanced, which [`NotificationSender::latest_advanced`] publishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatestAdvancedFile {
+    /// The file's id.
+    pub file_id: Context,
+    /// The revision of the file's chain latest after it advanced.
+    pub revision: Hash,
+}
+
 /// Sends a repository's notifications to their subscribers. A caller can await a call where no
 /// deadline stops it, so each call must return promptly.
 #[async_trait]
@@ -366,5 +378,25 @@ where
         _user_id: &str,
     ) {
         // Default no-op keeps out-of-tree notification plugins building until they adopt it.
+    }
+
+    /// Publishes `LatestAdvanced` events for `repository`: the chain latest of each file in
+    /// `files`, in the scope `scope_id`, advanced to the file's revision. A sender may split
+    /// `files` over several events.
+    ///
+    /// The default publishes nothing.
+    async fn latest_advanced(
+        &self,
+        _repository: RepositoryId,
+        _scope_id: ScopeId,
+        _files: &[LatestAdvancedFile],
+    ) {
+    }
+
+    /// Publishes a `ScopeChanged` event for `repository`: the lifecycle write `verb` changed the
+    /// scope `scope_id`.
+    ///
+    /// The default publishes nothing.
+    async fn scope_changed(&self, _repository: RepositoryId, _scope_id: ScopeId, _verb: ScopeVerb) {
     }
 }

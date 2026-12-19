@@ -138,6 +138,34 @@ pub enum Refused {
     Purging,
 }
 
+/// A lifecycle write of a scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeVerb {
+    /// The scope was created.
+    Create,
+    /// The scope was given another name.
+    Rename,
+    /// The scope was archived.
+    Archive,
+    /// An archived scope was restored under a name.
+    Restore,
+    /// The scope was purged.
+    Purge,
+}
+
+impl ScopeVerb {
+    /// The verb's name: `create`, `rename`, `archive`, `restore` or `purge`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Rename => "rename",
+            Self::Archive => "archive",
+            Self::Restore => "restore",
+            Self::Purge => "purge",
+        }
+    }
+}
+
 /// Scopes, whose names map through [`ID`] keys to their [`METADATA`] keys. A mapping value holds
 /// the scope's id in its first 16 bytes and the generation of the claim that wrote it, little
 /// endian, in the 8 after them: every claim of a name takes the next generation of the scope

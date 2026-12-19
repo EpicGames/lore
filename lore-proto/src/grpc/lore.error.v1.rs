@@ -2,10 +2,10 @@
 /// The `google.rpc.ErrorInfo.reason` values (AIP-193) that Lore, and the
 /// services Lore calls, put in a rejection's status details. The `ErrorInfo`
 /// sets `domain` to `lore.error.v1`, `reason` to the name of a value below,
-/// and `metadata\["field"\]` to the proto field name of the request field the
-/// reason is about. Callers decide from the status code, the reason and the
-/// field, and ignore an `ErrorInfo` in any other domain. The status message is
-/// for humans.
+/// and, where the reason is about a request field, `metadata\["field"\]` to that
+/// field's proto name. A value names any other metadata key it sets. Callers
+/// decide from the status code, the reason and the metadata, and ignore an
+/// `ErrorInfo` in any other domain. The status message is for humans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ErrorReason {
@@ -15,6 +15,26 @@ pub enum ErrorReason {
     InvalidFormat = 1,
     /// The field is required but not set.
     MissingRequiredField = 2,
+    /// With `FAILED_PRECONDITION`: the branch a lock acquisition moves locks from
+    /// is the acquiring branch itself, or a branch in another scope. The field is
+    /// `branch_from`.
+    MoveSource = 3,
+    /// With `FAILED_PRECONDITION`: an entry of a lock acquisition whose file id
+    /// doesn't sort above the previous entry's, compared as bytes.
+    KeyOrder = 4,
+    /// With `FAILED_PRECONDITION`: an entry of a lock acquisition sent after the
+    /// client said it had sent its last entry.
+    EntryAfterEnd = 5,
+    /// With `FAILED_PRECONDITION`: at the confirm of a lock acquisition, the
+    /// content of a file the acquisition reserved or moves differs between the
+    /// branch's latest revision when the acquisition opened and its latest
+    /// revision at the confirm.
+    BranchMoved = 6,
+    /// With `RESOURCE_EXHAUSTED`: a lock acquisition past the number of entries the
+    /// server takes in one stream, which `metadata\["cap"\]` holds in decimal. Unlike
+    /// a throttle, it doesn't pass with time, so a client splits the acquisition
+    /// at the cap rather than retrying it.
+    EntryCap = 7,
 }
 impl ErrorReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -26,6 +46,11 @@ impl ErrorReason {
             Self::Unspecified => "ERROR_REASON_UNSPECIFIED",
             Self::InvalidFormat => "ERROR_REASON_INVALID_FORMAT",
             Self::MissingRequiredField => "ERROR_REASON_MISSING_REQUIRED_FIELD",
+            Self::MoveSource => "ERROR_REASON_MOVE_SOURCE",
+            Self::KeyOrder => "ERROR_REASON_KEY_ORDER",
+            Self::EntryAfterEnd => "ERROR_REASON_ENTRY_AFTER_END",
+            Self::BranchMoved => "ERROR_REASON_BRANCH_MOVED",
+            Self::EntryCap => "ERROR_REASON_ENTRY_CAP",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -34,6 +59,11 @@ impl ErrorReason {
             "ERROR_REASON_UNSPECIFIED" => Some(Self::Unspecified),
             "ERROR_REASON_INVALID_FORMAT" => Some(Self::InvalidFormat),
             "ERROR_REASON_MISSING_REQUIRED_FIELD" => Some(Self::MissingRequiredField),
+            "ERROR_REASON_MOVE_SOURCE" => Some(Self::MoveSource),
+            "ERROR_REASON_KEY_ORDER" => Some(Self::KeyOrder),
+            "ERROR_REASON_ENTRY_AFTER_END" => Some(Self::EntryAfterEnd),
+            "ERROR_REASON_BRANCH_MOVED" => Some(Self::BranchMoved),
+            "ERROR_REASON_ENTRY_CAP" => Some(Self::EntryCap),
             _ => None,
         }
     }
