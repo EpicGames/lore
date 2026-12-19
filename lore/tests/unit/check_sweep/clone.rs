@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The sweeps of the clone call, over a remote that serves the repository of an instance of this
+//! The sweeps of the clone call, over a remote that serves the repositories of instances of this
 //! process.
 //!
 //! Each run clones into a path of its own, or over a copy of an instance where it forces. After
@@ -9,21 +9,25 @@
 //! names the cloned branch and revision, whose working tree holds each file whole, as it was, or
 //! absent, apart from files of several fragments at full size, and whose modified-time records
 //! name whole files only. A status with scan reports exactly the files that differ from the
-//! revision, and finds the working tree as the call left it. The process carries on: a status with
-//! scan of a copy of the instance at a path no call of this process opened reports the same,
-//! cloning again with no token on the same path succeeds and writes every file, and a stage and
-//! commit and a flush on the instance succeed.
+//! revision, apart from those below a link's mount the working tree lacks, and finds the working
+//! tree as the call left it. The process carries on: a status with scan of a copy of the instance
+//! at a path no call of this process opened reports the same, cloning again with no token on the
+//! same path succeeds and writes every file, and a stage and commit and a flush on the instance
+//! succeed.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::panic::Location;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use lore::interface::LoreArray;
 use lore::interface::LoreString;
 use lore::repository::LoreRepositoryCloneArgs;
 use lore::repository::LoreRepositoryCreateArgs;
 use lore::repository::LoreVfsType;
+use lore_base::cancellation::test_util::Sweep;
 use lore_base::cancellation::test_util::end_sweep;
 use lore_base::cancellation::test_util::start_sweep;
 use lore_base::cancellation::test_util::start_sweep_at;
@@ -43,6 +47,7 @@ use lore_revision::repository;
 use lore_revision::repository::LoreSharedStoreMode;
 use lore_revision::repository::RepositoryAccess;
 use lore_revision::repository::SALT_LORE;
+use lore_revision::runtime::Cancellation;
 use lore_revision::util::path::RelativePath;
 
 use super::Recorded;
@@ -92,17 +97,24 @@ fn source_files() -> Tree {
             );
         }
     }
-    let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    let large = (0..LARGE_FILE_BYTES)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect();
-    files.insert(LARGE_FILE.to_owned(), large);
+    files.insert(
+        LARGE_FILE.to_owned(),
+        noise(LARGE_FILE_BYTES, 0x2545_f491_4f6c_dd1d),
+    );
     files
+}
+
+/// `bytes` bytes of a pseudo-random sequence that starts from `seed`, which the store keeps as
+/// several fragments where they exceed its fragment threshold.
+fn noise(bytes: usize, mut seed: u64) -> Vec<u8> {
+    (0..bytes)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        })
+        .collect()
 }
 
 /// Arguments of a create of a repository named `name`, with no shared store and no VFS.
@@ -125,11 +137,7 @@ async fn source_instance(root: &Path, name: &str) {
     assert_eq!(created, 0, "create the source");
     let mut files = source_files();
     let marker = files.remove(MARKER).expect("the marker");
-    for (path, content) in files {
-        let path = root.join(path);
-        std::fs::create_dir_all(path.parent().expect("a parent")).expect("make a directory");
-        std::fs::write(path, content).expect("write a file");
-    }
+    write_tree(root, &files);
     stage_and_commit(root, "the source's files").await;
     let added = lore::dependency::dependency_add(
         globals_at(root),
@@ -152,6 +160,15 @@ async fn source_instance(root: &Path, name: &str) {
     stage_and_commit(root, "the root file's dependencies").await;
 }
 
+/// Writes each file of `files` at its path below `root`, making the directories it lies in.
+fn write_tree(root: &Path, files: &Tree) {
+    for (path, content) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("make a directory");
+        std::fs::write(path, content).expect("write a file");
+    }
+}
+
 /// The absolute path of the file at `path` in the working tree at `root`.
 fn in_tree(root: &Path, path: &str) -> LoreString {
     LoreString::from(root.join(path).display().to_string().as_str())
@@ -161,7 +178,7 @@ fn in_tree(root: &Path, path: &str) -> LoreString {
 async fn served_source(root: &Path) -> ServedRemote {
     let source = root.join("source");
     source_instance(&source, "source").await;
-    serve(&source, "source").await
+    serve(&[(&source, "source")]).await
 }
 
 /// Arguments of a call that clones `url`, over the shared store at `shared_store` where given, and
@@ -349,6 +366,10 @@ async fn recorded_times(root: &Path, paths: &BTreeSet<String>) -> BTreeMap<Strin
 struct CloneSweep<'a> {
     remote: &'a ServedRemote,
     args: LoreRepositoryCloneArgs,
+    /// The files of the cloned revision, by path.
+    revision: Tree,
+    /// The paths at which the cloned revision mounts a linked tree.
+    mounts: &'static [&'static str],
     /// An instance each run copies to its target and clones over with force; `None` to clone into a
     /// path that does not exist.
     over: Option<&'a Path>,
@@ -455,6 +476,17 @@ fn spans_fragments(tree: &Tree, path: &str) -> bool {
         .is_some_and(|content| content.len() > lore_base::types::FRAGMENT_SIZE_THRESHOLD)
 }
 
+/// Whether `path` lies below one of `mounts` that the working tree at `root` does not hold as a
+/// directory. A status with scan reports nothing below such a mount: it keeps the link, as it does
+/// where the linked repository cannot be read.
+fn below_an_absent_mount(root: &Path, mounts: &[&str], path: &str) -> bool {
+    mounts.iter().any(|mount| {
+        path.strip_prefix(mount)
+            .is_some_and(|below| below.starts_with('/'))
+            && !root.join(mount).is_dir()
+    })
+}
+
 /// Asserts that what the clone call into `target` left holds as its reference states, for a call
 /// that started from the working tree `before` and that the sweep `stopped` or not, and answers the
 /// status with scan it made of the instance, `None` where the call left no Lore directory.
@@ -474,8 +506,8 @@ async fn assert_clone_left(
         );
         return None;
     }
-    let source = source_files();
-    let scan = scanned(target, &source).await;
+    let source = &swept.revision;
+    let scan = scanned(target, source).await;
     assert_eq!(
         tree_of(target),
         left,
@@ -529,6 +561,7 @@ async fn assert_clone_left(
         .keys()
         .filter(|path| left.get(*path) != source.get(*path))
         .chain(left.keys().filter(|path| !source.contains_key(*path)))
+        .filter(|path| !below_an_absent_mount(target, swept.mounts, path))
         .cloned()
         .collect();
     assert_eq!(
@@ -556,12 +589,11 @@ async fn carry_on_after_clone(
     swept: &CloneSweep<'_>,
     left: Option<Scanned>,
 ) {
-    let source = source_files();
     if let Some(left) = left {
         at_rest(target).await;
         copy_tree(target, copy);
         assert_eq!(
-            scanned(copy, &source).await,
+            scanned(copy, &swept.revision).await,
             left,
             "a copy no call of this process opened reports what the instance reports"
         );
@@ -628,30 +660,31 @@ fn prepare_target(root: &Path, swept: &CloneSweep<'_>, run: usize) -> (PathBuf, 
     (target, before)
 }
 
-/// Sweeps the clone call `swept` describes: clones once with no token, so the connection to the
-/// remote is established and the count holds no wait for it, and waits for the library's work after
-/// that call, counts the call's checks and waits when it runs to its end, then stops it once at
-/// each site they lie at, each run into a target of its own under `root`, and after each asserts
-/// what it left ([`assert_clone_left`]) and carries on ([`carry_on_after_clone`]).
-async fn sweep_clone(root: &Path, swept: CloneSweep<'_>) {
-    let records = swept.remote.served.records();
-    let force = swept.over.is_some();
+/// Clones once with no token, so the connection to the remote is established and the count holds
+/// no wait for it, and waits for the library's work after that call, then counts the checks and
+/// waits of the clone call `swept` describes, run to its end carrying `token` into a target of its
+/// own under `root`, asserts what it left ([`assert_clone_left`]), and answers where each was
+/// made, in the order counted.
+async fn count_clone(
+    root: &Path,
+    swept: &CloneSweep<'_>,
+    token: u32,
+) -> Vec<&'static Location<'static>> {
+    let records = swept.remote.served.records().await;
     let (status, _events) = clone_with(&root.join("connected"), 0, false, &swept.args).await;
     assert_eq!(status, 0, "the clone call that connects to the remote");
     settled(root).await;
-    let token = lore::cancel::create();
     let within = lore::cancel::find(token).expect("the token exists");
-
-    let (target, before) = prepare_target(root, &swept, 0);
+    let (target, before) = prepare_target(root, swept, 0);
     if let Some(lost) = swept.lost {
         lost.store().await;
     }
     let counting = start_sweep(&within, 0);
-    let (status, events) = clone_with(&target, token, force, &swept.args).await;
+    let (status, events) = clone_with(&target, token, swept.over.is_some(), &swept.args).await;
     end_sweep(&counting);
     assert_completed_once(&events, status);
     assert_eq!(status, 0, "the counted clone call succeeds");
-    let left = assert_clone_left(&target, &swept, records, &before, false).await;
+    let left = assert_clone_left(&target, swept, records, &before, false).await;
     assert!(left.is_some(), "the counted clone call leaves an instance");
     if let Some(lost) = swept.lost {
         assert_eq!(
@@ -671,37 +704,94 @@ async fn sweep_clone(root: &Path, swept: CloneSweep<'_>) {
             .collect(),
         "the clone call checks where it is documented to"
     );
-    let sites = distinct_sites(&counted);
+    counted
+}
 
-    let mut run = 0;
-    stop_once_at_each(&sites, async |location| {
+/// Runs the clone call `swept` describes carrying `token` into the target of run `run` under
+/// `root`, under the sweep `start` starts over the token's cancellation, asserts what it left
+/// ([`assert_clone_left`]) and carries on ([`carry_on_after_clone`]), and answers the site the
+/// sweep stopped it at, `None` where it did not stop it.
+async fn stop_clone(
+    root: &Path,
+    swept: &CloneSweep<'_>,
+    token: u32,
+    run: usize,
+    start: impl FnOnce(&Cancellation) -> Arc<Sweep>,
+) -> Option<String> {
+    let records = swept.remote.served.records().await;
+    let within = lore::cancel::find(token).expect("the token exists");
+    let (target, before) = prepare_target(root, swept, run);
+    if let Some(lost) = swept.lost {
+        lost.store().await;
+    }
+    let sweep = start(&within);
+    let (status, events) = clone_with(&target, token, swept.over.is_some(), &swept.args).await;
+    end_sweep(&sweep);
+    assert_completed_once(&events, status);
+    let stop = sweep.stopped_at();
+    if let Some(site) = stop {
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
+    } else {
+        assert_eq!(status, 0, "a clone call not stopped reports its own status");
+    }
+    if let Some(lost) = swept.lost {
+        assert_eq!(
+            lost.removed().await,
+            removals_reported(&events),
+            "each removal the clone call made is reported, stopped at {stop:?}"
+        );
+    }
+    let left = assert_clone_left(&target, swept, records, &before, stop.is_some()).await;
+    carry_on_after_clone(&target, &root.join(format!("copy-{run}")), swept, left).await;
+    stop.map(ToString::to_string)
+}
+
+/// Stops the clone call `swept` describes, carrying `token`, once at each of `sites`
+/// ([`stop_clone`]), in runs numbered on from `run`.
+async fn stop_clone_at_each_site(
+    root: &Path,
+    swept: &CloneSweep<'_>,
+    token: u32,
+    sites: &BTreeMap<String, &'static Location<'static>>,
+    mut run: usize,
+) {
+    stop_once_at_each(sites, async |location| {
         run += 1;
-        let (target, before) = prepare_target(root, &swept, run);
-        if let Some(lost) = swept.lost {
-            lost.store().await;
-        }
-        let sweep = start_sweep_at(&within, location);
-        let (status, events) = clone_with(&target, token, force, &swept.args).await;
-        end_sweep(&sweep);
-        assert_completed_once(&events, status);
-        let stop = sweep.stopped_at();
-        if let Some(site) = stop {
-            assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
-        } else {
-            assert_eq!(status, 0, "a clone call not stopped reports its own status");
-        }
-        if let Some(lost) = swept.lost {
-            assert_eq!(
-                lost.removed().await,
-                removals_reported(&events),
-                "each removal the clone call made is reported, stopped at {stop:?}"
-            );
-        }
-        let left = assert_clone_left(&target, &swept, records, &before, stop.is_some()).await;
-        carry_on_after_clone(&target, &root.join(format!("copy-{run}")), &swept, left).await;
-        stop.map(ToString::to_string)
+        stop_clone(root, swept, token, run, |within| {
+            start_sweep_at(within, location)
+        })
+        .await
     })
     .await;
+}
+
+/// Sweeps the clone call `swept` describes under `root`: counts its checks and waits
+/// ([`count_clone`]), then stops it once at each site they lie at ([`stop_clone_at_each_site`]).
+async fn sweep_clone(root: &Path, swept: CloneSweep<'_>) {
+    let token = lore::cancel::create();
+    let counted = count_clone(root, &swept, token).await;
+    stop_clone_at_each_site(root, &swept, token, &distinct_sites(&counted), 0).await;
+    lore::cancel::destroy(token);
+}
+
+/// Sweeps the clone call `swept` describes under `root` at each of its checks and waits, however
+/// many lie at one site: counts them ([`count_clone`]), stops it once at each place in the order
+/// they were counted ([`stop_clone`]), and then once at each site none of those stops reached
+/// ([`stop_clone_at_each_site`]), as the order can differ from run to run.
+async fn sweep_clone_at_each_check(root: &Path, swept: CloneSweep<'_>) {
+    let token = lore::cancel::create();
+    let counted = count_clone(root, &swept, token).await;
+    let mut stopped = BTreeSet::new();
+    for position in 1..=counted.len() {
+        let stop = stop_clone(root, &swept, token, position, |within| {
+            start_sweep(within, position)
+        })
+        .await;
+        stopped.extend(stop);
+    }
+    let mut unreached = distinct_sites(&counted);
+    unreached.retain(|site, _| !stopped.contains(site));
+    stop_clone_at_each_site(root, &swept, token, &unreached, counted.len()).await;
     lore::cancel::destroy(token);
 }
 
@@ -725,6 +815,8 @@ async fn the_sweep_stops_a_clone_at_each_of_its_checks() {
         CloneSweep {
             remote: &remote,
             args: clone_args(&remote.url, None),
+            revision: source_files(),
+            mounts: &[],
             over: None,
             expected: source_files(),
             checks: CLONE_CHECKS,
@@ -762,6 +854,8 @@ async fn the_sweep_stops_a_clone_over_a_shared_store_at_each_of_its_checks() {
         CloneSweep {
             remote: &remote,
             args,
+            revision: source_files(),
+            mounts: &[],
             over: None,
             expected: source_files(),
             checks: CLONE_OVER_A_SHARED_STORE_CHECKS,
@@ -813,6 +907,8 @@ async fn the_sweep_stops_a_clone_forced_over_an_instance_at_each_of_its_checks()
         CloneSweep {
             remote: &remote,
             args: clone_args(&remote.url, None),
+            revision: source_files(),
+            mounts: &[],
             over: Some(&over),
             expected,
             checks: FORCED_CLONE_CHECKS,
@@ -849,9 +945,122 @@ async fn the_sweep_stops_a_clone_of_a_file_and_its_dependencies_at_each_of_its_c
                 root_files: LoreArray::from_vec(vec![LoreString::from_str(ROOT_FILE)]),
                 ..clone_args(&remote.url, None)
             },
+            revision: source_files(),
+            mounts: &[],
             over: None,
             expected,
             checks: DEPENDENCY_CLONE_CHECKS,
+            lost: None,
+        },
+    )
+    .await;
+}
+
+/// The path at which the source of [`served_source_with_link`] mounts the linked repository.
+const LINK: &str = "lib";
+
+/// Bytes of the file of the linked repository stored as several fragments.
+const LINKED_LARGE_FILE_BYTES: usize = 320 * 1024;
+
+/// The files of the first revision of a linked repository ([`linked_instance`]), by path: two
+/// small files in each of two directories, and one file stored as several fragments.
+fn linked_files() -> Tree {
+    let mut files = Tree::new();
+    for directory in ["docs", "src"] {
+        for file in 0..2 {
+            files.insert(
+                format!("{directory}/linked{file}.txt"),
+                format!("linked file {file} of {directory}").into_bytes(),
+            );
+        }
+    }
+    files.insert(
+        "data/linked.bin".to_owned(),
+        noise(LINKED_LARGE_FILE_BYTES, 0x9e37_79b9_7f4a_7c15),
+    );
+    files
+}
+
+/// An instance at `root` of a repository named `name`, created offline, whose first revision holds
+/// [`linked_files`], and whose second, its latest, changes one of them.
+async fn linked_instance(root: &Path, name: &str) {
+    let created = lore::repository::create(globals_at(root), create_args(name), None).await;
+    assert_eq!(created, 0, "create the linked repository");
+    write_tree(root, &linked_files());
+    stage_and_commit(root, "the linked files").await;
+    std::fs::write(
+        root.join("src/linked0.txt"),
+        "changed after the first revision",
+    )
+    .expect("change a file");
+    stage_and_commit(root, "a change after the first revision").await;
+}
+
+/// The files of the revision of the source of [`served_source_with_link`]: [`source_files`], and
+/// below [`LINK`] those of [`linked_files`].
+fn files_with_link() -> Tree {
+    let mut files = source_files();
+    files.extend(
+        linked_files()
+            .into_iter()
+            .map(|(path, content)| (format!("{LINK}/{path}"), content)),
+    );
+    files
+}
+
+/// A remote serving a source instance ([`source_instance`]) and a linked instance
+/// ([`linked_instance`]) made under `root`, whose source's latest revision mounts the first
+/// revision of the linked repository at [`LINK`]. The source adds the link through the remote,
+/// pinned at that revision's number, which the remote's listing of the linked repository's
+/// revisions resolves, and commits it.
+async fn served_source_with_link(root: &Path) -> ServedRemote {
+    let source = root.join("source");
+    let linked = root.join("linked");
+    source_instance(&source, "source").await;
+    linked_instance(&linked, "linked").await;
+    let remote = serve(&[(&source, "source"), (&linked, "linked")]).await;
+    super::name_the_remote_at(&source, &remote.server);
+    let added = lore::link::add(
+        online_at(&source),
+        lore::link::LoreLinkAddArgs {
+            link: "linked".into(),
+            link_path: in_tree(&source, LINK),
+            source_path: "/".into(),
+            pin: format!("{}@1", lore_revision::branch::DEFAULT_DEFAULT_NAME).into(),
+            disable_branching: 1,
+        },
+        None,
+    )
+    .await;
+    assert_eq!(added, 0, "add the link");
+    stage_and_commit(&source, "the link").await;
+    remote
+}
+
+/// Where the call that clones [`files_with_link`] into a new path checks: as [`CLONE_CHECKS`] says,
+/// and before the linked tree it enters, each of the four directories of that tree it walks and
+/// each of its five files it hands out, and between the fragments of the linked repository's large
+/// file.
+const CLONE_WITH_LINK_CHECKS: &[(&str, usize)] = &[
+    ("lore-revision/src/repository/clone.rs", 7),
+    ("lore-revision/src/repository/clone/walkers.rs", 30),
+    ("lore-storage/src/defragment.rs", 26),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_a_clone_of_a_tree_holding_a_link_at_each_of_its_checks() {
+    let root = TempDir::new("lore-check-sweep-clone-link-");
+    let remote = served_source_with_link(root.path()).await;
+    sweep_clone_at_each_check(
+        root.path(),
+        CloneSweep {
+            remote: &remote,
+            args: clone_args(&remote.url, None),
+            revision: files_with_link(),
+            mounts: &[LINK],
+            over: None,
+            expected: files_with_link(),
+            checks: CLONE_WITH_LINK_CHECKS,
             lost: None,
         },
     )
@@ -953,7 +1162,7 @@ async fn without_the_local_latest(root: &Path, records: ServedRecords) {
 async fn an_instance_left_without_the_local_latest_of_the_cloned_branch_syncs_and_commits() {
     let root = TempDir::new("lore-check-sweep-clone-no-latest-");
     let remote = served_source(root.path()).await;
-    let records = remote.served.records();
+    let records = remote.served.records().await;
     let target = root.path().join("cloned");
     let (status, _events) = clone_with(&target, 0, false, &clone_args(&remote.url, None)).await;
     assert_eq!(status, 0, "the clone call");
@@ -1019,6 +1228,125 @@ async fn a_clone_waiting_for_the_connection_to_the_remote_stops_at_a_cancel() {
     assert_eq!(status, 0, "cloning from a remote that answers");
     assert_eq!(tree_of(&target), source_files());
 }
+
+/// A clone call waiting for the remote's repository service stops at a cancel and leaves nothing at
+/// its path; once the remote serves the service, cloning again on that path succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clone_waiting_for_the_remote_s_repository_service_stops_at_a_cancel() {
+    let root = TempDir::new("lore-check-sweep-clone-repository-service-");
+    let remote = served_source(root.path()).await;
+    let held = remote.served.repository_service.hold();
+    let target = root.path().join("cloned");
+    let token = lore::cancel::create();
+    let counting = start_sweep(&lore::cancel::find(token).expect("the token exists"), 0);
+    let (events, callback) = recording_callback();
+    let cancelled = lore_base::lore_spawn!(lore::repository::clone(
+        LoreGlobalArgs {
+            repository_path: target.display().to_string().into(),
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        clone_args(&remote.url, None),
+        callback,
+    ));
+    assert!(
+        super::reaches(&counting, "lore-revision/src/repository.rs").await,
+        "the clone call waits for the repository service"
+    );
+    lore::interface::lore_cancel(token);
+    assert_eq!(
+        super::within_ten_seconds(cancelled).await,
+        Cancelled.ffi_code()
+    );
+    end_sweep(&counting);
+    assert_completed_once(&events, Cancelled.ffi_code());
+    lore::cancel::destroy(token);
+    assert!(
+        !target.join(".lore").exists(),
+        "the stopped clone call leaves no instance"
+    );
+
+    drop(held);
+    let (status, _events) = clone_with(&target, 0, false, &clone_args(&remote.url, None)).await;
+    assert_eq!(
+        status, 0,
+        "cloning once the remote serves its repository service"
+    );
+    assert_eq!(tree_of(&target), source_files());
+}
+
+/// A call that clones over a shared store another process holds while the call creates its
+/// instance, cancelled at its fourth check or wait, its wait for that store, takes the cancel only
+/// once the instance is created: it waits for the store past the cancel, creates the instance
+/// whole, and stops at its next check, leaving a registered instance on the repository's default
+/// branch with no current revision and no files. Cloning again with force then succeeds on that
+/// path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clone_cancelled_while_it_creates_its_instance_creates_it_whole_first() {
+    let root = TempDir::new("lore-check-sweep-clone-creating-");
+    let remote = served_source(root.path()).await;
+    let records = remote.served.records().await;
+    let store = root.path().join("store");
+    let args = clone_args(&remote.url, Some(&store));
+    let (status, _events) = clone_with(&root.path().join("first"), 0, false, &args).await;
+    assert_eq!(status, 0, "the clone call that makes the shared store");
+    let elsewhere = crate::call::hold_immutable_store_in_elsewhere(
+        &store.join("remote.invalid").join("shared_store"),
+    )
+    .await;
+    let target = root.path().join("cloned");
+    let token = lore::cancel::create();
+    let sweep = start_sweep(&lore::cancel::find(token).expect("the token exists"), 4);
+    let (events, callback) = recording_callback();
+    let cancelled = lore_base::lore_spawn!(lore::repository::clone(
+        LoreGlobalArgs {
+            repository_path: target.display().to_string().into(),
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        args.clone(),
+        callback,
+    ));
+    assert!(
+        super::reaches(&sweep, STORE_LOCK).await,
+        "the clone call waits for the shared store as it creates its instance"
+    );
+    drop(elsewhere);
+    assert_eq!(
+        super::within_ten_seconds(cancelled).await,
+        Cancelled.ffi_code()
+    );
+    end_sweep(&sweep);
+    assert_completed_once(&events, Cancelled.ffi_code());
+    lore::cancel::destroy(token);
+    assert!(
+        sweep
+            .stopped_at()
+            .is_some_and(|site| site.file().replace('\\', "/") == STORE_LOCK),
+        "the sweep cancels the call at its wait for the store"
+    );
+    assert!(
+        instance_file(&target).is_some(),
+        "the stopped clone call creates its instance"
+    );
+    let left = scanned(&target, &source_files()).await;
+    assert_eq!(
+        (left.branch, left.revision),
+        (records.branch, Hash::default()),
+        "the instance is on the default branch with no current revision"
+    );
+    assert!(
+        tree_of(&target).is_empty(),
+        "the stopped clone call writes no file"
+    );
+
+    let (status, _events) = clone_with(&target, 0, true, &args).await;
+    assert_eq!(status, 0, "cloning again with force");
+    assert_eq!(tree_of(&target), source_files());
+}
+
+/// The file in which a call waits for the lock of a store another process holds.
+const STORE_LOCK: &str = "lore-storage/src/local/store_lock.rs";
 
 /// A clone call waiting for another call on its path to let go of the path's write access, at its
 /// third check or wait once the connection to the remote is established, stops at a cancel and

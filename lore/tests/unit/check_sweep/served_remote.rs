@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! A remote that serves the repository of an instance this process holds open, for the sweeps of
+//! A remote that serves the repositories of instances this process holds open, for the sweeps of
 //! the clone call.
 
 use std::path::Path;
@@ -23,12 +23,15 @@ use lore_base::types::RepositoryId;
 use lore_base::types::Scope;
 use lore_base::types::VerifyResult;
 use lore_revision::branch;
+use lore_revision::branch::BranchError;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryAccess;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::scope::ScopeId;
 use lore_storage::StoreError;
+use lore_storage::StoreMatch;
+use lore_storage::StoreMatchResult;
 use lore_transport::Admin;
 use lore_transport::BranchListResponse;
 use lore_transport::BranchPushError;
@@ -45,6 +48,8 @@ use lore_transport::Repository;
 use lore_transport::RepositoryData;
 use lore_transport::RepositoryRenameError;
 use lore_transport::Revision;
+use lore_transport::RevisionItem;
+use lore_transport::RevisionListIdentifier;
 use lore_transport::RevisionListResponse;
 use lore_transport::RevisionListStart;
 use lore_transport::ScopeLookup;
@@ -54,35 +59,47 @@ use lore_transport::Storage;
 use lore_transport::SuppliedCredentials;
 use lore_transport::auth::AuthEndpoint;
 use lore_transport::quic::client::CongestionAlgorithm;
+use lore_transport::quic::storage_service::QueryStatus;
 use lore_transport::test_util::held_protocol::Unauthenticated;
 use lore_transport::test_util::held_protocol::register_scheme;
 
-/// What a [`Served`] remote knows of the repository it serves: its id, name and metadata, and its
-/// default branch with that branch's latest revision and metadata.
+use super::HeldService;
+
+/// The most revisions a page of a revision listing holds, as Lore Server sends them.
+const LISTED_PER_PAGE: usize = 100;
+
+/// What a [`Served`] remote reports of a repository it serves: its default branch and that
+/// branch's latest revision.
 #[derive(Clone, Copy)]
 pub(crate) struct ServedRecords {
-    pub(crate) repository: RepositoryId,
-    pub(crate) metadata: Hash,
     pub(crate) branch: BranchId,
     pub(crate) latest: Hash,
-    pub(crate) branch_metadata: Hash,
 }
 
-/// A remote whose server advertises no authentication and serves the repository of `source`, an
-/// instance this process holds open: its repository service answers a query of the repository's
-/// name or id, its revision service a query of the default branch, by id or name, and its storage
-/// service what the source's stores hold. It takes each put and keeps nothing, and answers a query
-/// as holding no address asked for.
-pub(crate) struct Served {
+/// A repository a [`Served`] remote serves under `name`: the repository of `source`, an instance
+/// this process holds open. Its revision service answers a query of any branch the source holds,
+/// by id or name, with the branch's latest and metadata as the source holds them when asked, the
+/// metadata of any such branch, and a listing of the revisions from one on back along their first
+/// parents. A storage session of its partition answers what the source's stores hold, and which
+/// addresses they hold, and takes each put and keeps nothing.
+struct ServedRepository {
     source: Arc<RepositoryContext>,
     name: String,
-    records: ServedRecords,
+    metadata: Hash,
+    default_branch: BranchId,
 }
 
-impl Served {
-    /// The records the remote serves.
-    pub(crate) fn records(&self) -> ServedRecords {
-        self.records
+impl ServedRepository {
+    /// The repository's records, as the source holds them now.
+    async fn records(&self) -> ServedRecords {
+        let branch = self
+            .branch(Some(self.default_branch), None)
+            .await
+            .expect("the source's default branch");
+        ServedRecords {
+            branch: self.default_branch,
+            latest: branch.latest,
+        }
     }
 
     /// What the source's stores hold at `address`, `NotFound` where they hold nothing.
@@ -102,24 +119,154 @@ impl Served {
         Ok((stored.fragment, payload))
     }
 
-    /// The default branch's record.
-    fn branch_record(&self) -> BranchRecord {
-        BranchRecord {
-            id: self.records.branch,
-            name: branch::DEFAULT_DEFAULT_NAME.to_owned(),
-            latest: self.records.latest,
-            metadata: self.records.branch_metadata,
+    /// For each of `addresses`, whether the source's stores hold it under its context, as a query
+    /// of a storage session answers.
+    async fn holds(&self, addresses: &[Address]) -> Result<Bytes, ProtocolError> {
+        let mut found = vec![StoreMatchResult::default(); addresses.len()];
+        self.source
+            .immutable_store()
+            .query(self.source.id, addresses, &mut found)
+            .await
+            .map_err(|err| ProtocolError::internal(err.to_string()))?;
+        Ok(found
+            .iter()
+            .map(|found| match found.match_made {
+                StoreMatch::MatchFull => QueryStatus::ExistFullMatch as u8,
+                _ => QueryStatus::NotFound as u8,
+            })
+            .collect())
+    }
+
+    /// The record of the branch `id` names, or `name` where no id is given, as the source holds it,
+    /// `NotFound` where the source holds no such branch or no latest for it.
+    async fn branch(
+        &self,
+        id: Option<BranchId>,
+        name: Option<&str>,
+    ) -> Result<BranchRecord, ProtocolError> {
+        let id = match (id, name) {
+            (Some(id), _) => id,
+            (None, Some(name)) => branch::load_name_to_id_local(self.source.clone(), name)
+                .await
+                .map_err(branch_read_failed)?,
+            (None, None) => return Err(NotFound.into()),
+        };
+        let latest = branch::load_latest_local(self.source.clone(), id)
+            .await
+            .map_err(branch_read_failed)?;
+        let (metadata, described) = branch::local_metadata(self.source.clone(), id)
+            .await
+            .map_err(branch_read_failed)?
+            .ok_or_else(|| ProtocolError::from(NotFound))?;
+        Ok(BranchRecord {
+            id,
+            name: branch::name(&described).unwrap_or_default().to_owned(),
+            latest,
+            metadata,
             ..BranchRecord::default()
+        })
+    }
+
+    /// The revision `revision` as an item of a revision listing, with the first of its parents.
+    async fn listed(&self, revision: Hash) -> Result<(RevisionItem, Hash), ProtocolError> {
+        let (fragment, payload) = self
+            .serve(Address {
+                hash: revision,
+                context: Context::default(),
+            })
+            .await?;
+        let (_, state) = lore_storage::expand_payload(fragment, payload)
+            .map_err(|err| ProtocolError::internal(err.to_string()))?;
+        let mut item = RevisionItem {
+            number: 0,
+            signature: revision,
+            metadata: Hash::default(),
+            state,
+        };
+        let state = lore_revision::find::verified_state(&item)
+            .ok_or_else(|| ProtocolError::internal("the source holds no state of the revision"))?;
+        item.number = state.revision_number;
+        item.metadata = state.metadata_hash();
+        Ok((item, state.parent[0]))
+    }
+
+    /// The revision numbered `number` on `branch` as an item of a revision listing, with the first
+    /// of its parents, found from the branch's latest back along first parents; `NotFound` where
+    /// the branch holds no such number.
+    async fn numbered(
+        &self,
+        branch: BranchId,
+        number: u64,
+    ) -> Result<(RevisionItem, Hash), ProtocolError> {
+        let mut revision = self.branch(Some(branch), None).await?.latest;
+        while !revision.is_zero() {
+            let (item, parent) = self.listed(revision).await?;
+            if item.number <= number {
+                return if item.number == number {
+                    Ok((item, parent))
+                } else {
+                    Err(NotFound.into())
+                };
+            }
+            revision = parent;
         }
+        Err(NotFound.into())
     }
 
     /// The repository's answer to a query.
     fn repository_data(&self) -> RepositoryData {
         RepositoryData {
-            id: self.records.repository,
+            id: self.source.id,
             name: self.name.clone(),
-            metadata: self.records.metadata,
+            metadata: self.metadata,
         }
+    }
+}
+
+/// A remote whose server advertises no authentication and serves the repositories of instances
+/// this process holds open, each as [`ServedRepository`] describes: its repository service answers
+/// a query of a served repository's name or id, their list and each one's metadata, and its
+/// storage service opens a session of a served repository's partition, or of the zero partition,
+/// which it serves as the repository its URL names. It answers a load of a mutable value as
+/// holding none, and refuses every other request, among them the create, delete, push and list of
+/// branches, every metadata set, scopes, and the lock and administration services.
+pub(crate) struct Served {
+    repositories: Vec<Arc<ServedRepository>>,
+    /// The gate each connect of the repository service passes.
+    pub(crate) repository_service: HeldService,
+}
+
+impl Served {
+    /// The records of the repository the remote's URL names, as its instance holds them now.
+    pub(crate) async fn records(&self) -> ServedRecords {
+        self.repositories[0].records().await
+    }
+
+    /// The served repository of the storage session `session`, as [`Storage::session_start`]
+    /// answers it, `NotFound` for a session it did not answer.
+    fn session(&self, session: u32) -> Result<&ServedRepository, ProtocolError> {
+        usize::try_from(session)
+            .ok()
+            .and_then(|index| self.repositories.get(index))
+            .map(AsRef::as_ref)
+            .ok_or_else(|| NotFound.into())
+    }
+
+    /// The served repository `id` names.
+    fn repository(&self, id: RepositoryId) -> Option<&Arc<ServedRepository>> {
+        self.repositories
+            .iter()
+            .find(|served| served.source.id == id)
+    }
+}
+
+/// The answer to a request whose read of a branch record of a source failed with `err`: `NotFound`
+/// where the source holds no such record.
+fn branch_read_failed(err: BranchError) -> ProtocolError {
+    if err.is_branch_not_found() {
+        NotFound.into()
+    } else {
+        ProtocolError::internal(err.to_string())
     }
 }
 
@@ -128,51 +275,56 @@ fn not_served() -> ProtocolError {
     ProtocolError::internal("the served remote doesn't serve this request")
 }
 
-/// The served remote, registered under a scheme of its own, and the URL of its repository.
+/// The served remote, registered under a scheme of its own, and the URL of the repository it serves
+/// first.
 pub(crate) struct ServedRemote {
     pub(crate) served: Arc<Served>,
     pub(crate) url: String,
+    /// The URL of the remote's server, which the URL of each repository it serves extends.
+    pub(crate) server: String,
 }
 
-/// A remote serving the repository of the instance at `source`, which the call opens and holds
-/// open, as [`Served`] describes, and named `name` on it.
-pub(crate) async fn serve(source: &Path, name: &str) -> ServedRemote {
+/// A remote serving the repository of each instance of `sources`, which the call opens and holds
+/// open, as [`Served`] describes, named as given there. Its URL names the first.
+pub(crate) async fn serve(sources: &[(&Path, &str)]) -> ServedRemote {
     let execution = lore::call::setup_execution(LoreGlobalArgs::default(), None);
     let served = lore_base::runtime::LORE_CONTEXT
         .scope(execution, async {
-            let context = repository::load_and_connect(source, RepositoryAccess::ReadOnly)
-                .await
-                .expect("open the source");
-            let metadata = repository::metadata_hash(context.clone())
-                .await
-                .expect("the source's metadata");
-            let described = repository::metadata(context.clone(), metadata)
-                .await
-                .expect("the source's metadata");
-            let branch = described.default_branch;
-            let latest = branch::load_latest(context.clone(), branch)
-                .await
-                .expect("the source's latest");
-            let branch_metadata = branch::metadata_hash(context.clone(), branch)
-                .await
-                .expect("the default branch's metadata");
+            let mut repositories = Vec::new();
+            for &(source, name) in sources {
+                repositories.push(Arc::new(served_repository(source, name).await));
+            }
             Arc::new(Served {
-                records: ServedRecords {
-                    repository: context.id,
-                    metadata,
-                    branch,
-                    latest,
-                    branch_metadata,
-                },
-                source: context,
-                name: name.to_owned(),
+                repositories,
+                repository_service: HeldService::default(),
             })
         })
         .await;
     let scheme = register_scheme(Arc::new(ServedProtocol(served.clone())));
+    let server = format!("{scheme}://remote.invalid");
     ServedRemote {
+        url: format!("{server}/{}", sources[0].1),
         served,
-        url: format!("{scheme}://remote.invalid/{name}"),
+        server,
+    }
+}
+
+/// The repository of the instance at `source`, opened and held open, served under `name`.
+async fn served_repository(source: &Path, name: &str) -> ServedRepository {
+    let context = repository::load_and_connect(source, RepositoryAccess::ReadOnly)
+        .await
+        .expect("open the source");
+    let metadata = repository::metadata_hash(context.clone())
+        .await
+        .expect("the source's metadata");
+    let described = repository::metadata(context.clone(), metadata)
+        .await
+        .expect("the source's metadata");
+    ServedRepository {
+        source: context,
+        name: name.to_owned(),
+        metadata,
+        default_branch: described.default_branch,
     }
 }
 
@@ -192,7 +344,7 @@ impl Protocol for ServedProtocol {
         _: &Arc<SuppliedCredentials>,
         _: CongestionAlgorithm,
     ) -> Result<Arc<dyn Storage>, ProtocolError> {
-        if partition != self.0.records.repository && !partition.is_zero() {
+        if !partition.is_zero() && self.0.repository(partition).is_none() {
             return Err(Disconnected.into());
         }
         Ok(self.0.clone())
@@ -207,10 +359,10 @@ impl Protocol for ServedProtocol {
         repository: RepositoryId,
         _: &Arc<SuppliedCredentials>,
     ) -> Result<Arc<dyn Revision>, ProtocolError> {
-        if repository != self.0.records.repository {
-            return Err(Disconnected.into());
+        match self.0.repository(repository) {
+            Some(served) => Ok(served.clone()),
+            None => Err(Disconnected.into()),
         }
-        Ok(self.0.clone())
     }
 
     async fn repository(
@@ -221,6 +373,7 @@ impl Protocol for ServedProtocol {
         _: &str,
         _: &Arc<SuppliedCredentials>,
     ) -> Result<Arc<dyn Repository>, ProtocolError> {
+        self.0.repository_service.pass().await;
         Ok(self.0.clone())
     }
 
@@ -285,19 +438,25 @@ impl Repository for Served {
         id: Option<RepositoryId>,
         name: Option<&str>,
     ) -> Result<RepositoryData, ProtocolError> {
-        if id == Some(self.records.repository) || name == Some(self.name.as_str()) {
-            Ok(self.repository_data())
-        } else {
-            Err(NotFound.into())
-        }
+        self.repositories
+            .iter()
+            .find(|served| id == Some(served.source.id) || name == Some(served.name.as_str()))
+            .map(|served| served.repository_data())
+            .ok_or_else(|| NotFound.into())
     }
 
     async fn list(&self) -> Result<Vec<RepositoryData>, ProtocolError> {
-        Ok(vec![self.repository_data()])
+        Ok(self
+            .repositories
+            .iter()
+            .map(|served| served.repository_data())
+            .collect())
     }
 
-    async fn metadata_get(&self, _: RepositoryId) -> Result<Hash, ProtocolError> {
-        Ok(self.records.metadata)
+    async fn metadata_get(&self, id: RepositoryId) -> Result<Hash, ProtocolError> {
+        self.repository(id)
+            .map(|served| served.metadata)
+            .ok_or_else(|| NotFound.into())
     }
 
     async fn metadata_set(
@@ -353,7 +512,7 @@ impl Repository for Served {
 }
 
 #[async_trait]
-impl Revision for Served {
+impl Revision for ServedRepository {
     async fn branch_create(
         &self,
         _: BranchId,
@@ -375,11 +534,7 @@ impl Revision for Served {
         id: Option<BranchId>,
         name: Option<&str>,
     ) -> Result<BranchQueryResponse, ProtocolError> {
-        if id == Some(self.records.branch) || name == Some(branch::DEFAULT_DEFAULT_NAME) {
-            Ok(self.branch_record())
-        } else {
-            Err(NotFound.into())
-        }
+        self.branch(id, name).await
     }
 
     async fn branch_push(
@@ -402,17 +557,29 @@ impl Revision for Served {
 
     async fn revision_list(
         &self,
-        _: RevisionListStart,
+        start: RevisionListStart,
     ) -> Result<RevisionListResponse, ProtocolError> {
-        Err(not_served())
+        let (mut items, mut revision) = match start {
+            RevisionListStart::Signature(revision) => (Vec::new(), revision),
+            RevisionListStart::Identifier(RevisionListIdentifier { branch, number }) => {
+                let (item, parent) = self.numbered(branch, number).await?;
+                (vec![item], parent)
+            }
+        };
+        while !revision.is_zero() && items.len() < LISTED_PER_PAGE {
+            let (item, parent) = self.listed(revision).await?;
+            items.push(item);
+            revision = parent;
+        }
+        Ok(RevisionListResponse {
+            items,
+            next_revision: revision,
+            previous_revision: Hash::default(),
+        })
     }
 
     async fn branch_metadata_get(&self, branch: BranchId) -> Result<Hash, ProtocolError> {
-        if branch == self.records.branch {
-            Ok(self.records.branch_metadata)
-        } else {
-            Err(NotFound.into())
-        }
+        Ok(self.branch(Some(branch), None).await?.metadata)
     }
 
     async fn branch_metadata_set(
@@ -427,16 +594,28 @@ impl Revision for Served {
 
 #[async_trait]
 impl Storage for Served {
-    async fn session_start(&self, _: Partition, _: &str) -> Result<u32, ProtocolError> {
-        Ok(1)
+    async fn session_start(&self, partition: Partition, _: &str) -> Result<u32, ProtocolError> {
+        let index = if partition.is_zero() {
+            0
+        } else {
+            self.repositories
+                .iter()
+                .position(|served| served.source.id == partition)
+                .ok_or_else(|| ProtocolError::from(NotFound))?
+        };
+        Ok(u32::try_from(index).expect("a few repositories"))
     }
 
     async fn session_stop(&self, _: u32) -> Result<(), ProtocolError> {
         Ok(())
     }
 
-    async fn get(&self, _: u32, address: &Address) -> Result<(Fragment, Bytes), ProtocolError> {
-        self.serve(*address).await
+    async fn get(
+        &self,
+        session: u32,
+        address: &Address,
+    ) -> Result<(Fragment, Bytes), ProtocolError> {
+        self.session(session)?.serve(*address).await
     }
 
     async fn put(
@@ -449,8 +628,8 @@ impl Storage for Served {
         Ok(())
     }
 
-    async fn query(&self, _: u32, addresses: &[Address]) -> Result<Bytes, ProtocolError> {
-        Ok(Bytes::from(vec![1; addresses.len()]))
+    async fn query(&self, session: u32, addresses: &[Address]) -> Result<Bytes, ProtocolError> {
+        self.session(session)?.holds(addresses).await
     }
 
     async fn verify(&self, _: u32, _: &Address, _: bool) -> Result<VerifyResult, ProtocolError> {

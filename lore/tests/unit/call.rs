@@ -793,7 +793,15 @@ async fn completes_promptly(
 pub(crate) async fn hold_immutable_store_elsewhere(
     root: &std::path::Path,
 ) -> lore_base::fs::lock::FSLock {
-    let lock = root.join(".lore").join("immutable").join("lock");
+    hold_immutable_store_in_elsewhere(&root.join(".lore")).await
+}
+
+/// [`hold_immutable_store_elsewhere`] for the immutable store `directory` holds, the Lore
+/// directory of an instance or a shared store's directory.
+pub(crate) async fn hold_immutable_store_in_elsewhere(
+    directory: &std::path::Path,
+) -> lore_base::fs::lock::FSLock {
+    let lock = directory.join("immutable").join("lock");
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         lore_base::fs::lock::FSLock::acquire_exact_path(&lock),

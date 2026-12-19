@@ -49,6 +49,7 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 
+use super::HeldService;
 use super::assert_completed_once;
 use super::by_file;
 use super::clone::create_args;
@@ -67,6 +68,8 @@ use crate::call::test_support::recording_callback;
 struct Creating {
     created: Mutex<Vec<String>>,
     throttled: AtomicU32,
+    /// The gate each connect of the service passes.
+    connects: HeldService,
 }
 
 impl Creating {
@@ -194,9 +197,11 @@ impl RepositoryService for CreatingServer {
 }
 
 /// A protocol whose server advertises no authentication and answers its repository service with
-/// `repository`, refusing the caller every other service.
+/// `repository`, once the connect passes the gate of `creating`, refusing the caller every other
+/// service.
 struct CreatingProtocol {
     repository: Arc<dyn Repository>,
+    creating: Arc<Creating>,
 }
 
 #[async_trait]
@@ -235,6 +240,7 @@ impl Protocol for CreatingProtocol {
         _: &str,
         _: &Arc<SuppliedCredentials>,
     ) -> Result<Arc<dyn Repository>, ProtocolError> {
+        self.creating.connects.pass().await;
         Ok(self.repository.clone())
     }
 
@@ -298,7 +304,10 @@ async fn creating_remote() -> (String, Arc<Creating>) {
     )
     .await
     .expect("the repository client");
-    let scheme = register_scheme(Arc::new(CreatingProtocol { repository }));
+    let scheme = register_scheme(Arc::new(CreatingProtocol {
+        repository,
+        creating: creating.clone(),
+    }));
     (format!("{scheme}://remote.invalid/created"), creating)
 }
 
@@ -559,6 +568,57 @@ async fn a_create_waiting_for_the_connection_to_the_remote_stops_at_a_cancel() {
 
     let (status, _events) = create_with(&target, &url, 0, false).await;
     assert_eq!(status, 0, "the create on a remote that answers");
+    assert_opens(&target).await;
+}
+
+/// A create waiting for the remote's repository service stops at a cancel, leaves no instance and
+/// asks the remote for nothing; once the remote serves the service, the same create succeeds on
+/// that path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_waiting_for_the_remote_s_repository_service_stops_at_a_cancel() {
+    let root = TempDir::new("lore-check-sweep-create-repository-service-");
+    let (url, creating) = creating_remote().await;
+    let held = creating.connects.hold();
+    let target = root.path().join("created");
+    let token = lore::cancel::create();
+    let counting = start_sweep(&lore::cancel::find(token).expect("the token exists"), 0);
+    let (events, callback) = recording_callback();
+    let globals = LoreGlobalArgs {
+        repository_path: target.display().to_string().into(),
+        cancel_token: token,
+        ..LoreGlobalArgs::default()
+    };
+    let cancelled = lore_base::lore_spawn!(lore::repository::create(
+        globals,
+        create_args(&url),
+        callback
+    ));
+    assert!(
+        super::reaches(&counting, "lore-revision/src/repository/create.rs").await,
+        "the create waits for the repository service"
+    );
+    lore::interface::lore_cancel(token);
+    assert_eq!(
+        super::within_ten_seconds(cancelled).await,
+        Cancelled.ffi_code()
+    );
+    end_sweep(&counting);
+    assert_completed_once(&events, Cancelled.ffi_code());
+    lore::cancel::destroy(token);
+    assert_eq!(
+        instance_file(&target),
+        None,
+        "the stopped create leaves no instance"
+    );
+    assert!(creating.created().is_empty(), "the remote created nothing");
+
+    drop(held);
+    let (status, _events) = create_with(&target, &url, 0, false).await;
+    assert_eq!(
+        status, 0,
+        "the create once the remote serves its repository service"
+    );
+    assert_eq!(creating.created(), ["created"]);
     assert_opens(&target).await;
 }
 

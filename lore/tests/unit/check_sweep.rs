@@ -602,6 +602,39 @@ async fn until(mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 
+/// Waits for up to ten seconds until `sweep` counts a check or wait of its call in `file`,
+/// answering whether it did. A wait counts once it is pending, so a call held in a wait there has
+/// reached it.
+async fn reaches(sweep: &lore_base::cancellation::test_util::Sweep, file: &str) -> bool {
+    until(|| {
+        sweep
+            .sites()
+            .iter()
+            .any(|site| site.file().replace('\\', "/") == file)
+    })
+    .await
+}
+
+/// A gate a test remote passes each connect of its repository service through, which holds the
+/// connect while a test holds the gate.
+#[derive(Default)]
+struct HeldService(Arc<tokio::sync::RwLock<()>>);
+
+impl HeldService {
+    /// Holds each connect until the answered guard is dropped.
+    fn hold(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.0
+            .clone()
+            .try_write_owned()
+            .expect("no test holds the service")
+    }
+
+    /// Waits until no test holds the gate.
+    async fn pass(&self) {
+        drop(self.0.read().await);
+    }
+}
+
 /// A call of `token` held where the sweep of its token found it, at the check or wait the sweep
 /// stops it at, until the test cancels it.
 struct Queued {
@@ -887,12 +920,22 @@ async fn revision_info_waiting_for_the_connection_to_the_remote_stops_at_a_cance
 /// Names `remote` as the remote of the instance at `root`, under a scheme of its own.
 fn name_the_remote(root: &std::path::Path, remote: Arc<HeldProtocol>) {
     let scheme = register_scheme(remote);
+    name_the_remote_at(root, &format!("{scheme}://remote.invalid"));
+}
+
+/// Names the remote at `url` as the remote of the instance at `root`, in place of any it names.
+fn name_the_remote_at(root: &std::path::Path, url: &str) {
     let config = root.join(".lore").join("config.toml");
-    let naming = format!(
-        "remote_url = \"{scheme}://remote.invalid\"\n{}",
-        std::fs::read_to_string(&config).expect("read the config")
-    );
-    std::fs::write(&config, naming).expect("name the remote");
+    let held = std::fs::read_to_string(&config).expect("read the config");
+    let rest: String = held
+        .lines()
+        .filter(|line| {
+            line.split_once('=')
+                .is_none_or(|(key, _)| key.trim() != "remote_url")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&config, format!("remote_url = \"{url}\"\n{rest}")).expect("name the remote");
 }
 
 /// Names a remote of the instance at `root` that answers every branch query with `latest` as the
