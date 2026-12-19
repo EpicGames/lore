@@ -3,3 +3,5 @@
 mod auth;
 mod file;
 mod repository;
+
+mod logfile;
