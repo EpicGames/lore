@@ -640,7 +640,7 @@ async fn an_adopt_cancelled_while_it_waits_for_a_store_changes_nothing() {
     .await
     .expect("the cancel ends the adopt");
 
-    assert!(adopted.expect_err("cancelled").is_internal());
+    assert!(adopted.expect_err("cancelled").is_cancelled());
     assert!(fixture.record().is_none(), "no move is recorded");
     assert_eq!(fixture.setting(), setting);
     assert_eq!(fixture.leftovers(), Leftovers::default());

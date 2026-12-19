@@ -63,6 +63,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lore_base::error::Cancelled;
 use lore_error_set::prelude::*;
 use lore_io::clone::Kind;
 
@@ -461,10 +462,10 @@ pub async fn recover(
             match lock_stores_until(&stores, joining, on_held, cancel).await? {
                 Some(locks) => Ok(locks),
                 None => {
-                    return Err(LocksError::internal(
-                        "the recovery of an interrupted move of the external root was cancelled \
-                     while it waited for a shared store, and the move stays recorded",
-                    ));
+                    return Err(LocksError::from(Cancelled)).forward::<LocksError>(
+                        "waiting for a shared store to recover an interrupted move of the \
+                         external root, which stays recorded",
+                    );
                 }
             }
         }

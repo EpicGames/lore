@@ -396,7 +396,7 @@ async fn a_change_cancelled_while_its_recovery_waits_for_a_store_keeps_the_recor
         .await
         .expect("the cancel ends the change");
 
-        assert!(changed.expect_err("cancelled").is_internal(), "{kind:?}");
+        assert!(changed.expect_err("cancelled").is_cancelled(), "{kind:?}");
         assert_eq!(
             fixture.record().expect("the record stays").to,
             target.display().to_string(),

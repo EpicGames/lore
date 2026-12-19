@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::MountsBusy;
 use lore_base::error::ServiceUnavailable;
@@ -50,6 +51,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[error_set]
 pub enum StopForMoveError {
+    Cancelled,
     InvalidArguments,
     MountsBusy,
 }
@@ -233,9 +235,8 @@ pub async fn stop_for_move(
     if let Some(executable) = asked {
         start_again(&executable).await;
     }
-    Err(StopForMoveError::internal(
-        "the move of the external root was cancelled before the Lore service stopped",
-    ))
+    Err(StopForMoveError::from(Cancelled))
+        .forward::<StopForMoveError>("stopping the Lore service for a move of the external root")
 }
 
 /// The steps of [`stop_for_move`] that `termination` can cancel. Records in `asked` the

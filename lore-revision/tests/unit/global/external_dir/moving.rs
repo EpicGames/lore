@@ -328,7 +328,7 @@ async fn a_first_move_cancelled_during_the_lock_poll_leaves_the_root_available()
     let refused = step_moves(reached, moving).await;
     answering.abort();
 
-    assert!(refused.expect_err("cancelled").is_internal());
+    assert!(refused.expect_err("cancelled").is_cancelled());
     assert!(fixture.record().is_none());
     assert!(!target.exists());
     assert_eq!(
@@ -746,7 +746,7 @@ async fn a_termination_while_the_registrations_are_read_changes_nothing() {
         )
         .await;
 
-    assert!(cancelled.expect_err("cancelled").is_internal());
+    assert!(cancelled.expect_err("cancelled").is_cancelled());
     assert!(fixture.record().is_none());
     assert!(fixture.setting().is_none());
     assert!(!target.exists());

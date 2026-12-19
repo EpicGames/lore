@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::FutureExt;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::MountsBusy;
 use lore_error_set::prelude::*;
@@ -50,6 +51,7 @@ use crate::service::external_root::stop_for_move;
 
 #[error_set]
 pub enum SetExternalDirectoryError {
+    Cancelled,
     InvalidArguments,
     MountsBusy,
 }
@@ -107,7 +109,7 @@ pub(crate) async fn set_external_directory(
         checked = checking => checked.internal("checking the target of the external root")??,
         () = &mut termination => {
             progress.stop();
-            return Err(cancelled());
+            return cancelled();
         }
     };
     if form == Form::Move && checked.kind.is_none() && checked.interrupted.is_none() {
@@ -118,7 +120,7 @@ pub(crate) async fn set_external_directory(
         found = find_service() => {
             found.forward::<SetExternalDirectoryError>("reading the Lore service's status")?
         }
-        () = &mut termination => return Err(cancelled()),
+        () = &mut termination => return cancelled(),
     };
     if let FoundService::Reporting(status) = &found {
         let canonical =
@@ -133,7 +135,7 @@ pub(crate) async fn set_external_directory(
             FoundService::Reporting(status) => Some(Path::new(status.binary_path.as_str())),
             _ => None,
         }) => probed?,
-        () = &mut termination => return Err(cancelled()),
+        () = &mut termination => return cancelled(),
     }
     if matches!(found, FoundService::Moving) {
         return Err(socket_held().into());
@@ -198,9 +200,10 @@ pub(crate) async fn set_external_directory(
 }
 
 /// The failure of a command cancelled before it stopped the service, which changed nothing.
-fn cancelled() -> SetExternalDirectoryError {
-    SetExternalDirectoryError::internal(
-        "cancelled before the Lore service was stopped, with nothing changed",
+fn cancelled() -> Result<(), SetExternalDirectoryError> {
+    Err(SetExternalDirectoryError::from(Cancelled)).forward::<SetExternalDirectoryError>(
+        "checking a move of the external root before the Lore service is stopped, with nothing \
+         changed",
     )
 }
 

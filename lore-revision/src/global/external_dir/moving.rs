@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use lore_base::error::Cancelled;
 use lore_base::error::MountsBusy;
 use lore_base::fs::lock::FSLock;
 use lore_error_set::prelude::*;
@@ -37,6 +38,7 @@ use crate::shared_store::registry::SharedStoreRegistryEntry;
 
 #[error_set]
 pub enum MoveError {
+    Cancelled,
     InvalidArguments,
     MountsBusy,
 }
@@ -127,7 +129,9 @@ pub async fn move_root(
     tokio::select! {
         refused = refuse_registered_target(&root, &stores, target, &mut on_held) => refused?,
         () = &mut termination => {
-            return Err(MoveError::internal("the move of the external root was cancelled"));
+            return Err(MoveError::from(Cancelled)).forward::<MoveError>(
+                "reading the registrations before a move of the external root",
+            );
         }
     }
     refuse_live_mounts(&root).await?;
@@ -182,9 +186,8 @@ pub async fn move_root(
         Ok(Some(locks)) => locks,
         Ok(None) => {
             undo(global).await?;
-            return Err(MoveError::internal(
-                "the move of the external root was cancelled, and is undone",
-            ));
+            return Err(MoveError::from(Cancelled))
+                .forward::<MoveError>("moving the external root, which is undone");
         }
         Err(err) => {
             undo(global).await?;

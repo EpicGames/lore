@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lore_base::error::Cancelled;
 use lore_base::error::MountsBusy;
 use lore_base::fs::lock::LockWait;
 use lore_error_set::prelude::*;
@@ -24,6 +25,7 @@ use crate::repository::RepositoryConfig;
 
 #[error_set]
 pub enum LocksError {
+    Cancelled,
     MountsBusy,
 }
 

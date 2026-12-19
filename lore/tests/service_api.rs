@@ -50,6 +50,7 @@ mod tests {
     use lore::service::LoreServiceStatusArgs;
     use lore::service::LoreServiceStopArgs;
     use lore::shared_store::LoreSharedStoreListArgs;
+    use lore_base::error::Cancelled;
     use lore_base::error::ServiceUnavailable;
     use lore_error_set::FfiError;
     use lore_revision::interface::LoreEventCallbackConfig;
@@ -2103,16 +2104,16 @@ mod tests {
                 ),
             )
             .await
-            .map(|stopped| stopped.err().map(|error| error.to_string()))
+            .map(|stopped| stopped.err().map(|error| error.is_cancelled()))
         });
         let _ = process.kill();
         let _ = process.wait();
         drop(service);
 
-        let failure = stopped
+        let cancelled = stopped
             .expect("the cancel ends the stop")
             .expect("the cancel fails the stop");
-        assert!(failure.contains("cancelled"), "{failure}");
+        assert!(cancelled, "the cancel fails the stop as cancelled");
         assert!(ran.exists(), "the service is started again");
         assert!(began.elapsed() < Duration::from_secs(15));
     }
@@ -2275,12 +2276,8 @@ mod tests {
         ));
         lore_base::log::set_log_level(level);
 
-        assert_ne!(status, 0);
+        assert_eq!(status, Cancelled.ffi_code());
         let messages = messages.lock().expect("the collector lock is not poisoned");
-        assert!(
-            messages.iter().any(|message| message.contains("cancelled")),
-            "{messages:?}"
-        );
         assert!(
             !messages
                 .iter()
@@ -3374,7 +3371,7 @@ mod tests {
             status
         });
 
-        assert_ne!(status, 0, "the cancelled move fails");
+        assert_eq!(status, Cancelled.ffi_code(), "the cancelled move fails");
         assert!(!target.exists());
         assert!(!global.join("external.move").exists());
         assert!(global.join("external").join(name).join("file").exists());

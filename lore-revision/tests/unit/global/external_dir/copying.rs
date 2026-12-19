@@ -244,7 +244,7 @@ async fn a_cancel_during_the_copy_undoes_it() {
         )
         .await;
 
-    assert!(refused.expect_err("cancelled").is_internal());
+    assert!(refused.expect_err("cancelled").is_cancelled());
     assert!(fixture.record().is_none());
     assert!(!target.exists());
     assert!(!copying_path(&target).exists());

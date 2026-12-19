@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use lore_base::error::Cancelled;
 use lore_base::fs::lock::FSLock;
 use lore_error_set::prelude::*;
 
@@ -266,12 +267,15 @@ async fn lock_for_takeover(
     lock_stores_until(stores, Joining::Never, on_held, termination)
         .await
         .forward::<MoveError>("taking the stores of the external root")?
-        .ok_or_else(|| {
-            MoveError::internal(
-                "the takeover of the external root was cancelled while it waited for a shared \
-                 store, with nothing changed",
-            )
-        })
+        .map_or_else(
+            || {
+                Err(MoveError::from(Cancelled)).forward::<MoveError>(
+                    "waiting for a shared store to take over the external root, with nothing \
+                     changed",
+                )
+            },
+            Ok,
+        )
 }
 
 /// Writes `record` into `global`, once the takeover has listed what it gives up, and runs its
