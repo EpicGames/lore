@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use lore_base::error::AddressNotFound;
 use lore_base::types::Hash;
 use lore_transport::error::ProtocolError;
@@ -14,6 +16,7 @@ use tonic::Status;
 use tonic::service::Routes;
 use tower::ServiceBuilder;
 
+mod admin_client;
 mod environment_client;
 mod repository_client;
 mod revision_client;
@@ -37,15 +40,61 @@ fn test_connection() -> GRPCConnection {
 /// Serves `routes` on a loopback listener for the rest of the test, and returns the listener's
 /// address.
 pub(crate) async fn serve_on_loopback(routes: Routes) -> SocketAddr {
+    serve_counting_connections(routes).await.0
+}
+
+/// Serves `routes` as [`serve_on_loopback`] does, and returns the listener's address and the
+/// number of connections it has accepted.
+pub(crate) async fn serve_counting_connections(routes: Routes) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a loopback listener");
     let address = listener.local_addr().expect("the listener's address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = accepted.clone();
+    let incoming = TcpListenerStream::new(listener).inspect(move |_| {
+        counted.fetch_add(1, Ordering::AcqRel);
+    });
     lore_base::lore_spawn!(
         tonic::transport::Server::builder()
             .add_routes(routes)
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming(incoming)
     );
+    (address, accepted)
+}
+
+/// Forwards each connection to `backend`, and cuts the first once `cut` is notified.
+pub(crate) async fn cutting_proxy(
+    backend: SocketAddr,
+    cut: Arc<tokio::sync::Notify>,
+) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let address = listener.local_addr().expect("the listener's address");
+    lore_base::lore_spawn!(async move {
+        let mut cut = Some(cut);
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let mut outbound = tokio::net::TcpStream::connect(backend)
+                .await
+                .expect("reach the backend");
+            let cut = cut.take();
+            lore_base::lore_spawn!(async move {
+                let forward = tokio::io::copy_bidirectional(&mut inbound, &mut outbound);
+                match cut {
+                    Some(cut) => {
+                        tokio::select! {
+                            _ = forward => {}
+                            () = cut.notified() => {}
+                        }
+                    }
+                    None => {
+                        let _ = forward.await;
+                    }
+                }
+            });
+        }
+    });
     address
 }
 
@@ -64,6 +113,118 @@ pub(crate) async fn serve_logged(routes: Routes) -> (SocketAddr, Channel) {
             .layer(RequestLoggerLayer {})
             .service(channel),
     )
+}
+
+/// A loopback listener that accepts each connection and keeps it without answering, with its
+/// address and the connections it accepted.
+pub(crate) async fn unanswering_listener() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let address = listener.local_addr().expect("the listener's address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = accepted.clone();
+    lore_base::lore_spawn!(async move {
+        let mut kept = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            kept.push(socket);
+        }
+    });
+    (address, accepted)
+}
+
+/// A connect to a remote that accepts the connection and never answers its TLS handshake ends
+/// as `Disconnected` once [`CONNECT_ATTEMPT_TIMEOUT`] has passed.
+#[tokio::test]
+async fn a_connect_to_a_remote_that_never_answers_ends_as_disconnected() {
+    let (address, accepted) = unanswering_listener().await;
+
+    let started = std::time::Instant::now();
+    let connected = tokio::time::timeout(
+        CONNECT_ATTEMPT_TIMEOUT * 2,
+        connect(std::sync::Weak::new(), &format!("https://{address}"), false),
+    )
+    .await
+    .expect("the connect ends within its limit");
+
+    assert!(
+        matches!(connected, Err(ProtocolError::Disconnected(_))),
+        "{:?}",
+        connected.err()
+    );
+    assert!(
+        started.elapsed() >= CONNECT_ATTEMPT_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+/// A connect attempt whose caller's runtime shuts down goes on in its net-runtime task, whose
+/// timer that runtime does not hold: the remote's connection stays open past the shutdown, until
+/// the attempt ends at [`CONNECT_ATTEMPT_TIMEOUT`].
+#[test]
+fn a_connect_attempt_outlives_the_runtime_of_its_caller() {
+    let remote = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+    let address = remote.local_addr().expect("the listener's address");
+    let caller = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("the caller's runtime");
+    caller.spawn(async move {
+        let _ = connect(std::sync::Weak::new(), &format!("https://{address}"), false).await;
+    });
+    remote
+        .set_nonblocking(true)
+        .expect("a nonblocking listener");
+    let accepting = std::sync::Mutex::new(None);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the test's runtime")
+        .block_on(crate::quic::storage_service::test_server::wait_until(
+            || {
+                let accepted = remote.accept().ok();
+                let reached = accepted.is_some();
+                *accepting.lock().expect("the accepted connection") = accepted;
+                reached
+            },
+            "the connect attempt reaches the remote",
+        ));
+    let (mut accepted, _) = accepting
+        .into_inner()
+        .expect("the accepted connection")
+        .expect("the connect attempt reaches the remote");
+    caller.shutdown_timeout(std::time::Duration::from_secs(1));
+
+    accepted
+        .set_nonblocking(false)
+        .expect("a blocking connection");
+    accepted
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .expect("a read timeout");
+    let mut received = [0u8; 4096];
+    let closed = loop {
+        match std::io::Read::read(&mut accepted, &mut received) {
+            Ok(0) => break true,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(_) => break false,
+        }
+    };
+    assert!(
+        !closed,
+        "the connect attempt ended with its caller's runtime"
+    );
+}
+
+/// Whether `sites` holds one wait, made in this crate's gRPC client.
+pub(crate) fn one_wait_in_the_grpc_client(
+    sites: &[&'static std::panic::Location<'static>],
+) -> bool {
+    matches!(sites, [site] if site.file().replace('\\', "/").ends_with("src/grpc/mod.rs"))
 }
 
 /// An operation the remote answers is returned as-is, without reconnecting.
@@ -232,6 +393,17 @@ fn a_missing_address_round_trips_through_a_status() {
     );
 }
 
+/// A cancel of the call answers a peer with `CANCELLED`, and a peer's `CANCELLED` is not read as a
+/// cancel of the call.
+#[test]
+fn a_cancel_is_cancelled_on_the_wire_and_a_peers_cancelled_is_not_a_cancel() {
+    let status = Status::from(ProtocolError::from(lore_base::error::Cancelled));
+    assert_eq!(status.code(), tonic::Code::Cancelled);
+
+    let error = ProtocolError::from(status);
+    assert!(!error.is_cancelled(), "{error:?}");
+}
+
 /// The details are a trailer, so the round trip has to hold across the
 /// headers a peer actually reads.
 #[test]
@@ -254,6 +426,43 @@ fn a_missing_address_round_trips_through_the_headers() {
 fn unauthenticated_maps_to_not_authenticated() {
     let error = ProtocolError::from(Status::unauthenticated("authorization header required"));
     assert!(error.is_not_authenticated(), "{error:?}");
+}
+
+/// The error hyper gives a request queued on a connection that closes before taking it.
+pub(crate) async fn unsent_request_error() -> hyper::Error {
+    let (io, _peer) = tokio::io::duplex(1 << 16);
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(io),
+    )
+    .await
+    .expect("an HTTP/2 handshake");
+    let response = sender.send_request(http::Request::new(String::new()));
+    drop(connection);
+    response
+        .await
+        .expect_err("a request on a closed connection fails")
+}
+
+/// A call hyper cancels before it is sent is `Disconnected`, and a cancellation from the remote is
+/// not. A repository rename cancelled unsent is also `Disconnected`, while a remote cancellation
+/// reports an incomplete rename.
+#[tokio::test]
+async fn a_call_cancelled_unsent_is_disconnected() {
+    let unsent = Status::from_error(Box::new(unsent_request_error().await));
+    assert_eq!(unsent.code(), tonic::Code::Cancelled);
+    let error = ProtocolError::from(unsent);
+    assert!(error.is_disconnected(), "{error:?}");
+
+    let error = ProtocolError::from(Status::cancelled("cancelled by the remote"));
+    assert!(!error.is_disconnected(), "{error:?}");
+
+    let unsent = Status::from_error(Box::new(unsent_request_error().await));
+    let rename = rename_error(unsent);
+    assert!(rename.is_disconnected(), "{rename:?}");
+
+    let rename = rename_error(Status::cancelled("cancelled by the remote"));
+    assert!(rename.is_repository_rename_incomplete(), "{rename:?}");
 }
 
 /// A refusal keeps the remote's reason for it on its trace.

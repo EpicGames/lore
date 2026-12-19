@@ -37,7 +37,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
 use http::header::AUTHORIZATION;
+use lore_base::cancellation::unless_cancelled;
 use lore_base::error::AddressNotFound;
+use lore_base::error::Cancelled;
 use lore_base::lore_debug;
 use lore_base::lore_info;
 use lore_base::lore_trace;
@@ -52,6 +54,7 @@ use tonic::body::Body;
 use tonic::codegen::InterceptedService;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
+use tonic::transport::Endpoint;
 use tower::Layer;
 use tower::Service;
 use tower::ServiceBuilder;
@@ -60,6 +63,7 @@ use url::Url;
 use crate::auth::AuthEndpoint;
 use crate::auth::exchange::auth_exchange;
 use crate::auth::exchange::auth_exchange_custom_resource;
+use crate::auth::exchange::try_auth_exchange;
 use crate::connection::Connection;
 use crate::connection::RECONNECT_MAX_ATTEMPTS;
 use crate::connection::RECONNECT_MAX_DELAY;
@@ -86,7 +90,13 @@ pub const REVISION_LIST_STRATEGY_HEADER: &str = "x-lore-revision-list-strategy";
 const RETRY_START_BACKOFF_MS: u64 = 50;
 const RETRY_MAX_BACKOFF_MS: u64 = 10_000;
 const RETRY_MAX_ATTEMPTS: usize = 60;
-const GRPC_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// How long the transport connect of a gRPC connection may take: the TCP connect, or the connect
+/// to the socket `LORE_UDS_SOCKET` names.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a whole gRPC connect attempt may take: the name lookup, the transport connect, the TLS
+/// handshake and the HTTP/2 handshake together.
+#[lore_macro::test_pub]
+pub(crate) const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn grpc_retry() -> crate::util::Retry {
     crate::util::retry(
@@ -105,6 +115,42 @@ pub struct GRPCAuth {
 }
 
 impl GRPCAuth {
+    fn from_tokens(
+        auth_endpoint: &AuthEndpoint,
+        remote_domain: String,
+        (authentication_token, authorization_token, resolved_identity): (String, String, String),
+        repository: RepositoryId,
+        credentials: &Arc<SuppliedCredentials>,
+        rotated: tokio::sync::watch::Receiver<u64>,
+    ) -> Arc<parking_lot::RwLock<Self>> {
+        let auth = Arc::new(parking_lot::RwLock::new(GRPCAuth {
+            remote_domain: remote_domain.clone(),
+            authentication_token,
+            authorization_token,
+            refresher: None,
+        }));
+
+        let auth_ref = Arc::downgrade(&auth);
+        let refresher = Some(lore_base::runtime::outside_call(|| {
+            lore_base::lore_spawn_net!(grpc_auth_refresher(
+                auth_ref,
+                auth_endpoint.clone(),
+                remote_domain,
+                resolved_identity,
+                repository,
+                credentials.clone(),
+                rotated,
+            ))
+        }));
+
+        {
+            let mut auth = auth.write();
+            auth.refresher = refresher;
+        }
+
+        auth
+    }
+
     async fn new(
         auth_endpoint: &AuthEndpoint,
         remote_domain: &str,
@@ -118,7 +164,7 @@ impl GRPCAuth {
         // tokens derived here would stand until the next scheduled refresh.
         let ((identity_token, access_token), rotated) = credentials.tokens_and_signal();
 
-        let (authentication_token, authorization_token, resolved_identity) = auth_exchange(
+        let tokens = auth_exchange(
             auth_endpoint,
             &remote_domain,
             identity,
@@ -128,30 +174,45 @@ impl GRPCAuth {
         )
         .await;
 
-        let auth = Arc::new(parking_lot::RwLock::new(GRPCAuth {
-            remote_domain: remote_domain.clone(),
-            authentication_token,
-            authorization_token,
-            refresher: None,
-        }));
-
-        let auth_ref = Arc::downgrade(&auth);
-        let refresher = Some(lore_base::lore_spawn_net!(grpc_auth_refresher(
-            auth_ref,
-            auth_endpoint.clone(),
+        Self::from_tokens(
+            auth_endpoint,
             remote_domain,
-            resolved_identity,
+            tokens,
             repository,
-            credentials.clone(),
+            credentials,
             rotated,
-        )));
+        )
+    }
 
-        {
-            let mut auth = auth.write();
-            auth.refresher = refresher;
-        }
+    async fn try_new(
+        auth_endpoint: &AuthEndpoint,
+        remote_domain: &str,
+        identity: &str,
+        repository: RepositoryId,
+        credentials: &Arc<SuppliedCredentials>,
+    ) -> Result<Arc<parking_lot::RwLock<Self>>, ProtocolError> {
+        let remote_domain = remote_domain.to_string();
+        let ((identity_token, access_token), rotated) = credentials.tokens_and_signal();
 
-        auth
+        let tokens = try_auth_exchange(
+            auth_endpoint,
+            &remote_domain,
+            identity,
+            repository,
+            &identity_token,
+            &access_token,
+        )
+        .await
+        .forward::<ProtocolError>("exchanging repository authorization")?;
+
+        Ok(Self::from_tokens(
+            auth_endpoint,
+            remote_domain,
+            tokens,
+            repository,
+            credentials,
+            rotated,
+        ))
     }
 
     /// Builds a `GRPCAuth` whose authorization token is scoped to an arbitrary
@@ -189,8 +250,8 @@ impl GRPCAuth {
         }));
 
         let auth_ref = Arc::downgrade(&auth);
-        let refresher = Some(lore_base::lore_spawn_net!(
-            grpc_auth_refresher_custom_resource(
+        let refresher = Some(lore_base::runtime::outside_call(|| {
+            lore_base::lore_spawn_net!(grpc_auth_refresher_custom_resource(
                 auth_ref,
                 auth_endpoint.clone(),
                 remote_domain,
@@ -198,8 +259,8 @@ impl GRPCAuth {
                 resource_id.to_string(),
                 credentials.clone(),
                 rotated,
-            )
-        ));
+            ))
+        }));
 
         {
             let mut auth = auth.write();
@@ -471,21 +532,20 @@ type ResourceId = String;
 /// and vice versa. See `lore_transport::connection::FromSuppliedCredentials`.
 type FromSuppliedCredentials = bool;
 
+type AuthCacheKey = (
+    AuthUrl,
+    UserIdentity,
+    ResourceId,
+    FromSuppliedCredentials,
+    crate::connection::CredentialStore,
+);
+
 #[lore_macro::test_pub]
 pub struct GRPCConnection {
     connection: Weak<Connection>,
     remote_url: Url,
     channel: parking_lot::RwLock<Channel>,
-    auth: DashMap<
-        (
-            AuthUrl,
-            UserIdentity,
-            ResourceId,
-            FromSuppliedCredentials,
-            crate::connection::CredentialStore,
-        ),
-        GRPCAuthRef,
-    >,
+    auth: DashMap<AuthCacheKey, GRPCAuthRef>,
     reconnect: AtomicU32,
     reconnector: Semaphore,
 }
@@ -505,8 +565,64 @@ impl GRPCConnection {
         }
     }
 
+    #[cfg(feature = "test-util")]
+    pub fn reconnect_epoch(&self) -> u32 {
+        self.reconnect.load(Ordering::Relaxed)
+    }
+
     pub fn channel(&self) -> Channel {
         self.channel.read().clone()
+    }
+
+    fn auth_cache_key(
+        auth_endpoint: &AuthEndpoint,
+        identity: &str,
+        resource: String,
+        credentials: &SuppliedCredentials,
+    ) -> AuthCacheKey {
+        (
+            auth_endpoint.url.clone(),
+            identity.to_string(),
+            resource,
+            credentials.from_supplied_credentials(),
+            crate::connection::credential_store(),
+        )
+    }
+
+    /// Obtains authorization for `repository`, returning the exchange failure rather than caching
+    /// an empty token.
+    ///
+    /// A cached entry with an empty authorization token on an authenticated endpoint is treated as
+    /// a miss and exchanged again.
+    pub async fn try_repository_authz(
+        &self,
+        auth_endpoint: &AuthEndpoint,
+        identity: &str,
+        repository: RepositoryId,
+        credentials: &Arc<SuppliedCredentials>,
+    ) -> Result<GRPCAuthRef, ProtocolError> {
+        let key =
+            Self::auth_cache_key(auth_endpoint, identity, repository.to_string(), credentials);
+
+        if let Some(auth) = self.auth.get(&key) {
+            let needs_authz = !auth_endpoint.is_none() && !repository.is_zero();
+            let has_authz = !auth.read().authorization_token.is_empty();
+            if !needs_authz || has_authz {
+                return Ok(auth.clone());
+            }
+        }
+
+        let auth = GRPCAuth::try_new(
+            auth_endpoint,
+            self.remote_url.host_str().unwrap_or_default(),
+            identity,
+            repository,
+            credentials,
+        )
+        .await?;
+
+        self.auth.insert(key, auth.clone());
+        Ok(auth)
     }
 
     pub async fn repository_authz(
@@ -516,13 +632,8 @@ impl GRPCConnection {
         repository: RepositoryId,
         credentials: &Arc<SuppliedCredentials>,
     ) -> GRPCAuthRef {
-        let key = (
-            auth_endpoint.url.clone(),
-            identity.to_string(),
-            repository.to_string(),
-            credentials.from_supplied_credentials(),
-            crate::connection::credential_store(),
-        );
+        let key =
+            Self::auth_cache_key(auth_endpoint, identity, repository.to_string(), credentials);
 
         if let Some(auth) = self.auth.get(&key) {
             return auth.clone();
@@ -552,13 +663,7 @@ impl GRPCConnection {
         resource: &str,
         credentials: &Arc<SuppliedCredentials>,
     ) -> GRPCAuthRef {
-        let key = (
-            auth_endpoint.url.clone(),
-            identity.to_string(),
-            resource.to_string(),
-            credentials.from_supplied_credentials(),
-            crate::connection::credential_store(),
-        );
+        let key = Self::auth_cache_key(auth_endpoint, identity, resource.to_string(), credentials);
 
         if let Some(auth) = self.auth.get(&key) {
             return auth.clone();
@@ -577,8 +682,19 @@ impl GRPCConnection {
         auth
     }
 
+    /// Replaces the channel of epoch `reconnect_id` with a new one, or answers the one another
+    /// caller replaced it with, waiting for the reconnect permit and between attempts to their end.
     pub async fn reconnect(&self, reconnect_id: u32) -> Result<Channel, ProtocolError> {
-        let _permit = self.reconnector.acquire().await;
+        self.reconnect_waiting::<ToItsEnd>(reconnect_id).await
+    }
+
+    /// [`Self::reconnect`], with its wait for the reconnect permit and its waits between attempts
+    /// made as `W` makes them.
+    async fn reconnect_waiting<W: ReconnectWait>(
+        &self,
+        reconnect_id: u32,
+    ) -> Result<Channel, ProtocolError> {
+        let _permit = W::wait(self.reconnector.acquire()).await?;
 
         let current_reconnect_id = self.reconnect.load(Ordering::Relaxed);
         if current_reconnect_id == 0 {
@@ -628,7 +744,7 @@ impl GRPCConnection {
                 }
                 Err(err) => {
                     lore_debug!("Reconnect attempt failed: {err}");
-                    if !retry.wait().await {
+                    if !W::wait(retry.wait()).await? {
                         lore_debug!("Reconnect attempts exhausted, giving up");
                         // Indicate that any pending commands entering this flow should give up
                         self.reconnect.store(0, Ordering::Relaxed);
@@ -642,6 +758,39 @@ impl GRPCConnection {
 
             retry_count += 1;
         }
+    }
+}
+
+/// How [`GRPCConnection::reconnect_waiting`] waits for the reconnect permit and between attempts,
+/// the waits of a reconnect that hold nothing part way.
+trait ReconnectWait {
+    /// `wait`, run as the reconnect waits.
+    #[cfg_attr(feature = "test-util", track_caller)]
+    fn wait<F: Future + Send>(wait: F)
+    -> impl Future<Output = Result<F::Output, Cancelled>> + Send;
+}
+
+/// A reconnect wait that runs to its end.
+struct ToItsEnd;
+
+impl ReconnectWait for ToItsEnd {
+    fn wait<F: Future + Send>(
+        wait: F,
+    ) -> impl Future<Output = Result<F::Output, Cancelled>> + Send {
+        futures::FutureExt::map(wait, Ok)
+    }
+}
+
+/// A reconnect wait that gives way to a cancel of the current call, as [`unless_cancelled`] does,
+/// with `Cancelled`. A connect attempt in flight runs to its end first, up to
+/// [`CONNECT_ATTEMPT_TIMEOUT`], and where it connects, the reconnect answers its channel.
+struct GivingWay;
+
+impl ReconnectWait for GivingWay {
+    fn wait<F: Future + Send>(
+        wait: F,
+    ) -> impl Future<Output = Result<F::Output, Cancelled>> + Send {
+        unless_cancelled(wait)
     }
 }
 
@@ -669,11 +818,9 @@ async fn lock_connection(remote_url: &Url) -> Arc<RwLock<Weak<GRPCConnection>>> 
 const HTTP2_KEEP_ALIVE_INTERVAL: u64 = 30;
 const HTTP2_KEEP_ALIVE_TIMEOUT: u64 = 20;
 
-async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
-    let mut endpoint =
-        tonic::transport::Channel::from_shared(crate::uds::channel_uri(remote.to_string()))
-            .internal_with(|| format!("connect: {remote}"))?;
-
+/// `endpoint` with HTTP/2 keep-alive pings, so a connection that has died without closing fails
+/// the requests on it rather than holding them.
+pub(crate) fn with_keep_alive(endpoint: Endpoint) -> Endpoint {
     let keep_alive_interval = std::env::var("LORE_HTTP2_KEEP_ALIVE_INTERVAL")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -682,9 +829,20 @@ async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(HTTP2_KEEP_ALIVE_TIMEOUT);
-    endpoint = endpoint
+    endpoint
         .http2_keep_alive_interval(Duration::from_secs(keep_alive_interval))
-        .keep_alive_timeout(Duration::from_secs(keep_alive_timeout));
+        .keep_alive_timeout(Duration::from_secs(keep_alive_timeout))
+}
+
+/// Opens a channel to `remote`. The name lookup, the transport connect, the TLS handshake and the
+/// HTTP/2 handshake together take at most [`CONNECT_ATTEMPT_TIMEOUT`], and the transport connect
+/// alone at most [`CONNECT_TIMEOUT`], in a net-runtime task that ends itself at the whole limit and
+/// is joined; a remote not reached within it fails as `Disconnected`.
+async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
+    let mut endpoint = with_keep_alive(
+        tonic::transport::Channel::from_shared(crate::uds::channel_uri(remote.to_string()))
+            .internal_with(|| format!("connect: {remote}"))?,
+    );
 
     if endpoint.uri().scheme_str() == Some("https") {
         endpoint = endpoint
@@ -698,17 +856,18 @@ async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
 
     lore_trace!("Set user agent to {user_agent}");
 
-    endpoint = endpoint.connect_timeout(Duration::from_secs(GRPC_CONNECT_TIMEOUT_SECS));
+    endpoint = endpoint.connect_timeout(CONNECT_TIMEOUT);
 
     // Connect from a net-runtime task so the hyper/h2 driver tasks the
     // connection spawns are bound to the net runtime, isolated from compute and
     // file-I/O continuations on the core runtime.
-    let channel = match lore_base::lore_spawn_net!(crate::uds::connect_channel(endpoint))
+    let channel = match lore_base::lore_spawn_net!(connect_channel_within_limit(endpoint))
         .await
         .internal_with(|| format!("gRPC connection task to {remote}"))?
     {
-        Ok(channel) => channel,
-        Err(err) => return Err(unreached(remote, &err)),
+        Ok(Ok(channel)) => channel,
+        Ok(Err(err)) => return Err(unreached(remote, &err)),
+        Err(elapsed) => return Err(unreached(remote, &elapsed)),
     };
 
     let channel = ServiceBuilder::new()
@@ -716,6 +875,26 @@ async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
         .service(channel);
 
     Ok(channel)
+}
+
+/// The channel [`crate::uds::connect_channel`] opens over `endpoint`, or `Elapsed` once
+/// [`CONNECT_ATTEMPT_TIMEOUT`] has passed. The timer is made at the first poll, on the runtime that
+/// polls it, and `endpoint` is held only until then.
+fn connect_channel_within_limit(
+    endpoint: tonic::transport::Endpoint,
+) -> impl Future<
+    Output = Result<
+        Result<tonic::transport::Channel, tonic::transport::Error>,
+        tokio::time::error::Elapsed,
+    >,
+> + Send
++ 'static {
+    futures::FutureExt::flatten(futures::future::lazy(move |_| {
+        tokio::time::timeout(
+            CONNECT_ATTEMPT_TIMEOUT,
+            crate::uds::connect_channel(endpoint),
+        )
+    }))
 }
 
 /// `Disconnected`, so the reconnect paths engage, for `remote` not reached for `reason`, which the
@@ -851,10 +1030,13 @@ pub(crate) fn carries_branch_advanced(status: &Status) -> bool {
     status.details().len() == size_of::<Hash>()
 }
 
+/// Waits out the throttled answer `status`, `RESOURCE_EXHAUSTED`, while `retry` allows another
+/// attempt, and otherwise fails with the error `status` maps to. The wait gives way to a cancel of
+/// the current call, with `Cancelled`.
 async fn handle_error(retry: &mut crate::util::Retry, status: Status) -> Result<(), ProtocolError> {
     match status.code() {
         tonic::Code::ResourceExhausted => {
-            if !retry.wait().await {
+            if !unless_cancelled(retry.wait()).await? {
                 return Err(ProtocolError::from(status));
             }
         }
@@ -1146,24 +1328,26 @@ struct GRPCAdmin {
 }
 
 impl GRPCAdmin {
-    async fn reconnect(&self, reconnect_id: u32) -> Result<(), ProtocolError> {
-        let channel = self.connection.reconnect(reconnect_id).await?;
-
-        let mut lock = self.client.write().await;
-        *lock = admin_client::AdminService::new(
-            channel,
-            self.repository,
-            self.connection
-                .repository_authz(
+    /// Rebuilds the client as [`rebuild_client`] does, with a reconnect that runs to its end: the
+    /// request that lost the channel changes the remote, which may have applied it.
+    fn reconnect(
+        &self,
+        reconnect_id: u32,
+    ) -> impl Future<Output = Result<(), ProtocolError>> + Send + '_ {
+        rebuild_client::<ToItsEnd, _, _>(
+            &self.connection,
+            reconnect_id,
+            &self.client,
+            move || {
+                self.connection.repository_authz(
                     &self.auth_endpoint,
                     self.identity.as_str(),
                     self.repository,
                     &self.credentials,
                 )
-                .await,
-        );
-
-        Ok(())
+            },
+            move |channel, auth| admin_client::AdminService::new(channel, self.repository, auth),
+        )
     }
 }
 
@@ -1244,6 +1428,22 @@ where
         Box::pin(rebuild(reconnect_id)).await?;
     }
     Err(E::from(ProtocolError::from(lore_base::error::Disconnected)))
+}
+
+/// Reconnects `connection` from epoch `reconnect_id` with its waits made as `W` makes them, then,
+/// holding the write lock on `client`, stores `build` of the new channel and the authorization
+/// `authorize` makes. Once the reconnect answers, the rebuild runs to its end.
+async fn rebuild_client<W: ReconnectWait, C, A: Future<Output = GRPCAuthRef>>(
+    connection: &GRPCConnection,
+    reconnect_id: u32,
+    client: &RwLock<C>,
+    authorize: impl FnOnce() -> A,
+    build: impl FnOnce(Channel, GRPCAuthRef) -> C,
+) -> Result<(), ProtocolError> {
+    let channel = connection.reconnect_waiting::<W>(reconnect_id).await?;
+    let mut lock = client.write().await;
+    *lock = build(channel, authorize().await);
+    Ok(())
 }
 
 /// An error that tells a dropped connection, which a reconnect may clear, from the remote's
@@ -1496,24 +1696,28 @@ struct GRPCRevision {
 }
 
 impl GRPCRevision {
-    async fn reconnect(&self, reconnect_id: u32) -> Result<(), ProtocolError> {
-        let channel = self.connection.reconnect(reconnect_id).await?;
-
-        let mut lock = self.client.write().await;
-        *lock = revision_client::RevisionService::new(
-            channel,
-            self.repository,
-            self.connection
-                .repository_authz(
+    /// Rebuilds the client as [`rebuild_client`] does, with a reconnect whose waits give way to a
+    /// cancel of the current call.
+    fn reconnect(
+        &self,
+        reconnect_id: u32,
+    ) -> impl Future<Output = Result<(), ProtocolError>> + Send + '_ {
+        rebuild_client::<GivingWay, _, _>(
+            &self.connection,
+            reconnect_id,
+            &self.client,
+            move || {
+                self.connection.repository_authz(
                     &self.auth_endpoint,
                     self.identity.as_str(),
                     self.repository,
                     &self.credentials,
                 )
-                .await,
-        );
-
-        Ok(())
+            },
+            move |channel, auth| {
+                revision_client::RevisionService::new(channel, self.repository, auth)
+            },
+        )
     }
 }
 
@@ -1674,62 +1878,68 @@ struct GRPCRepository {
 }
 
 impl GRPCRepository {
-    async fn reconnect(&self, reconnect_id: u32) -> Result<(), ProtocolError> {
-        let channel = self.connection.reconnect(reconnect_id).await?;
-
-        let mut lock = self.client.write().await;
-        *lock = repository_client::RepositoryService::new(
-            channel,
-            self.connection
-                .repository_authz(
+    /// Rebuilds the client as [`rebuild_client`] does, with a reconnect whose waits give way to a
+    /// cancel of the current call.
+    fn reconnect(
+        &self,
+        reconnect_id: u32,
+    ) -> impl Future<Output = Result<(), ProtocolError>> + Send + '_ {
+        rebuild_client::<GivingWay, _, _>(
+            &self.connection,
+            reconnect_id,
+            &self.client,
+            move || {
+                self.connection.repository_authz(
                     &self.auth_endpoint,
                     self.identity.as_str(),
                     RepositoryId::default(),
                     &self.credentials,
                 )
-                .await,
-        );
-
-        Ok(())
+            },
+            repository_client::RepositoryService::new,
+        )
     }
 
-    /// A client for the calls about `repository` on the OIDC path: they carry the
-    /// partition's authorization token, as the partition services do, since a Tier 2
-    /// server authorizes them from its partition grant. `None` on the gRPC path, where the login token is
-    /// checked online and these calls keep it.
-    async fn partition_client(
+    /// The partition's authorization for calls about `repository` on the OIDC path: they carry it,
+    /// as the partition services do, since a Tier 2 server authorizes them from its partition grant.
+    /// `None` on the gRPC path, where the login token is checked online and these calls keep it.
+    async fn partition_authz(
         &self,
         repository: RepositoryId,
-    ) -> Option<repository_client::RepositoryService<AuthzInterceptor>> {
+    ) -> Result<Option<GRPCAuthRef>, ProtocolError> {
         if !self
             .auth_endpoint
             .url
             .starts_with(crate::auth::oidc::SCHEME_PREFIX)
         {
-            return None;
+            return Ok(None);
         }
-        Some(self.authorized_client(repository).await)
+        Ok(Some(self.repository_authz(repository).await?))
     }
 
-    /// A client for the calls about `repository` that name the repository in their metadata and
-    /// carry its authorization token, as the revision service's calls do.
-    async fn authorized_client(
+    async fn repository_authz(
         &self,
         repository: RepositoryId,
-    ) -> repository_client::RepositoryService<AuthzInterceptor> {
-        let auth = self
-            .connection
-            .repository_authz(
+    ) -> Result<GRPCAuthRef, ProtocolError> {
+        self.connection
+            .try_repository_authz(
                 &self.auth_endpoint,
                 self.identity.as_str(),
                 repository,
                 &self.credentials,
             )
-            .await;
+            .await
+    }
+
+    fn authorized_client(
+        &self,
+        repository: RepositoryId,
+        auth: &GRPCAuthRef,
+    ) -> repository_client::RepositoryService<AuthzInterceptor> {
         repository_client::RepositoryService::for_partition(
             self.connection.channel(),
             repository,
-            auth,
+            auth.clone(),
         )
     }
 }
@@ -1770,11 +1980,12 @@ impl Repository for GRPCRepository {
     }
 
     async fn delete(&self, id: RepositoryId) -> Result<(), ProtocolError> {
+        let auth = self.partition_authz(id).await?;
         with_reconnect(
             &self.connection,
             || async {
-                match self.partition_client(id).await {
-                    Some(client) => client.delete(id).await,
+                match &auth {
+                    Some(auth) => self.authorized_client(id, auth).delete(id).await,
                     None => self.client.read().await.delete(id).await,
                 }
             },
@@ -1784,11 +1995,12 @@ impl Repository for GRPCRepository {
     }
 
     async fn rename(&self, id: RepositoryId, name: &str) -> Result<(), RepositoryRenameError> {
+        let auth = self.partition_authz(id).await?;
         with_reconnect(
             &self.connection,
             || async {
-                match self.partition_client(id).await {
-                    Some(client) => client.rename(id, name).await,
+                match &auth {
+                    Some(auth) => self.authorized_client(id, auth).rename(id, name).await,
                     None => self.client.read().await.rename(id, name).await,
                 }
             },
@@ -1820,11 +2032,12 @@ impl Repository for GRPCRepository {
     }
 
     async fn metadata_get(&self, id: RepositoryId) -> Result<Hash, ProtocolError> {
+        let auth = self.partition_authz(id).await?;
         with_reconnect(
             &self.connection,
             || async {
-                match self.partition_client(id).await {
-                    Some(client) => client.metadata_get(id).await,
+                match &auth {
+                    Some(auth) => self.authorized_client(id, auth).metadata_get(id).await,
                     None => self.client.read().await.metadata_get(id).await,
                 }
             },
@@ -1839,11 +2052,16 @@ impl Repository for GRPCRepository {
         expected: Hash,
         new: Hash,
     ) -> Result<MetadataSetResult, ProtocolError> {
+        let auth = self.partition_authz(id).await?;
         with_reconnect(
             &self.connection,
             || async {
-                match self.partition_client(id).await {
-                    Some(client) => client.metadata_set(id, expected, new).await,
+                match &auth {
+                    Some(auth) => {
+                        self.authorized_client(id, auth)
+                            .metadata_set(id, expected, new)
+                            .await
+                    }
                     None => {
                         self.client
                             .read()
@@ -1864,11 +2082,11 @@ impl Repository for GRPCRepository {
         id: ScopeId,
         name: &str,
     ) -> Result<Scope, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
         with_reconnect(
             &self.connection,
             || async {
-                self.authorized_client(repository)
-                    .await
+                self.authorized_client(repository, &auth)
                     .scope_create(id, name)
                     .await
             },
@@ -1882,12 +2100,30 @@ impl Repository for GRPCRepository {
         repository: RepositoryId,
         query: ScopeQuery<'_>,
     ) -> Result<Scope, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
         with_reconnect(
             &self.connection,
             || async {
-                self.authorized_client(repository)
-                    .await
+                self.authorized_client(repository, &auth)
                     .scope_get(query)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_get_counted(
+        &self,
+        repository: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<ScopeLookup, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
+        with_reconnect(
+            &self.connection,
+            || async {
+                self.authorized_client(repository, &auth)
+                    .scope_get_counted(query)
                     .await
             },
             |reconnect_id| self.reconnect(reconnect_id),
@@ -1901,11 +2137,11 @@ impl Repository for GRPCRepository {
         id: ScopeId,
         name: &str,
     ) -> Result<Scope, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
         with_reconnect(
             &self.connection,
             || async {
-                self.authorized_client(repository)
-                    .await
+                self.authorized_client(repository, &auth)
                     .scope_rename(id, name)
                     .await
             },
@@ -1919,12 +2155,30 @@ impl Repository for GRPCRepository {
         repository: RepositoryId,
         id: ScopeId,
     ) -> Result<Scope, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
         with_reconnect(
             &self.connection,
             || async {
-                self.authorized_client(repository)
-                    .await
+                self.authorized_client(repository, &auth)
                     .scope_archive(id)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_purge(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+    ) -> Result<(), ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
+        with_reconnect(
+            &self.connection,
+            || async {
+                self.authorized_client(repository, &auth)
+                    .scope_purge(id)
                     .await
             },
             |reconnect_id| self.reconnect(reconnect_id),
@@ -1944,24 +2198,26 @@ struct GRPCLock {
 }
 
 impl GRPCLock {
-    async fn reconnect(&self, reconnect_id: u32) -> Result<(), ProtocolError> {
-        let channel = self.connection.reconnect(reconnect_id).await?;
-
-        let mut lock = self.client.write().await;
-        *lock = lock_client::LockService::new(
-            channel,
-            self.repository,
-            self.connection
-                .repository_authz(
+    /// Rebuilds the client as [`rebuild_client`] does, with a reconnect whose waits give way to a
+    /// cancel of the current call.
+    fn reconnect(
+        &self,
+        reconnect_id: u32,
+    ) -> impl Future<Output = Result<(), ProtocolError>> + Send + '_ {
+        rebuild_client::<GivingWay, _, _>(
+            &self.connection,
+            reconnect_id,
+            &self.client,
+            move || {
+                self.connection.repository_authz(
                     &self.auth_endpoint,
                     self.identity.as_str(),
                     self.repository,
                     &self.credentials,
                 )
-                .await,
-        );
-
-        Ok(())
+            },
+            move |channel, auth| lock_client::LockService::new(channel, self.repository, auth),
+        )
     }
 }
 
