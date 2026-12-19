@@ -10,6 +10,7 @@ import pytest
 
 from error_types import (
     FileAlreadyExist,
+    ImproperArgumentsError,
     LocalChanges,
     BranchDivergedError,
     ProtectedError,
@@ -791,6 +792,136 @@ def test_sync_aborted_by_local_change_writes_nothing(new_lore_repo):
     assert find_status_entry(entries, edited) is not None, (
         "the local edit must still be reported after the sync aborts"
     )
+
+
+def _clone_behind_with_local_changes(new_lore_repo) -> Lore:
+    """A clone one revision behind its remote, holding a local change at paths the next revision
+    changes and at paths it leaves alone.
+
+    The next revision modifies `edited.txt`, `removed.txt` and `other.txt`, adds `added.txt` and
+    deletes `dropped.txt`. The clone has edited `edited.txt`, `untouched.txt` and `dropped.txt`,
+    deleted `removed.txt` and written an untracked `added.txt` and `local.txt`.
+    """
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push(
+        "Base",
+        {
+            "edited.txt": "base edited\n",
+            "untouched.txt": "base untouched\n",
+            "removed.txt": "base removed\n",
+            "other.txt": "base other\n",
+            "dropped.txt": "base dropped\n",
+        },
+    )
+    clone: Lore = repo.clone()
+
+    repo.write_files(
+        {
+            "edited.txt": "incoming edited\n",
+            "removed.txt": "incoming removed\n",
+            "other.txt": "incoming other\n",
+            "added.txt": "incoming added\n",
+        }
+    )
+    repo.remove_file("dropped.txt")
+    repo.stage(".", scan=True)
+    repo.commit("Incoming")
+    repo.push()
+
+    clone.write_files(
+        {
+            "edited.txt": "local edited\n",
+            "untouched.txt": "local untouched\n",
+            "dropped.txt": "local dropped\n",
+            "added.txt": "local added\n",
+            "local.txt": "local only\n",
+        }
+    )
+    clone.remove_file("removed.txt")
+    return clone
+
+
+def _status_actions(repo: Lore) -> dict[str, str]:
+    """The action a scan of the working tree reports for each path with a local change."""
+    actions = {}
+    for line in repo.status(scan=True).splitlines():
+        action, _, path = line.partition(" ")
+        if action in ("A", "M", "D"):
+            actions[to_posix(path.strip())] = action
+    return actions
+
+
+@pytest.mark.smoke
+def test_sync_forwarding_changes_keeps_every_local_change(new_lore_repo):
+    """A sync forwarding local changes leaves each local edit, added file and deletion as the
+    user has it, whether or not the revision changes the path, and brings the rest of the
+    revision. Each kept change is a local change against the revision synced to: a kept edit or
+    added file reads as modified where the revision holds the path, and as untracked where the
+    revision deletes it, and a kept deletion as deleted."""
+    clone = _clone_behind_with_local_changes(new_lore_repo)
+
+    with pytest.raises(LocalChanges):
+        clone.sync()
+    clone.sync(forward_changes=True)
+
+    assert clone.read_files() == {
+        "edited.txt": "local edited\n",
+        "untouched.txt": "local untouched\n",
+        "other.txt": "incoming other\n",
+        "added.txt": "local added\n",
+        "local.txt": "local only\n",
+        "dropped.txt": "local dropped\n",
+    }
+    assert "On branch main revision 2 ->" in clone.status()
+    assert _status_actions(clone) == {
+        "edited.txt": "M",
+        "untouched.txt": "M",
+        "added.txt": "M",
+        "removed.txt": "D",
+        "local.txt": "A",
+        "dropped.txt": "A",
+    }
+
+
+@pytest.mark.own_vfs("a virtual clone on SWFS also writes the revision's file at the path the move leads to, where an ordinary clone leaves the move undone")
+@pytest.mark.smoke
+@pytest.mark.parametrize("modified", [False, True], ids=["move", "move and modify"])
+def test_sync_forwarding_changes_keeps_a_locally_edited_file_a_move_carries_away(
+    new_lore_repo, modified
+):
+    """A sync forwarding local changes leaves a move of a locally edited file undone: the file
+    stays at the path it is moved from, reading as untracked, and the path it is moved to holds
+    nothing, reading as deleted."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"moved/from.txt": "base\n", "other.txt": "o\n"})
+    clone: Lore = repo.clone()
+    _commit_move(repo, modified)
+    clone.write_files({"moved/from.txt": "locally edited\n"})
+
+    clone.sync(forward_changes=True)
+
+    assert clone.read_files() == {"moved/from.txt": "locally edited\n", "other.txt": "o\n"}
+    assert _status_actions(clone) == {"moved/from.txt": "A", "moved/to.txt": "D"}
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "arguments",
+    [["sync", "--forward-changes", "--force"], ["--force", "sync", "--forward-changes"]],
+    ids=["force after the command", "force before the command"],
+)
+def test_sync_forwarding_changes_is_refused_with_force(new_lore_repo, arguments):
+    """Keeping local changes and overwriting them are opposite requests, so a sync given both is
+    refused as a usage error, wherever `--force` stands, and changes nothing."""
+    clone = _clone_behind_with_local_changes(new_lore_repo)
+    before = clone.read_files()
+
+    with pytest.raises(ImproperArgumentsError) as refused:
+        clone.run(arguments)
+
+    assert refused.value.returncode == 2
+    assert clone.read_files() == before
+    assert "On branch main revision 1 ->" in clone.status()
 
 
 @pytest.mark.own_vfs("counts the hash checks and modified-time matches a scan of an ordinary working tree makes, where a virtual clone's status diffs by address")

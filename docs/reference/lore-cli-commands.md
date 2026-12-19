@@ -1331,7 +1331,9 @@ Synchronize to a given state of a repository
 
 ###### **Options:**
 
-* `--forward-changes` — Fast forward any local changes if syncing to a local revision
+* `--forward-changes` — Keep local changes: where the revision changes, deletes or moves a file that is modified,
+  added or deleted locally, leave the local file as it is and apply the rest of the revision. Without it such a sync is
+  refused. Cannot be combined with `--force`, which overwrites local changes
 * `--reset` — Reset any local modified files to match the incoming revision
 * `--root-file <path>` — Root files for dependency-based selective sync (only sync changes for these files and their
   dependencies, and the whole folder that replaces a link they lie in). A root file inside a link is skipped. Don't
@@ -2804,7 +2806,9 @@ Synchronize to a repository state
 
 ###### **Options:**
 
-* `--forward-changes` — Fast forward any local changes if syncing to a local revision
+* `--forward-changes` — Keep local changes: where the revision changes, deletes or moves a file that is modified,
+  added or deleted locally, leave the local file as it is and apply the rest of the revision. Without it such a sync is
+  refused. Cannot be combined with `--force`, which overwrites local changes
 * `--reset` — Reset any local modified files to match the incoming revision
 * `--root-file <path>` — Root files for dependency-based selective sync (only sync changes for these files and their
   dependencies, and the whole folder that replaces a link they lie in). A root file inside a link is skipped. Don't
