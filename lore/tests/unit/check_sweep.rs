@@ -46,8 +46,11 @@ use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
 
+mod clone;
+mod create;
 mod flush_and_gc;
 mod revision_tree;
+mod served_remote;
 mod storage;
 mod storage_open;
 
@@ -176,6 +179,39 @@ fn distinct_sites(
     sites: &[&'static std::panic::Location<'static>],
 ) -> BTreeMap<String, &'static std::panic::Location<'static>> {
     sites.iter().map(|&site| (site.to_string(), site)).collect()
+}
+
+/// Stops a call once at each of `sites`: in up to [`PASSES`] passes, runs `stop_at` with each site
+/// the call has not stopped at yet, which runs the call with the sweep set to stop it there and
+/// answers the site the sweep stopped it at, if any, and fails for a site no pass stopped it at.
+async fn stop_once_at_each(
+    sites: &BTreeMap<String, &'static std::panic::Location<'static>>,
+    mut stop_at: impl AsyncFnMut(&'static std::panic::Location<'static>) -> Option<String>,
+) {
+    let mut stopped = BTreeSet::new();
+    for _ in 0..PASSES {
+        for (site, &location) in sites {
+            if stopped.contains(site) {
+                continue;
+            }
+            if let Some(stop) = stop_at(location).await {
+                stopped.insert(stop);
+            }
+        }
+        if stopped.len() == sites.len() {
+            break;
+        }
+    }
+    let never: Vec<_> = sites
+        .keys()
+        .filter(|site| !stopped.contains(*site))
+        .collect();
+    assert!(never.is_empty(), "never stopped at {never:#?}");
+}
+
+/// The bytes of the instance file of the instance at `root`, `None` where it has none.
+fn instance_file(root: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(root.join(".lore").join("instance")).ok()
 }
 
 /// Opens a storage handle on the instance at `root`.
@@ -326,46 +362,34 @@ where
     let sites = distinct_sites(&counted);
 
     let mut handle = open_handle(root).await;
-    let mut stopped = BTreeSet::new();
     let mut round = 0;
-    for _ in 0..PASSES {
-        for (site, &location) in &sites {
-            if stopped.contains(site) {
-                continue;
-            }
-            let sweep = start_sweep_at(&within, location);
-            let (events, callback) = recording_callback();
-            let status = (swept.call)(token, callback).await;
-            end_sweep(&sweep);
-            assert_completed_once(&events, status);
-            if let Some(site) = sweep.stopped_at() {
-                stopped.insert(site.to_string());
-                assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
-                assert!(
-                    reports_up_to_a_stop(&events.lock().unwrap(), swept.events),
-                    "a stopped call delivers the events it produced"
-                );
-            } else {
-                assert_eq!(status, 0, "a call not stopped reports its own status");
-                assert!(
-                    reports_to_the_end(&events.lock().unwrap(), swept.events),
-                    "a call not stopped delivers its events"
-                );
-            }
-            handle = carry_on(root, &swept, handle, round).await;
-            round += 1;
+    stop_once_at_each(&sites, async |location| {
+        let sweep = start_sweep_at(&within, location);
+        let (events, callback) = recording_callback();
+        let status = (swept.call)(token, callback).await;
+        end_sweep(&sweep);
+        assert_completed_once(&events, status);
+        let stop = sweep.stopped_at();
+        if let Some(site) = stop {
+            assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
+            assert!(
+                reports_up_to_a_stop(&events.lock().unwrap(), swept.events),
+                "a stopped call delivers the events it produced"
+            );
+        } else {
+            assert_eq!(status, 0, "a call not stopped reports its own status");
+            assert!(
+                reports_to_the_end(&events.lock().unwrap(), swept.events),
+                "a call not stopped delivers its events"
+            );
         }
-        if stopped.len() == sites.len() {
-            break;
-        }
-    }
+        handle = carry_on(root, &swept, handle, round).await;
+        round += 1;
+        stop.map(ToString::to_string)
+    })
+    .await;
     crate::revision_graph::support::close_handle(handle).await;
     lore::cancel::destroy(token);
-    let never: Vec<_> = sites
-        .keys()
-        .filter(|site| !stopped.contains(*site))
-        .collect();
-    assert!(never.is_empty(), "never stopped at {never:#?}");
 }
 
 fn revision_info_event(event: &LoreEvent) -> bool {

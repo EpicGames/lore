@@ -516,14 +516,24 @@ pub(crate) async fn context_with_remote(
     repository: RepositoryId,
     remote: RemoteState,
 ) -> Arc<RepositoryContext> {
-    let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+    context_with_remote_over(repository, remote, |mutable| mutable).await
+}
+
+/// [`context_with_remote`] whose mutable store is the one `mutable` makes of its in-memory mutable
+/// store, such as a [`HookedStore`] over it.
+pub(crate) async fn context_with_remote_over(
+    repository: RepositoryId,
+    remote: RemoteState,
+    mutable: impl FnOnce(Arc<dyn lore_storage::MutableStore>) -> Arc<dyn lore_storage::MutableStore>,
+) -> Arc<RepositoryContext> {
+    let (immutable, in_memory) = lore_revision::repository::create_client_memory_stores()
         .await
         .expect("in-memory stores should be creatable");
     Arc::new(
         RepositoryContext::new_with_state(
             None,
             immutable,
-            mutable,
+            mutable(in_memory),
             repository,
             InstanceId::default(),
             remote,

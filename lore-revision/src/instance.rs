@@ -67,6 +67,7 @@ use crate::repository::RepositoryConfig;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryContextCreationArgs;
 use crate::repository::VfsType;
+use crate::runtime::check_cancelled;
 use crate::store::ReadConsistency;
 use crate::util::config::LoadError;
 use crate::util::in_use::is_free;
@@ -416,7 +417,8 @@ async fn remove_instance_keys(
 /// holds no registration or fails to load. The anchors of a removed registration stay behind, since
 /// only its blob names the instance id they derive from. Answers how many it removed and how many
 /// removals the store failed, or `None` where the repository can't write, and warns of each failed
-/// removal and of a failed registration.
+/// removal and of a failed registration. A cancel of the call it serves, checked before each
+/// removal, removes no more registrations; the instance is still registered again.
 ///
 /// The registration is stored without [`register_instance`], which lists the registrations again.
 /// Any other registration at the path stays until a prune.
@@ -430,6 +432,9 @@ async fn remove_lost_registrations(
     let mut removed = 0usize;
     let mut failed = 0usize;
     for &(key, value) in lost {
+        if check_cancelled().is_err() {
+            break;
+        }
         match handle
             .compare_and_swap(
                 repository.id,
@@ -2355,7 +2360,8 @@ pub async fn instance_prune(repository: Arc<RepositoryContext>) -> Result<u32, I
 /// [`instance_prune`] removes them, and where it finds any, register the current instance again
 /// where it has no registration. Emits a `RepositoryInstance` event for each registration it
 /// removes, as [`InstanceStaleness::Lost`], and answers their count. In a dry run, emits the same
-/// events and removes and registers nothing.
+/// events and removes and registers nothing. A cancel of the call it serves stops it before the
+/// next removal; it still flushes and sends the events of those it removed.
 ///
 /// It classifies no registration by what its path holds, so it removes none that names an
 /// instance: an instance whose path this machine doesn't see, such as one in another

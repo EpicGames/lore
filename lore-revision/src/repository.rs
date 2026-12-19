@@ -6072,13 +6072,17 @@ pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryErro
     .forward_any::<RepositoryError>("collecting garbage in the repository's store")
 }
 
+/// The repository named `name`, or whose id `name` is, on the remote at `remote_url`, as
+/// `identity`. The waits for the connect and for the remote's repository service give way to a
+/// cancel of the call, with `Cancelled`; the connect runs on as the library's work, and a later call
+/// takes the connection it establishes.
 // TODO(vri): Upgrade and return connection
 pub async fn resolve_by_name(
     remote_url: &str,
     name: &str,
     identity: &str,
 ) -> Result<RepositoryData, RepositoryError> {
-    let connection = protocol::connect(
+    let connection = protocol::connect_unless_cancelled(
         remote_url,
         identity,
         RepositoryId::default(), /* No repository */
@@ -6088,9 +6092,8 @@ pub async fn resolve_by_name(
         format!("Failed to connect to remote repository {remote_url}")
     })?;
 
-    let repository_service = connection
-        .repository()
-        .await
+    let repository_service = unless_cancelled(connection.repository())
+        .await?
         .forward_with::<RepositoryError, _>(|| {
             format!("Failed to connect to remote repository {remote_url}")
         })?;

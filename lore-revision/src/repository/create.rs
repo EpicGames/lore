@@ -25,6 +25,10 @@ use crate::lore::execution_context;
 use crate::lore_warn;
 use crate::protocol;
 use crate::repository;
+use crate::runtime::NoCancel;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
+use crate::runtime::unless_cancelled;
 use crate::util;
 
 /// Data for the event emitted when a repository is created.
@@ -135,6 +139,13 @@ pub fn create_boxed(
     create_with_metadata_boxed(repository_url, path, options, None)
 }
 
+/// Creates the repository `repository_url` names, on its remote unless the call is offline or
+/// local, and its instance at `path`, recording `metadata` where given.
+///
+/// A cancel of the call is taken before the forced removal of an earlier Lore directory, while it
+/// waits for the connect to the remote and for the remote's repository service, and before the
+/// request to the remote, or the first write of an offline create. From there to its end the create
+/// takes no cancel ([`creating_to_the_end`]).
 pub(crate) async fn create_with_metadata(
     repository_url: &str,
     path: impl AsRef<Path>,
@@ -212,6 +223,7 @@ pub(crate) async fn create_with_metadata(
                 dry_run_created(id_or_new(&options), name, path);
                 return Ok(());
             }
+            check_cancelled()?;
             lore_io::IoDriver::global()
                 .remove_dir_all(existing_dot_dir.as_path())
                 .await
@@ -246,9 +258,9 @@ pub(crate) async fn create_with_metadata(
 
     // With no remote URL there is no server to create the repository on, so skip
     // straight to the local setup rather than failing the way an unreachable remote does.
-    let connection = if !call.offline_or_local() && !remote_url.is_empty() {
+    let (connection, _creating) = if !call.offline_or_local() && !remote_url.is_empty() {
         // Try to create the repository on server
-        let connection = protocol::connect(
+        let connection = protocol::connect_unless_cancelled(
             remote_url.as_str(),
             call.identity().unwrap_or_default(),
             RepositoryId::default(), /* No repository */
@@ -264,10 +276,10 @@ pub(crate) async fn create_with_metadata(
             }
         };
 
-        let repository_service = connection
-            .repository()
-            .await
+        let repository_service = unless_cancelled(connection.repository())
+            .await?
             .forward::<CreateError>("acquiring repository service")?;
+        let creating = creating_to_the_end()?;
         repository_service
             .create(
                 id,
@@ -281,9 +293,9 @@ pub(crate) async fn create_with_metadata(
             .await
             .forward::<CreateError>("creating repository on server")?;
 
-        Some(connection)
+        (Some(connection), creating)
     } else {
-        None
+        (None, creating_to_the_end()?)
     };
 
     let (creator, created) = {
@@ -378,6 +390,14 @@ pub(crate) async fn create_with_metadata(
     .send();
 
     Ok(())
+}
+
+/// The stretch that takes no cancel in which a create makes the repository, from just before its
+/// request to the remote, or its first write where it has no remote, to its end, once a check finds
+/// the call not cancelled.
+fn creating_to_the_end() -> Result<NoCancel, CreateError> {
+    check_cancelled()?;
+    Ok(no_cancel())
 }
 
 fn id_or_new(options: &CreateOptions) -> RepositoryId {

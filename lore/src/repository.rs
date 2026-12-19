@@ -5,6 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::future::Either;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime_flush_guarded_unless_cancelled;
 use lore_error_set::prelude::*;
@@ -221,7 +222,23 @@ pub fn clone(
     dispatch_call(globals, args, callback, clone_local)
 }
 
-async fn clone_local(
+/// Clones as `args` ask, armed where the call makes an ordinary instance: a call that makes a
+/// virtual instance takes no cancel.
+#[lore_macro::test_pub]
+fn clone_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryCloneArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    if args.vfs.to_config().vfs_type.is_virtual() {
+        Either::Right(clone_call(globals, args, callback))
+    } else {
+        Either::Left(armed(clone_call(globals, args, callback)))
+    }
+}
+
+/// The call [`clone_local`] runs.
+async fn clone_call(
     globals: LoreGlobalArgs,
     args: LoreRepositoryCloneArgs,
     callback: LoreEventCallback,
@@ -600,7 +617,23 @@ pub fn create(
     dispatch_call(globals, args, callback, create_local)
 }
 
-async fn create_local(
+/// Runs the create `args` ask for, armed where it makes an ordinary instance: a create that makes
+/// a virtual instance takes no cancel.
+#[lore_macro::test_pub]
+fn create_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryCreateArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    if args.vfs.to_config().vfs_type.is_virtual() {
+        Either::Right(create_call(globals, args, callback))
+    } else {
+        Either::Left(armed(create_call(globals, args, callback)))
+    }
+}
+
+/// The create [`create_local`] runs.
+async fn create_call(
     globals: LoreGlobalArgs,
     args: LoreRepositoryCreateArgs,
     callback: LoreEventCallback,

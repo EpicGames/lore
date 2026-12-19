@@ -516,16 +516,7 @@ pub(crate) fn cancelled_at_its_first_wait_with<F: std::future::Future>(
     work: F,
 ) -> impl std::future::Future<Output = (F::Output, Vec<&'static std::panic::Location<'static>>)> {
     cancelled_at_its_first_wait_in(
-        |cancellation| {
-            Arc::new(
-                lore_revision::interface::ExecutionContext::new_client_with_user_id(
-                    globals,
-                    lore_revision::relay::EventDispatcher::no_dispatch(),
-                    "test-user".to_string(),
-                )
-                .with_cancellation(cancellation),
-            )
-        },
+        |cancellation| crate::helper::cancellable_test_execution_with(globals, cancellation),
         work,
     )
 }

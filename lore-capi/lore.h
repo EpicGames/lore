@@ -11860,7 +11860,46 @@ void lore_link_update_async(const struct lore_global_args_t *globals,
 
 // Clone a remote repository to a local path.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call where it makes an ordinary instance, as `lore_cancel` describes, and the
+// call completes with `LORE_ERROR_CODE_CANCELLED`; where it makes a virtual instance, the call
+// does not take a cancel yet. The call stops before it removes the Lore directory `force`
+// replaces, before each step that reads from the remote ahead of creating the instance, while it
+// waits for the connection to the remote to be established or for the remote's repository service,
+// while it waits for another call on the same path or, as it opens the instance, for another call
+// or process to let go of one of its stores, before it resolves the revision to clone and loads
+// that revision's state, before it opens its session with the remote, while a request to the
+// remote waits to be sent again after the remote asked it to slow down or while its connection
+// reconnects, before each directory it walks, each linked tree it enters and each file it starts
+// to write, between the fragments of a file stored as several fragments, and once its files are
+// written. A connect the call waited for runs to its end without it, and a later call takes the
+// connection it established.
+//
+// Stopped before it creates the instance, the call leaves nothing at the path, apart from
+// removing the Lore directory `force` replaces. Stopped before its files, it leaves a registered
+// instance on the repository's default branch with no current revision, and its working tree as
+// it was. Stopped during its files, it leaves an instance whose anchor names the cloned branch and
+// revision, with its stores flushed, and whose working tree holds the directories made so far
+// and, of the revision's files, those written whole, those already at their path that matched the
+// revision or that `force` had not yet replaced, and no others, apart from each file stored as
+// several fragments whose write the cancel stopped, which is left at full size with zeros where
+// its content was not yet written. A modified time is recorded only for a file written whole or
+// kept, so a status with scan reports the others as modified or deleted. The cloned branch's
+// local latest is recorded, unless the local store could not read the branch's metadata and the
+// cancel stopped the read of the branch on the remote, which leaves the branch with no local
+// latest; a sync or a commit in the instance works from either. Nothing is written to the remote.
+// Over a shared store the instance stays registered, and the removal of the store's lost
+// registrations stops before its next removal, reporting each it made.
+//
+// Creating the instance, and the records that end the call, its modified-time records, anchor,
+// branch records and flush, the end of its file operation and the end of the removal of lost
+// registrations, take no cancel: a cancel that arrives in them leaves the call to finish them and
+// report its own status. The time from the cancel to `LORE_EVENT_COMPLETE` is bounded by the file
+// writes in flight, up to 10000, each run to its end except the write of a file stored as several
+// fragments, which stops at its next fragment, by the records at the end, whose length grows with
+// the files written, by the removal of lost registrations, which grows with the registrations in
+// the store where the cancel arrives in those records, by a request to the remote already sent,
+// which runs to its answer, and by creating the instance where the cancel arrives during it.
+// Events sent before the cancel are still delivered.
 //
 // A clone needs the remote, so the `offline` global argument does not keep it from connecting: it
 // prepares the clone for working offline instead. With `offline` or `cache`, a clone that writes
@@ -11902,7 +11941,46 @@ int32_t lore_repository_clone(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_clone`.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call where it makes an ordinary instance, as `lore_cancel` describes, and the
+// call completes with `LORE_ERROR_CODE_CANCELLED`; where it makes a virtual instance, the call
+// does not take a cancel yet. The call stops before it removes the Lore directory `force`
+// replaces, before each step that reads from the remote ahead of creating the instance, while it
+// waits for the connection to the remote to be established or for the remote's repository service,
+// while it waits for another call on the same path or, as it opens the instance, for another call
+// or process to let go of one of its stores, before it resolves the revision to clone and loads
+// that revision's state, before it opens its session with the remote, while a request to the
+// remote waits to be sent again after the remote asked it to slow down or while its connection
+// reconnects, before each directory it walks, each linked tree it enters and each file it starts
+// to write, between the fragments of a file stored as several fragments, and once its files are
+// written. A connect the call waited for runs to its end without it, and a later call takes the
+// connection it established.
+//
+// Stopped before it creates the instance, the call leaves nothing at the path, apart from
+// removing the Lore directory `force` replaces. Stopped before its files, it leaves a registered
+// instance on the repository's default branch with no current revision, and its working tree as
+// it was. Stopped during its files, it leaves an instance whose anchor names the cloned branch and
+// revision, with its stores flushed, and whose working tree holds the directories made so far
+// and, of the revision's files, those written whole, those already at their path that matched the
+// revision or that `force` had not yet replaced, and no others, apart from each file stored as
+// several fragments whose write the cancel stopped, which is left at full size with zeros where
+// its content was not yet written. A modified time is recorded only for a file written whole or
+// kept, so a status with scan reports the others as modified or deleted. The cloned branch's
+// local latest is recorded, unless the local store could not read the branch's metadata and the
+// cancel stopped the read of the branch on the remote, which leaves the branch with no local
+// latest; a sync or a commit in the instance works from either. Nothing is written to the remote.
+// Over a shared store the instance stays registered, and the removal of the store's lost
+// registrations stops before its next removal, reporting each it made.
+//
+// Creating the instance, and the records that end the call, its modified-time records, anchor,
+// branch records and flush, the end of its file operation and the end of the removal of lost
+// registrations, take no cancel: a cancel that arrives in them leaves the call to finish them and
+// report its own status. The time from the cancel to `LORE_EVENT_COMPLETE` is bounded by the file
+// writes in flight, up to 10000, each run to its end except the write of a file stored as several
+// fragments, which stops at its next fragment, by the records at the end, whose length grows with
+// the files written, by the removal of lost registrations, which grows with the registrations in
+// the store where the cancel arrives in those records, by a request to the remote already sent,
+// which runs to its answer, and by creating the instance where the cancel arrives during it.
+// Events sent before the cancel are still delivered.
 //
 // # Events
 //
@@ -12052,7 +12130,21 @@ void lore_repository_dump_async(const struct lore_global_args_t *globals,
 
 // Create a new Lore repository on the remote server.
 //
-// This call does not take a cancel yet.
+// A cancel stops a create that makes an ordinary instance, as `lore_cancel` describes, and the
+// call completes with `LORE_ERROR_CODE_CANCELLED`; a create that makes a virtual instance does not
+// take a cancel yet. The create stops only before it removes the Lore directory `force` replaces,
+// while it waits for the connection to the remote to be established or for the remote's repository
+// service, and before its request to create the repository on the remote, or before its first
+// write where it creates the repository offline. Stopped there, it leaves nothing at the path,
+// apart from removing the Lore directory `force` replaces, and asks the remote for nothing. A
+// connect it waited for runs to its end without it, and a later call takes the connection it
+// established. From just before its request it takes no cancel and runs to its end: the remote's
+// answer, up to the reconnects and the retries of a throttled request the client makes, then any
+// wait for another call on the same path or another process to let go of a store it opens, a fixed
+// number of writes of the instance's records, the shared store it uses, created where it is used
+// for the first time, and one flush; a cancel that arrives then leaves the call to report its own
+// status, and that stretch bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Events sent
+// before the cancel are still delivered.
 //
 // # Events
 //
@@ -12079,7 +12171,21 @@ int32_t lore_repository_create(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_create`.
 //
-// This call does not take a cancel yet.
+// A cancel stops a create that makes an ordinary instance, as `lore_cancel` describes, and the
+// call completes with `LORE_ERROR_CODE_CANCELLED`; a create that makes a virtual instance does not
+// take a cancel yet. The create stops only before it removes the Lore directory `force` replaces,
+// while it waits for the connection to the remote to be established or for the remote's repository
+// service, and before its request to create the repository on the remote, or before its first
+// write where it creates the repository offline. Stopped there, it leaves nothing at the path,
+// apart from removing the Lore directory `force` replaces, and asks the remote for nothing. A
+// connect it waited for runs to its end without it, and a later call takes the connection it
+// established. From just before its request it takes no cancel and runs to its end: the remote's
+// answer, up to the reconnects and the retries of a throttled request the client makes, then any
+// wait for another call on the same path or another process to let go of a store it opens, a fixed
+// number of writes of the instance's records, the shared store it uses, created where it is used
+// for the first time, and one flush; a cancel that arrives then leaves the call to report its own
+// status, and that stretch bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Events sent
+// before the cancel are still delivered.
 //
 // # Events
 //

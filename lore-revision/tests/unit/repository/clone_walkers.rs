@@ -1364,34 +1364,132 @@ async fn a_stop_during_a_hand_out_hands_nothing_more_out() {
 /// of its content.
 #[tokio::test]
 async fn a_write_that_fails_as_cancelled_stops_the_walk() {
-    LORE_CONTEXT
-        .scope(
-            crate::repository::clone::cancelled_execution(LoreGlobalArgs::default()),
-            async {
-                let temp = TempDir::new("lore-clone-walkers-cancelled-write-");
-                let repository =
-                    crate::repository::test_helpers::working_tree_repository(temp.path()).await;
-                apply_clone_settings(&repository, &CloneOptions::default());
-                let state = State::new();
-                stage(&repository, &state, "d", Node::new_zeroed()).await;
-                for file in 0..3u8 {
-                    let content: Vec<u8> = (0..1024u32).map(|index| index as u8 ^ file).collect();
-                    let node =
-                        crate::repository::test_helpers::stored_as_list(&repository, &content, 256)
-                            .await;
-                    stage(&repository, &state, &format!("d/f{file}"), node).await;
-                }
-                let ctx = clone_context(repository, state).await;
-                let walk = TreeWalk::new(ctx, limits(1, 1_000, 1, 512));
+    let (walked, handed_out) = crate::repository::clone::cancelled_between_fragments(|| async {
+        let temp = TempDir::new("lore-clone-walkers-cancelled-write-");
+        let repository =
+            crate::repository::test_helpers::working_tree_repository(temp.path()).await;
+        apply_clone_settings(&repository, &CloneOptions::default());
+        let state = State::new();
+        stage(&repository, &state, "d", Node::new_zeroed()).await;
+        for file in 0..3u8 {
+            let content: Vec<u8> = (0..1024u32).map(|index| index as u8 ^ file).collect();
+            let node =
+                crate::repository::test_helpers::stored_as_list(&repository, &content, 256).await;
+            stage(&repository, &state, &format!("d/f{file}"), node).await;
+        }
+        let ctx = clone_context(repository, state).await;
+        let walk = TreeWalk::new(ctx, limits(1, 1_000, 1, 512));
+        (walked_with(walk.clone()).await, walk.handed_out())
+    })
+    .await;
 
-                let error = walked_with(walk.clone())
-                    .await
-                    .expect_err("the walk reports the cancel");
+    let error = walked.expect_err("the walk reports the cancel");
+    assert!(error.is_cancelled(), "{error:?}");
+    assert_eq!(files_of(handed_out).len(), 1);
+}
 
-                assert!(error.is_cancelled(), "{error:?}");
-                assert_eq!(files_of(walk.handed_out()).len(), 1);
-            },
+/// A dry walk stopped once at each place it checks, over a tree whose directory `fill/` spans node
+/// blocks and that holds a link no remote serves, stops with `Cancelled`: it checks before each
+/// directory a walker takes, where a chain crosses into another node block, in the link task and
+/// before each hand-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_a_walk_at_each_of_its_checks() {
+    let temp = TempDir::new("lore-clone-walkers-sweep-");
+    let (repository, state) = LORE_CONTEXT
+        .scope(dry_run(), async {
+            let repository =
+                working_tree_repository_filtered(temp.path(), crate::helper::test_filter(&[], &[]))
+                    .await;
+            let state = ordered_tree_filled(&repository, empty_file()).await;
+            (repository, state)
+        })
+        .await;
+    let walk = |cancellation: &lore_revision::runtime::Cancellation| {
+        let (repository, state) = (repository.clone(), state.clone());
+        LORE_CONTEXT.scope(
+            crate::helper::cancellable_test_execution_with(
+                LoreGlobalArgs {
+                    dry_run: 1,
+                    ..LoreGlobalArgs::default()
+                },
+                cancellation.clone(),
+            ),
+            async move { walked(clone_context(repository, state).await, walkers(4)).await },
         )
+    };
+
+    let counted = lore_revision::runtime::Cancellation::new();
+    let counting = lore_base::cancellation::test_util::start_sweep(&counted, 0);
+    let whole = walk(&counted).await;
+    lore_base::cancellation::test_util::end_sweep(&counting);
+    assert!(whole.is_ok(), "{whole:?}");
+    let sites: std::collections::BTreeMap<String, &'static std::panic::Location<'static>> =
+        counting
+            .sites()
+            .into_iter()
+            .map(|site| (site.to_string(), site))
+            .collect();
+    assert_eq!(sites.len(), 4, "{sites:#?}");
+
+    for (name, &site) in &sites {
+        let cancellation = lore_revision::runtime::Cancellation::new();
+        let sweep = lore_base::cancellation::test_util::start_sweep_at(&cancellation, site);
+        let stopped = walk(&cancellation).await;
+        lore_base::cancellation::test_util::end_sweep(&sweep);
+        assert!(sweep.stopped_at().is_some(), "{name} is reached");
+        assert!(
+            stopped.as_ref().is_err_and(CloneError::is_cancelled),
+            "stopped at {name}: {stopped:?}"
+        );
+    }
+}
+
+/// A walk of a tree holding only a link, whose call is cancelled at its second check, the link
+/// task's, stops with `Cancelled` and resolves nothing: the first check is the walker's, before the
+/// root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_task_of_a_cancelled_walk_resolves_nothing() {
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    let execution = crate::helper::cancellable_test_execution_with(
+        LoreGlobalArgs {
+            dry_run: 1,
+            ..LoreGlobalArgs::default()
+        },
+        cancellation.clone(),
+    );
+    LORE_CONTEXT
+        .scope(execution, async {
+            let temp = TempDir::new("lore-clone-walkers-cancelled-link-");
+            let repository =
+                working_tree_repository_filtered(temp.path(), crate::helper::test_filter(&[], &[]))
+                    .await;
+            let state = State::new();
+            stage(&repository, &state, "link", unreachable_link()).await;
+            let ctx = clone_context(repository, state).await;
+            let walk = TreeWalk::new(ctx, walkers(1));
+            let sweep = lore_base::cancellation::test_util::start_sweep(&cancellation, 2);
+
+            let walked = walked_with(walk.clone()).await;
+            lore_base::cancellation::test_util::end_sweep(&sweep);
+
+            let error = walked.expect_err("the walk reports the cancel");
+            assert!(error.is_cancelled(), "{error:?}");
+            assert_eq!(walk.links_resolved.load(Ordering::Relaxed), 0);
+            let stopped = sweep.stopped_at().expect("the sweep cancels the call");
+            assert_eq!(
+                sweep.sites().len(),
+                2,
+                "the walk checks before the root and in the link task, {:?}",
+                sweep.sites()
+            );
+            assert!(
+                stopped
+                    .file()
+                    .replace('\\', "/")
+                    .ends_with("repository/clone/walkers.rs"),
+                "{stopped}"
+            );
+        })
         .await;
 }
 

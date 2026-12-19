@@ -75,6 +75,10 @@ use crate::repository::VfsType;
 use crate::repository::prefetch;
 use crate::repository::prefetch::TreePrefetch;
 use crate::revision;
+use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
+use crate::runtime::unless_cancelled;
 use crate::state;
 use crate::state::FileModification;
 use crate::state::State;
@@ -515,12 +519,14 @@ enum Walk {
     Warm(Arc<WarmUp>),
 }
 
-/// Where a dependency clone's discovery walk sends the files it reaches.
+/// Where a dependency clone's discovery walk sends the files it reaches, and the cancellation of
+/// the call it serves, which it checks before each item and each dependency it follows.
 struct DependencySink {
     operation: Arc<InstanceOperationImpl>,
     stats: Arc<CloneStats>,
     file_tx: mpsc::Sender<CloneWorkItem>,
     context: Arc<DependencyDiscoverContext>,
+    cancellation: CancellationCheck,
 }
 
 /// The view's verdicts at a link mount, asked about as a directory, and at its parent, as a clone
@@ -1016,13 +1022,15 @@ async fn process_block_item(
 /// Processes `item` of a dependency walk: hands its file on to be written, and follows its
 /// dependencies. The loads of its dependency data and of each dependency's path take the syscall
 /// pool's top priority, as the walk's block loads do ([`block_discover_task`]); the parent
-/// directories it creates take a write's default.
+/// directories it creates take a write's default. Fails with `Cancelled` where the call the walk
+/// serves is cancelled, checked before the item and before each dependency it follows.
 async fn process_block_item_dependency(
     dispatcher: &Arc<BlockDiscoverDispatcher>,
     clone: &DependencySink,
     block: &Arc<NodeBlock>,
     item: BlockDiscoverItem,
 ) -> Result<(), CloneError> {
+    clone.cancellation.check()?;
     let dep_ctx = &clone.context;
     let node_index = Node::index(item.node_id);
     let node = block.node(node_index);
@@ -1077,6 +1085,7 @@ async fn process_block_item_dependency(
                 continue;
             }
 
+            clone.cancellation.check()?;
             // Dedup across all concurrent workers
             if !dep_ctx.visited.insert(entry.node) {
                 continue;
@@ -1161,6 +1170,23 @@ pub struct VirtualLayer {
     pub state: Arc<State>,
 }
 
+/// Clones the repository at `repository_url` as `identity` into a new instance at `path`, at
+/// `revision` or the latest revision of the default branch, under the view at `view` and with
+/// `layer` where given.
+///
+/// A cancel of the call is taken before the forced removal of an earlier Lore directory, before
+/// each read from the remote ahead of creating the instance, while it waits for the connect to the
+/// remote and for the remote's repository service, while it waits for the path's write access or,
+/// opening the instance, for its stores, before it resolves and loads the revision, before it
+/// opens its session with the remote, in the walk of the files, and once the files are written.
+/// Cancelled, it returns through the path a failure takes: it leaves no instance, a registered
+/// instance with no current revision, or an instance whose anchor names the cloned branch and
+/// revision and whose working tree holds whole, kept and absent files, and each file of several
+/// fragments whose write the cancel stopped at full size and part written, with no modified-time
+/// record. Creating the instance and the records that end the call take no cancel: creating the
+/// instance is a fixed number of writes, and the shared store where it is used for the first time,
+/// and the records grow with the files written and, over a shared store, with the lost
+/// registrations it removes.
 #[allow(clippy::too_many_arguments)]
 pub async fn clone(
     repository_url: &str,
@@ -1215,6 +1241,7 @@ pub async fn clone(
                     ),
                 }));
             }
+            check_cancelled()?;
             lore_io::IoDriver::global()
                 .remove_dir_all(existing_dot_dir.as_path())
                 .await
@@ -1231,6 +1258,7 @@ pub async fn clone(
     let mut repository_path_guard = RepositoryCloneGuard::new(path, call.dry_run());
     let mut dot_directory_guard = RepositoryCloneGuard::new(&existing_dot_dir, call.dry_run());
 
+    check_cancelled()?;
     // Resolve the repository name
     let repository_data = repository::resolve_by_name(&remote_url, &name, identity)
         .await
@@ -1239,9 +1267,12 @@ pub async fn clone(
     // Spin up connection to actual repository
     // TODO(mjansson): Make use of the initial connection for repository resolve
     // and "upgrade" it to an authorized connection with revision client
-    let remote = protocol::connect(remote_url.as_str(), identity, repository_data.id)
-        .await
-        .forward_with::<CloneError, _>(|| format!("Failed to connect to remote {remote_url}"))?;
+    let remote =
+        protocol::connect_unless_cancelled(remote_url.as_str(), identity, repository_data.id)
+            .await
+            .forward_with::<CloneError, _>(|| {
+                format!("Failed to connect to remote {remote_url}")
+            })?;
 
     let resolved_identity = if !identity.is_empty() {
         Some(identity.to_string())
@@ -1270,6 +1301,7 @@ pub async fn clone(
         .forward::<CloneError>("Error validating repository config")?;
     let is_fuse = repository_config.vfs_type() == VfsType::Fuse;
 
+    check_cancelled()?;
     let repository::RepositoryMetadata {
         default_branch: default_branch_id,
         default_branch_name,
@@ -1306,7 +1338,7 @@ pub async fn clone(
     // `load_and_connect_with_token`, filter-view rebuild). Refcounted sharing
     // keeps the per-path write mutex held end-to-end without re-acquiring it
     // — a re-acquire attempt would deadlock, since the guard is non-reentrant.
-    let write_token = RepositoryWriteToken::acquire(path).await;
+    let write_token = unless_cancelled(RepositoryWriteToken::acquire(path)).await?;
 
     let repository_id = repository_data.id;
     let no_tracking = options.no_tracking;
@@ -1332,6 +1364,10 @@ pub async fn clone(
     };
 
     let local_init_fut = async move {
+        if let Err(cancelled) = check_cancelled() {
+            return (None, Err(cancelled.into()));
+        }
+        let creating = no_cancel();
         let created = match repository::create_local(
             path,
             &write_token,
@@ -1347,6 +1383,7 @@ pub async fn clone(
             Ok(repository) => repository,
             Err(error) => return (None, Err(error)),
         };
+        drop(creating);
         let instance_id = created.instance_id;
         lore_debug!("Initialized repository on disk in {}", path.display());
 
@@ -1450,16 +1487,17 @@ async fn abandon_failed_fuse_clone(
     }
 }
 
-/// Returns `result`, the outcome of a clone of the instance `repository`, once a clone that failed
-/// has written what it held back ([`RepositoryContext::flush_held_back_after_failure`]), so that a
-/// clone writes it before it returns on every way out once its instance is open. A clone that
-/// succeeds has written it in its own flush.
+/// Returns `result`, the outcome of cloning into the instance `repository`, once what cloning held
+/// back is written where it failed ([`RepositoryContext::flush_held_back_after_failure`]), in a
+/// stretch that takes no cancel, so that cloning writes it before it returns on every way out once
+/// its instance is open. Cloning that succeeds has written it in its own flush.
 #[lore_macro::test_pub]
 async fn clone_writing_held_back(
     repository: &RepositoryContext,
     result: Result<(), CloneError>,
 ) -> Result<(), CloneError> {
     if result.is_err() {
+        let _finishing = no_cancel();
         repository
             .flush_held_back_after_failure(execution_context().globals().flush_options())
             .await;
@@ -1599,21 +1637,7 @@ async fn clone_into(
     let operation = match begun {
         Ok(operation) => operation,
         Err(err) => {
-            match store_task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(stored)) => {
-                    lore_warn!("Failed to store the cloned branch {branch_id}: {stored}");
-                }
-                Err(joined) => {
-                    lore_warn!("The task storing the cloned branch {branch_id} failed: {joined}");
-                }
-            }
-            if let Err(flushed) = repository.flush(call.flush_options()).await {
-                lore_warn!(
-                    "Failed to flush the cloned branch {branch_id} after the file operation failed to start: {flushed}"
-                );
-            }
-            join_pruning(pruning).await;
+            finish_failed_start(&repository, branch_id, store_task, pruning).await;
             return Err(err);
         }
     };
@@ -1633,37 +1657,17 @@ async fn clone_into(
     )
     .await;
 
-    let store_result: Result<(), CloneError> = match store_task.await {
-        Ok(r) => r,
-        Err(e) if e.is_cancelled() => Ok(()),
-        Err(e) => Err(CloneError::internal(format!("Store task failed: {e}"))),
-    };
-
-    let flush_result = clone_flush_result(
-        repository.flush(call.flush_options()).await,
-        call.no_background_flush(),
-    );
-
-    // The current anchor is stored whether or not the tree was written whole.
     if materialize_result.is_err() {
         operation.fail();
     }
-    let operation_result = operation
-        .finalize()
-        .await
-        .forward::<CloneError>("Finishing operation");
+    let finished = finish_clone(&repository, store_task, operation, pruning).await;
 
     if !call.dry_run() {
         repository_path_guard.clean_path_on_drop = false;
         dot_directory_guard.clean_path_on_drop = false;
     }
 
-    join_pruning(pruning).await;
-
-    materialize_result
-        .and(store_result)
-        .and(operation_result)
-        .and(flush_result)?;
+    materialize_result.and(finished)?;
 
     event::LoreEvent::RepositoryCloneEnd(LoreRepositoryCloneEndEventData {
         branch: branch_name.into(),
@@ -1673,6 +1677,71 @@ async fn clone_into(
     .send();
 
     Ok(())
+}
+
+/// Ends cloning into `repository` where its file operation failed to start, in a stretch that takes
+/// no cancel: waits for `store_task`, the task that stores the records of the cloned branch
+/// `branch_id`, flushes the instance's stores, logging a failure of either, and waits for
+/// `pruning`, the removal of lost registrations, where one was started.
+async fn finish_failed_start(
+    repository: &RepositoryContext,
+    branch_id: crate::lore::BranchId,
+    store_task: tokio::task::JoinHandle<Result<(), CloneError>>,
+    pruning: Option<tokio::task::JoinHandle<Result<u32, crate::instance::InstanceError>>>,
+) {
+    let _finishing = no_cancel();
+    match store_task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(stored)) => {
+            lore_warn!("Failed to store the cloned branch {branch_id}: {stored}");
+        }
+        Err(joined) => {
+            lore_warn!("The task storing the cloned branch {branch_id} failed: {joined}");
+        }
+    }
+    let flush_options = execution_context().globals().flush_options();
+    if let Err(flushed) = repository.flush(flush_options).await {
+        lore_warn!(
+            "Failed to flush the cloned branch {branch_id} after the file operation failed to start: {flushed}"
+        );
+    }
+    join_pruning(pruning).await;
+}
+
+/// The records that end cloning into `repository`, in a stretch that takes no cancel: waits for
+/// `store_task`, the task that stores the cloned branch's records, flushes the instance's stores
+/// ([`clone_flush_result`]), ends the file operation `operation`, and waits for `pruning`, the
+/// removal of lost registrations, where one was started. Answers a failure to store the branch
+/// ahead of one to end the operation, and that ahead of the flush's. Its length grows with what
+/// cloning wrote, which the flush writes, and with the lost registrations the removal has left.
+async fn finish_clone(
+    repository: &RepositoryContext,
+    store_task: tokio::task::JoinHandle<Result<(), CloneError>>,
+    operation: Arc<InstanceOperationImpl>,
+    pruning: Option<tokio::task::JoinHandle<Result<u32, crate::instance::InstanceError>>>,
+) -> Result<(), CloneError> {
+    let _tail = no_cancel();
+    let store_result: Result<(), CloneError> = match store_task.await {
+        Ok(r) => r,
+        Err(e) if e.is_cancelled() => Ok(()),
+        Err(e) => Err(CloneError::internal(format!("Store task failed: {e}"))),
+    };
+
+    let context = execution_context();
+    let call = context.globals();
+    let flush_result = clone_flush_result(
+        repository.flush(call.flush_options()).await,
+        call.no_background_flush(),
+    );
+
+    let operation_result = operation
+        .finalize()
+        .await
+        .forward::<CloneError>("Finishing operation");
+
+    join_pruning(pruning).await;
+
+    store_result.and(operation_result).and(flush_result)
 }
 
 /// What [`resolve_cloned_revision`] resolves: the revision to clone, its branch and the branch's
@@ -1704,6 +1773,7 @@ fn resolve_cloned_revision<'a>(
     options: &'a CloneOptions,
 ) -> impl Future<Output = Result<ClonedRevision, CloneError>> + 'a {
     async move {
+        check_cancelled()?;
         let (revision, branch_id) = if let Some(revision) = revision {
             let search = execution_context().globals().search_location();
             let resolved = revision::resolve_in_branch(repository.clone(), revision, search)
@@ -1739,6 +1809,7 @@ fn resolve_cloned_revision<'a>(
         };
 
         if let Some(layer) = layer {
+            check_cancelled()?;
             let repository_id = {
                 let repository_service = remote
                     .repository()
@@ -1788,6 +1859,7 @@ fn resolve_cloned_revision<'a>(
         }
         refuse_on_held_state(repository, options, revision)?;
 
+        check_cancelled()?;
         let (state, metadata) = tokio::join!(
             async {
                 State::deserialize(repository.clone(), revision)
@@ -2014,7 +2086,8 @@ async fn clone_onto_held_state(
 }
 
 /// Materializes `revision` in the working tree and records it, and `branch_id`, as the instance's
-/// current state, which it records whether or not materializing succeeded. A failure to
+/// current state, which it records whether or not materializing succeeded, unless a cancel or a
+/// failure ends it before it holds the state or opens its session with the remote. A failure to
 /// materialize is reported ahead of a failure to record the state.
 async fn clone_materialize(
     ctx: CloneContext,
@@ -2036,6 +2109,7 @@ async fn clone_materialize(
         cache_task = clone_onto_held_state(&ctx).await?;
     } else if !options.bare && !revision.is_zero() {
         lore_info!("Pull state {revision}");
+        check_cancelled()?;
         let correlation_id = execution_context().globals().correlation_id.to_string();
         let _storage = remote
             .session(repository.id, &correlation_id)
@@ -2069,7 +2143,9 @@ async fn clone_materialize(
             });
         }
     }
+    clone_result = clone_result.and_then(|()| check_cancelled().map_err(CloneError::from));
 
+    let _tail = no_cancel();
     let anchor_result = async {
         crate::instance::store_current_anchor_branch(&repository, branch_id).await?;
         crate::instance::store_current_anchor(&repository, revision).await
@@ -2167,6 +2243,7 @@ async fn walk_dependencies(
             stats: ctx.stats,
             file_tx,
             context: context.clone(),
+            cancellation: CancellationCheck::current(),
         }),
     ));
     for (node_id, repository_path) in roots {
@@ -2469,8 +2546,10 @@ async fn warm_discover_mounted(
 /// Writes each file `rx` hands over ([`clone_file`]), at most as many at once as
 /// [`CloneStats::file_inflight`] holds permits, and stores the modified times of the files written
 /// once every write has ended. A failed write does not stop the others; the first failure is
-/// answered. Once it finds a write failed with `Cancelled`, as it takes the next file, it writes no
-/// more files: it drops that one, closes `rx` and waits for the writes in flight.
+/// answered. Once it finds a write failed with `Cancelled`, or the call it serves cancelled, as it
+/// takes the next file, it writes no more files: it drops that one, closes `rx` and waits for the
+/// writes in flight, and a cancel of the call fails it with `Cancelled` where no write failed
+/// first. The modified times are stored in a stretch that takes no cancel.
 pub async fn clone_execute(
     mut rx: mpsc::Receiver<CloneWorkItem>,
     ctx: CloneContext,
@@ -2487,11 +2566,16 @@ pub async fn clone_execute(
     // as the JoinSet drains.
     let modified_times = ctx.modified_times.clone();
     let writes = FileWriteContext::of(&ctx);
+    let cancellation = CancellationCheck::current();
 
     while let Some(item) = rx.recv().await {
         let mut cancelled = false;
         while let Some(result) = tasks.try_join_next() {
             cancelled |= record_write(result, &modified_times, &mut failure);
+        }
+        if let Err(call_cancelled) = cancellation.check() {
+            failure.get_or_insert(call_cancelled.into());
+            cancelled = true;
         }
         if cancelled {
             rx.close();
@@ -2533,7 +2617,10 @@ pub async fn clone_execute(
         record_write(result, &modified_times, &mut failure);
     }
 
-    modified_times.store(repository.clone()).await;
+    {
+        let _recording = no_cancel();
+        modified_times.store(repository.clone()).await;
+    }
 
     if let Some(err) = failure {
         Err(err)

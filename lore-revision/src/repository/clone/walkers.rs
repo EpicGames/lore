@@ -50,6 +50,8 @@ use crate::lore_debug;
 use crate::lore_info;
 use crate::node::*;
 use crate::repository::RepositoryContext;
+use crate::runtime::CancellationCheck;
+use crate::runtime::no_cancel;
 use crate::state;
 use crate::state::State;
 use crate::util::path::EntryPath;
@@ -445,6 +447,9 @@ pub(in crate::repository::clone) struct TreeWalk {
     stopped: AtomicBool,
     /// The error that stopped the walk, the first one.
     error: parking_lot::Mutex<Option<CloneError>>,
+    /// The cancellation of the call the walk serves, which its walkers, its link tasks and its
+    /// collector-writer check.
+    cancellation: CancellationCheck,
     counts: WalkCounts,
     /// The paths handed out, in order, a create's ending in `/`.
     #[cfg(feature = "test-util")]
@@ -491,6 +496,7 @@ impl TreeWalk {
             large_ended: Notify::new(),
             stopped: AtomicBool::new(false),
             error: parking_lot::Mutex::new(None),
+            cancellation: CancellationCheck::current(),
             counts: WalkCounts::default(),
             #[cfg(feature = "test-util")]
             handed_out: parking_lot::Mutex::new(Vec::new()),
@@ -623,6 +629,16 @@ impl TreeWalk {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// Whether the walk stopped, stopping it with `Cancelled` first where the call it serves was
+    /// cancelled.
+    #[cfg_attr(feature = "test-util", track_caller)]
+    fn stopped_or_cancelled(&self) -> bool {
+        if let Err(cancelled) = self.cancellation.check() {
+            self.stop(cancelled.into());
+        }
+        self.is_stopped()
+    }
+
     /// The earliest entry of the work list, waiting while it is empty and other walkers are
     /// walking; `None` once the walk ended or stopped. The wait registers with
     /// [`Self::work_added`] only where the list is empty, under the list's lock, so a take that
@@ -747,7 +763,8 @@ impl WalkerBuffers {
 }
 
 /// A directory walker: walks the earliest entry of the work list until the walk ends or stops,
-/// stopping the walk where a directory's walk fails. Joins the link tasks it spawned
+/// stopping the walk where a directory's walk fails, and with `Cancelled` where the call the walk
+/// serves is cancelled, which it checks before each directory. Joins the link tasks it spawned
 /// ([`walk_link`]) before it returns, those that ended after each directory. Spends a unit of the
 /// runtime's cooperative budget per directory, as [`post`] does per post, so a walker whose blocks
 /// are loaded and whose permits are free still yields to the collector-writer.
@@ -755,6 +772,9 @@ async fn walker(walk: Arc<TreeWalk>, batches: mpsc::UnboundedSender<WalkedBatch>
     let mut buffers = WalkerBuffers::default();
     let mut links = JoinSet::new();
     while let Some(entry) = walk.take().await {
+        if walk.stopped_or_cancelled() {
+            break;
+        }
         tokio::task::consume_budget().await;
         if let Err(err) = walk_directory(&walk, &batches, entry, &mut buffers, &mut links).await {
             walk.stop(err);
@@ -871,10 +891,12 @@ impl DirectoryWalk<'_> {
 }
 
 /// Walks the whole chain of `entry`'s directory, crossing node blocks through its tree's block
-/// table, and files each entry ([`DirectoryWalk::classify_entry`]). The group is posted at the
-/// end of the chain and each time it holds [`WalkerLimits::batch`] items ([`post`]). Once the
-/// group is posted, adds the directories it noted to the work list and marks the directory
-/// finished in one lock hold, then spawns a task per link it noted into `links` ([`walk_link`]).
+/// table, and files each entry ([`DirectoryWalk::classify_entry`]). Before each block it crosses
+/// into, it ends where the walk stopped, stopping it first with `Cancelled` where the call the walk
+/// serves is cancelled. The group is posted at the end of the chain and each time it holds
+/// [`WalkerLimits::batch`] items ([`post`]). Once the group is posted, adds the directories it
+/// noted to the work list and marks the directory finished in one lock hold, then spawns a task per
+/// link it noted into `links` ([`walk_link`]).
 /// So a wide directory whose chain spans many node blocks is walked by one walker while the
 /// others wait for work.
 ///
@@ -932,7 +954,7 @@ async fn walk_directory(
         };
         node_id = sibling;
         if NodeBlock::index(sibling) != block_index {
-            if walk.is_stopped() {
+            if walk.stopped_or_cancelled() {
                 return Ok(());
             }
             block_index = NodeBlock::index(sibling);
@@ -1048,14 +1070,16 @@ async fn post(
 }
 
 /// Resolves the link `link` found in a tree of `repository` ([`enter_link`]), adds its tree's root
-/// to the work list at the link's position where it can be entered, and marks the link finished. Where the walk stopped, it resolves nothing. A failure stops the walk.
+/// to the work list at the link's position where it can be entered, and marks the link finished.
+/// Where the walk stopped, or the call it serves is cancelled, which stops the walk with
+/// `Cancelled`, it resolves nothing. A failure stops the walk.
 async fn walk_link(walk: Arc<TreeWalk>, repository: Arc<RepositoryContext>, link: FoundLink) {
     #[cfg(feature = "test-util")]
     while walk.links_wait_for_stop.load(Ordering::Relaxed) && !walk.is_stopped() {
         tokio::task::yield_now().await;
     }
     let mut found = Vec::new();
-    if !walk.is_stopped() {
+    if !walk.stopped_or_cancelled() {
         match enter_link(&walk, &repository, link).await {
             Ok(Some(entry)) => found.push(entry),
             Ok(None) => {}
@@ -1334,12 +1358,14 @@ fn create_walked_directory(
 /// run, holds no more ended tasks than that. Then it waits for a write task to end where it was
 /// refused a slot, else for a post, or for a large file to end where only large files wait. Only
 /// this task adds large-file charges, so a charge that fits still fits as it is added. It stops the
-/// walk where a write it reaps failed with `Cancelled`. Once the walk stops, it hands nothing more
-/// out, within a turn too, and lets the started writes end. Ends once every walker ended, nothing
-/// waits and every write task is joined, storing the files' modified times and answering the first
-/// write failure ([`record_write`]); every failure but `Cancelled` is logged, and after it the
-/// other items are still written. It is the one task that hands writes out, so the rate of
-/// hand-outs is bound to one core.
+/// walk where a write it reaps failed with `Cancelled`, and with `Cancelled` where the call the
+/// walk serves is cancelled, which it checks before each hand-out. Once the walk stops, it hands
+/// nothing more out, within a turn too, and lets the started writes end. Ends once every walker
+/// ended, nothing waits and every write task is joined, storing the files' modified times, in a
+/// stretch that takes no cancel and grows with the files written, and answering the first write
+/// failure ([`record_write`]); every failure but `Cancelled` is logged, and after it the other
+/// items are still written. It is the one task that hands writes out, so the rate of hand-outs is
+/// bound to one core.
 async fn collector_writer(
     walk: Arc<TreeWalk>,
     mut received: mpsc::UnboundedReceiver<WalkedBatch>,
@@ -1378,7 +1404,7 @@ async fn collector_writer(
 
         let mut waits_for_slot = false;
         let mut waits_for_large = false;
-        while !handout.is_empty() && !walk.is_stopped() {
+        while !handout.is_empty() && !walk.stopped_or_cancelled() {
             let Ok(slot) = stats.file_inflight.clone().try_acquire_owned() else {
                 waits_for_slot = true;
                 break;
@@ -1465,6 +1491,7 @@ async fn collector_writer(
             () = walk.large_ended.notified(), if waits_for_large => {}
         }
     }
+    let _recording = no_cancel();
     walk.ctx
         .modified_times
         .store(walk.ctx.repository.clone())
