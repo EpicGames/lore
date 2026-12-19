@@ -188,7 +188,7 @@ pin-project = "1.1.10"
 proc-macro2 = "1"
 prost = "0.14.1"
 prost-types = "0.14.1"
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 quinn-proto = { version = "=0.11.19", default-features = false }
 quote = "1.0.40"
 rand = "0.9.2"
@@ -310,6 +310,7 @@ debug-assertions = false
 debug-assertions = false
 
 [patch.crates-io]
+quinn = { path = "vendor/quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
 # Fixes a `**` backtracking defect that made the filter silently under-exclude;
 # see vendor/glob-match/Cargo.toml.

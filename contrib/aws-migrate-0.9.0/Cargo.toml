@@ -40,10 +40,11 @@ url = "2.5.8"
 zerocopy = "0.8.48"
 
 # Same vendored crates the Lore workspace patches in. A patch table belongs to a workspace root, so
-# standing outside that workspace means restating it: lore-aws reaches lore-transport, which is
-# written against the vendored quinn-proto, and lore-revision, whose view and ignore filters need
-# the vendored glob-match's `**` matching.
+# standing outside that workspace means restating it: lore-aws reaches lore-transport, which
+# builds against the vendored quinn and quinn-proto, and lore-revision, whose view and ignore
+# filters need the vendored glob-match's `**` matching.
 [patch.crates-io]
+quinn = { path = "../../vendor/quinn" }
 quinn-proto = { path = "../../vendor/quinn-proto" }
 glob-match = { path = "../../vendor/glob-match" }
 

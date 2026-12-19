@@ -108,8 +108,9 @@ zstd = "0.13"
 
 # Same vendored crates the Lore workspace patches in. A patch table belongs to a workspace root, so
 # standing outside that workspace means restating it: the Lore crates reach lore-transport, which
-# is written against the vendored quinn-proto, and lore-revision, whose view and ignore filters
-# need the vendored glob-match's `**` matching.
+# builds against the vendored quinn and quinn-proto, and lore-revision, whose view and ignore
+# filters need the vendored glob-match's `**` matching.
 [patch.crates-io]
+quinn = { path = "../../vendor/quinn" }
 quinn-proto = { path = "../../vendor/quinn-proto" }
 glob-match = { path = "../../vendor/glob-match" }

@@ -6,8 +6,8 @@ the actions against their own tier of that store, and everything cacheable is st
 resolved from a loreserver that any number of machines can share.
 
 A standalone workspace, outside the Lore workspace and built from within `contrib/bazel`: it
-reaches the Lore crates by path, restates the workspace's `quinn-proto` and `glob-match` patches,
-and pins its dependencies in a committed `Cargo.lock`.
+reaches the Lore crates by path, restates the workspace's `quinn`, `quinn-proto` and `glob-match`
+patches, and pins its dependencies in a committed `Cargo.lock`.
 
 [reapi]: https://github.com/bazelbuild/remote-apis
 
@@ -214,7 +214,7 @@ lore-rbe              lifecycle: build, seed, up, workers, down, wipe-*, status,
 
 * Linux. The worker and `lore-rbe-index` use Unix file APIs and Linux extended attributes.
 * The current stable Rust, as for Lore itself, and nightly rustfmt for formatting.
-* This repository: the workspace depends on the Lore crates, `vendor/quinn-proto` and `vendor/glob-match` by path.
+* This repository: the workspace depends on the Lore crates, `vendor/quinn`, `vendor/quinn-proto` and `vendor/glob-match` by path.
 * For `seed`, `source-repo` and `deps-repos`: bazel, and the `lore` CLI.
 
 ## Build
@@ -230,8 +230,9 @@ reads `.cargo/config.toml` from the working directory upwards, not from `--manif
 the root one sets the rustflags `loreserver` needs (`--cfg tokio_unstable`, `--cfg uuid_unstable`).
 
 `[patch.crates-io]` is restated in this workspace's manifest, because a patch applies only from the
-workspace root: `lore-transport` does not compile against the published quinn-proto, and
-`lore-revision`'s view and ignore filters need the vendored glob-match's `**` matching.
+workspace root: `lore-transport` builds against the vendored quinn and quinn-proto and does not
+compile against the published quinn-proto, and `lore-revision`'s view and ignore filters need the
+vendored glob-match's `**` matching.
 
 Tests, formatting and lints run from here too:
 
