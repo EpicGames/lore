@@ -69,16 +69,17 @@ struct Page {
 }
 
 /// A remote holding one branch at `latest`, with its metadata at `metadata`, which answers a query
-/// by any name with that branch. It answers a revision list with the page registered for its
-/// anchor and counts the revision lists it is asked for. An anchor with no page is not found, a
-/// list for an anchor registered as failing fails, a list for an anchor registered as cancelling
-/// cancels its call and fails as cancelled, and a list for an anchor registered as stalling is
-/// never answered. A page item carries the state of a revision the remote holds, and no state
-/// otherwise. A remote with a `refusal` answers every branch query with it, one with a
-/// `first_refusal` answers its first branch query with it, and one built `deleted` answers that
-/// its branch is deleted. It records each name a branch query asks for, and
-/// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
-/// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
+/// by any name with that branch. It answers a revision list with the page registered for its anchor
+/// and counts the revision lists it is asked for. An anchor with no page is not found, a list for
+/// an anchor registered as failing fails, a list for an anchor registered as cancelling cancels its
+/// call and fails as cancelled, and a list for an anchor registered as stalling is answered only
+/// once [`Self::release_stalls`] is called, or once a list for an anchor registered with
+/// [`Self::releasing_stalls_at`] is asked for. A page item carries the state of a revision the
+/// remote holds, and no state otherwise. A remote with a `refusal` answers every branch query with
+/// it, one with a `first_refusal` answers its first branch query with it, and one built `deleted`
+/// answers that its branch is deleted. It records each name a branch query asks for, and each
+/// anchor a revision list asks for. It answers a branch create with its branch, at `latest` with
+/// its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
 /// create names. A remote [`Self::recording`] records each list asked of it.
 pub(crate) struct PagedRemote {
     branch: BranchId,
@@ -89,12 +90,20 @@ pub(crate) struct PagedRemote {
     failures: Vec<(Anchor, ProtocolError)>,
     cancels: Vec<(Anchor, lore_revision::runtime::Cancellation)>,
     stalls: Vec<Anchor>,
+    /// The anchors whose lists release the stalled lists.
+    stall_releases: Vec<Anchor>,
+    /// Closed once the stalled lists are released.
+    released: tokio::sync::Semaphore,
     /// Signalled when a list left unanswered starts.
     stalled: Notify,
-    /// Signalled when a list left unanswered is dropped, which is the only way it ends.
+    /// Signalled when a list left unanswered is dropped before it is released.
     abandoned: Notify,
-    /// How many lists left unanswered are not yet dropped.
+    /// Signalled when a list left unanswered ends, released or dropped.
+    stall_ended: Notify,
+    /// How many lists left unanswered have not ended.
     unanswered: AtomicUsize,
+    /// How many lists left unanswered were dropped before they were released.
+    abandoned_lists: AtomicUsize,
     held: Vec<RemoteRevision>,
     /// The metadata hash a page item carries for a revision, by signature; zero for any other.
     listed_metadata: Vec<(Hash, Hash)>,
@@ -108,14 +117,23 @@ pub(crate) struct PagedRemote {
     requests: Option<Arc<Requests>>,
 }
 
-/// A list left unanswered by a [`PagedRemote`]. When dropped, counts the list as ended and signals
-/// `abandoned`.
-struct Abandoned<'a>(&'a PagedRemote);
+/// A list left unanswered by a [`PagedRemote`]. When dropped, counts the list as ended, and where
+/// it was not released, as abandoned.
+struct Stall<'a> {
+    remote: &'a PagedRemote,
+    released: bool,
+}
 
-impl Drop for Abandoned<'_> {
+impl Drop for Stall<'_> {
     fn drop(&mut self) {
-        self.0.unanswered.fetch_sub(1, Ordering::SeqCst);
-        self.0.abandoned.notify_one();
+        if !self.released {
+            self.remote.abandoned_lists.fetch_add(1, Ordering::SeqCst);
+        }
+        self.remote.unanswered.fetch_sub(1, Ordering::SeqCst);
+        if !self.released {
+            self.remote.abandoned.notify_one();
+        }
+        self.remote.stall_ended.notify_waiters();
     }
 }
 
@@ -654,9 +672,13 @@ impl PagedRemote {
             failures: Vec::new(),
             cancels: Vec::new(),
             stalls: Vec::new(),
+            stall_releases: Vec::new(),
+            released: tokio::sync::Semaphore::new(0),
             stalled: Notify::new(),
             abandoned: Notify::new(),
+            stall_ended: Notify::new(),
             unanswered: AtomicUsize::new(0),
+            abandoned_lists: AtomicUsize::new(0),
             held: Vec::new(),
             listed_metadata: Vec::new(),
             lists: AtomicUsize::new(0),
@@ -755,10 +777,26 @@ impl PagedRemote {
         self
     }
 
-    /// Leave every list for `anchor` unanswered.
+    /// Leave every list for `anchor` unanswered until the stalled lists are released.
     pub(crate) fn stalling(mut self, anchor: Anchor) -> Self {
         self.stalls.push(anchor);
         self
+    }
+
+    /// Release the stalled lists when a list for `anchor` is asked for.
+    pub(crate) fn releasing_stalls_at(mut self, anchor: Anchor) -> Self {
+        self.stall_releases.push(anchor);
+        self
+    }
+
+    /// Answer every list left unanswered, and leave none unanswered from now on.
+    pub(crate) fn release_stalls(&self) {
+        self.released.close();
+    }
+
+    /// How many lists left unanswered were dropped before they were released.
+    pub(crate) fn lists_abandoned(&self) -> usize {
+        self.abandoned_lists.load(Ordering::SeqCst)
     }
 
     pub(crate) fn lists(&self) -> usize {
@@ -794,7 +832,7 @@ impl PagedRemote {
         self.stalled.notified().await;
     }
 
-    /// Wait until a list left unanswered is dropped.
+    /// Wait until a list left unanswered is dropped before it is released.
     pub(crate) async fn abandoned(&self) {
         self.abandoned.notified().await;
     }
@@ -811,10 +849,14 @@ impl PagedRemote {
         self.unanswered.load(Ordering::SeqCst)
     }
 
-    /// Wait until every list left unanswered is dropped.
-    pub(crate) async fn all_abandoned(&self) {
-        while self.unanswered.load(Ordering::SeqCst) > 0 {
-            self.abandoned.notified().await;
+    /// Wait until every list left unanswered has ended, released or dropped.
+    pub(crate) async fn all_stalls_ended(&self) {
+        loop {
+            let ended = self.stall_ended.notified();
+            if self.unanswered.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            ended.await;
         }
     }
 }
@@ -1348,6 +1390,19 @@ pub(crate) fn client_on(stores: &ClientStores, remote: Arc<PagedRemote>) -> Arc<
     client_on_storage(stores, remote, vec![Arc::new(UnreachableStorage)])
 }
 
+/// [`client_on`], whose remote answers its revision requests with `revision`.
+pub(crate) fn client_on_revision(
+    stores: &ClientStores,
+    revision: Arc<dyn Revision>,
+) -> Arc<RepositoryContext> {
+    Arc::new(client_context(
+        stores,
+        Some(revision),
+        vec![Arc::new(UnreachableStorage)],
+        (Arc::default(), None),
+    ))
+}
+
 /// Remote storage that answers every request with `Disconnected`.
 struct UnreachableStorage;
 
@@ -1453,8 +1508,13 @@ pub(crate) fn writing_client_on(
     remote: Option<Arc<PagedRemote>>,
 ) -> Arc<RepositoryContext> {
     Arc::new(
-        client_context(stores, remote, Vec::new(), (Arc::default(), None))
-            .with_write_token(in_memory::token()),
+        client_context(
+            stores,
+            remote.map(|remote| remote as Arc<dyn Revision>),
+            Vec::new(),
+            (Arc::default(), None),
+        )
+        .with_write_token(in_memory::token()),
     )
 }
 
@@ -1474,7 +1534,7 @@ pub(crate) fn uploading_client_on(
 
 fn client_context(
     stores: &ClientStores,
-    remote: Option<Arc<PagedRemote>>,
+    remote: Option<Arc<dyn Revision>>,
     storage: Vec<Arc<dyn lore_transport::Storage>>,
     (filter, paths): (
         Arc<lore_revision::filter::Filter>,
@@ -1720,11 +1780,19 @@ impl Revision for PagedRemote {
         if let Some((_, failure)) = self.failures.iter().find(|(failing, _)| *failing == anchor) {
             return Err(failure.clone());
         }
-        if self.stalls.contains(&anchor) {
+        if self.stall_releases.contains(&anchor) {
+            self.release_stalls();
+        }
+        if self.stalls.contains(&anchor) && !self.released.is_closed() {
             self.unanswered.fetch_add(1, Ordering::SeqCst);
-            let _abandoned = Abandoned(self);
+            let mut stall = Stall {
+                remote: self,
+                released: false,
+            };
             self.stalled.notify_one();
-            std::future::pending::<()>().await;
+            // The semaphore has no permit: the wait ends when it closes.
+            self.released.acquire().await.ok();
+            stall.released = true;
         }
         let Some(page) = self.pages.iter().find(|page| page.anchor == anchor) else {
             return Err(ProtocolError::from(NotFound));

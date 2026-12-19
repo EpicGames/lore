@@ -697,26 +697,42 @@ mod line_pager {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use lore_base::env::AUTH_PATH_VAR;
+    use lore_base::env::CallEnvironment;
+    use lore_base::lore_spawn;
     use lore_base::runtime::LORE_CONTEXT;
+    use lore_base::runtime::Outstanding;
+    use lore_base::runtime::outside_call;
     use lore_base::types::BranchId;
     use lore_base::types::Hash;
     use lore_revision::find::LINES_AHEAD;
     use lore_revision::find::PAGES_AHEAD;
+    use lore_revision::find::PageCache;
+    use lore_revision::find::WithMetadata;
     use lore_revision::find::lines_ahead;
+    use lore_revision::interface::ExecutionContext;
+    use lore_revision::interface::WorkContext;
     use lore_revision::metadata::Metadata;
     use lore_revision::repository::RepositoryContext;
+    use lore_revision::runtime::execution_context;
     use lore_revision::state::State;
+    use lore_transport::test_util::revision_server::Reply;
+    use lore_transport::test_util::revision_server::ScriptedRevisionServer;
     use tokio::sync::Semaphore;
 
     use crate::branch::null_repository;
     use crate::branch::write_line;
+    use crate::helper::cancellable_test_execution;
     use crate::helper::setup_test_execution;
     use crate::paged_remote::Anchor;
+    use crate::paged_remote::ClientStores;
     use crate::paged_remote::PagedRemote;
     use crate::paged_remote::RemoteRevision;
+    use crate::paged_remote::ServedLine;
     use crate::paged_remote::anchors;
     use crate::paged_remote::branch_metadata;
     use crate::paged_remote::client_on;
+    use crate::paged_remote::client_on_revision;
     use crate::paged_remote::client_stores;
     use crate::paged_remote::counted_client_stores;
     use crate::paged_remote::paging_remote;
@@ -726,6 +742,7 @@ mod line_pager {
     use crate::paged_remote::signature_of;
     use crate::paged_remote::span;
     use crate::paged_remote::stored_locally;
+    use crate::paged_remote::thousand_pages;
     use crate::paged_remote::without_its_own_state;
 
     /// The pager of the walks these tests read, caching states alone.
@@ -780,6 +797,60 @@ mod line_pager {
 
     fn permits() -> Arc<Semaphore> {
         Arc::new(Semaphore::new(1))
+    }
+
+    /// Has `pager` read the walk's first two pages of `line` by hash signature, so that it
+    /// requests the pages ahead from revision numbers 800 down to 500.
+    async fn request_pages_ahead<C: PageCache>(
+        pager: &mut lore_revision::find::LinePager<C>,
+        line: &[RemoteRevision],
+    ) {
+        pager
+            .page_in(line[999].signature, u64::MAX, 0)
+            .await
+            .expect("no cancel ends a listing");
+        pager
+            .page_in(line[899].signature, 901, 0)
+            .await
+            .expect("no cancel ends a listing");
+    }
+
+    /// Waits for `wait` and answers its output, failing the test where it does not end within ten
+    /// seconds.
+    async fn within_limit<T>(wait: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect("the wait ends within its limit")
+    }
+
+    /// A client call that counts the tasks spawned under it, and that count.
+    fn call_counting_its_tasks() -> (Arc<ExecutionContext>, Arc<Outstanding>) {
+        let execution = Arc::new(ExecutionContext::new_client(
+            Default::default(),
+            lore_revision::relay::EventDispatcher::new(None),
+        ));
+        let tasks = execution
+            .dispatcher
+            .tasks()
+            .expect("the call counts its tasks")
+            .clone();
+        (execution, tasks)
+    }
+
+    /// Whether the local store of `client` holds the state of each of `revisions` within `limit`,
+    /// checked each millisecond.
+    async fn stored_within(
+        client: &Arc<RepositoryContext>,
+        revisions: &[Hash],
+        limit: Duration,
+    ) -> bool {
+        tokio::time::timeout(limit, async {
+            while stored_locally(client, revisions).await.contains(&false) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .is_ok()
     }
 
     /// A walk down a long line reads its first two pages by hash signature, and every page below
@@ -881,12 +952,10 @@ mod line_pager {
 
                 walk_until(&mut pager, &client, line[999].signature, 0, 812).await;
                 let bottoms = [800, 700, 600, 500].map(|index| line[index].signature);
-                let landed = tokio::time::timeout(Duration::from_secs(5), async {
-                    while stored_locally(&client, &bottoms).await != [true; 4] {
-                        tokio::task::yield_now().await;
-                    }
-                });
-                assert!(landed.await.is_ok(), "the pages requested ahead land");
+                assert!(
+                    stored_within(&client, &bottoms, Duration::from_secs(5)).await,
+                    "the pages requested ahead land"
+                );
                 let walked = walk_until(&mut pager, &client, line[810].signature, 0, 790).await;
                 for _ in 0..16 {
                     tokio::task::yield_now().await;
@@ -1579,8 +1648,9 @@ mod line_pager {
             .await;
     }
 
-    /// A pager keeps at most [`PAGES_AHEAD`] pages requested ahead of its walk, and dropping it
-    /// ends their requests.
+    /// A pager keeps at most [`PAGES_AHEAD`] pages requested ahead of its walk. Dropping it lets
+    /// the requests of its pages run to their answers, and the pages store nothing after them. The
+    /// search's permit is returned once the tasks of the pages end.
     #[tokio::test]
     async fn at_most_the_window_of_pages_is_requested_ahead() {
         LORE_CONTEXT
@@ -1593,35 +1663,49 @@ mod line_pager {
                 }
                 let remote = Arc::new(remote);
                 let client = client_on(&stores, remote.clone());
-                let mut pager = LinePager::new(client.clone(), permits());
+                let lines_ahead = permits();
+                let mut pager = LinePager::new(client.clone(), lines_ahead.clone());
 
-                pager
-                    .page_in(line[999].signature, u64::MAX, 0)
-                    .await
-                    .expect("no cancel ends a listing");
-                pager
-                    .page_in(line[899].signature, 901, 0)
-                    .await
-                    .expect("no cancel ends a listing");
+                request_pages_ahead(&mut pager, &line).await;
                 remote.unanswered(PAGES_AHEAD).await;
                 tokio::task::yield_now().await;
 
                 assert_eq!(anchors(&remote).1, [800, 700, 600, 500]);
                 drop(pager);
-                let ended = tokio::time::timeout(Duration::from_secs(5), remote.all_abandoned());
-                assert!(ended.await.is_ok(), "dropping the pager ends its requests");
+                assert_eq!(
+                    lines_ahead.available_permits(),
+                    0,
+                    "the tasks of the pages hold the permit"
+                );
+                remote.release_stalls();
+                let ended = tokio::time::timeout(Duration::from_secs(5), remote.all_stalls_ended());
+                assert!(
+                    ended.await.is_ok(),
+                    "the requests of the pages are answered"
+                );
+                let returned = tokio::time::timeout(Duration::from_secs(5), lines_ahead.acquire());
+                assert!(
+                    matches!(returned.await, Ok(Ok(_))),
+                    "the permit is returned once the tasks of the pages end"
+                );
+
+                assert_eq!(remote.lists_abandoned(), 0, "no request is dropped");
+                let pages = signatures(&line[400..800]);
+                assert_eq!(stored_locally(&client, &pages).await, vec![false; 400]);
             })
             .await;
     }
 
-    /// Finishing a pager ends the requests of its pages before it returns.
+    /// Finishing a pager ends its pages before it returns. A request a page has in flight runs to
+    /// its answer, and the page sends no request and stores no state after it: here each page
+    /// would go on to the page below it by its cursor.
     #[tokio::test]
     async fn finishing_a_pager_ends_its_pages() {
         LORE_CONTEXT
             .scope(setup_test_execution(), async {
                 let stores = client_stores().await;
                 let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
-                let mut remote = paging_remote(branch(), &line);
+                let mut remote = short_paging_remote(&line, true);
                 for number in (100..=800).step_by(100) {
                     remote = remote.stalling(Anchor::Number(number));
                 }
@@ -1629,24 +1713,494 @@ mod line_pager {
                 let client = client_on(&stores, remote.clone());
                 let lines_ahead = permits();
                 let mut pager = LinePager::new(client.clone(), lines_ahead.clone());
-                pager
-                    .page_in(line[999].signature, u64::MAX, 0)
-                    .await
-                    .expect("no cancel ends a listing");
-                pager
-                    .page_in(line[899].signature, 901, 0)
-                    .await
-                    .expect("no cancel ends a listing");
+                request_pages_ahead(&mut pager, &line).await;
                 remote.unanswered(PAGES_AHEAD).await;
 
-                pager.finish().await;
+                tokio::join!(biased; pager.finish(), async { remote.release_stalls() });
 
                 assert_eq!(remote.lists_unanswered(), 0);
+                assert_eq!(remote.lists_abandoned(), 0, "no request is dropped");
+                assert_eq!(
+                    anchors(&remote),
+                    (
+                        vec![signature_of(&line, 1000), signature_of(&line, 900)],
+                        vec![800, 700, 600, 500],
+                    ),
+                    "no page requests the page below it"
+                );
+                let pages = signatures(&line[450..800]);
+                assert_eq!(stored_locally(&client, &pages).await, vec![false; 350]);
                 assert_eq!(
                     lines_ahead.available_permits(),
                     1,
                     "the pager returns its permit"
                 );
+            })
+            .await;
+    }
+
+    /// A walk's pager over the gRPC transport, whose remote, the server answered, answers each list
+    /// by hash signature as `remote` does, and each list by revision number as `numbered` scripts
+    /// it and then as `remote` does. The pager has read the walk's first two pages of `line`, so it
+    /// has requested the pages ahead from revision numbers 800 down to 500. Answers the pager, its
+    /// client and the server.
+    async fn grpc_pager(
+        stores: &ClientStores,
+        line: &[RemoteRevision],
+        remote: Arc<PagedRemote>,
+        numbered: &[Reply],
+        lines_ahead: Arc<Semaphore>,
+    ) -> (
+        LinePager,
+        Arc<RepositoryContext>,
+        Arc<ScriptedRevisionServer>,
+    ) {
+        let server = ScriptedRevisionServer::new(Default::default());
+        server.answer_revision_listings_from(remote);
+        server.script_numbered_revision_listings(numbered.iter().copied());
+        let client = client_on_revision(stores, server.revision().await);
+        let mut pager = LinePager::new(client.clone(), lines_ahead);
+        request_pages_ahead(&mut pager, line).await;
+        (pager, client, server)
+    }
+
+    /// [`grpc_pager`] over `line`'s [`paging_remote`], whose server asks every page ahead to slow
+    /// down, `RESOURCE_EXHAUSTED`, at each of its requests, once each page ahead has been asked
+    /// four times, so each waits out a back-off of at least 300 ms before it sends its request
+    /// again.
+    async fn pager_whose_pages_ahead_slow_down(
+        stores: &ClientStores,
+        line: &[RemoteRevision],
+        lines_ahead: Arc<Semaphore>,
+    ) -> (
+        LinePager,
+        Arc<RepositoryContext>,
+        Arc<ScriptedRevisionServer>,
+    ) {
+        let remote = Arc::new(paging_remote(branch(), line));
+        let pager = grpc_pager(stores, line, remote, &[Reply::Throttled], lines_ahead).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let listed = pager.2.numbers_listed();
+                if (500..=800)
+                    .step_by(100)
+                    .all(|number| listed.iter().filter(|&&n| n == number).count() >= 4)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("each page ahead is asked to slow down four times");
+        pager
+    }
+
+    /// Finishing a pager ends its pages' waits between the retries of a request: a page the remote
+    /// asked to slow down sends its request no more once the pager stops it, and the pager
+    /// finishes without waiting out the retries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finishing_a_pager_sends_no_retry_of_its_pages() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
+                let lines_ahead = permits();
+                let (mut pager, client, server) =
+                    pager_whose_pages_ahead_slow_down(&stores, &line, lines_ahead.clone()).await;
+                let listed = server.revision_listings();
+
+                tokio::time::timeout(Duration::from_secs(10), pager.finish())
+                    .await
+                    .expect("the stop ends the pages' waits");
+
+                assert_eq!(
+                    server.revision_listings(),
+                    listed,
+                    "no page sends a retry after the stop"
+                );
+                assert_eq!(
+                    lines_ahead.available_permits(),
+                    1,
+                    "the pager returns its permit"
+                );
+                let pages = signatures(&line[400..800]);
+                assert_eq!(stored_locally(&client, &pages).await, vec![false; 400]);
+            })
+            .await;
+    }
+
+    /// A dropped pager ends its pages' waits between the retries of a request: its permit comes
+    /// back once the pages' tasks have ended, and no page sends its request again after the drop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_pager_sends_no_retry_of_its_pages() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
+                let lines_ahead = permits();
+                let (pager, _client, server) =
+                    pager_whose_pages_ahead_slow_down(&stores, &line, lines_ahead.clone()).await;
+                let listed = server.revision_listings();
+
+                drop(pager);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while lines_ahead.available_permits() == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the pages' tasks end and let the permit go");
+
+                assert_eq!(
+                    server.revision_listings(),
+                    listed,
+                    "no page sends a retry after the drop"
+                );
+            })
+            .await;
+    }
+
+    /// Finishing a pager lets a request its pages sent again after the remote asked them to slow
+    /// down run to its answer, and the pages send no request after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finishing_a_pager_lets_a_retried_request_run_to_its_answer() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
+                let mut remote = paging_remote(branch(), &line);
+                for number in (500..=800).step_by(100) {
+                    remote = remote.stalling(Anchor::Number(number));
+                }
+                let remote = Arc::new(remote);
+                let mut slowed = vec![Reply::Throttled; PAGES_AHEAD];
+                slowed.push(Reply::Answered);
+                let (mut pager, _client, server) =
+                    grpc_pager(&stores, &line, remote.clone(), &slowed, permits()).await;
+                within_limit(remote.unanswered(PAGES_AHEAD)).await;
+
+                tokio::join!(biased; pager.finish(), async { remote.release_stalls() });
+                within_limit(remote.all_stalls_ended()).await;
+
+                assert_eq!(remote.lists_abandoned(), 0, "no request is dropped");
+                assert_eq!(
+                    server.numbers_listed().len(),
+                    2 * PAGES_AHEAD,
+                    "each page sends its request twice, and no request after the answer"
+                );
+            })
+            .await;
+    }
+
+    /// The tasks of a dropped pager's pages are the call's: the call's count of its tasks holds
+    /// them until they end.
+    #[tokio::test]
+    async fn a_dropped_pagers_pages_count_among_the_calls_tasks() {
+        let (execution, tasks) = call_counting_its_tasks();
+        LORE_CONTEXT
+            .scope(execution, async {
+                let stores = client_stores().await;
+                let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
+                let mut remote = paging_remote(branch(), &line);
+                for number in (500..=800).step_by(100) {
+                    remote = remote.stalling(Anchor::Number(number));
+                }
+                let remote = Arc::new(remote);
+                let client = client_on(&stores, remote.clone());
+                let mut pager = LinePager::new(client, permits());
+                request_pages_ahead(&mut pager, &line).await;
+                within_limit(remote.unanswered(PAGES_AHEAD)).await;
+
+                drop(pager);
+                let held = tasks.count();
+                remote.release_stalls();
+                tokio::time::timeout(Duration::from_secs(10), tasks.quiet())
+                    .await
+                    .expect("the pages' tasks end");
+
+                assert!(
+                    held >= PAGES_AHEAD,
+                    "the call counts the {PAGES_AHEAD} pages' tasks, not {held}"
+                );
+                assert_eq!(remote.lists_abandoned(), 0, "no request is dropped");
+            })
+            .await;
+    }
+
+    /// A task spawned under the work context a call's pages run under reads the call's
+    /// environment, and runs the work it starts outside the call under the call's detached context.
+    #[tokio::test]
+    async fn work_of_a_call_reads_the_calls_environment_and_detached_context() {
+        let execution = Arc::new(
+            ExecutionContext::new_client(
+                Default::default(),
+                lore_revision::relay::EventDispatcher::new(None),
+            )
+            .with_environment(CallEnvironment {
+                values: [None, Some("/caller/auth".to_string()), None],
+            }),
+        );
+
+        let (detached, (auth, detached_from_work)) = LORE_CONTEXT
+            .scope(execution.clone(), async {
+                let detached = outside_call(execution_context);
+                let task = LORE_CONTEXT.sync_scope(WorkContext::of_current(), || {
+                    lore_spawn!(async {
+                        (
+                            lore_base::env::var(AUTH_PATH_VAR),
+                            outside_call(execution_context),
+                        )
+                    })
+                });
+                (detached, task.await.expect("the task ends"))
+            })
+            .await;
+
+        assert_eq!(auth.as_deref(), Some("/caller/auth"));
+        assert!(
+            !Arc::ptr_eq(&detached, &execution),
+            "the call's detached context is a context of its own"
+        );
+        assert!(
+            Arc::ptr_eq(&detached_from_work, &detached),
+            "the task starts work outside the call under the call's detached context"
+        );
+    }
+
+    /// A cancel of the call ends the pages' waits between the retries of a request, as it ends
+    /// those of the walk's own requests: the walk reads on past a page that the remote asked to
+    /// slow down without waiting out its retries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_of_the_call_ends_the_retries_of_the_pages() {
+        let call = lore_revision::runtime::Cancellation::new();
+        LORE_CONTEXT
+            .scope(cancellable_test_execution(call.clone()), async {
+                let stores = client_stores().await;
+                let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
+                let (mut pager, _client, _server) =
+                    pager_whose_pages_ahead_slow_down(&stores, &line, permits()).await;
+
+                call.cancel();
+                let read_on = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    pager.page_in(line[799].signature, 801, 0),
+                )
+                .await
+                .expect("the walk does not wait out the page's retries");
+                pager.finish().await;
+
+                assert!(read_on.is_ok(), "{read_on:?}");
+            })
+            .await;
+    }
+
+    /// Finishing a pager whose pages cache the metadata of the revisions they list ends a page
+    /// whose request is in flight once it is answered, before the page caches any metadata.
+    #[tokio::test]
+    async fn finishing_a_pager_ends_its_pages_before_their_metadata_cache() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let served = ServedLine::new(branch(), 1000, 0).await;
+                let line = &served.line;
+                let mut remote = served.remote(&thousand_pages(line, false));
+                for number in (500..=800).step_by(100) {
+                    remote = remote.stalling(Anchor::Number(number));
+                }
+                let remote = Arc::new(remote);
+                let stores = client_stores().await;
+                let client = served.client(&stores, remote.clone());
+                let mut pager =
+                    lore_revision::find::LinePager::<WithMetadata>::new(client, permits());
+                request_pages_ahead(&mut pager, line).await;
+                within_limit(remote.unanswered(PAGES_AHEAD)).await;
+                let asked = served.metadata_asked();
+
+                tokio::join!(biased; pager.finish(), async { remote.release_stalls() });
+
+                assert_eq!(remote.lists_unanswered(), 0);
+                assert_eq!(remote.lists_abandoned(), 0, "no request is dropped");
+                assert_eq!(
+                    served.metadata_asked(),
+                    asked,
+                    "no page ahead caches metadata"
+                );
+            })
+            .await;
+    }
+
+    /// A walk that ends while a page requested ahead writes the states it listed lets the write in
+    /// progress run to its end, and the page starts no other write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_ahead_writing_its_states_when_the_walk_ends_starts_no_other_write() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (stores, counting) = counted_client_stores().await;
+                let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
+                let remote = Arc::new(paging_remote(branch(), &line));
+                let client = client_on(&stores, remote.clone());
+                counting.hold_puts_of([line[799].signature]);
+                let mut pager = LinePager::new(client.clone(), permits());
+
+                walk_until(&mut pager, &client, line[999].signature, 0, 850).await;
+                tokio::time::timeout(Duration::from_secs(10), counting.put_held())
+                    .await
+                    .expect("the first page ahead writes its newest state");
+                tokio::join!(biased; pager.finish(), async { counting.release_puts() });
+
+                assert_eq!(counting.puts_cut(), 0, "no write of a page ahead is cut");
+                let page = signatures(&line[700..800]);
+                let mut written = vec![false; 99];
+                written.push(true);
+                assert_eq!(stored_locally(&client, &page).await, written);
+            })
+            .await;
+    }
+
+    /// A pager dropped while a page requested ahead writes the states it listed lets the write in
+    /// progress run to its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_ahead_writing_its_states_when_the_pager_is_dropped_ends_the_write() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (stores, counting) = counted_client_stores().await;
+                let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
+                let remote = Arc::new(paging_remote(branch(), &line));
+                let client = client_on(&stores, remote.clone());
+                counting.hold_puts_of([line[799].signature]);
+                let mut pager = LinePager::new(client.clone(), permits());
+
+                walk_until(&mut pager, &client, line[999].signature, 0, 850).await;
+                tokio::time::timeout(Duration::from_secs(10), counting.put_held())
+                    .await
+                    .expect("the first page ahead writes its newest state");
+                drop(pager);
+                counting.release_puts();
+
+                assert!(
+                    stored_within(&client, &[line[799].signature], Duration::from_secs(10)).await,
+                    "the write in progress ends"
+                );
+                assert_eq!(counting.puts_cut(), 0, "no write of a page ahead is cut");
+            })
+            .await;
+    }
+
+    /// A remote whose page by revision number 800 lists the line of `line` down to 501, more than
+    /// its own revision numbers, and whose page by revision number 700, which goes on to the page
+    /// below it by its cursor, the revision numbered 650, is left unanswered. Answers the remote
+    /// and the cursor.
+    fn remote_with_a_page_to_read_past(line: &[RemoteRevision]) -> (Arc<PagedRemote>, Hash) {
+        let cursor = line[649].signature;
+        let mut remote = PagedRemote::new(branch(), line[999].signature)
+            .holding(line)
+            .page(
+                signature_of(line, 1000),
+                span(line, 1000, 901),
+                Hash::default(),
+            )
+            .page(
+                signature_of(line, 900),
+                span(line, 900, 801),
+                Hash::default(),
+            )
+            .page(Anchor::Number(800), span(line, 800, 501), Hash::default())
+            .page(Anchor::Number(700), span(line, 700, 651), cursor)
+            .page(
+                Anchor::Signature(cursor),
+                span(line, 650, 601),
+                Hash::default(),
+            )
+            .stalling(Anchor::Number(700));
+        for top in (100..=600).rev().step_by(100) {
+            remote = remote.page(
+                Anchor::Number(top),
+                span(line, top, top - 99),
+                Hash::default(),
+            );
+        }
+        (Arc::new(remote), cursor)
+    }
+
+    /// Walks `line` over `remote`, as [`remote_with_a_page_to_read_past`] makes it, down to the
+    /// revision numbered 450, so that the walk reads past the page by revision number 700 while
+    /// its request is in flight. Answers the numbers of the revisions read.
+    async fn walk_past_a_page_in_flight(
+        pager: &mut LinePager,
+        client: &Arc<RepositoryContext>,
+        remote: &PagedRemote,
+        line: &[RemoteRevision],
+    ) -> Vec<u64> {
+        walk_until(pager, client, line[999].signature, 0, 801).await;
+        assert!(
+            stored_within(client, &signatures(&line[500..800]), Duration::from_secs(5)).await,
+            "the first page ahead lands"
+        );
+        let walked = tokio::time::timeout(
+            Duration::from_secs(5),
+            walk_until(pager, client, line[799].signature, 0, 450),
+        )
+        .await
+        .expect("the walk waits for no page it has read past");
+        assert_eq!(
+            remote.lists_unanswered(),
+            1,
+            "the page read past is in flight"
+        );
+        walked
+    }
+
+    /// A walk that reads past a page requested ahead whose request is in flight, as where an
+    /// earlier page listed more of the line than its own revision numbers and landed, goes on
+    /// without waiting for it. The request runs to its answer once the pager finishes, and the page
+    /// sends no request after it.
+    #[tokio::test]
+    async fn a_walk_reads_past_a_page_in_flight_without_waiting_for_it() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let stores = client_stores().await;
+                let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
+                let (remote, cursor) = remote_with_a_page_to_read_past(&line);
+                let client = client_on(&stores, remote.clone());
+                let mut pager = LinePager::new(client.clone(), permits());
+
+                let walked = walk_past_a_page_in_flight(&mut pager, &client, &remote, &line).await;
+                tokio::join!(biased; pager.finish(), async { remote.release_stalls() });
+
+                assert_eq!(walked.last(), Some(&450));
+                assert_eq!(remote.lists_unanswered(), 0, "the page read past has ended");
+                assert_eq!(remote.lists_abandoned(), 0, "no request is dropped");
+                assert!(
+                    !remote.listed_anchors().contains(&Anchor::Signature(cursor)),
+                    "the page read past requests no page below it"
+                );
+            })
+            .await;
+    }
+
+    /// A page the walk read past while its request was in flight ends at the answer while the walk
+    /// goes on, before the pager finishes: it requests no page below it.
+    #[tokio::test]
+    async fn a_page_read_past_ends_at_its_answer_while_the_walk_goes_on() {
+        let (execution, tasks) = call_counting_its_tasks();
+        LORE_CONTEXT
+            .scope(execution, async {
+                let stores = client_stores().await;
+                let line = remote_line(1000, branch_metadata(&stores, branch()).await).await;
+                let (remote, cursor) = remote_with_a_page_to_read_past(&line);
+                let client = client_on(&stores, remote.clone());
+                let mut pager = LinePager::new(client.clone(), permits());
+
+                walk_past_a_page_in_flight(&mut pager, &client, &remote, &line).await;
+                remote.release_stalls();
+                within_limit(tasks.quiet()).await;
+
+                assert_eq!(remote.lists_abandoned(), 0, "no request is dropped");
+                assert!(
+                    !remote.listed_anchors().contains(&Anchor::Signature(cursor)),
+                    "the page read past requests no page below it"
+                );
+                pager.finish().await;
             })
             .await;
     }
@@ -1799,6 +2353,7 @@ mod line_pager {
                             for top in [700, 600, 500] {
                                 remote = remote.stalling(Anchor::Number(top));
                             }
+                            remote = remote.releasing_stalls_at(signature_of(&line, unowned));
                         }
                         let client = client_on(&stores, Arc::new(remote));
                         let mut pager = LinePager::new(client.clone(), permits());
@@ -2165,7 +2720,7 @@ mod line_pager {
                 for top in [600, 500, 400] {
                     remote = remote.stalling(Anchor::Number(top));
                 }
-                let remote = Arc::new(remote);
+                let remote = Arc::new(remote.releasing_stalls_at(signature_of(&line, 700)));
                 let client = client_on(&stores, remote.clone());
                 let lines_ahead = permits();
                 let mut pager = LinePager::new(client.clone(), lines_ahead.clone());
@@ -2179,6 +2734,7 @@ mod line_pager {
 
                 assert!(!pager.paging());
                 assert_eq!(remote.lists_unanswered(), 0, "the pages ahead have ended");
+                assert_eq!(remote.lists_abandoned(), 0, "no request is dropped");
                 assert_eq!(
                     lines_ahead.available_permits(),
                     1,
@@ -2206,14 +2762,7 @@ mod line_pager {
                     let remote = Arc::new(remote);
                     let client = client_on(&stores, remote.clone());
                     let mut pager = LinePager::new(client.clone(), lines_ahead.clone());
-                    pager
-                        .page_in(line[999].signature, u64::MAX, 0)
-                        .await
-                        .expect("no cancel ends a listing");
-                    pager
-                        .page_in(line[899].signature, 901, 0)
-                        .await
-                        .expect("no cancel ends a listing");
+                    request_pages_ahead(&mut pager, &line).await;
                     walks.push((pager, remote));
                 }
                 for (_, remote) in &walks[..LINES_AHEAD] {
@@ -2228,7 +2777,8 @@ mod line_pager {
                 let mut expected = vec![PAGES_AHEAD; LINES_AHEAD];
                 expected.push(0);
                 assert_eq!(requested, expected);
-                for (mut pager, _) in walks {
+                for (mut pager, remote) in walks {
+                    remote.release_stalls();
                     pager.finish().await;
                 }
             })
@@ -2713,15 +3263,23 @@ mod revision_by_metadata {
                     let client = client_on(&stores, remote.clone());
 
                     let walk =
-                        revision_by_metadata_paged(&client, line[999].signature, depth, &marked)
-                            .await
-                            .expect("the remote lists the line");
+                        revision_by_metadata_paged(&client, line[999].signature, depth, &marked);
+                    tokio::pin!(walk);
+                    let walk = tokio::select! {
+                        walk = &mut walk => walk,
+                        () = remote.unanswered(2) => {
+                            remote.release_stalls();
+                            walk.await
+                        }
+                    }
+                    .expect("the remote lists the line");
 
                     let expected = expected.map_or(MetadataWalk::Absent, |number| {
                         found(line[number as usize - 1].signature, number)
                     });
                     assert_eq!(walk, expected, "depth {depth}");
                     assert_eq!(remote.lists_unanswered(), 0, "depth {depth}");
+                    assert_eq!(remote.lists_abandoned(), 0, "depth {depth}");
                     assert_eq!(anchors(&remote).1, ahead, "depth {depth}");
                 }
             })

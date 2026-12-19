@@ -3,6 +3,8 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use futures::future::Either;
 use lore_base::lore_spawn;
@@ -14,7 +16,7 @@ use lore_transport::RevisionListStart;
 use serde::Serialize;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
-use tokio_util::task::AbortOnDropHandle;
+use tokio::task::JoinHandle;
 use zerocopy::FromBytes;
 
 use crate::branch;
@@ -34,6 +36,7 @@ use crate::immutable;
 use crate::immutable::ImmutableError;
 use crate::immutable::ReadFromImmutable;
 use crate::interface::LoreString;
+use crate::interface::WorkContext;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -45,6 +48,7 @@ use crate::metadata::Metadata;
 use crate::metadata::MetadataError;
 use crate::repository::RepositoryContext;
 use crate::runtime::CancellationCheck;
+use crate::runtime::LORE_CONTEXT;
 use crate::runtime::check_cancelled;
 use crate::state::State;
 use crate::state::StateData;
@@ -1245,6 +1249,7 @@ impl PageCache for StatesOnly {
 /// Pages also cache the metadata of the revisions they list, the metadata each listed state names,
 /// fetched in one cache of the page's metadata addresses, and the walk reads each revision's
 /// metadata.
+#[lore_macro::test_pub]
 pub(crate) struct WithMetadata;
 
 impl PageCache for WithMetadata {
@@ -1310,8 +1315,17 @@ impl PageCache for WithMetadata {
 ///
 /// The pages cache what `C` caches beside the states of the revisions they list.
 ///
-/// Dropped, a pager aborts the pages it requested. Every page task it stops holding has ended,
-/// and [`Self::finish`] ends the rest.
+/// [`Self::finish`] stops the pages requested and waits for their tasks. Dropped, a pager stops
+/// them too, and detaches their tasks. Each task ends as [`LineAhead`] describes: a request it has
+/// sent runs to its answer, and no write to the local store is cut part way.
+///
+/// A cancel of the call reaches a page's task through the waits of its work that give way to a
+/// cancel, and reaches the walk at the walk's own check, after which the walk stops its pages.
+/// Until then, a page's task that was caching metadata when the call was cancelled goes on to
+/// write the states the remote listed, as the cache swallows the cancel: after a cancel of the
+/// call, each page task in flight can still write one page of states, about a hundred writes to
+/// the local store where the remote's pages hold the default hundred revisions and up to a whole
+/// remote page where they hold more, each a copy the remote holds, which can be evicted.
 #[lore_macro::test_pub]
 pub(crate) struct LinePager<C = StatesOnly> {
     repository: Arc<RepositoryContext>,
@@ -1352,15 +1366,21 @@ enum Ahead {
 /// next page, however the remote sizes and aligns its pages, as [`page_by_number`] describes.
 ///
 /// A page the walk has read below is retired, and the next requested, so the pages requested run
-/// [`PAGES_AHEAD`] ahead of the walk ([`Self::pass`]). A revision the store lacks is waited for in
-/// the pages in the order requested, up to a page that lists nothing, which is removed
-/// ([`Self::wait_for`]). Where none of them holds it, the walk reads its page by hash signature,
-/// which retires the pages it covers. The pages go on where that page's revisions are numbered
-/// below the number a page that listed nothing was requested from, so the line skips that number,
-/// or where [`Self::held`] holds. Otherwise the pages are ended, as where the remote's line of the
-/// branch isn't the walk's, or the remote lists no pages by number.
+/// [`PAGES_AHEAD`] ahead of the walk ([`Self::pass`]). A retired page's task ends as [`LineAhead`]
+/// describes, and [`Self::end`] waits for it. A page retired with a request in flight keeps that
+/// request until the remote answers it, the transport's retries of it included until the line is
+/// stopped, and sends no other, so the line can have more requests in flight than [`PAGES_AHEAD`]:
+/// one more for each page the walk read past within the time the remote takes to answer a request,
+/// retries included. A revision the store lacks is waited for in the pages in the order requested,
+/// up to a page that lists nothing, which is removed ([`Self::wait_for`]). Where none of them holds
+/// it, the walk reads its page by hash signature, which retires the pages it covers. The pages go
+/// on where that page's revisions are numbered below the number a page that listed nothing was
+/// requested from, so the line skips that number, or where [`Self::held`] holds. Otherwise the
+/// pages are ended, as where the remote's line of the branch isn't the walk's, or the remote lists
+/// no pages by number.
 struct PagesAhead {
-    branch: BranchId,
+    /// What the pager shares with the tasks of its pages.
+    line: Arc<LineAhead>,
     /// The revision number to request the next page from.
     next: u64,
     /// The pages requested and neither retired nor removed, newest first, each with the revision
@@ -1369,22 +1389,96 @@ struct PagesAhead {
     /// Whether, since the walk last read a page of its own, a page the walk read below listed any
     /// of the line, or a page waited for held the revision the walk lacked.
     held: bool,
-    /// The search's permit for the line, released with it.
+    /// The tasks of the pages retired while they were in flight, not yet seen to have ended.
+    retiring: Vec<JoinHandle<Option<u64>>>,
+}
+
+/// Dropped, the pages ahead are stopped, so the tasks a dropped [`JoinHandle`] detaches end as
+/// [`LineAhead`] describes.
+impl Drop for PagesAhead {
+    fn drop(&mut self) {
+        self.line.stop();
+    }
+}
+
+/// What one walk's [`PagesAhead`] and the tasks of its pages share, one for each walk that
+/// requests pages ahead: the context the tasks run under, the branch whose revision numbers name
+/// the pages, the pages retired, and the search's permit for the line, released once the pager and
+/// every task of its pages have let it go.
+///
+/// A page is retired once its revision numbers down to the next page are all at or above
+/// `retired_down_to`. Every page is retired once the line is stopped, which cancels the
+/// cancellation of the [`WorkContext`] the tasks run under. A page's task reads both before each
+/// request for a page, after a request that failed, before it caches what [`PageCache`] caches
+/// beside the page's states, and before each state it writes to the local store, and once its page
+/// is retired, ends at the next of these as not fetched. A request it has sent runs to its answer, and a cache or write it has
+/// started is never cut part way. Once the line is stopped, the waits of the task's work that give
+/// way to a cancel of the call give way too, and the task ends there as not fetched: the
+/// transport's waits before it sends a request again, as where the remote asked it to slow down or
+/// the connection was lost, and such waits in the cache or write it has started.
+struct LineAhead {
+    /// The context the tasks of the line's pages run under.
+    work: Arc<WorkContext>,
+    branch: BranchId,
+    retired_down_to: AtomicU64,
     _permit: OwnedSemaphorePermit,
 }
 
-/// A page requested ahead of a walk. Its task can be awaited only once, so the page keeps the
-/// task's answer once waited for.
+impl LineAhead {
+    /// The line of `branch`, with no page retired, holding `permit`, whose pages' tasks run as work
+    /// of the current call.
+    fn new(branch: BranchId, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            work: WorkContext::of_current(),
+            branch,
+            retired_down_to: AtomicU64::new(u64::MAX),
+            _permit: permit,
+        }
+    }
+
+    /// Spawns `page`, the task of a page of the line, under the line's context.
+    fn spawn(
+        &self,
+        page: impl Future<Output = Option<u64>> + Send + 'static,
+    ) -> JoinHandle<Option<u64>> {
+        LORE_CONTEXT.sync_scope(self.work.clone(), || lore_spawn!(page))
+    }
+
+    /// Retires every page whose revision numbers down to the next page are all `bottom` or
+    /// higher.
+    fn retire_down_to(&self, bottom: u64) {
+        self.retired_down_to
+            .fetch_min(bottom, AtomicOrdering::Relaxed);
+    }
+
+    /// Stops the line: retires every page, and cancels the work of the pages' tasks.
+    fn stop(&self) {
+        self.work.cancellation().cancel();
+    }
+
+    /// Whether the page whose revision numbers down to the next page are `bottom` or higher is
+    /// retired.
+    fn retired(&self, bottom: u64) -> bool {
+        bottom >= self.retired_down_to.load(AtomicOrdering::Relaxed)
+            || self.work.cancellation().is_cancelled_itself()
+    }
+}
+
+/// A page requested ahead of a walk. Each page holds the handle of its own task, which detaches the
+/// task where dropped. The tasks are not in a
+/// [`DetachingJoinSet`](lore_base::runtime::DetachingJoinSet): the walk takes its pages in the
+/// order it asked for them, and a join set allocates per task. A task can be awaited only once, so
+/// the page keeps the task's answer once waited for.
 enum PageAhead {
     /// The task, which answers the lowest revision number the page listed of the line, if any.
-    Requested(AbortOnDropHandle<Option<u64>>),
+    Requested(JoinHandle<Option<u64>>),
     /// The lowest revision number the page listed of the line, none where it listed none.
     Answered(Option<u64>),
 }
 
 impl PageAhead {
     /// Waits for the page, and answers the lowest revision number it listed of the line, none
-    /// where it listed none or its task was aborted.
+    /// where it listed none or was retired before it listed the line whole.
     async fn listed(&mut self) -> Option<u64> {
         if let Self::Requested(task) = self {
             *self = Self::Answered(task.await.ok().flatten());
@@ -1395,12 +1489,14 @@ impl PageAhead {
         }
     }
 
-    /// Aborts the page's task where it is still in flight.
-    fn abort(&self) {
-        if let Self::Requested(task) = self
-            && !task.is_finished()
-        {
-            task.abort();
+    /// Takes the task of a page still in flight, leaving the page answered as listing none.
+    fn take_in_flight(&mut self) -> Option<JoinHandle<Option<u64>>> {
+        match std::mem::replace(self, Self::Answered(None)) {
+            Self::Requested(task) if !task.is_finished() => Some(task),
+            page => {
+                *self = page;
+                None
+            }
         }
     }
 }
@@ -1685,19 +1781,19 @@ impl<C: PageCache> LinePager<C> {
                 "Requesting pages of branch {branch} ahead of the walk from revision number {next}"
             );
             let mut ahead = PagesAhead {
-                branch,
+                line: Arc::new(LineAhead::new(branch, permit)),
                 next,
                 pages: VecDeque::with_capacity(PAGES_AHEAD),
                 held: false,
-                _permit: permit,
+                retiring: Vec::new(),
             };
             ahead.request::<C>(&self.repository, floor);
             self.ahead = Ahead::On(ahead);
         }
     }
 
-    /// Ends the pages requested ahead, waiting for their tasks to end, and returns the pager's
-    /// permit: the pager requests no pages ahead again.
+    /// Stops the pages requested ahead and waits for their tasks to end, as [`PagesAhead::end`]
+    /// does, and returns the pager's permit: the pager requests no pages ahead again.
     #[lore_macro::test_pub]
     pub(crate) async fn finish(&mut self) {
         if let Ahead::On(ahead) = &mut self.ahead {
@@ -1714,29 +1810,40 @@ impl PagesAhead {
     fn request<C: PageCache>(&mut self, repository: &Arc<RepositoryContext>, floor: u64) {
         while self.pages.len() < PAGES_AHEAD && self.next > floor {
             let bottom = page_floor(self.next);
-            let page =
-                page_by_number::<C>(repository.clone(), self.branch, self.next, bottom, floor);
-            self.pages.push_back((
+            let page = page_by_number::<C>(
+                repository.clone(),
+                self.line.clone(),
                 self.next,
-                PageAhead::Requested(AbortOnDropHandle::new(lore_spawn!(page))),
-            ));
+                bottom,
+                floor,
+            );
+            self.pages
+                .push_back((self.next, PageAhead::Requested(self.line.spawn(page))));
             self.next = bottom.saturating_sub(1);
         }
     }
 
     /// Retires the pages whose revision numbers down to the next page are all `below` or higher,
-    /// the store holding the line down to the revision numbered `below`: a page still in flight is
-    /// aborted, and each has ended once retired. A retired page that listed any of the line sets
-    /// [`Self::held`], and lowers `lowest_listed` to the lowest revision number it listed.
+    /// the store holding the line down to the revision numbered `below`. A retired page that has
+    /// ended and listed any of the line sets [`Self::held`], and lowers `lowest_listed` to the
+    /// lowest revision number it listed. A retired page still in flight counts as listing none: the
+    /// walk goes on without waiting for it, and [`Self::end`] waits for its task, which ends as
+    /// [`LineAhead`] describes. The tasks of pages an earlier pass retired in flight that have
+    /// ended are let go.
     async fn pass(&mut self, below: u64, lowest_listed: &mut u64) {
+        self.retiring.retain(|task| !task.is_finished());
         loop {
             let Some((number, page)) = self.pages.front_mut() else {
                 return;
             };
-            if page_floor(*number) < below {
+            let bottom = page_floor(*number);
+            if bottom < below {
                 return;
             }
-            page.abort();
+            self.line.retire_down_to(bottom);
+            if let Some(task) = page.take_in_flight() {
+                self.retiring.push(task);
+            }
             if let Some(listed) = page.listed().await {
                 self.held = true;
                 *lowest_listed = (*lowest_listed).min(listed);
@@ -1786,12 +1893,15 @@ impl PagesAhead {
         }
     }
 
-    /// Aborts the pages requested and not retired, and waits for their tasks to end.
+    /// Stops the line, and waits for the tasks of the pages requested to end, those retired while
+    /// in flight included, each as [`LineAhead`] describes.
     async fn end(&mut self) {
-        for (_, page) in &self.pages {
-            page.abort();
-        }
+        self.line.stop();
         loop {
+            if let Some(task) = self.retiring.pop() {
+                task.await.ok();
+                continue;
+            }
             let Some((_, page)) = self.pages.front_mut() else {
                 return;
             };
@@ -1809,24 +1919,30 @@ fn stored_local(
     immutable::is_stored_local(repository.clone(), Address::zero_context_hash(revision))
 }
 
-/// Reads the history line of `branch` from revision number `number` from the remote into the local
-/// store, down to revision number `bottom` or to the line's first revision numbered `floor` or
-/// lower, as [`LinePager::fetch`] reads a page by hash signature. The remote's page holds the
-/// revision its request names somewhere among the revisions it lists, newest first, and the remote
-/// picks the page's size. So the line starts at the first revision the page lists as numbered
-/// `number` or lower. Where a page ends above `bottom`, the page below it is read by the page's
-/// cursor, or where it has none, from the revision number below its oldest revision, and the line
-/// continues at the first parent of the line's last revision. The states of the line are cached,
-/// and what `C` caches beside them, and the line ends at the first state that isn't its revision's
-/// own, isn't numbered below the one above it, or isn't the first parent of the one above it, and
-/// at a page whose cursor isn't the first parent of the line's last revision. Answers the lowest
-/// revision number the pages listed of the line, none where they listed none.
+/// Reads the history line of the branch `ahead` names from revision number `number` from the remote
+/// into the local store, down to revision number `bottom` or to the line's first revision numbered
+/// `floor` or lower, as [`LinePager::fetch`] reads a page by hash signature. The remote's page
+/// holds the revision its request names somewhere among the revisions it lists, newest first, and
+/// the remote picks the page's size. So the line starts at the first revision the page lists as
+/// numbered `number` or lower. Where a page ends above `bottom`, the page below it is read by the
+/// page's cursor, or where it has none, from the revision number below its oldest revision, and the
+/// line continues at the first parent of the line's last revision. The states of the line are
+/// cached, and what `C` caches beside them, and the line ends at the first state that isn't its
+/// revision's own, isn't numbered below the one above it, or isn't the first parent of the one
+/// above it, and at a page whose cursor isn't the first parent of the line's last revision. Answers
+/// the lowest revision number the pages listed of the line, none where they listed none.
+///
+/// Once `ahead` retires the page, the page ends as not fetched, answering none, at the next of
+/// these it reaches: a request for a page, a request that failed, the cache of what `C` caches of a
+/// page, or the write of a state. Once `ahead` is stopped, a request also fails at a wait that
+/// gives way to a cancel of the call, as the transport's wait before it sends the request again. A
+/// page caches what `C` caches before its states, as [`PageCache::cache_listed`] describes.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn page_by_number<C: PageCache>(
     repository: Arc<RepositoryContext>,
-    branch: BranchId,
+    ahead: Arc<LineAhead>,
     number: u64,
     bottom: u64,
     floor: u64,
@@ -1838,21 +1954,31 @@ fn page_by_number<C: PageCache>(
         let Ok(revision_protocol) = remote.revision(repository.id).await else {
             return None;
         };
-        let mut start: RevisionListStart = RevisionListIdentifier { branch, number }.into();
+        let mut start: RevisionListStart = RevisionListIdentifier {
+            branch: ahead.branch,
+            number,
+        }
+        .into();
         let mut above = number.saturating_add(1);
         let mut next = None;
         let mut listed_any = false;
         loop {
+            if ahead.retired(bottom) {
+                return None;
+            }
             let response = match revision_protocol.revision_list(start).await {
                 Ok(response) => response,
+                Err(_) if ahead.retired(bottom) => return None,
                 Err(err) => {
                     if listed_any {
                         lore_debug!(
-                            "The remote lists no page of branch {branch} below revision number {above}: {err}"
+                            "The remote lists no page of branch {} below revision number {above}: {err}",
+                            ahead.branch
                         );
                     } else {
                         lore_debug!(
-                            "The remote lists no page of branch {branch} from revision number {number}: {err}"
+                            "The remote lists no page of branch {} from revision number {number}: {err}",
+                            ahead.branch
                         );
                     }
                     return listed_any.then_some(above);
@@ -1894,8 +2020,16 @@ fn page_by_number<C: PageCache>(
             if listed == 0 {
                 return listed_any.then_some(above);
             }
+            if ahead.retired(bottom) {
+                return None;
+            }
             C::cache_listed(repository.clone(), gathered).await;
-            cache_page_states(repository.clone(), &line[..listed], 0).await;
+            for item in &line[..listed] {
+                if ahead.retired(bottom) {
+                    return None;
+                }
+                let _ = cache_page_state(&repository, item).await;
+            }
             listed_any = true;
             if above <= bottom.max(floor)
                 || listed < line.len()
@@ -1907,7 +2041,7 @@ fn page_by_number<C: PageCache>(
             // remote reads as naming the branch's latest revision.
             start = if response.next_revision.is_zero() {
                 RevisionListIdentifier {
-                    branch,
+                    branch: ahead.branch,
                     number: above - 1,
                 }
                 .into()
@@ -2040,7 +2174,8 @@ pub fn cache_revision_list_states(
 /// they describe are read without a remote fetch. Each of the first `unverified` items is written
 /// where its state is its revision's own, as [`holds_its_state`] checks, so bytes that don't hash
 /// to the item's signature are not stored. Each item after them is one the caller has checked the
-/// same way, as [`line_state`] does, so it is written without hashing it again.
+/// same way, as [`line_state`] does, so it is written without hashing it again. Each is written
+/// as [`cache_page_state`] writes it.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -2057,18 +2192,27 @@ pub(crate) fn cache_page_states(
                     continue;
                 }
             }
-            let _ = immutable::write(
-                repository.clone(),
-                Context::default(),
-                item.state.clone(),
-                immutable::write_options_from_repository(repository.clone())
-                    .with_revision_state()
-                    .with_local_cache_priority()
-                    .no_remote_write(),
-            )
-            .await;
+            let _ = cache_page_state(&repository, item).await;
         }
     }
+}
+
+/// Writes the state `item` carries to the local immutable store as a revision state, cached with
+/// local priority and not written to the remote. A caller that ignores a failed write leaves the
+/// state to be read from the remote when it is next needed.
+fn cache_page_state(
+    repository: &Arc<RepositoryContext>,
+    item: &lore_transport::RevisionItem,
+) -> impl Future<Output = Result<Address, ImmutableError>> + use<> {
+    immutable::write(
+        repository.clone(),
+        Context::default(),
+        item.state.clone(),
+        immutable::write_options_from_repository(repository.clone())
+            .with_revision_state()
+            .with_local_cache_priority()
+            .no_remote_write(),
+    )
 }
 
 /// Whether `item` carries its revision's state: the bytes its signature is the hash of.

@@ -209,6 +209,12 @@ impl Cancellation {
         self.0.is_cancelled()
     }
 
+    /// Whether this cancellation has been cancelled itself, not through a cancellation it is a
+    /// child of.
+    pub fn is_cancelled_itself(&self) -> bool {
+        self.0.cancelled.load(Ordering::Relaxed)
+    }
+
     /// Whether a check of this cancellation fails: it is cancelled, and no [`no_cancel`] guard is
     /// held on it.
     fn stops(&self) -> bool {

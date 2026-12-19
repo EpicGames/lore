@@ -1081,22 +1081,19 @@ fn execution_initialize() {
 
         let _ = install_crypto_provider();
         lore_base::env::find_context_environment_with(|context| {
-            context
-                .downcast_ref::<ExecutionContext>()?
-                .environment
-                .as_ref()
+            ExecutionContext::of(context)?.environment.as_ref()
         });
         lore_base::cancellation::find_context_cancellation_with(|context| {
-            context.downcast_ref::<ExecutionContext>()?.cancellation()
+            match context.downcast_ref::<ExecutionContext>() {
+                Some(execution) => execution.cancellation(),
+                None => Some(&context.downcast_ref::<WorkContext>()?.cancellation),
+            }
         });
         lore_base::runtime::find_context_call_tasks_with(|context| {
-            context
-                .downcast_ref::<ExecutionContext>()?
-                .dispatcher
-                .tasks()
+            ExecutionContext::of(context)?.dispatcher.tasks()
         });
         lore_base::runtime::detach_context_with(|context| {
-            let execution = context.downcast_ref::<ExecutionContext>()?;
+            let execution = ExecutionContext::of(context)?;
             execution.dispatcher.tasks()?;
             Some(execution.detached())
         });
@@ -1208,6 +1205,15 @@ impl ExecutionContext {
         Self {
             environment: Some(environment),
             ..self
+        }
+    }
+
+    /// The context of the call a `LORE_CONTEXT` value serves: the value itself, or the call of a
+    /// [`WorkContext`].
+    pub(crate) fn of(context: &(dyn Any + Send + Sync)) -> Option<&Self> {
+        match context.downcast_ref::<Self>() {
+            Some(execution) => Some(execution),
+            None => context.downcast_ref::<WorkContext>()?.call.as_deref(),
         }
     }
 
@@ -1361,6 +1367,41 @@ impl ExecutionContext {
 
     pub(crate) fn repository_access(&self, id: crate::lore::RepositoryId) -> Option<bool> {
         self.repository_access.lock().get(&id).copied()
+    }
+}
+
+/// The context of work a call starts that also stops on a cancellation of its own: in every other
+/// respect the call's context. The work's cancellation is a child of the call's, or one that
+/// nothing else cancels where nothing can cancel the call. A task spawned under it is one of the
+/// call's tasks, which the call waits for, and sends its events to the call, while its checks and
+/// its waits for cancellation read the work's cancellation, which a `no_cancel` guard of the call
+/// does not hold back. Outside a call it carries the work's cancellation alone.
+#[lore_macro::test_pub]
+pub(crate) struct WorkContext {
+    call: Option<Arc<ExecutionContext>>,
+    cancellation: crate::runtime::Cancellation,
+}
+
+impl WorkContext {
+    /// A context for work of the current call, whose cancellation is a child of the call's, or one
+    /// that nothing else cancels where nothing can cancel the call.
+    #[lore_macro::test_pub]
+    pub(crate) fn of_current() -> Arc<Self> {
+        Arc::new(Self {
+            call: crate::runtime::try_execution_context(),
+            cancellation: crate::runtime::current_cancellation()
+                .map_or_else(crate::runtime::Cancellation::new, |call| call.child()),
+        })
+    }
+
+    /// The context of the call the work is for, `None` outside a call.
+    pub(crate) fn call(&self) -> Option<&Arc<ExecutionContext>> {
+        self.call.as_ref()
+    }
+
+    /// The work's cancellation.
+    pub(crate) fn cancellation(&self) -> &crate::runtime::Cancellation {
+        &self.cancellation
     }
 }
 

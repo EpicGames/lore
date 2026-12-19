@@ -25,6 +25,8 @@ use tonic::transport::server::TcpIncoming;
 use crate::auth::AuthEndpoint;
 use crate::connection::SuppliedCredentials;
 use crate::traits::Revision;
+use crate::types::RevisionListIdentifier;
+use crate::types::RevisionListStart;
 
 /// A reply a [`ScriptedRevisionServer`] gives a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,17 +72,24 @@ fn failure(reply: Reply) -> Option<Status> {
 
 /// A revision service that replies to branch gets, branch listings and revision listings as
 /// scripted, by default with an answer: a branch get with [`Self::new`]'s branch, a branch listing
-/// with no branches and a revision listing with no revisions. A branch listing that fails replies
-/// with a stream that carries the status, as Lore Server does. A branch create answers with the
-/// branch. It records each branch create and branch listing request, and counts the branch gets and
-/// revision listings. It answers every other request `UNIMPLEMENTED`.
+/// with no branches and a revision listing with no revisions, or the answer of the revision service
+/// [`Self::answer_revision_listings_from`] names. A revision listing by revision number also
+/// replies as its own script gives, after the script of every revision listing. A branch listing
+/// that fails replies with a stream that carries the status, as Lore Server does. A branch create
+/// answers with the branch. It records each branch create and branch listing request and the
+/// revision number of each revision listing by number, and counts the branch gets and revision
+/// listings. It answers every other request `UNIMPLEMENTED`.
 pub struct ScriptedRevisionServer {
     branch: model::Branch,
     gets: Script,
     listings: Script,
     revision_listings: Script,
+    numbered_revision_listings: Script,
+    /// The revision service whose answers answer the revision listings, if any.
+    lists: Mutex<Option<Arc<dyn Revision>>>,
     created: Mutex<Vec<proto::BranchCreateRequest>>,
     listed: Mutex<Vec<proto::BranchListRequest>>,
+    numbers_listed: Mutex<Vec<u64>>,
     gets_received: AtomicUsize,
     revision_listings_received: AtomicUsize,
 }
@@ -93,8 +102,11 @@ impl ScriptedRevisionServer {
             gets: Script::default(),
             listings: Script::default(),
             revision_listings: Script::default(),
+            numbered_revision_listings: Script::default(),
+            lists: Mutex::default(),
             created: Mutex::default(),
             listed: Mutex::default(),
+            numbers_listed: Mutex::default(),
             gets_received: AtomicUsize::new(0),
             revision_listings_received: AtomicUsize::new(0),
         })
@@ -113,6 +125,26 @@ impl ScriptedRevisionServer {
     /// Replies to the next revision listings with `replies`, as [`Script`] gives them.
     pub fn script_revision_listings(&self, replies: impl IntoIterator<Item = Reply>) {
         self.revision_listings.set(replies);
+    }
+
+    /// Replies to the next revision listings by revision number with `replies`, as [`Script`]
+    /// gives them.
+    pub fn script_numbered_revision_listings(&self, replies: impl IntoIterator<Item = Reply>) {
+        self.numbered_revision_listings.set(replies);
+    }
+
+    /// Answers each revision listing with the answer `revision` gives it.
+    pub fn answer_revision_listings_from(&self, revision: Arc<dyn Revision>) {
+        *self.lists.lock().unwrap_or_else(PoisonError::into_inner) = Some(revision);
+    }
+
+    /// The revision numbers the revision listings by revision number asked for, in the order
+    /// received.
+    pub fn numbers_listed(&self) -> Vec<u64> {
+        self.numbers_listed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The branch create requests received.
@@ -250,13 +282,63 @@ impl RevisionService for ScriptedRevisionServer {
 
     async fn revision_list(
         &self,
-        _: Request<proto::RevisionListRequest>,
+        request: Request<proto::RevisionListRequest>,
     ) -> Result<Response<proto::RevisionListResponse>, Status> {
         self.revision_listings_received
             .fetch_add(1, Ordering::SeqCst);
         if let Some(status) = failure(self.revision_listings.next()) {
             return Err(status);
         }
-        Ok(Response::new(proto::RevisionListResponse::default()))
+        let start = match request.into_inner().start {
+            Some(proto::revision_list_request::Start::Identifier(identifier)) => {
+                self.numbers_listed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(identifier.number);
+                if let Some(status) = failure(self.numbered_revision_listings.next()) {
+                    return Err(status);
+                }
+                RevisionListStart::from(RevisionListIdentifier {
+                    branch: identifier.branch_id.into(),
+                    number: identifier.number,
+                })
+            }
+            Some(proto::revision_list_request::Start::Signature(signature)) => {
+                RevisionListStart::Signature(signature.into())
+            }
+            None => {
+                return Err(Status::invalid_argument(
+                    "a revision listing names its start",
+                ));
+            }
+        };
+        let lists = self
+            .lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(lists) = lists else {
+            return Ok(Response::new(proto::RevisionListResponse::default()));
+        };
+        let answer = lists
+            .revision_list(start)
+            .await
+            .map_err(|err| Status::not_found(err.to_string()))?;
+        Ok(Response::new(proto::RevisionListResponse {
+            items: answer
+                .items
+                .into_iter()
+                .map(|item| model::RevisionItem {
+                    number: item.number,
+                    signature: item.signature.into(),
+                    metadata: item.metadata.into(),
+                    state: item.state,
+                })
+                .collect(),
+            signature_forward: (!answer.previous_revision.is_zero())
+                .then(|| answer.previous_revision.into()),
+            signature_backward: (!answer.next_revision.is_zero())
+                .then(|| answer.next_revision.into()),
+        }))
     }
 }

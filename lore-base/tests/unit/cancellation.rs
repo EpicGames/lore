@@ -17,6 +17,16 @@ mod child {
         parent.cancel();
         assert!(other.is_cancelled());
     }
+
+    #[test]
+    fn a_child_is_cancelled_itself_only_by_its_own_cancel() {
+        let parent = Cancellation::new();
+        let child = parent.child();
+        parent.cancel();
+        assert!(!child.is_cancelled_itself());
+        child.cancel();
+        assert!(child.is_cancelled_itself());
+    }
 }
 
 mod cancel_on_drop {

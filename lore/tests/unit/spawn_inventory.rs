@@ -133,7 +133,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-revision/src/file/stage.rs", "stage_into_single_layer", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/file/stage.rs", "stage_merge_paths", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/file/unstage.rs", "unstage_each_path", "lore_spawn!", Form::Direct, 1, Call),
-    ("lore-revision/src/find.rs", "request", "lore_spawn!", Form::Direct, 1, Call),
+    ("lore-revision/src/find.rs", "spawn", "lore_spawn!", Form::SyncScope, 1, Call),
     ("lore-revision/src/fs/fuse/access_recorder.rs", "start", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/fs/fuse/filesystem.rs", "mount_state", "lore_spawn_blocking!", Form::Direct, 1, Call),
     ("lore-revision/src/fs/fuse/filesystem.rs", "new_writable_over", "lore_spawn_blocking!", Form::Direct, 2, Call),

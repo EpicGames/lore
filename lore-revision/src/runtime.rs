@@ -13,17 +13,18 @@ pub use lore_base::runtime::LORE_CONTEXT;
 pub use lore_base::runtime::runtime;
 
 use crate::interface::ExecutionContext;
+use crate::interface::WorkContext;
 
-/// Get the current `ExecutionContext` from the task-local. Panics if not set.
+/// Get the `ExecutionContext` of the current call from the task-local. Panics if not set.
 pub fn execution_context() -> std::sync::Arc<ExecutionContext> {
-    lore_base::runtime::lore_context()
-        .downcast::<ExecutionContext>()
-        .expect("ExecutionContext not set on LORE_CONTEXT")
+    try_execution_context().expect("ExecutionContext not set on LORE_CONTEXT")
 }
 
-/// Get the current `ExecutionContext` if set, or `None`.
+/// Get the `ExecutionContext` of the current call if set, or `None`: the task-local itself, or
+/// the call of the work context it holds.
 pub fn try_execution_context() -> Option<std::sync::Arc<ExecutionContext>> {
-    lore_base::runtime::try_lore_context()?
-        .downcast::<ExecutionContext>()
-        .ok()
+    match lore_base::runtime::try_lore_context()?.downcast::<ExecutionContext>() {
+        Ok(execution) => Some(execution),
+        Err(context) => context.downcast_ref::<WorkContext>()?.call().cloned(),
+    }
 }
