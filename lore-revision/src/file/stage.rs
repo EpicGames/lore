@@ -35,6 +35,8 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::repository::merge_copy_owner;
 use crate::repository::status;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
 use crate::stage;
 use crate::stage::KnownChild;
 use crate::stage::LoreFileStageBeginEventData;
@@ -1877,6 +1879,10 @@ async fn stage_merge_paths(
     Ok(())
 }
 
+/// Stages `paths` as resolutions of the branch merge in progress.
+///
+/// A cancel of the call stops it in the three-way diff of each path and at one check before it
+/// stores the staged state, which takes no cancel.
 pub async fn stage_merge(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1920,6 +1926,8 @@ pub async fn stage_merge(
     // TODO(vri): UCS-17955 - Merging and conflict resolution for links
     // Serialize all staged links states recursively
 
+    check_cancelled()?;
+    let _storing = no_cancel();
     let signature = state_stage
         .serialize(repository.clone(), token)
         .await

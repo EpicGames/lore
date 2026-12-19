@@ -1524,3 +1524,40 @@ mod quiet {
         drop(release);
     }
 }
+
+/// Whether the context of a call on the instance at `root`, run as `arm` runs it, carries a
+/// cancellation.
+async fn carries_a_cancellation<F: Future<Output = bool>>(
+    root: &std::path::Path,
+    arm: impl FnOnce(std::pin::Pin<Box<dyn Future<Output = bool> + Send>>) -> F,
+) -> bool {
+    let globals = globals_at(root);
+    arm(Box::pin(async move {
+        lore_base::runtime::LORE_CONTEXT
+            .scope(setup_execution(globals, None), async {
+                lore_base::cancellation::current_cancellation().is_some()
+            })
+            .await
+    }))
+    .await
+}
+
+/// A call armed on ordinary instances alone carries the call's cancellation on an ordinary
+/// instance and none on an instance whose config names a VFS, where a call armed everywhere carries
+/// one.
+#[tokio::test]
+async fn a_call_armed_on_ordinary_instances_takes_no_cancel_on_a_virtual_instance() {
+    let root = lore_base::test_util::TempDir::new("lore-call-armed-ordinary-");
+    new_local_repository(&root).await;
+    let ordinary = carries_a_cancellation(&root, armed_on_ordinary_instance).await;
+    let config = root.join(".lore").join("config.toml");
+    let held = std::fs::read_to_string(&config).expect("read the config");
+    std::fs::write(&config, format!("{held}\n[vfs]\nvfs_type = \"Fuse\"\n")).expect("name a VFS");
+    let on_a_virtual_instance = carries_a_cancellation(&root, armed_on_ordinary_instance).await;
+    let armed_everywhere = carries_a_cancellation(&root, armed).await;
+
+    assert_eq!(
+        (ordinary, on_a_virtual_instance, armed_everywhere),
+        (true, false, true)
+    );
+}

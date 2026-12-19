@@ -71,6 +71,8 @@ use crate::repository::merge_copy_owner;
 use crate::revision;
 use crate::revision::sync;
 use crate::revision::sync::SyncRealizeStats;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
 use crate::state;
 use crate::state::AddedSince;
 use crate::state::ChainMark;
@@ -7314,6 +7316,10 @@ async fn refuse_losing_local_work(
     Ok(())
 }
 
+/// Resolves `paths` of the merge in progress by staging the side `merge_parent` names over them.
+///
+/// A cancel of the call stops it in its reads and at one check just before its first write; from
+/// there to the end, which the paths and the links they reach bound, it takes no cancel.
 pub(crate) async fn stage_from_parent_revision(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -7594,6 +7600,8 @@ async fn stage_from_parent_revision_in_operation(
         .await?;
         let mounts = Box::pin(refusal.check_mounts(&operation, mounts, merge_parent)).await?;
         let resolves_mounts = !mounts.is_empty();
+        check_cancelled()?;
+        let _resolving = no_cancel();
         let (staged_links, nested_missing) = Box::pin(stage_link_groups(
             operation.clone(),
             repository.clone(),
@@ -7712,6 +7720,8 @@ async fn stage_from_parent_revision_in_operation(
     }
     let mounts = Box::pin(refusal.check_mounts(&operation, mounts, merge_parent)).await?;
 
+    check_cancelled()?;
+    let _resolving = no_cancel();
     let (staged_links, nested_missing) = Box::pin(stage_link_groups(
         operation.clone(),
         repository.clone(),

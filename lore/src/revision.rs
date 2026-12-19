@@ -36,6 +36,7 @@ use lore_revision::revision::sync;
 use lore_revision::revision::sync::SyncOptions;
 
 use crate::call::armed;
+use crate::call::armed_on_ordinary_instance;
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
 use crate::call_delegation::dispatch_call;
@@ -1260,7 +1261,7 @@ fn cherry_pick_local(
     args: LoreRevisionCherryPickArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1288,7 +1289,7 @@ fn cherry_pick_local(
             revision::cherry_pick::cherry_pick_boxed(repository, &token, target_revision, options)
                 .await
         },
-    )
+    ))
 }
 
 /// Arguments for aborting a cherry-pick operation in progress.
@@ -1312,13 +1313,13 @@ fn cherry_pick_abort_local(
     args: LoreRevisionCherryPickAbortArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
         cherry_pick_abort,
         move |repository, _token, _args| revision::cherry_pick::cherry_pick_abort_boxed(repository),
-    )
+    ))
 }
 
 /// Arguments for marking cherry-pick paths as unresolved again.
@@ -1345,7 +1346,7 @@ fn cherry_pick_unresolve_local(
     args: LoreRevisionCherryPickUnresolveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1353,7 +1354,7 @@ fn cherry_pick_unresolve_local(
         move |repository, token, args| async move {
             revision::cherry_pick::cherry_pick_unresolve_boxed(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 /// Arguments for restarting cherry-pick conflict resolution for paths.
@@ -1380,7 +1381,7 @@ fn cherry_pick_restart_local(
     args: LoreRevisionCherryPickRestartArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1388,7 +1389,7 @@ fn cherry_pick_restart_local(
         move |repository, token, args| async move {
             revision::cherry_pick::cherry_pick_restart_boxed(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 /// Arguments for marking cherry-pick conflicts as resolved for paths.
@@ -1415,7 +1416,7 @@ fn cherry_pick_resolve_local(
     args: LoreRevisionCherryPickResolveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1423,7 +1424,7 @@ fn cherry_pick_resolve_local(
         move |repository, token, args| async move {
             revision::cherry_pick::cherry_pick_resolve_boxed(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 /// Arguments for resolving cherry-pick conflicts by keeping the "mine" version.
@@ -1450,7 +1451,7 @@ fn cherry_pick_resolve_mine_local(
     args: LoreRevisionCherryPickResolveMineArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1460,7 +1461,7 @@ fn cherry_pick_resolve_mine_local(
                 .await
                 .forward::<MergeError>("resolving cherry-pick with mine")
         },
-    )
+    ))
 }
 
 /// Arguments for resolving cherry-pick conflicts by keeping the "theirs" version.
@@ -1487,7 +1488,7 @@ fn cherry_pick_resolve_theirs_local(
     args: LoreRevisionCherryPickResolveTheirsArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1497,7 +1498,7 @@ fn cherry_pick_resolve_theirs_local(
                 .await
                 .forward::<MergeError>("resolving cherry-pick with theirs")
         },
-    )
+    ))
 }
 
 /// Arguments for reverting the working directory to a specified revision.
@@ -1563,7 +1564,7 @@ pub fn revert_local(
     args: LoreRevisionRevertArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1584,7 +1585,7 @@ pub fn revert_local(
 
             revision::revert::revert_boxed(repository, &token, target_revision, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for aborting a revert operation in progress.
@@ -1629,13 +1630,13 @@ fn revert_abort_local(
     args: LoreRevisionRevertAbortArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
         revert_abort,
         move |repository, _token, _args| revision::revert::revert_abort_boxed(repository),
-    )
+    ))
 }
 
 /// Arguments for marking revert paths as unresolved again.
@@ -1682,7 +1683,7 @@ fn revert_unresolve_local(
     args: LoreRevisionRevertUnresolveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1690,7 +1691,7 @@ fn revert_unresolve_local(
         move |repository, token, args| async move {
             revision::revert::revert_unresolve_boxed(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 /// Arguments for restarting revert conflict resolution for paths.
@@ -1738,7 +1739,7 @@ fn revert_restart_local(
     args: LoreRevisionRevertRestartArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1746,7 +1747,7 @@ fn revert_restart_local(
         move |repository, token, args| async move {
             revision::revert::revert_restart_boxed(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 /// Arguments for marking revert conflicts as resolved for paths.
@@ -1793,7 +1794,7 @@ fn revert_resolve_local(
     args: LoreRevisionRevertResolveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1801,7 +1802,7 @@ fn revert_resolve_local(
         move |repository, token, args| async move {
             revision::revert::revert_resolve_boxed(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 /// Arguments for resolving revert conflicts by keeping the "mine" version.
@@ -1848,7 +1849,7 @@ fn revert_resolve_mine_local(
     args: LoreRevisionRevertResolveMineArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1858,7 +1859,7 @@ fn revert_resolve_mine_local(
                 .await
                 .forward::<MergeError>("resolving revert with mine")
         },
-    )
+    ))
 }
 
 /// Arguments for resolving revert conflicts by keeping the "theirs" version.
@@ -1905,7 +1906,7 @@ fn revert_resolve_theirs_local(
     args: LoreRevisionRevertResolveTheirsArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1915,5 +1916,5 @@ fn revert_resolve_theirs_local(
                 .await
                 .forward::<MergeError>("resolving revert with theirs")
         },
-    )
+    ))
 }

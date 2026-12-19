@@ -29,6 +29,7 @@ use lore_revision::repository::RepositoryAccess;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryError;
 pub use lore_revision::repository::RepositoryWriteToken;
+use lore_revision::repository::VfsType;
 use lore_revision::repository::get_dot_lore_path;
 use lore_revision::util;
 
@@ -44,8 +45,18 @@ tokio::task_local! {
     /// Set for a call the service socket answered with a move of the external root, which runs in
     /// this process instead.
     static EXTERNAL_ROOT_MOVE: ();
-    /// Set for a call whose function takes a cancel while it runs.
-    static ARMED: ();
+    /// Set for a call whose function takes a cancel while it runs, to the instances it takes one
+    /// on.
+    static ARMED: Armed;
+}
+
+/// The instances an armed call takes a cancel on.
+#[derive(Clone, Copy)]
+enum Armed {
+    /// Every instance, and a call that names none.
+    Everywhere,
+    /// An ordinary instance. On a virtual instance the call runs with no cancellation.
+    OrdinaryInstance,
 }
 
 /// Runs `call`, the future of a function's wrapper, armed: the command runs with the call's
@@ -53,7 +64,14 @@ tokio::task_local! {
 /// cancels it. A function is armed at its entry point once it is audited.
 #[lore_macro::test_pub]
 pub(crate) fn armed<F: Future>(call: F) -> impl Future<Output = F::Output> {
-    ARMED.scope((), call)
+    ARMED.scope(Armed::Everywhere, call)
+}
+
+/// [`armed`] for a function audited on ordinary instances alone: on a virtual instance, which
+/// holds its state, the command runs with no cancellation, as an unarmed one does.
+#[lore_macro::test_pub]
+pub(crate) fn armed_on_ordinary_instance<F: Future>(call: F) -> impl Future<Output = F::Output> {
+    ARMED.scope(Armed::OrdinaryInstance, call)
 }
 
 /// Runs `call`, handed back by the move reply, here: an open that finds no Lore directory fails
@@ -172,16 +190,25 @@ pub fn setup_execution(
 /// The client execution context for a call whose events go through `dispatcher`. It reads the
 /// environment of the process the call was relayed from, if any, in place of this process's. An
 /// [`armed`] call's context carries the call's cancellation: a child of its token's, or of the
-/// library's.
+/// library's. So does the context of a call [`armed_on_ordinary_instance`] unless the config of
+/// the instance it names, as this process finds it, names a VFS.
 pub fn setup_execution_with(
     globals: LoreGlobalArgs,
     dispatcher: EventDispatcher,
 ) -> Arc<ExecutionContext> {
     let token = globals.cancel_token;
+    let cancellable = match ARMED.try_with(|armed| *armed) {
+        Ok(Armed::Everywhere) => true,
+        Ok(Armed::OrdinaryInstance) => {
+            !crate::call_delegation::instance_vfs(&globals).is_some_and(VfsType::is_virtual)
+        }
+        Err(_) => false,
+    };
     let execution = ExecutionContext::new_client(globals, dispatcher);
-    let execution = match ARMED.try_with(|()| ()) {
-        Ok(()) => execution.with_cancellation(crate::cancel::stopping(token).child()),
-        Err(_) => execution,
+    let execution = if cancellable {
+        execution.with_cancellation(crate::cancel::stopping(token).child())
+    } else {
+        execution
     };
     Arc::new(match RELAYED_ENVIRONMENT.try_with(Clone::clone) {
         Ok(environment) => execution.with_environment(environment),

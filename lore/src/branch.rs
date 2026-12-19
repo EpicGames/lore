@@ -32,6 +32,7 @@ use lore_revision::repository::BranchSwitchOptions;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
 
+use crate::call::armed_on_ordinary_instance;
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
 use crate::call_delegation::dispatch_call;
@@ -424,7 +425,7 @@ fn merge_start_local(
     args: LoreBranchMergeStartArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -467,7 +468,7 @@ fn merge_start_local(
                 branch::merge::merge_start(repository, &token, branch.id, options).await
             }
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -530,7 +531,7 @@ fn merge_abort_local(
     args: LoreBranchMergeAbortArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -547,7 +548,7 @@ fn merge_abort_local(
                 branch::merge::branch_merge_abort(repository, &token, link, ignore_links).await
             }
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -644,7 +645,7 @@ fn merge_unresolve_local(
     args: LoreBranchMergeUnresolveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -652,7 +653,7 @@ fn merge_unresolve_local(
         move |repository, token, args| async move {
             branch::merge::branch_merge_unresolve(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -819,7 +820,7 @@ fn merge_restart_local(
     args: LoreBranchMergeRestartArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -827,7 +828,7 @@ fn merge_restart_local(
         move |repository, token, args| async move {
             branch::merge::merge_restart(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -874,7 +875,7 @@ fn merge_resolve_local(
     args: LoreBranchMergeResolveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -882,7 +883,7 @@ fn merge_resolve_local(
         move |repository, token, args| async move {
             branch::merge::branch_merge_resolve(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -929,7 +930,7 @@ fn merge_resolve_mine_local(
     args: LoreBranchMergeResolveMineArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -937,7 +938,7 @@ fn merge_resolve_mine_local(
         move |repository, token, args| async move {
             branch::merge::merge_resolve_mine(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -984,7 +985,7 @@ fn merge_resolve_theirs_local(
     args: LoreBranchMergeResolveTheirsArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -992,7 +993,7 @@ fn merge_resolve_theirs_local(
         move |repository, token, args| async move {
             branch::merge::merge_resolve_theirs(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]

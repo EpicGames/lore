@@ -296,10 +296,16 @@ fn instance_requires_service_given(globals: &LoreGlobalArgs, running_as_service:
     if running_as_service {
         return false;
     }
-    instance_path(globals).is_some_and(|path| {
-        lore_revision::repository::load_repository_config(&path)
-            .is_ok_and(|config| config.vfs_type() == lore_revision::repository::VfsType::Fuse)
-    })
+    instance_vfs(globals) == Some(lore_revision::repository::VfsType::Fuse)
+}
+
+/// The VFS the config of the instance `globals` names holds, `None` where they name no instance
+/// or its config cannot be read.
+pub(crate) fn instance_vfs(globals: &LoreGlobalArgs) -> Option<lore_revision::repository::VfsType> {
+    let path = instance_path(globals)?;
+    lore_revision::repository::load_repository_config(&path)
+        .ok()
+        .map(|config| config.vfs_type())
 }
 
 /// The absolute path of the instance `globals` names, if they name one.

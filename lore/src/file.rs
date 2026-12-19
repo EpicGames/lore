@@ -44,6 +44,7 @@ use lore_revision::stage::StageOptions;
 use lore_revision::util::path::is_path_inside_repository;
 use lore_revision::util::path::make_absolute;
 
+use crate::call::armed_on_ordinary_instance;
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
 use crate::call_delegation::dispatch_call;
@@ -793,7 +794,7 @@ fn stage_merge_local(
     args: LoreFileStageMergeArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -801,7 +802,7 @@ fn stage_merge_local(
         move |repository, token, args| async move {
             file::stage::stage_merge(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 /// Arguments for staging a file move from one path to another.

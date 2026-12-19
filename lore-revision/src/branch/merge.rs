@@ -93,6 +93,9 @@ use crate::revision::revert::LoreRevertUnresolveFileEventData;
 use crate::revision::revert::LoreRevertUnresolveRevisionEventData;
 use crate::revision::sync;
 use crate::revision::sync::LoreRevisionSyncProgressEventData;
+use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
 use crate::stage;
 use crate::stage::StageError;
 use crate::state;
@@ -579,21 +582,20 @@ struct MergeSource {
     current_signature: Hash,
 }
 
-/// Merges the latest of `source_branch` into `current_signature` on `current_branch`, checked
-/// against the working tree and, with the commit `commit` the call makes of it, against the
-/// metadata size limit, and stages the result, with the states of the merge's base and source.
-/// `current` is the revision the merge starts from, at the path the working tree holds it.
-#[allow(clippy::too_many_arguments)]
-async fn merge_repository(
+/// The merge of the latest of `source_branch` into `current_signature` on `current_branch`,
+/// checked, with the commit `commit` the call makes of it, against the metadata size limit, with
+/// the states of the merge's base and source, for [`apply_prepared_merge`] to check against the
+/// working tree and stage. Writes nothing. `current` is the revision the merge starts from, at the
+/// path the working tree holds it.
+async fn checked_merge(
     repository: Arc<RepositoryContext>,
-    token: &RepositoryWriteToken,
     source_branch: BranchId,
     current_branch: BranchId,
     current_signature: Hash,
     current: NodeMapping,
     (inherit, metadata): (&MetadataInherit, &MetadataEntries),
     commit: Option<MergeCommit<'_>>,
-) -> Result<(MergeRepositoryResult, Arc<State>, Arc<State>), MergeError> {
+) -> Result<(PreparedMerge, Arc<State>, Arc<State>), MergeError> {
     let source = resolve_merge_source(
         &repository,
         source_branch,
@@ -635,8 +637,7 @@ async fn merge_repository(
         metadata,
     )
     .await?;
-    let merged = apply_prepared_merge(repository, token, merge, inherit, metadata).await?;
-    Ok((merged, state_base, state_source))
+    Ok((merge, state_base, state_source))
 }
 
 /// The revision of `source_branch` a merge into `current_signature` on `current_branch` takes in.
@@ -1051,6 +1052,14 @@ async fn apply_prepared_merge(
     })
 }
 
+/// Merges `branch` into the instance's branch in the scope `options` names.
+///
+/// A cancel of the call stops it in the reads, history walks and diffs before the apply and at one
+/// check just before it. Where the staged state holds dirty marks alone, the call first stores the
+/// carry of those marks, with a check just before, and a stop after that leaves the carry, which
+/// only a commit with the same two parents uses. From the apply to the end of the call it takes no
+/// cancel ([`no_cancel`]); the changes merged, the links merged and the files the merge commits
+/// bound it.
 #[allow(clippy::large_futures)]
 pub async fn merge_start(
     repository: Arc<RepositoryContext>,
@@ -1102,24 +1111,29 @@ pub async fn merge_start(
             )
             .await?;
             validate_merge_in_progress(repository.clone()).await?;
-            let (
-                MergeRepositoryResult {
-                    mut signature,
-                    has_conflicts,
-                    state_staged,
-                    ..
-                },
-                state_base,
-                state_source,
-            ) = merge_repository(
+            let (merge, state_base, state_source) = checked_merge(
                 repository.clone(),
-                token,
                 branch,
                 current_branch,
                 state_current.revision(),
                 NodeMapping::root(repository.clone(), state_current.clone()),
                 (&options.inherit_metadata, &options.metadata),
                 options.commit(),
+            )
+            .await?;
+            check_cancelled()?;
+            let _applying = no_cancel();
+            let MergeRepositoryResult {
+                mut signature,
+                has_conflicts,
+                state_staged,
+                ..
+            } = apply_prepared_merge(
+                repository.clone(),
+                token,
+                merge,
+                &options.inherit_metadata,
+                &options.metadata,
             )
             .await?;
 
@@ -1283,6 +1297,7 @@ async fn merge_start_link(
     match link::check_link_merge_eligible(&link_context, &link_reference, branch).await {
         link::LinkMergeEligibility::Eligible => {}
         link::LinkMergeEligibility::Skip => {
+            check_cancelled()?;
             let skipped = eligible_link(
                 holder_path.to_string(),
                 Some(mount),
@@ -1407,6 +1422,8 @@ async fn merge_start_link(
         Some(metadata)
     };
 
+    check_cancelled()?;
+    let _applying = no_cancel();
     let Some(WrittenLink {
         signature: link_signature,
         outcome,
@@ -2273,6 +2290,7 @@ async fn enumerate_eligible_links(
     )
     .await
     .forward::<MergeError>("reading the branches of the links")?;
+    check_cancelled()?;
     let mut eligible_links = Vec::with_capacity(checked.len());
     for (link_path, link_node, link_context, link_reference, eligibility) in checked {
         let Ok(path) = RelativePath::from_str(&link_path);
@@ -3169,6 +3187,8 @@ async fn merge_start_all(
     )
     .await?;
 
+    check_cancelled()?;
+    let _applying = no_cancel();
     let write = MergeWrite {
         token,
         inherit: &options.inherit_metadata,
@@ -7630,8 +7650,6 @@ pub async fn validate_merge_type(
     }
 }
 
-/// Validates that no merge or cherry-pick is already in progress.
-/// Returns an error if one is in progress.
 /// Refuse the merge if `state_staged` holds actually-staged nodes (same
 /// guarantee as before dirty tracking existed). Otherwise snapshot any
 /// dirty-only paths into the `merge_carry` blob so they can be re-applied
@@ -7642,6 +7660,8 @@ pub async fn validate_merge_type(
 /// will record as `parent_other`. `take_matching` does an
 /// order-insensitive comparison so any equivalent revision pair matches
 /// at commit time.
+///
+/// Where it stores a carry, it checks for a cancel just before.
 pub(crate) async fn check_and_capture_dirty_for_merge(
     repository: Arc<RepositoryContext>,
     state_staged_opt: Option<&Arc<State>>,
@@ -7675,12 +7695,14 @@ pub(crate) async fn check_and_capture_dirty_for_merge(
         return Ok(());
     }
 
+    check_cancelled()?;
     crate::merge_carry::store(repository, current_revision, source_revision, &paths)
         .await
         .forward::<MergeError>("storing merge dirty-tracking carry")?;
     Ok(())
 }
 
+/// Fails where the staged state holds a merge, cherry-pick or revert in progress.
 pub async fn validate_merge_in_progress(
     repository: Arc<RepositoryContext>,
 ) -> Result<(), MergeError> {
@@ -7999,6 +8021,11 @@ async fn restore_conflicted_paths(
     Ok(())
 }
 
+/// Aborts the merge in progress, of `link` alone, of the instance's repository alone where
+/// `ignore_links` is set, or of every link and the repository.
+///
+/// A cancel of the call stops it in its reads and at one check just before its first write; from
+/// there to the end, which the files and links the merge changed bound, it takes no cancel.
 pub async fn branch_merge_abort(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -8024,6 +8051,7 @@ pub async fn branch_merge_abort(
         .ok()
         .flatten();
 
+    let _rolling_back;
     if let Some(staged_rev) = staged_revision {
         let state_staged = State::deserialize(repository.clone(), staged_rev)
             .await
@@ -8050,6 +8078,8 @@ pub async fn branch_merge_abort(
             && state_staged.parent_other().is_zero()
             && entries.iter().all(|entry| !entry.is_conflict())
         {
+            check_cancelled()?;
+            let _aborting = no_cancel();
             event::LoreEvent::BranchMergeAbortBegin(LoreBranchMergeAbortBeginEventData {
                 state_staged_revision: state_staged.revision(),
                 state_current_revision: state_current.revision(),
@@ -8076,6 +8106,12 @@ pub async fn branch_merge_abort(
         // Without incremental clears, a retry would restore already-restored
         // entries again and the entries would hang around in `LinkMergeState`
         // forever.
+        _rolling_back = if entries.is_empty() {
+            None
+        } else {
+            check_cancelled()?;
+            Some(no_cancel())
+        };
         for (i, (entry, r)) in entries.iter().zip(resolved.iter()).rev().enumerate() {
             // The main repository's abort removes a link the merge brings in.
             let Some(pre_merge_root) = pre_merge_mount(
@@ -8160,6 +8196,8 @@ async fn merge_abort_link(
     }
     let siblings = target.sibling_mounts().await?;
     drop(target);
+    check_cancelled()?;
+    let _aborting = no_cancel();
     for mount in std::iter::once(&link_path).chain(&siblings) {
         // Rolling back an earlier mount may have rolled this one back.
         if let Some(target) = resolve_link_abort(&repository, mount, false).await? {
@@ -8731,6 +8769,7 @@ async fn merge_abort_ignore_links(
     // Full abort first, then replay just the link pin updates as normal
     // staged changes (no merge flags).
     merge_abort(repository.clone(), MergeType::BranchMerge).await?;
+    let _replaying = no_cancel();
 
     if !resolved.is_empty() {
         let (state_current, _, _) = State::deserialize_current_and_staged(repository.clone())
@@ -8787,6 +8826,12 @@ async fn merge_abort_ignore_links(
     Ok(())
 }
 
+/// Aborts the merge, cherry-pick or revert in progress that `merge_type` names, reverting the
+/// working tree to the current revision.
+///
+/// A cancel of the call stops it in its reads and the diff it reverts and at one check just before
+/// its first write; from there to the end, which the files the merge changed bound, it takes no
+/// cancel.
 pub async fn merge_abort(
     repository: Arc<RepositoryContext>,
     merge_type: MergeType,
@@ -8857,6 +8902,8 @@ pub async fn merge_abort(
     lore_debug!("Merge abort found {} changes to revert", changes.len());
 
     let dry_run = execution_context().globals().dry_run();
+    check_cancelled()?;
+    let _aborting = no_cancel();
     // One operation covers the abort: the merge artifacts it removes and the changes it
     // reverts are in the same working tree.
     let modified_times = with_operation(repository.file_system(), async |operation| {
@@ -8969,6 +9016,11 @@ pub async fn merge_restart(
     .await
 }
 
+/// Applies `diff` again to `paths`, the paths of the merge in progress `state_staged` records that
+/// the caller restarts.
+///
+/// A cancel of the call stops it at one check just before its first write, the reset of the
+/// conflicting paths; from there to the end, which `paths` bound, it takes no cancel.
 pub async fn apply_restart_diff(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -9039,6 +9091,8 @@ pub async fn apply_restart_diff(
         let changes = Arc::new(changes);
         let conflicts = Arc::new(conflicts);
 
+        check_cancelled()?;
+        let _applying = no_cancel();
         // One operation covers the restart, as it covers a whole diff application.
         with_operation(repository.file_system(), async |operation| {
             restart_reset_conflicts(&operation, &repository, &conflicts, dry_run).await?;
@@ -9082,6 +9136,10 @@ pub async fn branch_merge_unresolve(
     merge_unresolve(repository, token, paths, MergeType::BranchMerge).await
 }
 
+/// Marks `paths` unresolved in the merge in progress that `merge_type` names.
+///
+/// A cancel of the call stops it before each path it marks and at one check before it stores the
+/// staged state, which takes no cancel.
 pub async fn merge_unresolve(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -9100,7 +9158,9 @@ pub async fn merge_unresolve(
         return Err(MergeError::internal("No conflict to unresolve"));
     }
 
+    let cancellation = CancellationCheck::current();
     for path in paths.as_slice().iter() {
+        cancellation.check()?;
         let Ok(relative_path) =
             RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
         else {
@@ -9190,6 +9250,8 @@ pub async fn merge_unresolve(
         }
     }
 
+    check_cancelled()?;
+    let _storing = no_cancel();
     let signature = state_staged
         .serialize(repository.clone(), token)
         .await
@@ -9917,6 +9979,11 @@ async fn settle_nested_mounts(
     Ok(missing)
 }
 
+/// Marks `paths` resolved in the merge in progress that `merge_type` names.
+///
+/// A cancel of the call stops it in its reads of the merge and its links and at one check before
+/// it reads the files it resolves; from there to the end, which the paths and the links bound, it
+/// takes no cancel.
 pub async fn merge_resolve(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -9947,6 +10014,8 @@ pub async fn merge_resolve(
 
     let mut cache = ResolveCache::default();
 
+    check_cancelled()?;
+    let _resolving = no_cancel();
     // One operation covers every path: resolving reads the working tree to tell a conflict still
     // marked up from one settled, and stages a deleted or missing file from it, removing a
     // directory only the merge's change of the file kept.
@@ -10585,7 +10654,10 @@ async fn merge_resolve_side(
             parent,
         ))
         .await?;
+    } else {
+        check_cancelled()?;
     }
+    let _settling = no_cancel();
     if selected.is_empty() {
         return Ok(());
     }

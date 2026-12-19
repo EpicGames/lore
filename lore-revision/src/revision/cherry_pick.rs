@@ -27,7 +27,9 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::revision;
 use crate::revision::sync::LoreRevisionSyncProgressEventData;
+use crate::runtime::check_cancelled;
 use crate::runtime::execution_context;
+use crate::runtime::no_cancel;
 use crate::stage;
 use crate::stage::StageError;
 use crate::state::NodeMapping;
@@ -141,6 +143,14 @@ pub struct CherryPickOptions {
     pub inherit_metadata: MetadataInherit,
 }
 
+/// Applies the changes of `revision` onto the instance's current revision, and commits them unless
+/// the cherry-pick stops on conflicts or `options` asks for none.
+///
+/// A cancel of the call stops it in the three-way diff and at one check just before the apply.
+/// Where the staged state holds dirty marks alone, the call first stores the carry of those marks,
+/// with a check just before, and a stop after that leaves the carry, which only a commit on the
+/// same revision with no second parent uses. From the apply to the end it takes no cancel; the
+/// changes applied and the files the cherry-pick commits bound it.
 pub(crate) async fn cherry_pick(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -207,6 +217,8 @@ pub(crate) async fn cherry_pick(
     .await
     .forward::<MergeError>("running diff3 for cherry-pick")?;
 
+    check_cancelled()?;
+    let _applying = no_cancel();
     let ApplyDiffResults {
         signature,
         conflicts,

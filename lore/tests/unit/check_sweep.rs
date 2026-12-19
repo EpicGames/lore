@@ -17,6 +17,9 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::hash::Hash as _;
+use std::hash::Hasher as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
@@ -49,6 +52,7 @@ use crate::call::test_support::without_log_lines;
 mod clone;
 mod create;
 mod flush_and_gc;
+mod merge;
 mod revision_tree;
 mod served_remote;
 mod storage;
@@ -390,6 +394,82 @@ where
     .await;
     crate::revision_graph::support::close_handle(handle).await;
     lore::cancel::destroy(token);
+}
+
+/// Writes `content` at `path` below `root`, creating its directory.
+fn write(root: &Path, path: &str, content: impl AsRef<[u8]>) {
+    let path = root.join(path);
+    std::fs::create_dir_all(path.parent().expect("a file below the root"))
+        .expect("make a directory");
+    std::fs::write(path, content).expect("write a file");
+}
+
+/// The working tree at `root`, each file by its path with `/` between its parts, the Lore
+/// directory left out.
+fn working_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).expect("list a directory") {
+            let entry = entry.expect("read an entry");
+            let path = entry.path();
+            if path == root.join(".lore") {
+                continue;
+            }
+            if entry.file_type().expect("the entry's type").is_dir() {
+                directories.push(path);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("below the root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.insert(relative, std::fs::read(&path).expect("read a file"));
+            }
+        }
+    }
+    files
+}
+
+/// What `tree` holds, each file by a digest of its content.
+fn digests(tree: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, u64> {
+    tree.iter()
+        .map(|(path, content)| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            content.hash(&mut hasher);
+            (path.clone(), hasher.finish())
+        })
+        .collect()
+}
+
+/// Copies the directory `from` to `to`, which does not exist yet.
+fn copy_directory(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("make the copy's directory");
+    for entry in std::fs::read_dir(from).expect("list a directory") {
+        let entry = entry.expect("read an entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("the entry's type").is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy a file");
+        }
+    }
+}
+
+/// Flushes, waiting for the library's work on the instance at `root` to end: the flush the library
+/// runs after a call holds the instance's write access until it ends, so a call made next waits
+/// for nothing.
+async fn flushed(root: &Path) {
+    let flushed = lore::repository::flush(
+        globals_at(root),
+        lore::repository::LoreRepositoryFlushArgs {},
+        None,
+    )
+    .await;
+    assert_eq!(flushed, 0, "the flush");
+    let path = lore_revision::util::path::make_absolute_from(root.display().to_string(), None)
+        .expect("the instance's path");
+    drop(lore_revision::repository::RepositoryWriteToken::acquire(&path).await);
 }
 
 fn revision_info_event(event: &LoreEvent) -> bool {
