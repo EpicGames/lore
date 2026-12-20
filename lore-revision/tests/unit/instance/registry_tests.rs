@@ -65,6 +65,10 @@ use lore_storage::test_util::answered;
 
 use crate::helper::*;
 
+/// The fixtures of this module that tests of other unit test binaries share.
+mod fixture;
+pub(crate) use fixture::*;
+
 async fn test_repository(
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
@@ -155,21 +159,6 @@ async fn current_anchor_for(
         .load(repository_id, key, key_type)
         .await
         .unwrap_or_default()
-}
-
-/// Point the registration key of `instance_id` at `blob`, directly in the store.
-pub(crate) async fn store_registration_key(
-    mutable_store: &Arc<dyn lore_storage::MutableStore>,
-    repository_id: RepositoryId,
-    instance_id: InstanceId,
-    blob: Hash,
-) {
-    let (key, key_type) = instance_key(SALT_LORE, instance_id);
-    mutable_store
-        .clone()
-        .store(repository_id, key, blob, key_type)
-        .await
-        .expect("store registration key failed");
 }
 
 /// The hash of `bytes`, written to the local store of `repository` alone, as a registration is.

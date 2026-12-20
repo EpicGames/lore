@@ -826,7 +826,7 @@ async fn stage_of_a_directory_right_after_a_write_stages_it() {
 /// `lore status` without `--scan` over a mount holding a few hundred written files: the
 /// provider's diff and the marks it records, the first run storing them and each later one
 /// finding them in place. Run pinned on a quiet machine: `cargo test -p lore-revision --release
-/// --test unit -- --ignored --nocapture bench_status_without_scan_over_written_files`.
+/// --test unit_fuse -- --ignored --nocapture bench_status_without_scan_over_written_files`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark; run on a quiet machine"]
 async fn bench_status_without_scan_over_written_files() {
@@ -862,7 +862,7 @@ async fn bench_status_without_scan_over_written_files() {
 
 /// `lore stage .` right after a few hundred writes to a mount, with no status before it: the
 /// provider's diff marking them, then the stage of each. Each run stages a fresh mount. Run pinned
-/// on a quiet machine: `cargo test -p lore-revision --release --test unit -- --ignored
+/// on a quiet machine: `cargo test -p lore-revision --release --test unit_fuse -- --ignored
 /// --nocapture bench_stage_of_the_root_over_written_files`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark; run on a quiet machine"]
@@ -921,7 +921,7 @@ async fn bench_stage_of_the_root_over_written_files() {
 /// `lore commit` of a few hundred writes to a mount, staged first: the commit storing them and
 /// flipping each to the stored revision, the flips timed from the start of the reconciliation to
 /// the end of the commit. Each run commits a fresh mount. Run pinned on a quiet
-/// machine: `cargo test -p lore-revision --release --test unit -- --ignored
+/// machine: `cargo test -p lore-revision --release --test unit_fuse -- --ignored
 /// --nocapture bench_commit_of_written_files`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark; run on a quiet machine"]
@@ -1000,7 +1000,7 @@ async fn bench_commit_of_written_files() {
 }
 
 /// [`bench_commit_of_directories`] of 1000 new empty sibling directories. Run pinned on a quiet
-/// machine: `cargo test -p lore-revision --release --test unit -- --ignored --nocapture
+/// machine: `cargo test -p lore-revision --release --test unit_fuse -- --ignored --nocapture
 /// bench_commit_of_empty_sibling_directories`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark; run on a quiet machine"]
@@ -1016,7 +1016,7 @@ async fn bench_commit_of_empty_sibling_directories() {
 
 /// [`bench_commit_of_directories`] of a local tree of 1000 empty directories, 100 holding 9 each,
 /// moved by a rename of its root before the stage. Run pinned on a quiet machine: `cargo test -p
-/// lore-revision --release --test unit -- --ignored --nocapture
+/// lore-revision --release --test unit_fuse -- --ignored --nocapture
 /// bench_commit_of_a_moved_tree_of_empty_directories`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark; run on a quiet machine"]

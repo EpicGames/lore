@@ -23,6 +23,7 @@ members = [
     "lore-server/tests",
     "lore-storage",
     "lore-telemetry",
+    "lore-test-launcher",
     "lore-transport",
 ]
 

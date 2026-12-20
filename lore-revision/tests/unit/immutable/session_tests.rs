@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -8,15 +7,12 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthenticated;
-use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
 use lore_base::types::Hash;
 use lore_revision::immutable::*;
-use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreGlobalArgs;
-use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::RemoteState;
 use lore_revision::test_util::context_built;
 use lore_revision::test_util::context_with_state;
@@ -25,26 +21,11 @@ use lore_storage::options::WriteOptions;
 use lore_transport::ProtocolError;
 use lore_transport::StorageSession;
 
-/// Build and run the future `body` returns under an execution context, which is where the
-/// correlation id a session is attributed to comes from. The future is built inside the
-/// context, as a wrapper resolves its session when built.
-pub(crate) async fn under_execution_context<F: Future>(body: impl FnOnce() -> F) -> F::Output {
-    under_globals(LoreGlobalArgs::default(), body).await
-}
-
-/// [`under_execution_context`] with the command's `globals`.
-pub(crate) async fn under_globals<F: Future>(
-    globals: LoreGlobalArgs,
-    body: impl FnOnce() -> F,
-) -> F::Output {
-    let execution = Arc::new(ExecutionContext::new_client(
-        globals,
-        EventDispatcher::no_dispatch(),
-    ));
-    LORE_CONTEXT
-        .scope(execution, async move { body().await })
-        .await
-}
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
+mod fixture;
+pub(crate) use fixture::*;
 
 /// An address nothing has stored, so a read of it reaches the point where a
 /// session would have been used.
@@ -80,14 +61,6 @@ pub(super) fn counting_session(resolutions: Arc<AtomicUsize>) -> Arc<StorageSess
                 "a pooled session this test never resolves",
             ))
         }
-    }))
-}
-
-/// A session whose start the remote refuses with `refusal`, so every request on it fails with it.
-pub(crate) fn refusing_session(refusal: ProtocolError) -> Arc<StorageSession> {
-    Arc::new(StorageSession::pending(move || {
-        let refusal = refusal.clone();
-        async move { Err(refusal) }
     }))
 }
 

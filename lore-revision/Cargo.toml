@@ -158,5 +158,39 @@ name = "race_orders"
 path = "tests/race_orders/main.rs"
 required-features = ["race-orders"]
 
+# BEGIN unit test binaries: written by scripts/unit-test-roots/generate.py
+# The unit tests in `tests/unit/`, split into binaries that compile in parallel. Cargo finds
+# `unit` (`tests/unit/main.rs`) by itself; these are the others. Each module's tests are in
+# exactly one of them, as `scripts/unit-test-roots/lore-revision.json` says.
+[[test]]
+name = "unit_stage"
+path = "tests/unit/main_stage.rs"
+
+[[test]]
+name = "unit_revision_merge"
+path = "tests/unit/main_revision_merge.rs"
+
+[[test]]
+name = "unit_revision"
+path = "tests/unit/main_revision.rs"
+
+[[test]]
+name = "unit_dirty"
+path = "tests/unit/main_dirty.rs"
+
+[[test]]
+name = "unit_state"
+path = "tests/unit/main_state.rs"
+
+[[test]]
+name = "unit_fuse"
+path = "tests/unit/main_fuse.rs"
+
+[[test]]
+name = "unit_fs"
+path = "tests/unit/main_fs.rs"
+
+# END unit test binaries
+
 [lints]
 workspace = true

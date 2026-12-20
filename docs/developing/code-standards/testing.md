@@ -48,10 +48,13 @@ Edge cases belong in unit tests. The smoke test covers the happy path only.
 
 ### Build profile
 
-Build and run tests on the `release` profile, one test or a full suite alike. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and one build serves every test run. Its code runs slower than that of `release-lto`, the shipped build's profile. While iterating on a change, run only the tests it touches: a unit test by its test binary and name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
+Build and run tests on the `release` profile, one test or a full suite alike. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and one build serves every test run. Its code runs slower than that of `release-lto`, the shipped build's profile. While iterating on a change, run only the tests it touches: a unit test by its name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
 
 ```bash
-# One unit test, or the tests a name matches
+# One unit test, in whichever test binary of its package holds it
+cargo unit -p lore-telemetry observe::result::can_observe_success_no_callback -- --exact
+
+# One unit test, or the tests a name matches, by its test binary
 cargo test --release -p lore-telemetry --test unit observe::result::can_observe_success_no_callback
 
 # One test of lore-client or lore-server, from the package that holds their tests
@@ -63,7 +66,7 @@ uv run pytest "scripts/test/<file>.py::<test>" \
     --lore-client-binary=target/smoke/release/lore --lore-server-binary=target/smoke/release/loreserver
 
 # The full unit and smoke suites
-cargo test --release
+cargo unit
 uv run pytest scripts/test/ \
     --lore-client-binary=target/smoke/release/lore --lore-server-binary=target/smoke/release/loreserver
 ```
@@ -76,6 +79,8 @@ Where the smoke build doesn't run beside a test build, `cargo build --release` b
 cargo build --release
 uv run pytest scripts/test/
 ```
+
+`cargo unit`, an alias in `.cargo/config.toml` for the workspace's `lore-test-launcher`, takes the options and test name filter of `cargo test`, and the options after `--` of the test binaries, and builds as `cargo test --release` builds. It then runs the test binaries in parallel, longest first, within one budget of test threads (`RUST_TEST_THREADS`, else the processors) shared out among the binaries running at once, while cargo runs the doc tests, each in a process of its own as under `cargo test`. It runs every binary whether or not another failed, as `cargo test --no-fail-fast` does, prints each binary's output whole, then each failed test with the command that runs it again, and exits as `cargo test` does. `cargo test --release` runs the same tests, one binary after another. The launcher's documentation in `lore-test-launcher/src/lib.rs` covers its environment variables and the files it keeps in `<target dir>/release/test-launcher/`: each binary's output in the last run, its wall time and its wall time times its threads, which order the next run and share out its threads, the report of the run, and the lock a run holds while it uses them, so a second run in the same target directory waits for the first.
 
 None of these builds turns on `lore-server`'s `failure_generator`, so the smoke tests that inject faults into the server skip: they ask the server for its features and need that one. CI builds the two binaries with it, and so does a local smoke build that should run those tests:
 
@@ -120,7 +125,7 @@ cargo clippy -p lore-revision --features race-orders --all-targets -- -D warning
 
 ## 2. Rust unit tests
 
-Unit tests live in the crate's `tests/unit/` directory, not in inline `#[cfg(test)]` modules. Cargo builds the directory as one test binary that links the library like any other user of it (`lore-server-tests` builds it as two, as described below):
+Unit tests live in the crate's `tests/unit/` directory, not in inline `#[cfg(test)]` modules. Cargo builds the directory as one test binary, or as several where a crate splits it ([below](#a-large-crate-splits-testsunit-into-several-binaries); `lore-server-tests` builds it as two, as described below), which links the library like any other user of it:
 
 ```text
 lore-telemetry/
@@ -150,9 +155,9 @@ Set `[lib] test = false` in the crate's `Cargo.toml` once no inline test is left
 
 ### One binary, unless a test needs its own process
 
-All tests in `tests/unit/` share one process, as the tests of an inline module do. A test that needs a process of its own goes in the crate's `tests/standalone/` binary: one that changes process-wide state other tests would observe, or that exercises process-level behavior such as the library's shutdown. It starts with `lore_base::own_process!()`, which a test that mounts FUSE puts after `lore_fuse::skip_without_fuse!()`. The macro runs the test in a child process of that binary that runs it alone, and the test passes or fails as the child does (`lore_base::test_util::own_process`). A test that returns a value names the value to return once the child has passed, as in `own_process!(Ok(()))`, and the macro is not for a `#[should_panic]` test. The binary's harness is the standard one, so it lists, filters and runs tests as any test binary does, and its tests run side by side, each in its own child. A module of the binary holds the tests of one concern, and its documentation says what process-wide state or behavior they need the process for. Keep these few. A test that needs its binary built differently, not only a process of its own, is a binary of its own: `lore-server-tests`' `rpmalloc_thp` builds the server binary's source in, which sets rpmalloc's configuration for every process of the binary it's built into.
+All tests of a unit test binary share one process, as the tests of an inline module do. A test that needs a process of its own goes in the crate's `tests/standalone/` binary: one that changes process-wide state other tests would observe, or that exercises process-level behavior such as the library's shutdown. It starts with `lore_base::own_process!()`, which a test that mounts FUSE puts after `lore_fuse::skip_without_fuse!()`. The macro runs the test in a child process of that binary that runs it alone, and the test passes or fails as the child does (`lore_base::test_util::own_process`). A test that returns a value names the value to return once the child has passed, as in `own_process!(Ok(()))`, and the macro is not for a `#[should_panic]` test. The binary's harness is the standard one, so it lists, filters and runs tests as any test binary does, and its tests run side by side, each in its own child. A module of the binary holds the tests of one concern, and its documentation says what process-wide state or behavior they need the process for. Keep these few. A test that needs its binary built differently, not only a process of its own, is a binary of its own: `lore-server-tests`' `rpmalloc_thp` builds the server binary's source in, which sets rpmalloc's configuration for every process of the binary it's built into.
 
-Don't add a file directly to `tests/`. Every such file is another binary to compile and link against the whole workspace below the crate, and none of that is cached. A fixture shared by several modules goes in `tests/support/`, and the binary's `main.rs` declares it once.
+Don't add a file directly to `tests/`. Every such file is another binary to compile and link against the whole workspace below the crate, and none of that is cached. A fixture shared by several modules goes in `tests/support/`, and the binary's `main.rs` declares it once, or, in a crate that splits `tests/unit/`, each root that needs it.
 
 ```bash
 # One test of a crate's standalone binary, or the tests of one of its modules
@@ -160,6 +165,24 @@ cargo test --release -p lore --test standalone service_api::
 ```
 
 Every process of the binary runs its constructors. A `#[ctor::ctor]` that sets process-wide state for the tests of one module returns at once unless `lore_base::test_util::own_process::runs_test_of(module_path!())` says the process runs one of them. A test that starts the binary again to run another test names it with `own_process::test_in(module_path!(), "<test>")`.
+
+### A large crate splits `tests/unit/` into several binaries
+
+A crate whose unit test binary bounds the cold test build, or the rebuild after an edit of one of its tests, splits `tests/unit/` along module lines into several binaries that compile in parallel, sized by what they cost to compile rather than by their lines: today `lore-revision`, in eight. Each binary is a `[[test]]` of the crate's `Cargo.toml` with its root beside `main.rs`, which stays the root of `unit`, and each module's tests are in exactly one binary. The crate's table, `scripts/unit-test-roots/<crate>.json`, names the modules each binary holds, and `scripts/unit-test-roots/generate.py` writes the roots and the `[[test]]` entries from it. Its check refuses a table, or roots, that would declare a file holding a test in two roots, or twice in one, which runs its tests twice, or in none, which runs none of them, and a target of the crate's `Cargo.toml` outside the entries it writes whose file is in `tests/unit/`, which runs a root's tests a second time. The pre-commit hook runs the check.
+
+```bash
+# Write the roots and the [[test]] entries from the table, then check them
+python3 scripts/unit-test-roots/generate.py lore-revision
+
+# Check that the roots and the entries are the table's, and that each test is in one binary
+python3 scripts/unit-test-roots/generate.py lore-revision --check
+```
+
+A new test goes in a module a binary already holds. A new module goes where its parent declares it: in the parent's file where the parent has one, else in the table, after which the roots are written again. A module whose own tests are in one binary and whose children are in others declares only the children no other binary holds, as `lore-revision`'s `revision.rs` and `fs/mod.rs` do.
+
+A fixture that tests of several binaries use goes in a `fixture` child module of the module that holds it, which the module re-exports (`pub(crate) use fixture::*;`). The table lists it among the helpers, which each binary that doesn't hold the module declares, with no test of its own. A helper allows its dead code, since each binary uses a part of it. Process-wide setup, such as the `#[ctor::ctor]` that gives the tests a global directory of their own, goes in a module that every root declares.
+
+Each binary compiles again the generic code its tests reach, the futures they await among it, so a split pays only where the binaries reach different code. Before choosing a binary count, measure at each count the cold build of the crate's unit test binaries and the rebuild after an edit of one test, at the build job counts developers and CI use: `scripts/unit-test-roots/sweep.py` writes the roots from a table of each count and measures both. Run one test by its binary (`--test unit_stage`), or let `cargo unit -p <crate> <name>` find it.
 
 ### A crate that holds a smoke binary keeps its tests in a package of their own
 

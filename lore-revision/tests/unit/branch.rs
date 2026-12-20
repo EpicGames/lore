@@ -20,7 +20,6 @@ use lore_base::runtime::thread_counts;
 use lore_base::types::Address;
 use lore_base::types::BranchPoint;
 use lore_base::types::Context;
-use lore_base::types::Fragment;
 use lore_base::types::Hash;
 use lore_error_set::FfiError;
 use lore_revision::change;
@@ -62,8 +61,6 @@ mod races;
 mod repin;
 
 use lore_revision::branch::*;
-pub(crate) use lore_revision::test_util::write_not_a_state;
-use lore_revision::test_util::write_state_revision;
 use lore_revision::util::path::RelativePathBuf;
 use lore_storage::test_util::Answered;
 use lore_storage::test_util::HookedImmutableStore;
@@ -94,37 +91,14 @@ use crate::race_fixture::branch_id;
 use crate::race_fixture::branch_point;
 use crate::race_fixture::create_on;
 use crate::race_fixture::mapped;
-pub(crate) use crate::race_fixture::null_repository;
 use crate::race_fixture::revision;
 use crate::race_fixture::with_execution;
 
-/// Names bytes that are not metadata, stored in `repository`'s local store, as the metadata of
-/// `branch`, so a read of the local copy fails.
-pub(crate) async fn store_unreadable_metadata(
-    repository: &Arc<RepositoryContext>,
-    branch: BranchId,
-) {
-    let bytes = Bytes::from_static(b"not branch metadata");
-    let hash = lore_storage::hash::hash_slice(&bytes);
-    repository
-        .immutable_store()
-        .put(
-            repository.id,
-            Address::zero_context_hash(hash),
-            Fragment {
-                flags: 0,
-                size_payload: bytes.len() as u32,
-                size_content: bytes.len() as u64,
-            },
-            Some(bytes),
-            false,
-        )
-        .await
-        .expect("storing bytes that are not metadata");
-    mutable_store_metadata(repository.clone(), branch, hash)
-        .await
-        .expect("storing the metadata hash");
-}
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
+mod fixture;
+pub(crate) use fixture::*;
 
 /// The keys of a branch's values in the mutable store hash the lower-case hex of the repository
 /// and branch ids, whose digits here cover `0` to `f`: the expected values are the keys the stores
@@ -361,37 +335,6 @@ fn metadata_creator_matches_reads_the_creator_only_for_a_filter() {
     assert!(!metadata_creator_matches(Some("Ana"), &by_ana));
 }
 
-/// Write a revision carrying nothing but its parent and number, which is all
-/// the history search reads.
-async fn write_revision(
-    repository: &Arc<RepositoryContext>,
-    parent: Hash,
-    revision_number: u64,
-) -> Hash {
-    let token = repository
-        .try_write_token()
-        .expect("a null context carries a write token");
-    let state = State::new();
-    state.set_parent_self(parent);
-    state.set_revision_number(revision_number);
-    state
-        .serialize(repository.clone(), token)
-        .await
-        .expect("serializing the revision state")
-}
-
-/// Write a revision on a branch of its own. Without a distinguishing metadata
-/// hash it would be addressed as, and so be, the revision the parent's own line
-/// holds at that number.
-pub(crate) async fn write_branch_revision(
-    repository: &Arc<RepositoryContext>,
-    parent: Hash,
-    revision_number: u64,
-    distinguisher: u8,
-) -> Hash {
-    write_state_revision(repository, parent, revision_number, revision(distinguisher)).await
-}
-
 /// Write a merge revision, carrying the revision merged in as its other parent.
 pub(crate) async fn write_merge_revision(
     repository: &Arc<RepositoryContext>,
@@ -410,23 +353,6 @@ pub(crate) async fn write_merge_revision(
         .serialize(repository.clone(), token)
         .await
         .expect("serializing the revision state")
-}
-
-/// Write a line of `count` revisions numbered from `first_revision_number`,
-/// returning them oldest first.
-pub(crate) async fn write_line(
-    repository: &Arc<RepositoryContext>,
-    parent: Hash,
-    first_revision_number: u64,
-    count: u64,
-) -> Vec<Hash> {
-    let mut line = Vec::new();
-    let mut parent = parent;
-    for offset in 0..count {
-        parent = write_revision(repository, parent, first_revision_number + offset).await;
-        line.push(parent);
-    }
-    line
 }
 
 /// The branch point of a branch that has not moved since it was created is
@@ -2706,34 +2632,6 @@ async fn name_entries(repository: &Arc<RepositoryContext>) -> Vec<BranchId> {
         .expect("the listing ends without an error");
     entries.sort();
     entries
-}
-
-/// A repository on in-memory stores whose mutable store runs `hook` before each load, store,
-/// compare-and-swap and list it forwards.
-pub(crate) async fn hooked_repository(
-    hook: impl Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync + 'static,
-) -> Arc<RepositoryContext> {
-    answering_repository(hook, None).await
-}
-
-/// [`hooked_repository`] whose mutable store also runs `answered`, if any, after each load, store
-/// and compare-and-swap it forwards that the store answers without an error.
-async fn answering_repository(
-    hook: impl Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync + 'static,
-    answered: Option<Answered>,
-) -> Arc<RepositoryContext> {
-    let stores = null_repository().await;
-    Arc::new(RepositoryContext::new_null_context(
-        stores.immutable_store(),
-        HookedStore::wrap(
-            stores
-                .try_mutable_store_arc()
-                .expect("a null context holds a write token"),
-            hook,
-            answered,
-        ),
-        allow_all_repositories(),
-    ))
 }
 
 /// A client that can write, on in-memory stores, with `remote` as its remote or none, whose mutable
@@ -7640,39 +7538,6 @@ async fn store_scoped_metadata(
     scope: Option<lore_revision::scope::ScopeId>,
 ) {
     store_local_metadata(writer, id, Vec::new(), scope).await;
-}
-
-/// Stores local metadata of branch `id` of `writer` with `stack` as its stack, recording `scope`
-/// where it is set.
-pub(crate) async fn store_local_metadata(
-    writer: &Arc<RepositoryContext>,
-    id: BranchId,
-    stack: Vec<BranchPoint>,
-    scope: Option<lore_revision::scope::ScopeId>,
-) {
-    let mut metadata = lore_revision::metadata::Metadata::new();
-    metadata_populate(
-        &mut metadata,
-        id,
-        &id.to_string(),
-        default_category(),
-        "creator",
-        1,
-        stack,
-    )
-    .expect("populating the branch's metadata");
-    if let Some(scope) = scope {
-        metadata
-            .set_binary(SCOPE, scope.data())
-            .expect("recording the scope");
-    }
-    let hash = metadata
-        .serialize(writer.clone())
-        .await
-        .expect("storing the branch's metadata");
-    mutable_store_metadata(writer.clone(), id, hash)
-        .await
-        .expect("storing the branch's local metadata hash");
 }
 
 /// The stack of `branches`, parent first.

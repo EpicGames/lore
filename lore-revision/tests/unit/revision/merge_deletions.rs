@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
-use lore_base::types::TypedBytes as _;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::change;
@@ -21,7 +20,6 @@ use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::node::Node;
-use lore_revision::node::NodeDelta;
 use lore_revision::node::NodeFileMetadata;
 use lore_revision::node::NodeFileMetadataBlock;
 use lore_revision::node::NodeFlags;
@@ -50,6 +48,12 @@ use super::instance::working_tree;
 use super::instance::write;
 use crate::helper::test_filter;
 use crate::helper::test_staged_by_intent;
+
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
+mod fixture;
+pub(in crate::revision) use fixture::*;
 
 /// The files every fixture starts from, each holding its own path.
 const TREE: [&str; 2] = ["Dir/x.txt", "Top.txt"];
@@ -120,39 +124,6 @@ async fn node_in(instance: &Instance, state: &State, path: &str) -> Node {
         .node(instance.repository.clone(), node)
         .await
         .expect("Failed to read the node")
-}
-
-/// Each entry the delta of `revision` records, as its action, path, flags and whether its node is a
-/// file: a deleted node's path read from the first parent, the tree that holds it.
-pub(super) async fn delta_entries(
-    instance: &Instance,
-    revision: Hash,
-) -> Vec<(u16, String, u16, bool)> {
-    let state = revision_state(instance, revision).await;
-    let parent = revision_state(instance, state.parent_self()).await;
-    let delta = state
-        .delta_block(instance.repository.clone())
-        .await
-        .expect("Failed to read the delta")
-        .to_aligned::<NodeDelta>();
-    let mut entries = Vec::new();
-    for entry in delta.as_type_slice::<NodeDelta>() {
-        let tree = if entry.action == FileAction::Delete as u16 {
-            &parent
-        } else {
-            &state
-        };
-        let node = tree
-            .node(instance.repository.clone(), entry.node)
-            .await
-            .expect("Failed to read a delta node");
-        let path = tree
-            .node_path(instance.repository.clone(), entry.node)
-            .await
-            .expect("Failed to read a delta path");
-        entries.push((entry.action, path, entry.flags, node.is_file()));
-    }
-    entries
 }
 
 /// The adds, deletes and moves the delta of the current revision records, as the action and the

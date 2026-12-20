@@ -403,6 +403,8 @@ impl LoreHttpServer {
         Ok(())
     }
 
+    /// Serves the HTTP API, or only the health check where `settings` say so, on the address
+    /// `settings` names, until `signal` completes.
     pub async fn serve(
         settings: LoreHttpServerSettings,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
@@ -418,7 +420,32 @@ impl LoreHttpServer {
             &addr,
             token_verification.describe()
         );
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|err| anyhow!("Failed to start HTTP server: {err}"))?;
+        Self::serve_on(
+            listener,
+            settings,
+            immutable_store,
+            mutable_store,
+            token_verification,
+            repository_authorizer,
+            signal,
+        )
+        .await
+    }
 
+    /// Serves as [`Self::serve`] does, on `listener` rather than on the address `settings` names.
+    #[lore_macro::test_pub]
+    async fn serve_on(
+        listener: TcpListener,
+        settings: LoreHttpServerSettings,
+        immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+        mutable_store: Arc<dyn lore_storage::MutableStore>,
+        token_verification: TokenVerification,
+        repository_authorizer: Arc<dyn RepositoryAuthorizer>,
+        signal: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
         // The health-only router holds weak references; its serving task owns the store.
         let store_owner = settings.health_only.then(|| immutable_store.clone());
         let app = build_router(
@@ -428,10 +455,6 @@ impl LoreHttpServer {
             token_verification,
             repository_authorizer,
         )?;
-
-        let listener = TcpListener::bind(addr)
-            .await
-            .map_err(|err| anyhow!("Failed to start HTTP server: {err}"))?;
         if let Some(store_owner) = store_owner {
             return serve_health_only(listener, app, store_owner, signal).await;
         }

@@ -1,0 +1,250 @@
+{
+  "binaries": [
+    {
+      "name": "unit",
+      "root": "main.rs",
+      "modules": [
+        "auth",
+        "auth_exchange",
+        "branch_latest",
+        "change",
+        "clone",
+        "cluster",
+        "commit_in_memory",
+        "dependency",
+        "diff3_streaming",
+        "diff_views",
+        "errors",
+        "event",
+        "filesystem",
+        "filesystem_diff_stream",
+        "filter",
+        "filter_gitignore",
+        "filter_walk",
+        "fragment",
+        "hash",
+        "immutable",
+        "immutablestore",
+        "in_memory_store",
+        "infer",
+        "inflight",
+        "instance_delete",
+        "instance_in_use_retry",
+        "instance_move_rollback",
+        "interface",
+        "lock",
+        "lore",
+        "merge",
+        "merge_metadata_inherit",
+        "metadata",
+        "mutablestore",
+        "nested_repository",
+        "node_add",
+        "node_add_parallel",
+        "node_delete",
+        "node_modify",
+        "notification",
+        "packstore",
+        "parallel_reads",
+        "path",
+        "progress",
+        "protocol",
+        "quic",
+        "realize_views",
+        "records",
+        "relay",
+        "repository_format",
+        "repository_prefetch",
+        "reverted_directory",
+        "runtime",
+        "service_state",
+        "shared_store",
+        "stage_intent",
+        "store",
+        "store_error",
+        "swfs_record_diff",
+        "task_queue",
+        "types_serde",
+        "unstage",
+        "verify",
+        "view_change_exactness"
+      ]
+    },
+    {
+      "name": "unit_stage",
+      "root": "main_stage.rs",
+      "modules": [
+        "stage"
+      ]
+    },
+    {
+      "name": "unit_revision_merge",
+      "root": "main_revision_merge.rs",
+      "modules": [
+        "revision/cancelled_commit",
+        "revision/deletion_walk",
+        "revision/diff3_sides",
+        "revision/diff_patches",
+        "revision/fast_forward_merge",
+        "revision/interrupted_commit",
+        "revision/interrupted_push",
+        "revision/merge_deletions",
+        "revision/merge_file_ids",
+        "revision/merge_modes",
+        "revision/merge_moves",
+        "revision/mode_flags",
+        "revision/out_of_view",
+        "revision/tree_walk"
+      ]
+    },
+    {
+      "name": "unit_revision",
+      "root": "main_revision.rs",
+      "modules": [
+        "composite_store",
+        "global",
+        "instance",
+        "revision"
+      ]
+    },
+    {
+      "name": "unit_dirty",
+      "root": "main_dirty.rs",
+      "modules": [
+        "commit",
+        "commit_dirty_moves",
+        "dirty",
+        "file",
+        "reset"
+      ]
+    },
+    {
+      "name": "unit_state",
+      "root": "main_state.rs",
+      "modules": [
+        "node",
+        "state",
+        "sync",
+        "sync_layer_views",
+        "sync_views",
+        "unmergeable",
+        "view_difference"
+      ]
+    },
+    {
+      "name": "unit_fuse",
+      "root": "main_fuse.rs",
+      "modules": [
+        "fs/fuse"
+      ],
+      "linux_only": true
+    },
+    {
+      "name": "unit_fs",
+      "root": "main_fs.rs",
+      "modules": [
+        "branch",
+        "branch_races",
+        "find",
+        "fs",
+        "history",
+        "layer",
+        "link",
+        "refusal",
+        "remote_wait",
+        "repository",
+        "scope",
+        "scope_races",
+        "util"
+      ]
+    }
+  ],
+  "helpers": [
+    "helper",
+    "xorshift",
+    "paged_remote",
+    "race_fixture",
+    "branch/fixture",
+    "case_folding",
+    "dirty_move_fixture",
+    "fs/filesystem_provider/fixture",
+    "state/fixture",
+    "repository/test_helpers",
+    "immutable/serving",
+    "immutable/session_tests/fixture",
+    "util/fixture",
+    "stage/sweep_tests/fixture",
+    "revision/instance",
+    "revision/stale_directory/fixture",
+    "revision/merge_deletions/fixture",
+    "revision/fast_forward_merge/fixture",
+    "fs/prefetch/fixture",
+    "instance/registry_tests/fixture",
+    "refusal/fixture",
+    "commit/cancel_tests/fixture"
+  ],
+  "helper_deps": {
+    "repository/test_helpers": [
+      "immutable/serving"
+    ],
+    "immutable/serving": [
+      "immutable/session_tests/fixture"
+    ],
+    "paged_remote": [
+      "immutable/serving",
+      "branch/fixture"
+    ],
+    "branch/fixture": [
+      "race_fixture"
+    ],
+    "fs/prefetch": [
+      "fs/swfs/listing_fixture"
+    ],
+    "fs/swfs/listing_fixture": [
+      "fs/swfs/fake_frozen",
+      "fs/filesystem_provider/fixture"
+    ]
+  },
+  "attrs": {
+    "helper": [
+      "/// The fixtures the crate's process-isolated tests include, shared with these.",
+      "#[path = \"../support/helper.rs\"]"
+    ],
+    "branch_races": [
+      "/// The operations, model and racers of the branch races, shared with the exhaustive races of",
+      "/// `tests/race_orders`.",
+      "#[path = \"../support/branch_races.rs\"]"
+    ],
+    "race_fixture": [
+      "/// The repositories and ids of the races, shared with the exhaustive races of `tests/race_orders`.",
+      "#[path = \"../support/race_fixture.rs\"]"
+    ],
+    "scope_races": [
+      "/// The operations, model and racers of the scope races, shared with the exhaustive races of",
+      "/// `tests/race_orders`.",
+      "#[path = \"../support/scope_races.rs\"]"
+    ],
+    "xorshift": [
+      "/// The seeded xorshift these tests share with the tests that need a process of their own.",
+      "#[path = \"../support/xorshift.rs\"]"
+    ],
+    "revision/merge_modes": [
+      "#[cfg(unix)]"
+    ]
+  },
+  "own_allow": [
+    "race_fixture",
+    "xorshift",
+    "branch_races",
+    "scope_races"
+  ],
+  "fixture_reexport": {
+    "revision/": "pub(in crate::revision)"
+  },
+  "tail": [
+    "",
+    "/// The process-wide setup every unit test binary of the crate runs before its tests.",
+    "mod sandbox;",
+    ""
+  ]
+}

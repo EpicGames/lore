@@ -117,3 +117,8 @@ LORE_USE_SERVICE = "0"
 # one a machine's service is running, so sharing a socket would have it served by
 # a different build than the one being run.
 LORE_SERVICE_SOCKET = "lore_service-cargo"
+
+[alias]
+# Runs the unit test suite with its test binaries in parallel, within one thread budget:
+# `cargo unit [cargo test options] [TESTNAME] [-- libtest options]`. See lore-test-launcher.
+unit = ["run", "--release", "--quiet", "--package", "lore-test-launcher", "--", "--release"]

@@ -50,11 +50,13 @@ Each binary and library then reports `<package version>+<name>`. `lore-stamp` wr
 Run the unit and integration tests, and the smoke tests against a release build. The smoke binaries build into a target directory of their own, `target/smoke`, so that their build can run beside the tests' build (on Windows the binaries are `lore.exe` and `loreserver.exe`):
 
 ```sh
-cargo test --release
+cargo unit
 cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
 uv run pytest scripts/test/ \
     --lore-client-binary=target/smoke/release/lore --lore-server-binary=target/smoke/release/loreserver
 ```
+
+`cargo unit` builds the tests as `cargo test --release` does and runs the test binaries in parallel. `cargo test --release` runs the same tests, one binary after another.
 
 The SWFS smoke tests run on Windows and need the EpicVFS driver, which isn't publicly available. Without it, skip them. A binary path given explicitly takes no `.exe` by itself, so name it:
 

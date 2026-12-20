@@ -5,7 +5,7 @@
 //! READDIR, against the listing build alone, on a synthetic tree of over a million directories.
 //!
 //! Run with:
-//!     `cargo test -p lore-revision --release --test unit fs::fuse::view_directories_bench -- --ignored --nocapture`
+//!     `cargo test -p lore-revision --release --test unit_fuse fs::fuse::view_directories_bench -- --ignored --nocapture`
 #![allow(clippy::disallowed_methods)] // A benchmark's own runtime task; no command runs it.
 
 use std::sync::Arc;

@@ -29,15 +29,15 @@ REPO = HERE.parent.parent
 # to the defect. Empty while none is open.
 KNOWN = {}
 
-# The deterministic suites: lore-revision's scenarios and the C API's, and lore-revision's unit tests
-# with the scheduling points built in.
+# The deterministic suites: lore-revision's scenarios and the C API's, and lore-revision's unit tests,
+# every one of its unit test binaries, with the scheduling points built in.
 SUITES = {
     "lore-revision-scenarios": ["cargo", "test", "--release", "-p", "lore-revision", "--features", "state-stress",
                                 "--test", "state_scenarios"],
     "lore-scenarios": ["cargo", "test", "--release", "-p", "lore", "--features", "state-stress",
                        "--test", "state_scenarios"],
     "lore-revision": ["cargo", "test", "--release", "-p", "lore-revision", "--features", "state-stress",
-                      "--test", "unit"],
+                      "--no-fail-fast", "--test", "unit*"],
 }
 
 # The variants a chaos run draws from, as the harness names them.

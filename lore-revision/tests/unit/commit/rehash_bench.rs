@@ -10,7 +10,7 @@
 //! every name table from the store.
 //!
 //! Run with:
-//!     `cargo test -p lore-revision --release --test unit -- commit::rehash_bench --ignored --nocapture`
+//!     `cargo test -p lore-revision --release --test unit_dirty -- commit::rehash_bench --ignored --nocapture`
 
 use std::time::Duration;
 use std::time::Instant;

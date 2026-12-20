@@ -23,32 +23,22 @@ use lore_revision::util::path::RelativePath;
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
 
-mod cancelled_commit;
+// The children whose tests are in `unit_revision_merge` are declared by that binary's root.
 mod case_rename;
-mod deletion_walk;
 mod diff;
-mod diff3_sides;
-mod diff_patches;
-mod fast_forward_merge;
 mod file_id_churn;
 mod file_unmergeable;
 mod held_before_replacement;
 mod history;
 mod info;
+/// The instance the tests of this module, of its children and of other modules drive, each binary
+/// that declares it using a part of it.
+#[allow(dead_code)]
 pub(crate) mod instance;
-mod interrupted_commit;
-mod interrupted_push;
 mod last_merged;
 mod merge_base;
-mod merge_deletions;
-mod merge_file_ids;
 mod merge_local_work;
-#[cfg(unix)]
-mod merge_modes;
-mod merge_moves;
-mod mode_flags;
 mod moved_out;
-mod out_of_view;
 mod remote_comparison;
 mod replaced_mounts;
 mod resolve;
@@ -57,7 +47,13 @@ mod stale_directory;
 mod sync;
 mod sync_hold;
 mod sync_links;
-mod tree_walk;
+
+/// The fixture of `merge_deletions`, whose tests are in another binary, that tests here share.
+#[allow(dead_code, unused_imports)]
+mod merge_deletions {
+    mod fixture;
+    pub(in crate::revision) use fixture::*;
+}
 
 use lore_revision::revision::*;
 

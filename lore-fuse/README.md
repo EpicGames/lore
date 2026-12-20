@@ -1347,16 +1347,16 @@ The round trip of each get bounds the prefetch on this link, so throughput grows
 Commands (all benchmarks are `#[ignore]`d; run one at a time):
 
 ```sh
-LORE_BENCH_CONTENT=random cargo test --release -p lore-revision --test unit \
+LORE_BENCH_CONTENT=random cargo test --release -p lore-revision --test unit_fuse \
   -- --ignored --nocapture --test-threads=1 bench_fragment_cache_matrix
 
 LORE_BENCH_DISK_STORE=1 LORE_BENCH_NATIVE=ext4=/mnt/ext4bench:zfs=<zfs dir> \
-  cargo test --release -p lore-revision --test unit \
+  cargo test --release -p lore-revision --test unit_fuse \
   -- --ignored --nocapture --test-threads=1 bench_read_targets
 
-cargo test --release -p lore-revision --test unit \
+cargo test --release -p lore-revision --test unit_fuse \
   -- --ignored --nocapture bench_readdir_policy_find_and_ls_long
-cargo test --release -p lore-revision --test unit -- --nocapture fs::fuse::counts::
+cargo test --release -p lore-revision --test unit_fuse -- --nocapture fs::fuse::counts::
 cargo test --release -p lore-fuse --test unit \
   -- --ignored --nocapture --test-threads=1 protocol_bench::
 ```

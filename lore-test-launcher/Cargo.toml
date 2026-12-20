@@ -1,0 +1,25 @@
+[package]
+name = "lore-test-launcher"
+edition = "2024"
+version.workspace = true
+publish = false
+description = "Runs the test binaries of `cargo test` in parallel, within one thread budget"
+
+# Standard library only: a dependency would add to, or change the features of, the crates the
+# workspace build compiles.
+[dependencies]
+
+[dev-dependencies]
+# `TempDir`, the scratch space of the spool tests.
+lore-base = { workspace = true, features = ["test-util"] }
+
+[lib]
+test = false
+
+[[bin]]
+name = "lore-test-launcher"
+path = "src/main.rs"
+test = false
+
+[lints]
+workspace = true

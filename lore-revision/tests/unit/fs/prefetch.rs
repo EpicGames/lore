@@ -47,7 +47,6 @@ use lore_revision::repository::prefetch::command::PrefetchError;
 use lore_revision::repository::prefetch::command::PrefetchOptions;
 use lore_revision::repository::prefetch::command::Tally;
 use lore_revision::state::State;
-use lore_storage::TypedBytes;
 
 use super::swfs::listing_fixture::Held;
 use super::swfs::listing_fixture::address_of;
@@ -65,6 +64,12 @@ use crate::immutable::serving::until;
 use crate::paged_remote::PagedRemote;
 use crate::paged_remote::client_on_storage;
 use crate::paged_remote::client_stores;
+
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
+mod fixture;
+pub(crate) use fixture::*;
 
 /// A stored revision that holds `dir/a.txt`, `dir/sub/c.txt` and `b.txt`.
 async fn revision() -> (Arc<RepositoryContext>, Arc<State>) {
@@ -581,33 +586,6 @@ async fn a_walk_of_every_file_loads_linked_trees_within_its_cap() {
         assert!(failed.is_empty(), "{failed:?}");
     })
     .await;
-}
-
-/// The paths of a tree of more nodes than one node block holds: `b.txt`, then the files of `big`.
-pub(crate) fn more_than_a_block() -> Vec<String> {
-    std::iter::once("b.txt".to_string())
-        .chain((0..600).map(|file| format!("big/{file:03}.txt")))
-        .collect()
-}
-
-/// The revision `stored` holds of `repository`, read anew with no block loaded, after which the
-/// store fails each read of the state's second node block.
-pub(crate) async fn with_second_block_unreadable(
-    repository: &Arc<RepositoryContext>,
-    store: &crate::paged_remote::CountingStore,
-    stored: lore_base::types::Hash,
-) -> Arc<State> {
-    let state = State::deserialize(repository.clone(), stored)
-        .await
-        .expect("reading the stored revision");
-    let blocks = state
-        .node_block_address_list(repository.clone())
-        .await
-        .expect("reading the node block addresses");
-    let blocks = blocks.as_type_slice::<lore_base::types::Hash>();
-    assert!(blocks.len() > 1, "the tree fills more than one node block");
-    store.fail_reads_of([blocks[1]]);
-    state
 }
 
 /// **A directory whose entries a walk of every file cannot read is handed on as failed, and the

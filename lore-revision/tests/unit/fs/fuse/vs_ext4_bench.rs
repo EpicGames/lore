@@ -3,7 +3,7 @@
 //! The spec's performance targets, measured on a real mount against the same tree written as a
 //! plain directory on the local file system, and printed as a met/missed table.
 //!
-//! `cargo test -p lore-revision --release --test unit -- --ignored --nocapture --test-threads=1
+//! `cargo test -p lore-revision --release --test unit_fuse -- --ignored --nocapture --test-threads=1
 //! fs::fuse::vs_ext4_bench::`
 //!
 //! `LORE_BENCH_FILES` (default 100000) sizes the tree and `LORE_BENCH_FILE_MB` (default 1024)

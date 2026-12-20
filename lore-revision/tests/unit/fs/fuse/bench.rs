@@ -3,7 +3,7 @@
 //! Benchmarks settling two FUSE design choices: `dashmap` versus one `Mutex<HashMap>` for the
 //! inode table, and whether recorded-mtime lookups at inode creation fit the LOOKUP budget.
 //!
-//! `cargo test -p lore-revision --release --test unit -- --ignored --nocapture --test-threads=1
+//! `cargo test -p lore-revision --release --test unit_fuse -- --ignored --nocapture --test-threads=1
 //! fs::fuse::bench::`
 
 use std::collections::HashMap;

@@ -4,7 +4,7 @@
 //! mutable-store loads, on the thread answering, with listings already built and no swap-recorded
 //! times.
 //!
-//! `cargo test -p lore-revision --release --test unit -- --nocapture fs::fuse::counts::`
+//! `cargo test -p lore-revision --release --test unit_fuse -- --nocapture fs::fuse::counts::`
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;

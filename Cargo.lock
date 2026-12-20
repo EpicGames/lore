@@ -2459,6 +2459,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lore-test-launcher"
+version = "0.16.2-nightly"
+dependencies = [
+ "lore-base",
+]
+
+[[package]]
 name = "lore-transport"
 version = "0.16.2-nightly"
 dependencies = [

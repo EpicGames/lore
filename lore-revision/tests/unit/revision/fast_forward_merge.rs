@@ -11,7 +11,6 @@ use lore_base::types::Hash;
 use lore_base::types::TypedBytes as _;
 use lore_revision::branch;
 use lore_revision::change::FileAction;
-use lore_revision::commit::merge_tree_changes;
 use lore_revision::filter::FilterMode;
 use lore_revision::metadata::MetadataType;
 use lore_revision::node::NodeDelta;
@@ -20,7 +19,6 @@ use lore_revision::node::NodeFileMetadataBlock;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::node::node_to_file_metadata;
-use lore_revision::revision::diff3_collect;
 use lore_revision::state::diff_collect;
 
 use super::instance::Edit;
@@ -35,6 +33,12 @@ use super::instance::run;
 use super::instance::stage;
 use super::instance::switch_to;
 use super::instance::write;
+
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
+mod fixture;
+pub(in crate::revision) use fixture::*;
 
 /// The files every fixture starts from, each holding its own path.
 const TREE: [&str; 4] = ["Dir/a.txt", "Dir/b.txt", "Dir/Sub/c.txt", "Top.txt"];
@@ -150,37 +154,6 @@ fn differing<T: PartialEq + std::fmt::Debug>(
         .filter(|path| left.get(*path) != right.get(*path))
         .map(|path| format!("{path}: {:?} != {:?}", left.get(path), right.get(path)))
         .collect()
-}
-
-/// Merges `source` into `target`, both made on `base`, as the server's fast-forward merge does,
-/// leaving out the changes at `dropped`, and answers the stored revision.
-pub(super) async fn fast_forward_merge(
-    instance: &Instance,
-    base: Hash,
-    source: Hash,
-    target: Hash,
-    dropped: &[&str],
-) -> Hash {
-    let repository = instance.repository.clone();
-    let mut diff = diff3_collect(repository.clone(), base, source, target, None, true)
-        .await
-        .expect("Failed to diff the revisions");
-    assert!(diff.conflicts.is_empty(), "{:?}", diff.conflicts);
-    diff.changes
-        .retain(|change| !dropped.contains(&change.path().as_str()));
-    let merged = revision_state(instance, target).await;
-    merge_tree_changes(
-        repository.clone(),
-        merged.clone(),
-        &revision_state(instance, source).await,
-        &mut diff.changes,
-    )
-    .await
-    .expect("Failed to merge the changes");
-    merged
-        .serialize(repository, &instance.write_token)
-        .await
-        .expect("Failed to store the merged revision")
 }
 
 /// Asserts that each non-delete entry of the delta of `revision` names a node the revision holds

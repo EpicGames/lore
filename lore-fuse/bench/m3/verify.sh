@@ -28,7 +28,7 @@ step clippy cargo clippy "${crates[@]}" --all-targets -- -D warnings
 step fmt cargo fmt "${crates[@]}" --check
 step suites cargo test -p lore-revision --test standalone -- fuse_allocations:: fuse_lookup_latency:: \
     fuse_mount:: state::
-step unit cargo test -p lore-revision --test unit
+step unit cargo test -p lore-revision --no-fail-fast --test 'unit*'
 step commands cargo test -p lore-revision --test standalone -- path_allocations::
 step protocol cargo test -p lore-fuse --test standalone
 step fuselib cargo test -p lore-fuse --test unit

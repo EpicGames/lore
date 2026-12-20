@@ -47,6 +47,16 @@ repos:
         files: ^docs[^/]*/(.*/)?decisions/
         pass_filenames: false
 
+      # A crate that splits its unit tests into several binaries names the modules of each in a
+      # table, from which its roots are written. The check fails roots that differ from the table,
+      # and a test file declared by no root, whose tests never run, or by two, which run them twice.
+      - id: unit-test-roots
+        name: each unit test is in exactly one test binary
+        language: system
+        entry: python3 scripts/unit-test-roots/generate.py lore-revision --check
+        files: ^(lore-revision/(Cargo\.toml|tests/(unit|support)/)|scripts/unit-test-roots/)
+        pass_filenames: false
+
   - repo: https://github.com/EmbarkStudios/cargo-deny
     rev: 0.19.0
     hooks:

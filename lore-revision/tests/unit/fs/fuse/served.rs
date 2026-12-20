@@ -185,7 +185,7 @@ fn time_loads(cell: &ServedCell, threads: usize, publishing: bool) -> f64 {
 
 /// What a load costs as more threads load at once, with and without publishes beside them.
 ///
-/// `cargo test -p lore-revision --release --test unit -- --ignored --nocapture --test-threads=1
+/// `cargo test -p lore-revision --release --test unit_fuse -- --ignored --nocapture --test-threads=1
 /// fs::fuse::served::bench_served_load`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark"]

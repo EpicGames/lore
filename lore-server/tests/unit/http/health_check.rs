@@ -148,18 +148,17 @@ async fn check_http_server_lifetime(health_only: bool, cancel: bool) {
     let weak = Arc::downgrade(&immutable_store);
     lore_base::runtime::LORE_CONTEXT
         .scope(execution, async move {
-            let reservation = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = reservation.local_addr().unwrap();
-            drop(reservation);
+            // The server takes the bound listener, so no other listener can take its port first.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
             let settings = LoreHttpServerSettings {
                 health_only,
-                host: "127.0.0.1".into(),
-                port: i32::from(address.port()),
                 ..LoreHttpServerSettings::test_default()
             };
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
             let server = tokio_util::task::AbortOnDropHandle::new(lore_base::lore_spawn!(
-                lore_server::http::server::LoreHttpServer::serve(
+                lore_server::http::server::LoreHttpServer::serve_on(
+                    listener,
                     settings,
                     immutable_store,
                     mutable_store,
