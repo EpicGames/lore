@@ -2140,14 +2140,18 @@ mod tests {
         })
     }
 
-    /// An executable at `path` that, run as the service, makes `ran` and then waits `seconds`.
+    /// An executable at `path` that, run as the service, writes its process ID to `ran` and then
+    /// waits `seconds`.
     #[cfg(target_family = "unix")]
     fn fake_service_executable(path: &std::path::Path, ran: &std::path::Path, seconds: u32) {
         use std::os::unix::fs::PermissionsExt;
 
         std::fs::write(
             path,
-            format!("#!/bin/sh\ntouch '{}'\nsleep {seconds}\n", ran.display()),
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nsleep {seconds}\n",
+                ran.display()
+            ),
         )
         .expect("the executable");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
@@ -2271,13 +2275,76 @@ mod tests {
         );
     }
 
-    /// A cancel while the service starts again ends the wait for it to answer.
+    /// A cancel while the service starts again ends the wait for it to answer, and the service
+    /// it stopped waiting for is kept for collection.
     #[cfg(target_family = "unix")]
     #[test]
     #[serial]
     fn a_cancel_while_the_service_starts_again_ends_the_wait() {
         lore_base::own_process!();
-        let settings = machine_settings("service-api-cancel-restart-");
+        let (ended, settings) =
+            ending_a_stop("service-api-cancel-restart-", |stopped, ran| async move {
+                let started = async move {
+                    while service_process_id(&ran).is_none() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(15), stopped.end(started)).await
+            });
+
+        assert_eq!(
+            ended.expect("the cancel ends the wait"),
+            lore::service::external_root::Restart::Unawaited
+        );
+        let started = service_process_id_within_30_s(&settings.path().join("ran"))
+            .expect("the service is started again");
+        assert!(
+            lore::remote::service_process::keeps_started_service(started),
+            "the service the cancel stopped waiting for is kept for collection"
+        );
+    }
+
+    /// A cancel that has come by the time the service is about to start again ends only the wait
+    /// for it to answer: the service is started again all the same.
+    #[cfg(target_family = "unix")]
+    #[test]
+    #[serial]
+    fn a_cancel_before_the_service_starts_again_ends_only_the_wait() {
+        lore_base::own_process!();
+        let starting = &*lore::remote::service_process::STARTING;
+        let (ended, settings) = ending_a_stop(
+            "service-api-cancel-before-restart-",
+            |stopped, _| async move {
+                let _starting = starting.arm_while_held();
+                let mut ending = tokio::spawn(stopped.end(std::future::ready(())));
+                until_reached(starting, &mut ending, "the start").await;
+                starting.resume();
+                tokio::time::timeout(Duration::from_secs(15), ending)
+                    .await
+                    .map(|ended| ended.expect("the end's task"))
+            },
+        );
+
+        assert_eq!(
+            ended.expect("the cancel ends the wait"),
+            lore::service::external_root::Restart::Unawaited
+        );
+        assert!(
+            service_process_id_within_30_s(&settings.path().join("ran")).is_some(),
+            "the service is started again"
+        );
+    }
+
+    /// Runs `end` on the stop a move makes of a stand-in for a service of this build, whose
+    /// executable, started again, writes its process ID to the path `end` is given and runs for
+    /// 30 s, failing the test where the stop and `end` take more than 30 s together. Answers what
+    /// `end` answers, and the settings directory, which holds that path.
+    #[cfg(target_family = "unix")]
+    fn ending_a_stop<T, Ending: Future<Output = T>>(
+        prefix: &str,
+        end: impl FnOnce(lore::service::external_root::Stopped, std::path::PathBuf) -> Ending,
+    ) -> (T, TempDir) {
+        let settings = machine_settings(prefix);
         let global = global_data_dir(&settings);
         let (executable, ran) = (settings.path().join("lore"), settings.path().join("ran"));
         fake_service_executable(&executable, &ran, 30);
@@ -2307,21 +2374,40 @@ mod tests {
                 )
                 .await
                 .expect("the stop");
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    stopped.end(tokio::time::sleep(Duration::from_millis(300))),
-                )
-                .await
+                end(stopped, ran).await
             })
         });
         child_exit(&mut process);
         drop(service);
+        (ended, settings)
+    }
 
-        assert_eq!(
-            ended.expect("the cancel ends the wait"),
-            lore::service::external_root::Restart::Unawaited
-        );
-        assert!(ran.exists(), "the service is started again");
+    /// The process ID a stand-in service of [`fake_service_executable`] wrote to `ran`, once it has
+    /// written all of it.
+    #[cfg(target_family = "unix")]
+    fn service_process_id(ran: &std::path::Path) -> Option<u32> {
+        std::fs::read_to_string(ran)
+            .ok()?
+            .strip_suffix('\n')?
+            .parse()
+            .ok()
+    }
+
+    /// The process ID a stand-in service of [`fake_service_executable`] writes to `ran`, within
+    /// 30 s: the service's process writes it once it runs, after the start that spawned it has
+    /// returned.
+    #[cfg(target_family = "unix")]
+    fn service_process_id_within_30_s(ran: &std::path::Path) -> Option<u32> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(started) = service_process_id(ran) {
+                return Some(started);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// A dry run cancelled while it measures the root stops measuring and fails, and changes

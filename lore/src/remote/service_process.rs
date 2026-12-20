@@ -506,6 +506,15 @@ fn remember_started_service(service: Child) {
     STARTED_SERVICES.lock().push(service);
 }
 
+/// Whether the service process `process_id` is kept for collection.
+#[cfg(feature = "test-util")]
+pub fn keeps_started_service(process_id: u32) -> bool {
+    STARTED_SERVICES
+        .lock()
+        .iter()
+        .any(|service| service.id() == process_id)
+}
+
 /// Starts a service process running `executable`.
 ///
 /// The service outlives the command that starts it, so it takes none of that
@@ -595,43 +604,82 @@ pub(crate) async fn start_and_connect(
 }
 
 /// Starts a service from `executable` and connects to the first service that answers, whether it
-/// is the one started here or another that won the socket. Fails once none has answered within
-/// [`SERVICE_START_TIMEOUT`], or soon after the started one exits.
+/// is the one started here or another that won the socket, as [`StartedService::connect`] does.
 pub(crate) async fn spawn_service_and_connect(
     executable: PathBuf,
 ) -> Result<UdsStream, ServiceProcessError> {
-    collect_exited_services();
+    start_service(executable).await?.connect().await
+}
 
-    let mut service = lore_base::lore_spawn_blocking!(move || spawn_service(executable))
+/// Starts a service process running `executable`, once the services started here that have since
+/// exited are collected.
+pub(crate) async fn start_service(
+    executable: PathBuf,
+) -> Result<StartedService, ServiceProcessError> {
+    collect_exited_services();
+    #[cfg(feature = "test-util")]
+    STARTING.pass().await;
+    let process = lore_base::lore_spawn_blocking!(move || spawn_service(executable))
         .await
         .internal("joining the service start task")??;
+    Ok(StartedService {
+        process: Some(process),
+    })
+}
 
-    let started = Instant::now();
-    let deadline = started + SERVICE_START_TIMEOUT;
-    let mut deadline_once_exited = None;
-    loop {
-        tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+/// Stops a start of a service process, once armed, before it starts the process.
+#[cfg(feature = "test-util")]
+pub static STARTING: std::sync::LazyLock<lore_revision::test_util::ArmedPause> =
+    std::sync::LazyLock::new(lore_revision::test_util::ArmedPause::default);
 
-        if let Some(connection) = connect_attempt().await? {
-            // Kept rather than dropped, whether this is the service that
-            // answered or one that lost the socket and exited: either way it is
-            // this process's child until it is collected.
-            remember_started_service(service);
-            return Ok(connection);
+/// A service process [`start_service`] started. When dropped, it is kept for collection, as
+/// [`remember_started_service`] keeps one, whether it answered, lost the socket to another
+/// service, or was given up before it answered.
+pub(crate) struct StartedService {
+    /// The process, which only the drop takes.
+    process: Option<Child>,
+}
+
+impl StartedService {
+    /// Connects to the first service that answers, whether it is the one started here or another
+    /// that won the socket. Fails once none has answered within [`SERVICE_START_TIMEOUT`], or soon
+    /// after the started one exits.
+    pub(crate) async fn connect(mut self) -> Result<UdsStream, ServiceProcessError> {
+        let started = Instant::now();
+        let deadline = started + SERVICE_START_TIMEOUT;
+        let mut deadline_once_exited = None;
+        loop {
+            tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+
+            if let Some(connection) = connect_attempt().await? {
+                return Ok(connection);
+            }
+
+            if deadline_once_exited.is_none()
+                && self
+                    .process
+                    .as_mut()
+                    .is_some_and(|process| matches!(process.try_wait(), Ok(Some(_))))
+            {
+                deadline_once_exited = Some(Instant::now() + SERVICE_EXITED_GRACE);
+            }
+
+            let now = Instant::now();
+            if now >= deadline || deadline_once_exited.is_some_and(|exited| now >= exited) {
+                let elapsed = started.elapsed().as_secs_f32();
+                let state = self.process.as_mut().map_or_default(started_service_state);
+                return Err(unavailable(format!(
+                    "none accepted a connection in {elapsed:.1} seconds; {state}"
+                )));
+            }
         }
+    }
+}
 
-        if deadline_once_exited.is_none() && matches!(service.try_wait(), Ok(Some(_))) {
-            deadline_once_exited = Some(Instant::now() + SERVICE_EXITED_GRACE);
-        }
-
-        let now = Instant::now();
-        if now >= deadline || deadline_once_exited.is_some_and(|exited| now >= exited) {
-            let elapsed = started.elapsed().as_secs_f32();
-            let state = started_service_state(&mut service);
-            remember_started_service(service);
-            return Err(unavailable(format!(
-                "none accepted a connection in {elapsed:.1} seconds; {state}"
-            )));
+impl Drop for StartedService {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.take() {
+            remember_started_service(process);
         }
     }
 }

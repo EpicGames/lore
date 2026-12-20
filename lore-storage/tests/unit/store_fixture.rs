@@ -134,6 +134,14 @@ pub(crate) async fn try_put_payload(
     Ok(address)
 }
 
+/// How long a test waits for a compaction pass to reach a point past its load of every bucket of
+/// the store before it fails the pass as hung. A guard against a hang, not a measure of the pass:
+/// the load reads the buckets of all
+/// [`GROUP_COUNT`](lore_storage::local::immutable_store::GROUP_COUNT) groups, which takes a
+/// fraction of a second on an idle machine, and tens of seconds in an unoptimized build on a
+/// machine under load.
+pub(crate) const COMPACTION_HANG_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Wait until `condition` holds, or `task` finishes, for at most 10 s.
 pub(crate) async fn wait_until<T>(condition: impl Fn() -> bool, task: &tokio::task::JoinHandle<T>) {
     for _ in 0..10_000 {

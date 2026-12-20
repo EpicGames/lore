@@ -59,6 +59,11 @@ const WATCH: Duration = Duration::from_secs(1);
 /// How long each copy runs calls in the tests across processes.
 const CALLS_FOR: Duration = Duration::from_secs(8);
 
+/// How long from its start the probe test goes on running calls until its probe has found the
+/// immutable store free: a guard against calls that never let it go, not a measure of them, and
+/// within the copy's [`super::HANG_GUARD`].
+const PROBED_WITHIN: Duration = Duration::from_secs(60);
+
 /// How many copies run calls at once in the tests across processes.
 const CALLERS: usize = 6;
 
@@ -584,8 +589,10 @@ async fn run_calls(repository: &Path, rng: &mut StdRng, commits: bool, stop: imp
 /// open and closed, calls at once, and only the immutable store kept between calls. A probe takes
 /// the immutable store's lock whenever it is free, as another process starting a call does, and
 /// tries the mutable store's while it holds it: held then, it is held by a process that will take
-/// the immutable store's after it, and waits for the probe. Once the calls have ended the process
-/// holds neither store, so no other process is kept out for good.
+/// the immutable store's after it, and waits for the probe. The calls run for [`CALLS_FOR`], and
+/// on until the probe has found the immutable store free, for at most [`PROBED_WITHIN`]: on a
+/// machine under load the probe can miss every moment the store is free within the first. Once
+/// the calls have ended the process holds neither store, so no other process is kept out for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_process_holds_the_mutable_store_only_inside_the_immutable_store() {
     lore_base::own_process!();
@@ -604,7 +611,9 @@ async fn a_process_holds_the_mutable_store_only_inside_the_immutable_store() {
         let calling = async {
             let started = Instant::now();
             run_calls(&repository, &mut rng, true, || {
-                started.elapsed() >= CALLS_FOR
+                let elapsed = started.elapsed();
+                elapsed >= CALLS_FOR
+                    && (probes.load(Ordering::Relaxed) > 0 || elapsed >= PROBED_WITHIN)
             })
             .await;
             stop.store(true, Ordering::Release);

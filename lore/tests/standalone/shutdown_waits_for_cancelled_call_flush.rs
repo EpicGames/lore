@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! Shutdown waiting for the flush that ends a cancelled call. In a process of its own because it shuts
-//! the library down and arms the process-wide [`lore_revision::repository::POST_COMMAND_FLUSH`],
-//! neither of which another test can share a process with.
+//! the library down, arms the process-wide [`lore_revision::repository::POST_COMMAND_FLUSH`] and
+//! sets the process-wide background flush of the stores it opens, none of which another test can
+//! share a process with.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -263,9 +265,10 @@ async fn assert_reads_back(root: &std::path::Path, addresses: &[Address], conten
 const HELD_FOR: Duration = Duration::from_secs(2);
 
 /// How long after a put the store's own delayed flush writes its index, which would read the
-/// fragments back without the end-of-command flush.
-const STORE_FLUSH_DELAY: Duration =
-    Duration::from_secs(lore_storage::local::immutable_store::DEFAULT_FLUSH_DELAY_SECONDS);
+/// fragments back without the end-of-command flush. Set, with background flushes turned on, for
+/// every store the instance's calls open, and long enough that the held flush is released well
+/// within it on a machine under load.
+const STORE_FLUSH_DELAY_SECONDS: NonZeroU64 = NonZeroU64::new(3600).unwrap();
 
 /// Shutdown waits for the flush a cancelled collection starts as its call ends, and what was put
 /// before the collection reads back from disk afterwards.
@@ -273,14 +276,15 @@ const STORE_FLUSH_DELAY: Duration =
 /// The flush is held at its start, before it writes anything, until shutdown has begun and has
 /// gone on for [`HELD_FOR`] without returning. Shutdown is the one `lore_shutdown` runs, on a
 /// thread outside any runtime as a C caller's is. The handle the fragments were put on is closed
-/// with `skip_flush`, and the flush is released before the store's own delayed flush is due, so
-/// only the held flush writes the store's index. The store is read back through a new store object
-/// over the instance's store directory.
+/// with `skip_flush`, and the flush is released before the store's own delayed flush is due,
+/// [`STORE_FLUSH_DELAY_SECONDS`] after the put, so only the held flush writes the store's index.
+/// The store is read back through a new store object over the instance's store directory.
 #[test]
 fn shutdown_waits_for_the_flush_a_cancelled_collection_starts() {
     lore_base::own_process!();
     let sandbox = TempDir::new("lore-shutdown-waits-for-flush-sandbox-");
     isolate_in(&sandbox);
+    lore_revision::store::immutable::set_background_flush_delay(STORE_FLUSH_DELAY_SECONDS);
     let root = TempDir::new("lore-shutdown-waits-for-flush-");
     let contents = fragments();
     let runtime = caller_runtime();
@@ -318,7 +322,7 @@ fn shutdown_waits_for_the_flush_a_cancelled_collection_starts() {
     }
 
     assert!(
-        put_at.elapsed() < STORE_FLUSH_DELAY,
+        put_at.elapsed() < Duration::from_secs(STORE_FLUSH_DELAY_SECONDS.get()),
         "the flush is released before the store's own delayed flush could write its index"
     );
     drop(held);

@@ -359,7 +359,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore/src/remote/occupy.rs", "claim", "lore_spawn!", Form::Direct, 1, Call),
     ("lore/src/remote/occupy.rs", "serve", "lore_spawn!", Form::OutsideCall, 1, Library),
     ("lore/src/remote/service_process.rs", "connect_attempt", "lore_spawn_blocking!", Form::Direct, 1, Call),
-    ("lore/src/remote/service_process.rs", "spawn_service_and_connect", "lore_spawn_blocking!", Form::Direct, 1, Call),
+    ("lore/src/remote/service_process.rs", "start_service", "lore_spawn_blocking!", Form::Direct, 1, Call),
     ("lore/src/revision_graph/branch_list.rs", "build_records", "lore_spawn!", Form::Direct, 1, Call),
     ("lore/src/revision_tree/add.rs", "apply_links", "lore_spawn!", Form::Direct, 1, Call),
     ("lore/src/revision_tree/add.rs", "apply_wave", "lore_spawn!", Form::Direct, 1, Call),

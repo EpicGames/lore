@@ -40,6 +40,7 @@ mod payload_gate;
 use lore_storage::FlushOptions;
 use lore_storage::local::immutable_store::*;
 
+use crate::store_fixture::COMPACTION_HANG_TIMEOUT;
 use crate::store_fixture::assert_payloads_read_back;
 use crate::store_fixture::compact_group_toward;
 use crate::store_fixture::group_entries;
@@ -4541,7 +4542,7 @@ async fn a_compaction_claims_to_write_on_its_own_past_another_span() {
             async move { store.compact(1, Some(group_index), false, None).await }
         )
     };
-    tokio::time::timeout(Duration::from_secs(5), selected.reached.notified())
+    tokio::time::timeout(COMPACTION_HANG_TIMEOUT, selected.reached.notified())
         .await
         .expect("the pass selects packfiles of the group to rewrite");
     assert_eq!(
@@ -4589,7 +4590,7 @@ async fn a_compaction_measures_the_store_on_its_own_claims_past_another_span() {
         .iter()
         .zip(["as the pass starts", "as the step ends"])
     {
-        tokio::time::timeout(Duration::from_secs(5), measure.reached.notified())
+        tokio::time::timeout(COMPACTION_HANG_TIMEOUT, measure.reached.notified())
             .await
             .unwrap_or_else(|_| panic!("the pass measures the store {when}"));
         assert_eq!(
@@ -5484,7 +5485,7 @@ async fn a_compaction_whose_write_claim_reloaded_the_store_rewrites_nothing() {
         let store = store.clone();
         lore_base::lore_spawn!(async move { store.compact(1, None, false, None).await })
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + COMPACTION_HANG_TIMEOUT;
     while !store.deserialized_all.load(atomic::Ordering::Relaxed) {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -5502,11 +5503,7 @@ async fn a_compaction_whose_write_claim_reloaded_the_store_rewrites_nothing() {
     other.note_flushed();
 
     drop(permit);
-    let compacted = tokio::time::timeout(Duration::from_secs(10), pass)
-        .await
-        .expect("the pass ends")
-        .expect("the task completes")
-        .expect("compacts");
+    let compacted = joined_within_a_minute(pass).await.expect("compacts");
     assert_eq!(
         compacted, None,
         "a pass that found its buckets reloaded stops where it began"

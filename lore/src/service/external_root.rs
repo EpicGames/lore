@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::MountsBusy;
@@ -36,7 +37,7 @@ use crate::remote::occupy::stop_refusal;
 use crate::remote::service_process::Reached;
 use crate::remote::service_process::ServiceProcessError;
 use crate::remote::service_process::reach_running_service;
-use crate::remote::service_process::spawn_service_and_connect;
+use crate::remote::service_process::start_service;
 use crate::remote::service_socket_name;
 use crate::service::LoreServiceStatusArgs;
 
@@ -295,7 +296,10 @@ impl Stopped {
     }
 
     /// Gives up exclusive access and the socket, and starts the stopped service again from its
-    /// executable, where it reported a process ID, waiting for it to answer until `termination`.
+    /// executable, where it reported a process ID, as [`start_again`] does, waiting for it to
+    /// answer until `termination`. Each start spawns the service's process before it polls
+    /// `termination`, so `termination` ends only a wait for an answer, even where it has completed
+    /// before the first start.
     pub async fn end(self, termination: impl Future<Output = ()>) -> Restart {
         let Self {
             socket,
@@ -307,12 +311,7 @@ impl Stopped {
         let Some(executable) = restart else {
             return Restart::NoneStopped;
         };
-        tokio::select! {
-            started = start_again(&executable) => {
-                if started { Restart::Started } else { Restart::Failed }
-            }
-            () = termination => Restart::Unawaited,
-        }
+        start_again_until(&executable, termination).await
     }
 }
 
@@ -483,15 +482,33 @@ async fn take_exclusive_access(
 /// Starts a service again from `executable`, once more where the first start fails, and answers
 /// whether one answers. A second failure is reported as a warning naming the executable.
 pub async fn start_again(executable: &Path) -> bool {
-    match start_twice(|| spawn_service_and_connect(executable.to_path_buf())).await {
-        Ok(_) => true,
+    start_again_until(executable, std::future::pending()).await == Restart::Started
+}
+
+/// Starts a service again from `executable` as [`start_again`] does, waiting for one to answer
+/// until `termination`, as [`Stopped::end`] describes.
+async fn start_again_until(executable: &Path, termination: impl Future<Output = ()>) -> Restart {
+    let termination = termination.shared();
+    let started = start_twice(|| {
+        let termination = termination.clone();
+        async move {
+            let started = start_service(executable.to_path_buf()).await?;
+            tokio::select! {
+                answered = started.connect() => answered.map(|_| Restart::Started),
+                () = termination => Ok(Restart::Unawaited),
+            }
+        }
+    })
+    .await;
+    match started {
+        Ok(restart) => restart,
         Err(error) => {
             lore_warn!(
                 "The Lore service couldn't be started again from {}: {error}. The next command \
                  that needs it starts one",
                 executable.display()
             );
-            false
+            Restart::Failed
         }
     }
 }
