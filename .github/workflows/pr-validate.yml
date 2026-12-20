@@ -21,8 +21,9 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  # Runs `cargo test` for the workspace. A cargo feature gates the integration
-  # tests, so they do not run here.
+  # Runs the unit test suite of the workspace with `cargo unit` on the dev
+  # profile, which runs the test binaries in parallel. A cargo feature gates the
+  # integration tests, so they do not run here.
   unit:
     name: unit (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -48,11 +49,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # `cargo test --workspace` builds a debug test binary for every crate with
-      # embedded DWARF, which does not fit on the runner's root filesystem. The
-      # Linux runners carry a larger volume at /mnt, so build there. This step
-      # runs before rust-cache so the cache uses this target directory. The
-      # macOS and Windows runners have no /mnt and build in the workspace.
+      # The test build of the workspace does not fit on the runner's root
+      # filesystem. The Linux runners carry a larger volume at /mnt, so build
+      # there. This step runs before rust-cache so the cache uses this target
+      # directory. The macOS and Windows runners have no /mnt and build in the
+      # workspace.
       - name: Build on the larger /mnt volume
         if: runner.os == 'Linux'
         run: |
@@ -65,8 +66,53 @@ jobs:
         with:
           key: unit-${{ matrix.name }}
 
-      - name: cargo test
-        run: cargo test --workspace --verbose
+      # `cargo unit` runs the longest test binary of the last run first and shares
+      # the test threads out by the last run's times, which it keeps in the target
+      # directory. rust-cache does not keep them, so they have a cache of their
+      # own, with a new entry a day. A pull request's runs read the entries of
+      # its own earlier runs.
+      - name: Day
+        id: day
+        shell: bash
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore unit test run times
+        id: unit-times
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .unit-test-times
+          key: unit-test-times-${{ matrix.name }}-${{ steps.day.outputs.day }}
+          restore-keys: unit-test-times-${{ matrix.name }}-
+
+      # Only the times this run wrote go back to the cache: a run that ends
+      # before it runs a test, as on a compile error, saves nothing, so a later
+      # run that day can still save its own.
+      - name: cargo unit
+        shell: bash
+        run: |
+          launcher_files="${CARGO_TARGET_DIR:-target}/debug/test-launcher"
+          mkdir -p "$launcher_files" .unit-test-times
+          cp .unit-test-times/*.tsv "$launcher_files"/ 2> /dev/null || true
+          rm -f .unit-test-times/*.tsv "$launcher_files/report.tsv"
+          started="$RUNNER_TEMP/unit-run-started"
+          touch "$started"
+          status=0
+          cargo unit --profile dev --workspace --verbose || status=$?
+          if [ -f "$launcher_files/report.tsv" ]; then
+            for times in durations.tsv work.tsv; do
+              if [ "$launcher_files/$times" -nt "$started" ]; then
+                cp "$launcher_files/$times" .unit-test-times/
+              fi
+            done
+          fi
+          exit "$status"
+
+      - name: Save unit test run times
+        if: ${{ always() && steps.unit-times.outputs.cache-hit != 'true' && hashFiles('.unit-test-times/*.tsv') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .unit-test-times
+          key: ${{ steps.unit-times.outputs.cache-primary-key }}
 
   # Runs the integration tests against the MinIO, DynamoDB Local, and Consul
   # services that Docker Compose starts. Only the Linux runners provide Docker.
