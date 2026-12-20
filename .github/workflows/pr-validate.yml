@@ -33,12 +33,9 @@ jobs:
       matrix:
         include:
           - { name: linux-x86_64, os: ubuntu-latest }
-          # TODO: re-enable. `cargo test --workspace` links every test binary
-          # with embedded DWARF, because .cargo/config.toml sets
-          # split-debuginfo=off for aarch64-unknown-linux-gnu. The linker
-          # exhausts the 16 GB arm64 runner, which kills the job before any test
-          # runs. Setting split-debuginfo=packed for that target, or building the
-          # tests with line tables only, lowers the linker's peak memory.
+          # TODO: re-enable, once the job is seen to link every test binary
+          # within the 16 GB of the arm64 runner. The dev profile splits debug
+          # information on that target as on x86_64 (see Cargo.toml).
           # - { name: linux-aarch64, os: ubuntu-24.04-arm }
           # TODO: re-enable. Only linux-x86_64 runs while this workflow is still
           # being changed.

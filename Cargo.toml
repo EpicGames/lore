@@ -265,26 +265,33 @@ zerocopy = { version = "0.8.26", features = [
     "simd",
 ] }
 
-# Where a target's rustflags in .cargo/config.toml set split-debuginfo, they take precedence over
-# the profiles' setting.
+# The Windows target's rustflags in .cargo/config.toml set split-debuginfo, and take precedence over
+# every profile's setting. On macOS, `off` runs no `dsymutil` and deletes the object files of the
+# crate being linked, which in a `release-lto` build hold all of its Rust code, so a macOS
+# `release-lto` build has debug information only as the macOS note in .cargo/config.toml says.
 
 # Unoptimized builds, and the `test` profile that inherits from this one. Every
-# test target links the whole workspace, so full DWARF is copied into each of
-# them: it dominates link time, the size of the target directory and the
-# linker's peak memory. Line tables keep file and line in a backtrace, which is
-# what a failing test reports, and drop the type and variable information a
-# debugger would use.
+# test target links the whole workspace, so the debug information a link copies
+# goes into each of them: it adds to link time, the size of the target directory
+# and the linker's peak memory. Line tables keep file and line in a backtrace,
+# which is what a failing test reports, and drop the type and variable
+# information a debugger would use.
 [profile.dev]
 debug = "line-tables-only"
+# On Linux, rustc keeps most of each crate's debug information in `.dwo` files in the target
+# directory, and each binary keeps its line tables and the paths of those files. A binary run where
+# they can't be read, as on another machine or after `cargo clean`, reports file and line but not
+# inlined frames. An incremental build adds the `.dwo` files of the code it compiles and removes
+# none, so the target directory grows until `cargo clean`. On macOS, the debug information stays in
+# the object files in the target directory, which each binary names, and no `.dSYM` is made: a
+# binary run where they can't be read reports no file and line. Windows builds ignore this setting
+# and keep their debug information in a `.pdb` file.
+split-debuginfo = "unpacked"
 
 # Tests and local builds. It builds faster than the shipped `release-lto`, and its code runs slower.
 [profile.release]
 debug = "line-tables-only"
-# On x86_64 Linux, rustc keeps most of each crate's debug information in `.dwo` files in the target
-# directory, and each binary keeps its line tables and the paths of those files. A binary run where
-# they can't be read, as on another machine or after `cargo clean`, reports file and line but not
-# inlined frames. An incremental build adds the `.dwo` files of the code it compiles and removes
-# none, so the target directory grows until `cargo clean`.
+# Where this keeps the debug information on each platform: see `split-debuginfo` in `dev`.
 split-debuginfo = "unpacked"
 incremental = true
 debug-assertions = true

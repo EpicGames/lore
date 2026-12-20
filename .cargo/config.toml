@@ -42,16 +42,14 @@ rustflags = [
 rustflags = [
     "--cfg", "tokio_unstable",
     "-C", "force-frame-pointers=yes",
-    # Leave debug symbols in the binary for now, we want these in place for the server binary, but still split them via
-    # package-cli.sh for CLI binaries.
-    "-C", "split-debuginfo=off",
     # allows uuid IntoBytes/FromBytes unstable feature
     "--cfg", "uuid_unstable"
 ]
 
-# macOS: split-debuginfo=packed emits a separate .dSYM bundle (runs dsymutil);
-# the default "unpacked" leaves DWARF in the .o files and ships no .dSYM. Both
-# blocks repeat the [build] flags (see the note there).
+# macOS: both blocks repeat the [build] flags (see the note there). The profiles
+# in Cargo.toml set split-debuginfo. A release-lto build has debug information
+# (a .dSYM bundle, for profiling) only when built with
+# --config 'profile.release-lto.split-debuginfo="packed"'.
 # force-unwind-tables=yes: these targets emit no unwind tables by default when a
 # panic aborts (the release-lto profile), and panic backtraces and the
 # allocation tracker walk them. x86_64 and aarch64 Linux (gnu) emit them by
@@ -61,7 +59,6 @@ rustflags = [
     "--cfg", "tokio_unstable",
     "-C", "force-unwind-tables=yes",
     "-C", "force-frame-pointers=yes",
-    "-C", "split-debuginfo=packed",
     "--cfg", "uuid_unstable"
 ]
 
@@ -71,7 +68,6 @@ rustflags = [
     "--cfg", "tokio_unstable",
     "-C", "force-unwind-tables=yes",
     "-C", "force-frame-pointers=yes",
-    "-C", "split-debuginfo=packed",
     "--cfg", "uuid_unstable"
 ]
 

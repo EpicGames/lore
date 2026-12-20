@@ -31,7 +31,12 @@ cargo build
 
 `--release` builds with the `release` profile, which tests and local builds use. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. Published releases are built with the `release-lto` profile, which optimizes across the whole program.
 
-On x86_64 Linux, a binary or library built with `--release` keeps part of its debug information in `.dwo` files in the target directory. Where they can't be read, as on another machine or after `cargo clean`, a stack trace shows file and line but not inlined frames. Each incremental build adds the `.dwo` files of the code it compiles and removes none, so the target directory grows until `cargo clean`. A `release-lto` build keeps all debug information in the binary.
+Where a build keeps its debug information depends on the platform and the profile. `cargo build` and `cargo test` use the `dev` profile, and `--release` the `release` profile:
+
+- On Linux, a `dev` or `release` build keeps part of it in `.dwo` files in the target directory. Where they can't be read, as on another machine or after `cargo clean`, a stack trace shows file and line but not inlined frames. Each incremental build adds the `.dwo` files of the code it compiles and removes none, so the target directory grows until `cargo clean`.
+- On macOS, a `dev` or `release` build keeps it in the object files in the target directory and makes no `.dSYM` bundle. Without them, a stack trace shows no file and line.
+- On Windows, every build keeps it in `.pdb` files.
+- A `release-lto` build keeps all of it in the binary on Linux. On macOS, a `release-lto` build has debug information, a `.dSYM` bundle for profiling, only when you build it with `--config 'profile.release-lto.split-debuginfo="packed"'`.
 
 ### Stamp a build version
 
