@@ -25,6 +25,7 @@ members = [
     "lore-telemetry",
     "lore-test-launcher",
     "lore-transport",
+    "lore-workspace-hack",
 ]
 
 [workspace.package]
@@ -121,6 +122,7 @@ lore-server = { path = "lore-server" }
 lore-storage = { path = "lore-storage" }
 lore-telemetry = { path = "lore-telemetry" }
 lore-transport = { path = "lore-transport" }
+lore-workspace-hack = { path = "lore-workspace-hack" }
 anstyle = "1.0.11"
 anstream = "1.0.0"
 anyhow = "1.0.103"

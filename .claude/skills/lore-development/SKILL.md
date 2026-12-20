@@ -43,6 +43,7 @@ Follow the standards in [Guidance](#guidance) that apply to the code.
 5. Validate the finished work with the full unit test suite, `cargo unit`, run as `testing.md` describes, and `cargo clippy --all-targets -- -D warnings --no-deps`.
 6. After building, run `lore status --scan` over the whole tree. A build rewrites tracked files such as `Cargo.lock`, and CI fails a change that leaves them out.
 7. For a change to async code, read `async-futures.md` §10. You must measure the change against the base as it describes, and report the results in the commit message.
+8. After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, regenerate the feature sections and check them, as `testing.md` describes in *One feature set for every command*: `python3 scripts/workspace-hack/generate.py`, then `python3 scripts/workspace-hack/generate.py --check`.
 
 ## After writing code
 

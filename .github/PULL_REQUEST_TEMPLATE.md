@@ -21,6 +21,7 @@ Closes #
 - [ ] Every commit carries a `Signed-off-by:` line (DCO -- see [CONTRIBUTING.md](https://github.com/EpicGames/lore/blob/main/CONTRIBUTING.md#dco-sign-off))
 - [ ] `cargo +nightly fmt --all` produces no changes
 - [ ] `cargo clippy --all-targets -- -D warnings --no-deps` passes
+- [ ] A change to a dependency or a feature regenerates the feature sections, and `python3 scripts/workspace-hack/generate.py --check` passes ([testing.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/testing.md#one-feature-set-for-every-command))
 - [ ] `cargo unit` passes (or `cargo test --release`, which runs the same tests one binary after another)
 - [ ] `uv run pytest scripts/test/ --lore-client-binary=release --lore-server-binary=release` passes
 - [ ] Each behavior the change adds or changes has a test, and a fix has a test that fails without it ([testing.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/testing.md#what-a-change-tests))

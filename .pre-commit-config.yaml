@@ -47,6 +47,17 @@ repos:
         files: ^docs[^/]*/(.*/)?decisions/
         pass_filenames: false
 
+      # A dependency or feature changed without regenerating the feature sections makes the
+      # next cargo command compile again the crates above it (testing.md, "One feature set for
+      # every command"). The check generates the sections afresh from cargo's unit graphs in a
+      # copy of the workspace and compares them with the manifests; it writes and compiles nothing.
+      - id: workspace-hack
+        name: generated feature sections are current
+        language: python
+        entry: python scripts/workspace-hack/generate.py --check
+        files: (^|/)Cargo\.(toml|lock)$|^scripts/workspace-hack/
+        pass_filenames: false
+
       # A crate that splits its unit tests into several binaries names the modules of each in a
       # table, from which its roots are written. The check fails roots that differ from the table,
       # and a test file declared by no root, whose tests never run, or by two, which run them twice.

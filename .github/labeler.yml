@@ -38,6 +38,7 @@
           - 'lore-error-set-macro/**'
           - 'lore-chaos-client/**'
           - 'lore-integration-tests/**'
+          - 'lore-workspace-hack/**'
 
 'area:ci':
   - changed-files:

@@ -82,6 +82,13 @@ cargo +nightly fmt --all
 cargo clippy --all-targets -- -D warnings --no-deps
 ```
 
+After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, regenerate the feature sections the crates' manifests end with, and check them. The generator runs on x86-64 Linux only, since the sections are for that platform. [`testing.md`](code-standards/testing.md#one-feature-set-for-every-command) describes what they do:
+
+```sh
+python3 scripts/workspace-hack/generate.py
+python3 scripts/workspace-hack/generate.py --check
+```
+
 For a change to docs, run the three doc linters. The [doc-standards tooling guide](doc-standards/tools/README.md) covers installing and configuring them:
 
 ```sh

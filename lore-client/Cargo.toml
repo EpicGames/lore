@@ -9,6 +9,9 @@ publish = false
 autotests = false
 
 [dependencies]
+# One feature set per host dependency, and per allowed target dependency, for the smoke binaries,
+# the workspace build and the test builds: see scripts/workspace-hack/generate.py.
+lore-workspace-hack = { workspace = true }
 anstream = { workspace = true }
 anstyle = { workspace = true }
 clap = { workspace = true }

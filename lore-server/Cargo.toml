@@ -12,6 +12,9 @@ autotests = false
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+# One feature set per host dependency, and per allowed target dependency, for the smoke binaries,
+# the workspace build and the test builds: see scripts/workspace-hack/generate.py.
+lore-workspace-hack = { workspace = true }
 anyhow = { workspace = true }
 async-channel = { workspace = true }
 async-stream = { workspace = true }

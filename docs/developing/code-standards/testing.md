@@ -277,6 +277,23 @@ Used this way the feature adds access and nothing else: wider visibility, access
 
 A crate may stop or fail its own code at a test point, so that its race tests run in every unit run. Make the point a call under `#[cfg(feature = "test-util")]` that returns at once unless a test armed it. lore-storage's `park_packfile_write` and `park_store_write`, and lore-revision's `test_util::BranchStep`, are such points. Put the scheduling points that the State's node operations need under `state-stress` instead, as the scenarios above describe.
 
+### One feature set for every command
+
+Cargo picks features per command, over the packages the command selects, and a dependency built with other features gives every crate above it another identity hash (`-C metadata`): the next command compiles them all again. So each crate's `Cargo.toml` ends with a generated dev-dependency section that turns on, for every dependency of its own test build, the features the workspace's `cargo test --release` turns on, the workspace crates' `test-util` among them. `lore-client` and `lore-server` get none, since they keep no dev-dependencies (see *A crate that holds a smoke binary keeps its tests in a package of their own*); `lore-client-tests` and `lore-server-tests` get it. `cargo test --release -p <crate>` then reuses what the full suite built, and the other way round. The section changes no normal build: dev-dependencies reach only builds that include them. The generator leaves off each feature that a crate's tests need off, which `TESTS_KEPT_OFF` in `scripts/workspace-hack/generate.py` lists, with the reason for each. `lore-integration-tests` needs `lore-aws`'s `test-util` off, so `cargo test --release -p lore-integration-tests` compiles `lore-aws`, and every crate above it, separately from the full suite's build.
+
+`lore-workspace-hack` does the same for the dependencies compiled for the host (build scripts, procedural macros and what they use), which a dev-dependency can't reach: its build-dependencies list each of them with the union of the features the commands turn on. `lore-client` and `lore-server` depend on it, and every other crate's generated section names it, so the smoke binaries, `cargo build --release` and every test build compile the host dependencies with one feature set. A host library's features change what a build script or procedural macro can call, not the code it emits. A procedural macro's own features can change the code it emits, so the generator aligns them only where `PROC_MACRO_ALLOWED` names the feature and why the emitted code behaves the same. The crate's dependencies also turn on, in the smoke binaries' build, a target feature that `cargo build --release` turns on and that changes no code, as `TARGET_ALLOWED` says for each. A feature the generator leaves alone, it lists. [ADR-00068](../decisions/00068-one-feature-set-per-dependency-through-a-workspace-hack-crate.md) records the decision and its cost.
+
+So `cargo build --release` builds the same `lore` and `loreserver` as the smoke binaries' command. Where no test build shares the target directory, as on a CI runner that builds only the binaries, a plain `cargo build --release` followed by the smoke suite with its default binary options runs the smoke tests against those binaries.
+
+A generated section isn't a declaration: it holds for x86-64 Linux only and changes when the generator runs again. A test names every crate it uses in its crate's `[dev-dependencies]`, even one the generated section lists.
+
+The sections are for x86-64 Linux, where the generator runs; on another platform they're inactive, and the commands resolve features as cargo does without them. After changing a dependency or a feature, or updating `Cargo.lock`, regenerate the sections on x86-64 Linux and check them. The check generates the sections afresh in a copy of the workspace, fails where a manifest differs, and writes nothing. The pre-commit hook `workspace-hack`, which CI runs, runs it:
+
+```bash
+python3 scripts/workspace-hack/generate.py
+python3 scripts/workspace-hack/generate.py --check
+```
+
 ### Awaiting `lore`'s dispatch and the service's run
 
 A test binary compiles again every future it awaits, spawns or blocks on, and every future that future awaits inline, down to the first one boxed as `dyn Future` behind a function that is neither generic nor inlined. A test of `lore` takes the futures below in their boxed form, from the `test_util` module beside each under `lore`'s `test-util` feature, which is compiled once, in `lore`:
