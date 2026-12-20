@@ -827,6 +827,11 @@ def test_unstage_of_link_adds_by_a_caller_refused_one_discards_both(exchange_env
 
 # Merges by a caller the linked repository refuses
 
+# The tests below are an xdist group of their own, `link_branch_denied` and `merges` joined, so
+# that xdist can run them on another worker beside the tests above; they depend on no state the
+# tests above leave.
+MERGES = pytest.mark.xdist_group("merges")
+
 MOUNTS = LINKS_TO_ONE_REPOSITORY["subtrees"]
 FIRST, SECOND = MOUNTS
 
@@ -960,6 +965,7 @@ def assert_refused_unnamed(repo: Lore, hidden: tuple[str, ...], merge=None):
     assert (repo.read_files(), current_revision(repo)) == (files, revision)
 
 
+@MERGES
 @pytest.mark.smoke
 @pytest.mark.parametrize("how", ["work", "pin", "fixed"])
 def test_a_merge_refused_a_repository_both_branches_moved_is_refused_unnamed_and_merges_with_access(
@@ -984,6 +990,7 @@ def test_a_merge_refused_a_repository_both_branches_moved_is_refused_unnamed_and
         ]
 
 
+@MERGES
 @pytest.mark.smoke
 @pytest.mark.parametrize("mounts", [(FIRST,), MOUNTS], ids=["one-mount", "two-mounts"])
 @pytest.mark.parametrize("how", ["work", "fixed"])
@@ -1006,6 +1013,7 @@ def test_a_merge_refused_a_repository_only_the_merged_branch_moved_takes_its_pin
     assert clone.read_files()["feature.txt"] == "feature\n"
 
 
+@MERGES
 @pytest.mark.smoke
 @pytest.mark.parametrize("how", ["work", "fixed"])
 def test_a_merge_refused_a_repository_only_the_current_branch_moved_keeps_its_pin(
@@ -1023,6 +1031,7 @@ def test_a_merge_refused_a_repository_only_the_current_branch_moved_keeps_its_pi
     assert merge.parent.clone(branch="main").read_files()["feature.txt"] == "feature\n"
 
 
+@MERGES
 @pytest.mark.smoke
 def test_a_merge_refused_a_repository_it_moves_away_from_a_mount_only_this_branch_has_is_refused(
     exchange_env, make_repo, new_lore_repo, scratch_dir
@@ -1041,6 +1050,7 @@ def test_a_merge_refused_a_repository_it_moves_away_from_a_mount_only_this_branc
     assert_refused_unnamed(denied, merge.hidden)
 
 
+@MERGES
 @pytest.mark.smoke
 @pytest.mark.parametrize("moved", [(), ("feature",)], ids=["pin-kept", "pin-moved"])
 def test_a_merge_refused_a_repository_takes_a_link_to_it_the_merged_branch_adds(
@@ -1067,6 +1077,7 @@ def test_a_merge_refused_a_repository_takes_a_link_to_it_the_merged_branch_adds(
     assert assert_pinned_alike(clone) == added[1]
 
 
+@MERGES
 @pytest.mark.smoke
 def test_a_merge_refused_one_repository_both_branches_moved_stages_no_readable_link_either(
     exchange_env, make_repo, new_lore_repo, scratch_dir
@@ -1083,6 +1094,7 @@ def test_a_merge_refused_one_repository_both_branches_moved_stages_no_readable_l
     assert_refused_unnamed(denied, merge.hidden)
 
 
+@MERGES
 @pytest.mark.smoke
 @pytest.mark.parametrize("remover", ["main", "feature"])
 def test_a_merge_refused_a_repository_one_branch_unlinks_and_the_other_moved_is_refused(
@@ -1102,6 +1114,7 @@ def test_a_merge_refused_a_repository_one_branch_unlinks_and_the_other_moved_is_
     assert_refused_unnamed(denied, merge.hidden)
 
 
+@MERGES
 @pytest.mark.smoke
 def test_a_merge_refused_a_repository_it_moved_is_refused_where_the_merged_branch_adds_a_link_at_the_old_pin(
     exchange_env, make_repo, new_lore_repo, scratch_dir
@@ -1122,6 +1135,7 @@ def test_a_merge_refused_a_repository_it_moved_is_refused_where_the_merged_branc
     assert_refused_unnamed(denied, merge.hidden)
 
 
+@MERGES
 @pytest.mark.smoke
 def test_a_merge_refused_a_repository_takes_the_mount_only_the_merged_branch_moved(
     exchange_env, make_repo, new_lore_repo, scratch_dir
@@ -1149,6 +1163,7 @@ def test_a_merge_refused_a_repository_takes_the_mount_only_the_merged_branch_mov
     assert landed_row(merge.parent.clone(branch="main"), FIRST) == remounted
 
 
+@MERGES
 @pytest.mark.smoke
 def test_a_merge_into_by_a_caller_the_repository_refuses_takes_the_pin_the_branch_moved(
     exchange_env, make_repo, new_lore_repo, scratch_dir
@@ -1175,6 +1190,7 @@ def test_a_merge_into_by_a_caller_the_repository_refuses_takes_the_pin_the_branc
     assert clone.read_files()["feature.txt"] == "feature\n"
 
 
+@MERGES
 @pytest.mark.smoke
 def test_a_merge_refused_a_nested_repository_both_branches_moved_is_refused_before_the_outer_merge(
     exchange_env, make_repo
@@ -1204,6 +1220,7 @@ def test_a_merge_refused_a_nested_repository_both_branches_moved_is_refused_befo
     assert latest_of(outer, "main") == outer_main
 
 
+@MERGES
 @pytest.mark.smoke
 @pytest.mark.parametrize("inner_granted", [True, False], ids=["granted", "refused"])
 def test_a_mount_conflict_inside_a_linked_repository_holds_where_the_caller_reads_the_link(
@@ -1249,6 +1266,7 @@ def test_a_mount_conflict_inside_a_linked_repository_holds_where_the_caller_read
 # Commit after a sync
 
 
+@MERGES
 @pytest.mark.smoke
 def test_a_caller_refused_other_links_commits_through_a_readable_link_after_a_sync_moved_its_pin(
     exchange_env, make_repo, scratch_dir
@@ -1363,6 +1381,7 @@ def deletes_through_links_beside_a_refused_one(
     return caller, restricted_id, refused_mount, merged
 
 
+@MERGES
 @pytest.mark.smoke
 @pytest.mark.parametrize("shape", ["beside", "alone", "nested"])
 def test_a_merge_by_a_caller_refused_a_link_takes_its_pin_and_the_readable_deletes_alone(
@@ -1423,6 +1442,7 @@ def folder_replaced_by_a_fixed_link(main_deletes: bool):
     return change
 
 
+@MERGES
 @pytest.mark.smoke
 @pytest.mark.parametrize(
     ("change", "merged_branch", "refuse_lib"),
@@ -1477,6 +1497,7 @@ def test_a_merge_of_a_link_both_branches_changed_is_refused_where_the_caller_can
 # Reset
 
 
+@MERGES
 @pytest.mark.smoke
 def test_a_reset_by_a_caller_refused_a_link_settles_the_readable_one_naming_nothing_it_cannot(
     exchange_env, make_repo
@@ -1524,6 +1545,7 @@ def test_a_reset_by_a_caller_refused_a_link_settles_the_readable_one_naming_noth
     }
 
 
+@MERGES
 @pytest.mark.smoke
 @pytest.mark.parametrize("refuse", ["outer", "inner"])
 def test_a_reset_by_a_caller_refused_a_nested_repository_clears_what_it_reads(

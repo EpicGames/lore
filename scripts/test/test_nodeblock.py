@@ -11,6 +11,19 @@ from lore import Lore
 logger = logging.getLogger(__name__)
 
 
+def _write_random(repo: Lore, path: str) -> None:
+    """Write 16 random bytes at the start of `path`, creating it where missing. Every file of the
+    test holds 16 bytes, so this replaces an existing file's content whole. The file is written
+    over in place: XFS, and ext4 with `auto_da_alloc`, start writing back a file that is truncated
+    and written again as it is closed."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(repo._fix_path(path), flags, 0o666)
+    try:
+        os.write(descriptor, os.urandom(16))
+    finally:
+        os.close(descriptor)
+
+
 @pytest.mark.slow
 def test_nodeblock(new_lore_repo):
     repo: Lore = new_lore_repo()
@@ -24,8 +37,7 @@ def test_nodeblock(new_lore_repo):
             repo.make_dirs(second_dir)
             for k in range(100):
                 file_path = os.path.join(second_dir, "file_" + str(k))
-                with repo.open_file(file_path, "w+b") as output_file:
-                    output_file.write(os.urandom(16))
+                _write_random(repo, file_path)
 
         repo.stage(scan=True)
         repo.commit("Import 10k", local=True)
@@ -55,8 +67,7 @@ def test_nodeblock(new_lore_repo):
             path = "dir_" + str(i)
             path = os.path.join(path, "dir_" + str(j))
             file_path = os.path.join(path, "file_" + str(k))
-            with repo.open_file(file_path, "w+b") as output_file:
-                output_file.write(os.urandom(16))
+            _write_random(repo, file_path)
 
         repo.stage(scan=True)
         repo.commit("Delete files", local=True)
@@ -83,8 +94,7 @@ def test_nodeblock(new_lore_repo):
             path = "dir_" + str(i)
             path = os.path.join(path, "dir_" + str(j))
             file_path = os.path.join(path, "file_" + str(k))
-            with repo.open_file(file_path, "w+b") as output_file:
-                output_file.write(os.urandom(16))
+            _write_random(repo, file_path)
 
         repo.stage(scan=True)
         repo.commit("Add files", local=True)

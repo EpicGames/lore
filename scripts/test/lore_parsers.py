@@ -189,6 +189,13 @@ def parse_jsonl(output: str, tag_name: str) -> list[dict]:
     return [data for tag, data in parse_jsonl_events(output) if tag == tag_name]
 
 
+def last_service_status(output: str) -> dict:
+    """The data of the last `serviceStatus` event in the output of `lore --json service status`,
+    or an empty dictionary where the output holds none."""
+    statuses = parse_jsonl(output, "serviceStatus")
+    return statuses[-1] if statuses else {}
+
+
 def parse_jsonl_events(output: str) -> list[tuple[str | None, dict]]:
     """Every event of JSONL output that carries data, in the order the command
     wrote them: the event's tag name and its 'data' dictionary. Lines that

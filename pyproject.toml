@@ -15,7 +15,7 @@ dependencies = [
     "pytest>=9.1.1",
     "pytest-json-ctrf>=0.3.6",
     "pytest-timeout>=2.4.0",
-    "pytest-xdist>=3.8.0",
+    "pytest-xdist>=3.9.0",
 ]
 
 [dependency-groups]

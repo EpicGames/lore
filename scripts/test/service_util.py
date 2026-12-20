@@ -168,6 +168,25 @@ def held_lock(path: Path, wait_seconds: float = 0):
             _unlock(held)
 
 
+def service_claim_is_held(socket_name: str) -> bool:
+    """Whether a process holds the claim on `socket_name`: a service, whether
+    it listens yet or not, or a command that holds the socket. Tried without
+    waiting, and let go at once."""
+    try:
+        with open(service_claim_path(socket_name), "r") as held:
+            if not _try_lock_exclusively(held):
+                return True
+            _unlock(held)
+            return False
+    except FileNotFoundError:
+        # Every holder creates the file before it locks it.
+        return False
+    except PermissionError:
+        # Windows refuses to open a file whose deletion waits for a process to close it, or
+        # that a process opened without sharing it: that process still has it.
+        return True
+
+
 def _windows_temp_path() -> Path:
     """The directory `GetTempPathW` names, where the Windows service socket
     lies. Asked of Windows rather than read from the environment, whose
@@ -195,7 +214,9 @@ def stop_lore_service(lore_executable_path: str, global_dir_name: str) -> str:
 
     A test that starts a service without a process of its own to end it - by
     running a command that starts one - stops it through this. The command
-    returns once the socket is free, so nothing has to wait afterwards.
+    returns once a service that listened has let the socket go. It reports a
+    service that has claimed the socket but doesn't listen yet as not running,
+    and leaves that service running.
     """
     env = os.environ.copy()
     env["LORE_GLOBAL_PATH"] = global_dir_name

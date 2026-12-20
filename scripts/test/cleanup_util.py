@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 from time import sleep
 
-from lore_parsers import parse_jsonl
+from lore_parsers import last_service_status
 
 logger = logging.getLogger(__name__)
 
@@ -142,8 +142,7 @@ def mounted_paths(status_output: str) -> list[str]:
     """The paths of the instances a service mounts, from the output of `lore --json service
     status`. Empty where the output holds no status. Raises `AttributeError` or `TypeError`
     where a line of the output is JSON, but not of the shape of a status."""
-    statuses = parse_jsonl(status_output, "serviceStatus")
-    return list(statuses[-1].get("mountedPaths", [])) if statuses else []
+    return list(last_service_status(status_output).get("mountedPaths", []))
 
 
 def _swfs_mounts_below(

@@ -19,6 +19,7 @@ import pytest
 from error_types import INVALID_ARGUMENTS
 
 from lore import Lore, external_root, strip_protocol
+from lore_parsers import last_service_status
 from service_util import (
     LORE_NO_SERVICE_EXECUTABLE_MESSAGE,
     LORE_NO_SERVICE_MESSAGE,
@@ -441,12 +442,12 @@ def test_start_reports_a_reachable_service_whether_or_not_it_started_one(
     repo: Lore = new_lore_repo()
 
     started = repo.run(["service", "start"])
-    assert LORE_SERVICE_RUNNING_MESSAGE in started, (
+    assert LORE_SERVICE_RUNNING_MESSAGE in started.splitlines(), (
         f"The first start must report a running service: {started}"
     )
 
     already_running = repo.run(["service", "start"])
-    assert LORE_SERVICE_RUNNING_MESSAGE in already_running, (
+    assert LORE_SERVICE_RUNNING_MESSAGE in already_running.splitlines(), (
         f"A second start must report the service already running: {already_running}"
     )
 
@@ -477,7 +478,7 @@ def test_start_with_no_executable_named_serves_from_the_client_that_ran_it(
         return output
 
     started = service("start")
-    assert LORE_SERVICE_RUNNING_MESSAGE in started, started
+    assert LORE_SERVICE_RUNNING_MESSAGE in started.splitlines(), started
 
     status = service("status")
     reported = next(
@@ -720,7 +721,7 @@ def test_stops_run_at_once_all_report_success(new_lore_repo, stops_background_se
     # something the test can choose.
     for attempt in range(3):
         started = repo.run(["service", "start"])
-        assert LORE_SERVICE_RUNNING_MESSAGE in started, (
+        assert LORE_SERVICE_RUNNING_MESSAGE in started.splitlines(), (
             f"attempt {attempt} must have a service to stop: {started}"
         )
 
@@ -1268,6 +1269,24 @@ def held_store(store: str):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def _service_status(repo: Lore) -> dict:
+    """What `lore --json service status` reports, whether a service runs or not: its last
+    `serviceStatus` event, or an empty one where it reports none."""
+    return last_service_status(repo.service_status(check=False, json=True))
+
+
+def _move_ended(repo: Lore) -> bool:
+    """Whether `service status` reports the external root's state as other than interrupted: no
+    command holding the socket moves the root, and no move is left on disk."""
+    state = _service_status(repo).get("externalRootState")
+    return state is not None and state != "interrupted"
+
+
+def _service_runs(repo: Lore) -> bool:
+    """Whether `service status` reports a running service."""
+    return _service_status(repo).get("running") == 1
+
+
 def _set_external_directory_process(repo: Lore, target: Path) -> subprocess.Popen:
     """`service set-external-directory` to `target`, run in the background."""
     return subprocess.Popen(
@@ -1299,8 +1318,8 @@ def test_set_external_directory_moves_the_root_by_rename_and_back(
     assert Path(external_root(global_dir_name)) == target
     assert default.is_symlink() or default.is_junction()
     assert default.resolve() == target.resolve()
+    assert _service_runs(repo)
     status = repo.service_status()
-    assert LORE_SERVICE_RUNNING_MESSAGE in status, status
     assert str(target) in status, status
 
     repo.service_set_external_directory("")
@@ -1308,7 +1327,7 @@ def test_set_external_directory_moves_the_root_by_rename_and_back(
     assert (default / name / "file").read_text() == "kept"
     assert not default.is_symlink() and not default.is_junction()
     assert not target.exists()
-    assert LORE_SERVICE_RUNNING_MESSAGE in repo.service_status()
+    assert _service_runs(repo)
 
 
 @pytest.mark.verified_volume
@@ -1330,8 +1349,8 @@ def test_set_external_directory_moves_the_root_by_copy_and_back(
     assert Path(external_root(global_dir_name)) == target
     assert default.is_symlink()
     assert default.resolve() == target.resolve()
+    assert _service_runs(repo)
     status = repo.service_status()
-    assert LORE_SERVICE_RUNNING_MESSAGE in status, status
     assert str(target) in status, status
 
     repo.service_set_external_directory("")
@@ -1339,7 +1358,7 @@ def test_set_external_directory_moves_the_root_by_copy_and_back(
     assert (default / name / "file").read_text() == "kept"
     assert not default.is_symlink()
     assert not target.exists()
-    assert LORE_SERVICE_RUNNING_MESSAGE in repo.service_status()
+    assert _service_runs(repo)
 
 
 @pytest.mark.verified_volume
@@ -1435,7 +1454,7 @@ def test_calls_during_a_move_that_waits_for_a_held_store(
     output, _ = moving.communicate(timeout=120)
     assert moving.returncode == 0, output
     assert (target / name / "file").read_text() == "kept"
-    assert LORE_SERVICE_RUNNING_MESSAGE in repo.service_status()
+    assert _service_runs(repo)
 
 
 @pytest.mark.verified_volume
@@ -1458,7 +1477,7 @@ def test_a_refusal_after_the_stop_leaves_a_service_running(
 
     assert error.value.returncode == INVALID_ARGUMENTS
     assert not (Path(global_dir_name) / "data" / "external-root").exists()
-    assert LORE_SERVICE_RUNNING_MESSAGE in caller.service_status()
+    assert _service_runs(caller)
 
 
 @pytest.mark.verified_volume
@@ -1480,14 +1499,16 @@ def test_sigint_during_a_move_undoes_it_and_starts_the_service_again(
             "the move to wait for the store",
         )
         moving.send_signal(signal.SIGINT)
-        output, _ = moving.communicate(timeout=120)
+        # The service the command starts again waits for the store before it listens, and the
+        # command waits for that service to answer, so the test lets the store go before it
+        # waits for the command. It lets the store go only once the command has ended the move
+        # and given up the socket: earlier, the move could go on.
+        _wait_for(lambda: _move_ended(repo), "the command to end the move")
+    output, _ = moving.communicate(timeout=120)
 
     assert moving.returncode != 0, output
     assert not target.exists()
     root = Path(external_root(global_dir_name))
     assert (root / name / "file").read_text() == "kept"
     assert not (Path(global_dir_name) / "data" / "external.move").exists()
-    _wait_for(
-        lambda: LORE_SERVICE_RUNNING_MESSAGE in repo.service_status(check=False),
-        "the service to run again",
-    )
+    _wait_for(lambda: _service_runs(repo), "the service to run again")

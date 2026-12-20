@@ -44,13 +44,22 @@ from test_utils import link_entries, pins_by_link_path, view_file
 
 from lore import Lore
 
-pytestmark = pytest.mark.xdist_group("auth_oidc_exchange")
 
-
-@pytest.fixture(scope="module", params=["resource", "scope"])
+@pytest.fixture(
+    scope="module",
+    params=[
+        pytest.param(
+            carrier, marks=pytest.mark.xdist_group(f"auth_oidc_exchange_{carrier}")
+        )
+        for carrier in ("resource", "scope")
+    ],
+)
 def exchange_env(request, tmp_path_factory, lore_server_executable_path):
     """A Tier 2 server advertising the stub, naming partitions with the
-    carrier the parameter names."""
+    carrier the parameter names.
+
+    Each carrier's tests are an xdist group of their own: the two groups share
+    nothing, so they can run side by side."""
     with exchange_server(
         request, tmp_path_factory, lore_server_executable_path, request.param
     ) as env:

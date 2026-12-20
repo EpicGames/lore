@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 import atexit
+import collections
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from service_util import (
     LORE_TEST_SHARED_SERVICE_VAR,
     LORE_TEST_VFS_VAR,
     remove_service_claim,
+    service_claim_is_held,
     service_supported,
     stop_lore_service,
 )
@@ -557,6 +559,11 @@ class TrackedServices:
             self.terminate(key)
 
 
+# How long a `lore_service_runner` teardown waits for the processes that hold the claim on
+# the service socket to let it go.
+SERVICE_SOCKET_RELEASE_TIMEOUT = 30.0
+
+
 @pytest.fixture(
     scope="function",
     params=[
@@ -584,6 +591,27 @@ def lore_service_runner(lore_executable_path, lore_subprocess_env, global_dir_na
     yield tracked_services
 
     tracked_services.terminate_all()
+    _free_the_service_socket(lore_executable_path, global_dir_name)
+
+
+def _free_the_service_socket(lore_executable_path: str, global_dir_name: str):
+    """Stops services on this process's socket until no process holds its claim, so that the
+    next test, which shares the socket, finds no process that has claimed it. A service that has
+    claimed the socket can start to listen after the test has ended, and `stop_lore_service`
+    reaches it only then. Where a process still holds the claim
+    `SERVICE_SOCKET_RELEASE_TIMEOUT` seconds after this check starts, reports an error at the
+    teardown of that test, so the error names the test that left it. A stop that does not return
+    is bounded only by the per-test timeout."""
+    socket_name = os.environ[LORE_SERVICE_SOCKET_VAR]
+    deadline = monotonic() + SERVICE_SOCKET_RELEASE_TIMEOUT
+    while service_claim_is_held(socket_name):
+        if monotonic() >= deadline:
+            pytest.fail(
+                f"A process still holds the claim on the Lore service socket {socket_name} "
+                f"{SERVICE_SOCKET_RELEASE_TIMEOUT:.0f} seconds after the test's services were stopped"
+            )
+        stop_lore_service(lore_executable_path, global_dir_name)
+        sleep(0.1)
 
 
 @pytest.fixture(scope="function")
@@ -1143,6 +1171,7 @@ def pytest_configure(config):
     _interrupt_on_termination(config)
     _start_shared_service(config)
     config.pluginmanager.register(_SessionCleanup(), "lore_session_cleanup")
+    _check_xdist_groups(config)
     config.addinivalue_line(
         "markers", "regression: mark tests that don't run on every CI"
     )
@@ -1165,6 +1194,71 @@ def pytest_configure(config):
         "markers",
         "bug_reproduction: mark tests that are known to fail and are a reproduction of a bug",
     )
+
+
+def _xdist_group(item):
+    """The xdist group of `item`, its `xdist_group` names joined as xdist joins them, or `None`."""
+    names = {
+        str(mark.args[0] if mark.args else mark.kwargs.get("name", "default"))
+        for mark in item.iter_markers("xdist_group")
+    }
+    return "_".join(sorted(names)) if names else None
+
+
+def _check_xdist_groups(config):
+    """In a run on xdist workers under `--dist loadgroup`, fails the run where the tests of one
+    `xdist_group` report from more than one worker: each worker names the group on the reports of
+    a grouped test, xdist names the worker, and the controller checks them once the run ends. A
+    worker that crashes hands the rest of its group to another, so a run in which one crashed also
+    reports the group it ran."""
+    if hasattr(config, "workerinput"):
+        config.pluginmanager.register(_XdistGroupStamp(), "lore_xdist_group_stamp")
+    elif config.getoption("dist", "no") == "loadgroup":
+        config.pluginmanager.register(_XdistGroupCheck(), "lore_xdist_group_check")
+
+
+class _XdistGroupStamp:
+    """Names, on each report of a test in an `xdist_group`, the group."""
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_makereport(self, item):
+        report = yield
+        group = _xdist_group(item)
+        if group is not None:
+            report.lore_xdist_group = group
+        return report
+
+
+class _XdistGroupCheck:
+    """Gathers, on the controller, the workers each `xdist_group` reported from, and fails the run
+    where a group reported from more than one."""
+
+    def __init__(self):
+        self.workers = collections.defaultdict(set)
+        self.split = {}
+
+    def pytest_runtest_logreport(self, report):
+        group = getattr(report, "lore_xdist_group", None)
+        if group is not None:
+            self.workers[group].add(report.worker_id)
+
+    def pytest_sessionfinish(self, session):
+        self.split = {
+            group: sorted(workers)
+            for group, workers in self.workers.items()
+            if len(workers) > 1
+        }
+        if self.split and session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+    def pytest_terminal_summary(self, terminalreporter):
+        if not self.split:
+            return
+        terminalreporter.write_sep(
+            "=", "xdist groups whose tests ran on more than one worker", red=True
+        )
+        for group, workers in sorted(self.split.items()):
+            terminalreporter.write_line(f"{group}: {', '.join(workers)}")
 
 
 def pytest_collection_modifyitems(config, items):

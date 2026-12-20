@@ -626,6 +626,7 @@ is legitimately slower.
 | `@pytest.mark.smoke` | Smoke tests for basic functionality |
 | `@pytest.mark.swfs` | Tests that need the EpicVFS driver, which is available only on Windows machines where it is installed. Deselect with `-m "smoke and not swfs"` if you don't have the driver. |
 | `@pytest.mark.slow` | Slow running tests |
+| `@pytest.mark.xdist_group(name)` | Tests that share a server, a service socket or a rig, which run on one worker. A test with several of these marks is in the group their names make, sorted and joined with `_`. In a run on xdist workers (`-n`), with the `--dist loadgroup` that `addopts` sets, a group whose tests ran on more than one worker fails the run, and the summary names the group and its workers. |
 | `@pytest.mark.disable_auto_server` | Tests requiring the `--disable-auto-server` flag |
 | `@pytest.mark.verified_volume` | Tests that move the external root: their global directory and scratch paths go on a volume Lore verifies, outside any Lore working tree, as [Scratch space on disk](#scratch-space-on-disk) describes |
 
