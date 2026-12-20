@@ -741,7 +741,6 @@ const REGISTER_ALL_HOOKS_DOC: &str = r#"/// Registers all compiled-in hooks with
 pub fn register_all_hooks(registry: &mut HookRegistry, ctx: &HookRegistrationContext) {
 "#;
 
-// Tests are run during the normal test phase via `cargo test -p lore-server`
 // The build.rs logic is tested through the actual build process and integration tests.
 // Unit tests for the helper functions are kept minimal as they're validated
 // by the build process itself.

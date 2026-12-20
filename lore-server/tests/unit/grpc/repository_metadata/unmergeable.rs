@@ -5,7 +5,7 @@
 //! tree.
 //!
 //! Run the measurement with:
-//!     `cargo test -p lore-server --release --test unit -- grpc::repository_metadata::unmergeable --ignored --nocapture`
+//!     `cargo test -p lore-server-tests --release --test unit_grpc -- grpc::repository_metadata::unmergeable --ignored --nocapture`
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;

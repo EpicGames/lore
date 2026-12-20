@@ -1,0 +1,33 @@
+# See "A crate that holds a smoke binary keeps its tests in a package of their own" in
+# docs/developing/code-standards/testing.md.
+[package]
+name = "lore-client-tests"
+description = "The tests of lore-client, in a package of their own so that a test build never builds the `lore` binary"
+edition = "2024"
+version.workspace = true
+publish = false
+
+# The tests that can share a process.
+[[test]]
+name = "unit"
+path = "unit/main.rs"
+
+# The tests that need a process of their own, each run in a child process of this binary.
+[[test]]
+name = "standalone"
+path = "standalone/main.rs"
+
+[features]
+# The tests run against the client built with Oodle.
+oodle = ["lore-client/oodle"]
+
+[dev-dependencies]
+clap = { workspace = true }
+libc = { workspace = true }
+lore = { workspace = true }
+lore-base = { workspace = true, features = ["test-util"] }
+lore-client = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

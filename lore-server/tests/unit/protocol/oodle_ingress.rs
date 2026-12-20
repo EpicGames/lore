@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-#![cfg(feature = "oodle")]
 
 use lore_base::types::Address;
 use lore_base::types::Fragment;

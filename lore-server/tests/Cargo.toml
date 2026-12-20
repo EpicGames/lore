@@ -1,0 +1,106 @@
+# See "A crate that holds a smoke binary keeps its tests in a package of their own" in
+# docs/developing/code-standards/testing.md.
+[package]
+name = "lore-server-tests"
+description = "The tests of lore-server, in a package of their own so that a test build never builds the `loreserver` binary"
+edition = "2024"
+version.workspace = true
+publish = false
+
+# The tests that can share a process, but for those of `grpc`.
+[[test]]
+name = "unit"
+path = "unit/main.rs"
+
+# The tests of `grpc`, which can share a process, in a binary of their own so that they compile
+# beside those of `unit`: `unit/main_grpc.rs` declares `grpc` and the helper modules its tests use,
+# and `unit/main.rs` declares every other module.
+[[test]]
+name = "unit_grpc"
+path = "unit/main_grpc.rs"
+
+# The tests that need a process of their own, each run in a child process of this binary.
+[[test]]
+name = "standalone"
+path = "standalone/main.rs"
+
+# rpmalloc's configuration in a process set up as the server binary is: the binary's source, built
+# into this test, sets it for every test of the binary it is built into, so it has a binary of its
+# own rather than a module of `standalone`, whose children are processes of the same binary.
+[[test]]
+name = "rpmalloc_thp"
+path = "rpmalloc_thp.rs"
+
+[features]
+# lore-server with Oodle, which brings in the tests of the Oodle ingress: they are declared in
+# `lore_server::cfg_oodle!`, so they follow the server's `oodle` however it is turned on.
+oodle = ["lore-server/oodle"]
+
+[dev-dependencies]
+anyhow = { workspace = true }
+async-channel = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+axum-test = { version = "18.1.0", default-features = false }
+base64 = { workspace = true }
+bytes = { workspace = true }
+config = { workspace = true }
+# The store policies both unit test binaries set before the harness starts; see unit/server_policies.rs.
+ctor = { workspace = true }
+dashmap = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+http-body-util = "0.1.3"
+hyper = { workspace = true, features = ["server", "http2"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+indexmap = { workspace = true }
+jsonwebtoken = { workspace = true }
+lore-base = { workspace = true, features = ["test-util"] }
+lore-credential = { workspace = true }
+lore-io = { workspace = true }
+lore-macro = { workspace = true }
+lore-notification = { workspace = true }
+lore-proto = { workspace = true }
+# The points where a test stops a branch write, to leave a restore stopped part way.
+lore-revision = { workspace = true, features = ["test-util"] }
+# `quic-peer-bench` so that a test or clippy run of the workspace also builds that example of
+# lore-server; it adds no feature the tests don't already have.
+lore-server = { workspace = true, features = ["quic-peer-bench", "test-util"] }
+lore-storage = { workspace = true, features = ["test-util"] }
+lore-telemetry = { workspace = true }
+lore-transport = { workspace = true, features = ["test-util"] }
+mockall = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry-semantic-conventions = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+parking_lot = { workspace = true }
+quinn = { workspace = true }
+quinn-proto = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+temp-env = { workspace = true }
+thiserror = { workspace = true }
+# `start_paused` for the tests that time push phases on a virtual clock.
+tokio = { workspace = true, features = ["process", "test-util"] }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tonic = { workspace = true }
+tonic-types = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true, features = ["timeout", "trace"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+zerocopy = { workspace = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

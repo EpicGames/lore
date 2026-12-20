@@ -4,6 +4,10 @@ edition = "2024"
 version.workspace = true
 publish = false
 autobins = false
+# The tests are the package lore-server-tests, in `tests/`.
+# See "A crate that holds a smoke binary keeps its tests in a package of their own" in
+# docs/developing/code-standards/testing.md.
+autotests = false
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -89,26 +93,6 @@ libc = { workspace = true }
 [build-dependencies]
 tonic-prost-build = { workspace = true }
 
-[dev-dependencies]
-# The unit-test binary's store policies, set before the harness starts; see tests/unit/main.rs.
-ctor = { workspace = true }
-lore-base = { workspace = true, features = ["test-util"] }
-lore-credential = { workspace = true }
-lore-storage = { workspace = true, features = ["test-util"] }
-lore-transport = { workspace = true, features = ["test-util"] }
-axum-test = { version = "18.1.0", default-features = false }
-rcgen = { workspace = true }
-http-body-util = "0.1.3"
-indexmap = { workspace = true }
-mockall = { workspace = true }
-opentelemetry_sdk = { workspace = true, features = ["testing"] }
-temp-env = { workspace = true }
-# `start_paused` for the tests that time push phases on a virtual clock.
-tokio = { workspace = true, features = ["test-util"] }
-lore-server = { workspace = true, features = ["test-util"] }
-# The points where a test stops a branch write, to leave a restore stopped part way.
-lore-revision = { workspace = true, features = ["test-util"] }
-
 [features]
 default = []
 test-util = ["dep:mockall"]
@@ -121,6 +105,11 @@ seeding = ["lore-revision/seeding"]
 failure_generator = ["lore-storage/failure_generator"]
 # Builds the `uds-bench` example, which the container tests drive.
 uds-bench = []
+# Builds the `quic-peer-bench` example, which takes its certificates from `quic::tests` and
+# exports its metrics to `opentelemetry_sdk`'s in-memory exporter. This feature turns on
+# `test-util`: the crate has no dev-dependencies, so another example, such as `uds-bench`, builds
+# without it.
+quic-peer-bench = ["test-util", "opentelemetry_sdk/testing"]
 
 [[bin]]
 name = "loreserver"
@@ -135,6 +124,7 @@ required-features = ["uds-bench"]
 [[example]]
 name = "quic-peer-bench"
 path = "examples/quic_peer_bench.rs"
+required-features = ["quic-peer-bench"]
 
 [lib]
 name = "lore_server"

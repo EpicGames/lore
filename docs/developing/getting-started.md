@@ -47,19 +47,27 @@ Each binary and library then reports `<package version>+<name>`. `lore-stamp` wr
 
 ## Run the tests
 
-Run the unit and integration tests, and the smoke tests against a release build:
+Run the unit and integration tests, and the smoke tests against a release build. The smoke binaries build into a target directory of their own, `target/smoke`, so that their build can run beside the tests' build (on Windows the binaries are `lore.exe` and `loreserver.exe`):
 
 ```sh
 cargo test --release
-cargo build --release -p lore-client -p lore-server --bin lore --bin loreserver
-uv run pytest scripts/test/ --lore-client-binary=release --lore-server-binary=release
+cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
+uv run pytest scripts/test/ \
+    --lore-client-binary=target/smoke/release/lore --lore-server-binary=target/smoke/release/loreserver
 ```
 
-The SWFS smoke tests need the EpicVFS driver, which isn't publicly available. Without it, skip them:
+The SWFS smoke tests run on Windows and need the EpicVFS driver, which isn't publicly available. Without it, skip them. A binary path given explicitly takes no `.exe` by itself, so name it:
 
 ```sh
-uv run pytest scripts/test/ -m "smoke and not swfs"
+uv run pytest scripts/test/ -m "smoke and not swfs" \
+    --lore-client-binary=target/smoke/release/lore.exe --lore-server-binary=target/smoke/release/loreserver.exe
 ```
+
+Where the smoke build doesn't run beside a test build, the binaries of `cargo build --release` serve too: the smoke tests run them from `target/release` by default.
+
+None of these builds turns on `lore-server`'s `failure_generator`, so the smoke tests that inject faults into the server skip. CI builds the smoke binaries with `--features lore-server/failure_generator`, and a local build that should run those tests does the same.
+
+The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`: run them with `cargo test --release -p lore-client-tests` or `-p lore-server-tests`.
 
 [`testing.md`](code-standards/testing.md) describes what a change must test and the other ways to run the tests.
 

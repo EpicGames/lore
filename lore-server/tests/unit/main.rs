@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The crate's tests that can share a process, as one integration-test binary.
+//! The crate's tests that can share a process, but for those of `grpc`: the `unit` binary, one of
+//! the two binaries built from `tests/unit/` so that they compile in parallel (`unit_grpc`, in
+//! `main_grpc.rs`, holds `grpc`'s). Each module's tests are in one binary, and a binary also declares
+//! the helper modules of the other's tree that its tests use.
 //!
 //! They link the library as an ordinary dependency instead of compiling it a
 //! second time in test mode. A test that needs a process of its own goes in the
@@ -11,7 +14,6 @@ mod authnz;
 mod cache;
 mod correlation;
 mod execution_state;
-mod grpc;
 mod hooks;
 mod http;
 mod lock;
@@ -30,9 +32,4 @@ mod uds;
 mod uds_server;
 mod util;
 
-/// Ensures that when we run our test suite for `lore-server` it is using
-/// the same store policies that lore-server will run in production
-#[ctor::ctor]
-fn init_test_policies() {
-    lore_storage::assume_server_policies();
-}
+mod server_policies;

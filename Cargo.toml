@@ -7,6 +7,7 @@ members = [
     "lore-capi",
     "lore-chaos-client",
     "lore-client",
+    "lore-client/tests",
     "lore-credential",
     "lore-error-set",
     "lore-error-set-macro",
@@ -19,6 +20,7 @@ members = [
     "lore-proto",
     "lore-revision",
     "lore-server",
+    "lore-server/tests",
     "lore-storage",
     "lore-telemetry",
     "lore-transport",
@@ -104,6 +106,7 @@ zero_sized_map_values = "warn"
 lore = { path = "lore" }
 lore-aws = { path = "lore-aws" }
 lore-base = { path = "lore-base" }
+lore-client = { path = "lore-client" }
 lore-credential = { path = "lore-credential" }
 lore-error-set = { path = "lore-error-set" }
 lore-error-set-macro = { path = "lore-error-set-macro" }

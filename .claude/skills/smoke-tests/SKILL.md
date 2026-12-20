@@ -62,11 +62,13 @@ Run the Cargo build for the resolved `BUILD_MODE`:
 
 ```bash
 # release
-cargo build --release -p lore-client -p lore-server --bin lore --bin loreserver
+cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
 
 # debug
-cargo build -p lore-client -p lore-server --bin lore --bin loreserver
+cargo build --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
 ```
+
+The binaries build into a target directory of their own, `target/smoke`, so that the build can run beside a build of the unit tests in `target`.
 
 If the build fails:
 - Analyze the compiler errors
@@ -77,13 +79,13 @@ If the build fails:
 
 Once the build succeeds, run the smoke tests. Optionally append `-n ${WORKERS}` if workers was specified, and `-k "${TEST_FILTER}"` if a test filter was provided. Do not pass `--lore-remote-*-port` or `--lore-remote-url` — the harness allocates ports dynamically.
 
-Use the binaries from `./target/${BUILD_MODE}/` (i.e. `./target/release/` or `./target/debug/`).
+Use the binaries from `./target/smoke/${BUILD_MODE}/` (`./target/smoke/release/` or `./target/smoke/debug/`). On Windows they are `loreserver.exe` and `lore.exe`: an explicit binary path takes no `.exe` by itself, so add it to both paths below.
 
 **Base command (sequential, all smoke tests):**
 ```bash
 uv run pytest scripts/test -m=smoke --log-cli-level=INFO \
-  --lore-server-binary=./target/${BUILD_MODE}/loreserver \
-  --lore-client-binary=./target/${BUILD_MODE}/lore
+  --lore-server-binary=./target/smoke/${BUILD_MODE}/loreserver \
+  --lore-client-binary=./target/smoke/${BUILD_MODE}/lore
 ```
 
 **With workers (parallel execution):** append `-n ${WORKERS}`
@@ -93,15 +95,15 @@ uv run pytest scripts/test -m=smoke --log-cli-level=INFO \
 Example: no filter, no workers:
 ```bash
 uv run pytest scripts/test -m=smoke --log-cli-level=INFO \
-  --lore-server-binary=./target/release/loreserver \
-  --lore-client-binary=./target/release/lore
+  --lore-server-binary=./target/smoke/release/loreserver \
+  --lore-client-binary=./target/smoke/release/lore
 ```
 
 Example: 4 workers, filter `test_replication`:
 ```bash
 uv run pytest scripts/test -m=smoke --log-cli-level=INFO \
-  --lore-server-binary=./target/release/loreserver \
-  --lore-client-binary=./target/release/lore \
+  --lore-server-binary=./target/smoke/release/loreserver \
+  --lore-client-binary=./target/smoke/release/lore \
   -n 4 \
   -k "test_replication"
 ```
@@ -119,9 +121,9 @@ If either build or tests fail:
 ## Notes
 
 - Always build before running tests to ensure binaries are up-to-date
-- The smoke tests require both `loreserver` and `lore` binaries from `./target/${BUILD_MODE}/`
+- The smoke tests require both `loreserver` and `lore` binaries from `./target/smoke/${BUILD_MODE}/`
 - **The default build mode is `release`**, with or without a filter, as `testing.md` describes. Pass `debug` to override it.
 - Tests marked `swfs` need the EpicVFS driver (Windows only). If the machine lacks the driver, use `-m "smoke and not swfs"` in place of `-m=smoke`.
 - Read relevant code standards from `docs/developing/code-standards/` when fixing issues
 - **Use a 20-minute timeout** for both build and test commands as they can take a while
-- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `cargo build --release -p lore-client -p lore-server --bin lore --bin loreserver 2>&1 | tee /tmp/smoke-build-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.
+- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver 2>&1 | tee /tmp/smoke-build-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.

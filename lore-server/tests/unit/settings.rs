@@ -1516,7 +1516,7 @@ fn find_config_dir() -> PathBuf {
         PathBuf::from("config"),
         PathBuf::from("../lore-server/config"),
         PathBuf::from("../../lore-server/config"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config"),
     ];
 
     for path in &potential_paths {
@@ -1525,8 +1525,9 @@ fn find_config_dir() -> PathBuf {
         }
     }
 
-    // Last resort: use the CARGO_MANIFEST_DIR relative path
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config")
+    // Last resort: the path relative to CARGO_MANIFEST_DIR, the package lore-server-tests in
+    // lore-server's `tests/`
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../config")
 }
 
 /// Discovers all config files in the config directory.

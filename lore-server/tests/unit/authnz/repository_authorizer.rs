@@ -15,6 +15,10 @@ use lore_server::settings::AuthSettings;
 use tonic::Code;
 use tonic::Status;
 
+mod fixture;
+
+pub(crate) use fixture::*;
+
 fn response(entries: Vec<ResourcePermission>) -> CheckUserPermissionResponse {
     CheckUserPermissionResponse {
         allowed_resource_permission: entries,
@@ -791,22 +795,6 @@ fn selection_display_names_the_implementation() {
         AuthorizerSelection::ResourceGrants.to_string(),
         "ResourceGrantsAuthorizer"
     );
-}
-
-/// Answers every check with the error it was built with, and enumerates
-/// nothing.
-pub struct RefusingAuthorizer(pub Status);
-
-#[async_trait]
-impl RepositoryAuthorizer for RefusingAuthorizer {
-    async fn check_repository_access(
-        &self,
-        _token: Option<&VerifiedToken<'_>>,
-        _repository_id: RepositoryId,
-        _action: Action,
-    ) -> Result<(), Status> {
-        Err(self.0.clone())
-    }
 }
 
 mod failed_checks {

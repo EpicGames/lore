@@ -3,6 +3,10 @@ name = "lore-client"
 edition = "2024"
 version.workspace = true
 publish = false
+# The tests are the package lore-client-tests, in `tests/`.
+# See "A crate that holds a smoke binary keeps its tests in a package of their own" in
+# docs/developing/code-standards/testing.md.
+autotests = false
 
 [dependencies]
 anstream = { workspace = true }
@@ -29,10 +33,6 @@ windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_Net
 default = []
 oodle = ["lore/oodle"]
 test-util = []
-
-[dev-dependencies]
-lore-client = { path = ".", features = ["test-util"] }
-lore-base = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
 winresource = "0.1.23"

@@ -3,7 +3,9 @@
 
 mod attribute_map;
 mod client_identify;
-#[cfg(feature = "oodle")]
-mod oodle_ingress;
+// Follows the server's `oodle`, whichever package turns it on.
+lore_server::cfg_oodle! {
+    mod oodle_ingress;
+}
 mod replication_store;
 mod storage;

@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+// Some of these serve only the tests of the crate's other unit test binary.
+#![allow(dead_code)]
 use std::sync::Arc;
 use std::time::Duration;
 
