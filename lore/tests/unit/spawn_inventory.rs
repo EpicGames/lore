@@ -372,7 +372,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore/src/service/external_root.rs", "take_exclusive_access", "lore_spawn_blocking!", Form::Direct, 1, Call),
     ("lore/src/service/service_main.rs", "drop", "lore_spawn!", Form::Direct, 1, Call),
     ("lore/src/service/service_main.rs", "service_main", "lore_spawn!", Form::Direct, 1, Call),
-    ("lore/src/service/service_main.rs", "service_main", "lore_spawn_blocking!", Form::Direct, 1, Call),
+    ("lore/src/service/service_main.rs", "start_accept_loop", "Builder::new()", Form::Direct, 1, Call),
     ("lore/src/service/set_external_directory.rs", "probe_serving_executable", "lore_spawn_blocking!", Form::Direct, 1, Call),
     ("lore/src/service/set_external_directory.rs", "set_external_directory", "lore_spawn_blocking!", Form::Direct, 1, Call),
     ("lore/src/storage/close.rs", "spawn_flush", "lore_spawn_guarded!", Form::SyncScope, 1, Library),

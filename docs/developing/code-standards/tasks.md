@@ -37,6 +37,7 @@ kind of work has one home:
 | Network transport: QUIC endpoints, tonic channels and anything that dials out | Net runtime | Built under `lore_spawn_net!`. Request futures are awaited from core |
 | File I/O | `lore-io` engine | `lore-io` calls, not `tokio::fs` or `std::fs` |
 | Blocking OS calls with no async form: keyring, AWS SDK initialization, IPC pipe reads, a `flock` | Core blocking pool, a few threads for the whole process (`CORE_BLOCKING_THREADS`) | `lore_spawn_blocking!` |
+| A blocking wait that lasts as long as the service or process, such as the service's accept loop | A thread of its own, outside the thread limit (`LORE_MAX_THREADS`), as the log writer, heap reap and FUSE notify threads are: one thread beside those the limit grants the pools, so N+1 where the pools take all of a limit of N | `std::thread::Builder`. The thread must enter the core runtime (`core.enter()` on the `core_runtime()` handle) before it spawns: a tokio call that reads the current runtime, such as a timer or `Handle::current()`, panics on a thread with none entered. Where the work belongs to a call, it runs a closure made by `spawned_blocking_task` |
 
 ### CPU work runs inline, and is bounded first
 

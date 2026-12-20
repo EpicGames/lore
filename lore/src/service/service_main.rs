@@ -1,12 +1,14 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lore_base::error::InvalidPath;
 use lore_base::log::LoreLogLevel;
 use lore_base::lore_spawn;
-use lore_base::lore_spawn_blocking;
+use lore_base::runtime::core_runtime;
+use lore_base::runtime::spawned_blocking_task;
 use lore_error_set::ForwardStrict;
 use lore_error_set::error_set;
 use lore_revision::fs::mount_manager_state::MountManagerState;
@@ -170,37 +172,17 @@ pub async fn service_main(
     // told to end before the process stops being one that runs a service, and before the
     // mounts close, including when this future is dropped before it finishes.
     let mut accept_shutdown = AcceptShutdown::new();
-    let accept_shutting_down = accept_shutdown.flag();
-
-    // Parks a blocking thread for the service's lifetime; pinned to core because
-    // it would occupy net's single blocking thread outright.
-    let accept_state = Arc::clone(&service_state);
-    let accept_task = lore_spawn_blocking!(move || {
-        let mut connection_id = 0;
-        loop {
-            match listener.accept() {
-                Ok(stream) => {
-                    if accept_shutting_down.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let new_connection_id = connection_id;
-                    connection_id += 1;
-                    serve_connection(
-                        accept_state.clone(),
-                        ConnectionId(new_connection_id),
-                        stream,
-                    );
-                }
-                Err(err) => {
-                    if accept_shutting_down.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    accept_state
-                        .push_log(LoreLogLevel::Error, format!("Failed when accepting: {err}"));
-                }
+    let (accept_thread, accept_ended) =
+        match start_accept_loop(listener, Arc::clone(&service_state), accept_shutdown.flag()) {
+            Ok(started) => started,
+            Err(error) => {
+                mounts.close().await;
+                return Err(ServiceMainError::internal_with_context(
+                    error,
+                    "starting the thread that accepts the service's connections",
+                ));
             }
-        }
-    });
+        };
 
     wait_for_stop(&stop_request).await;
 
@@ -211,20 +193,74 @@ pub async fn service_main(
             format!("Failed to wake the accept loop: {error}"),
         );
     }
-    if tokio::time::timeout(SHUTDOWN_TIMEOUT, accept_task)
-        .await
-        .is_err()
-    {
-        service_state.push_log(
+    match tokio::time::timeout(SHUTDOWN_TIMEOUT, accept_ended).await {
+        Ok(_ended) => {
+            // The thread reports the loop's end as its last action, so the join waits only while
+            // the thread exits. It fails only for a panic, which aborts the shipped build.
+            let _ = accept_thread.join();
+        }
+        // The thread is left in `accept`: a join would wait as long as it does.
+        Err(_elapsed) => service_state.push_log(
             LoreLogLevel::Error,
             "Timed out waiting for the accept loop to stop".to_string(),
-        );
+        ),
     }
 
     // Once no command can arrive to use a mount, and however the stop was asked for.
     mounts.close().await;
 
     Ok(())
+}
+
+/// Starts `lore-svc-accept`, a thread that accepts the service's connections on `listener` and
+/// serves each until `shutting_down` is set and a connection wakes it. Returns the thread and a
+/// receiver that resolves once the loop has ended, which the thread reports as its last action.
+///
+/// The loop waits in `accept` as long as the service runs, so its thread is outside the thread
+/// limit: the core blocking pool reads every connection's requests, and a limit can leave it one
+/// thread. The loop runs on that thread, entered into the core runtime, in the caller's context,
+/// and counts among the caller's tasks.
+fn start_accept_loop(
+    listener: UdsListener,
+    service_state: Arc<ServiceStateImpl>,
+    shutting_down: Arc<AtomicBool>,
+) -> std::io::Result<(JoinHandle<()>, tokio::sync::oneshot::Receiver<()>)> {
+    let accept_loop = spawned_blocking_task(move || {
+        let mut connection_id = 0;
+        loop {
+            match listener.accept() {
+                Ok(stream) => {
+                    if shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let new_connection_id = connection_id;
+                    connection_id += 1;
+                    serve_connection(
+                        service_state.clone(),
+                        ConnectionId(new_connection_id),
+                        stream,
+                    );
+                }
+                Err(err) => {
+                    if shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    service_state
+                        .push_log(LoreLogLevel::Error, format!("Failed when accepting: {err}"));
+                }
+            }
+        }
+    });
+    let core = core_runtime();
+    let (ended, ended_receiver) = tokio::sync::oneshot::channel();
+    let thread = std::thread::Builder::new()
+        .name("lore-svc-accept".to_string())
+        .spawn(move || {
+            let _core = core.enter();
+            accept_loop();
+            let _ = ended.send(());
+        })?;
+    Ok((thread, ended_receiver))
 }
 
 /// The global config the service reads its settings from when it starts. A config that cannot be
@@ -318,7 +354,7 @@ async fn close_swfs_mounts(service_state: &ServiceStateImpl) {
     }
 }
 
-/// Ends the accept loop, which owns the listener on a blocking thread that a
+/// Ends the accept loop, which owns the listener on a thread of its own that a
 /// dropped future cannot cancel. Ending it is a flag the loop checks and a
 /// connection that wakes it from `accept`, done on drop as well, so that a service
 /// future dropped mid-run does not leave an unreachable service holding the socket.

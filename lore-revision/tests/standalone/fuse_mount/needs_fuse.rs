@@ -816,7 +816,8 @@ async fn a_waiting_unmount_leaves_the_blocking_threads_free() {
         let _guard = MountGuard(path.clone());
         let _instance = fresh_fuse_instance(&store, &path).await;
         let holder = Holder::open_for(&path, Duration::from_secs(2)).await;
-        // Every blocking thread but one stays parked, as the service's accept loop parks one.
+        // Every blocking thread but one stays parked, so that the probe below finds the last one
+        // free only where the unmount's wait holds none.
         let mut releases = Vec::new();
         let blocking_threads =
             lore_base::runtime::core_blocking_threads(lore_base::runtime::thread_counts());

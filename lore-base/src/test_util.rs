@@ -275,7 +275,8 @@ pub fn closed_port_url(scheme: &str) -> String {
     format!("{scheme}://127.0.0.1:{CLOSED_PORT}")
 }
 
-/// The blocking tasks the process has spawned so far through `lore_spawn_blocking!`.
+/// The tasks the process has made so far through `spawned_blocking_task`, whether the blocking pool
+/// runs them or a thread of their own does.
 pub fn blocking_spawns() -> usize {
     crate::runtime::BLOCKING_SPAWNS.load(std::sync::atomic::Ordering::Relaxed)
 }

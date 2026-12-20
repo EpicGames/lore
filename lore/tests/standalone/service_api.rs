@@ -11,10 +11,12 @@
 //! It also runs the service in this process with `service::run` and ends it with
 //! `service::quit`, which only a Rust embedder can do. Starting the service
 //! from its executable, and stopping it from the CLI, stay with the smoke
-//! suite. One test relays calls to a service that runs in a child of this binary.
+//! suite. One test relays calls to a service that runs in a child of this binary, and one runs
+//! the service under the least thread limit.
 //!
 //! Each test runs in a process of its own (`own_process!`), with its own `LORE_GLOBAL_PATH`,
-//! socket and process-wide decision. Every test that changes them is also `#[serial]`, which
+//! socket, process-wide decision and, where it sets one, thread limit, which sizes the runtime
+//! once for the process. Every test that changes them is also `#[serial]`, which
 //! keeps them one at a time, and each sets the settings it depends on rather than inheriting
 //! them.
 #![allow(clippy::disallowed_methods)]
@@ -241,8 +243,8 @@ mod tests {
     /// doesn't.
     ///
     /// Connects from the calling thread rather than through the core runtime's blocking pool. The
-    /// service's accept loop and its connections hold threads of that pool, and a wait that needs
-    /// one more can't see the service while other work holds it.
+    /// service's connections hold threads of that pool, and a wait that needs one more can't see
+    /// the service while other work holds it.
     async fn until_listening() {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !socket_is_accepting() {
@@ -870,8 +872,7 @@ mod tests {
     /// socket, and what `read` then reads of the service's answer.
     ///
     /// Runs on a thread of its own rather than on the runtime's blocking pool:
-    /// this process relays its calls, so the pool is small, and the service's
-    /// accept loop and its read of the opening each hold a thread of it.
+    /// the pool is small, and the service reads the opening on a thread of it.
     async fn exchange_writing<Answer: Send + 'static>(
         opening: Vec<u8>,
         read: fn(&mut lore::remote::network::UdsStream) -> Answer,
@@ -903,6 +904,22 @@ mod tests {
             .await
             .expect("the service must answer within 15 seconds")
             .expect("the exchange must not panic")
+    }
+
+    /// Stops `service`, a service running in this process, with the stop request any client
+    /// writes over its socket, and checks that the service answers it with a status of 0 and no
+    /// message, and then ends with a status of 0.
+    async fn stop_over_ipc(service: tokio::task::JoinHandle<i32>) {
+        let mut stop = Vec::new();
+        write_stop(&mut stop, false).expect("the stop must write");
+        let (status, message) = exchange(stop, |connection| {
+            blocking_read_stop_result(connection.reader())
+                .expect("the service must answer the stop")
+                .expect("the service must not close the connection unanswered")
+        })
+        .await;
+        assert_eq!((status, message.as_str()), (0, ""));
+        assert_eq!(service_ended(service).await, 0);
     }
 
     fn hello_of(schemas: [u64; 2]) -> Vec<u8> {
@@ -1000,18 +1017,42 @@ mod tests {
         lore::runtime().block_on(async {
             let _stops = StopsTheService;
             let service = run_service_here().await;
-            let mut stop = Vec::new();
-            write_stop(&mut stop, false).expect("the stop must write");
+            stop_over_ipc(service).await;
+        });
+    }
 
-            let (status, message) = exchange(stop, |connection| {
-                blocking_read_stop_result(connection.reader())
-                    .expect("the service must answer the stop")
-                    .expect("the service must not close the connection unanswered")
-            })
-            .await;
-            assert_eq!((status, message.as_str()), (0, ""));
+    /// A service sized as `lore service run` sizes it, under the least thread limit a process can
+    /// set, answers a client's hello and its stop request. That limit leaves the core blocking pool
+    /// a single thread, and the service reads each request and writes each answer on that pool, so
+    /// the accept loop, which waits for connections as long as the service runs, must hold none of
+    /// its threads.
+    #[test]
+    #[serial]
+    fn a_service_under_the_least_thread_limit_answers_its_clients() {
+        lore_base::own_process!();
+        // Safety: the test runs alone in its process (`own_process!`), and no runtime exists yet
+        // to read the environment.
+        unsafe { std::env::set_var("LORE_MAX_THREADS", "1") };
+        let _settings = machine_settings("service-api-least-threads-");
+        assert!(
+            lore::size_threads_for_service(),
+            "the threads must be sized before any runtime is built"
+        );
+        assert_eq!(
+            lore_base::runtime::core_blocking_threads(lore_base::runtime::thread_counts()),
+            1,
+            "the limit must leave the core blocking pool a single thread"
+        );
 
-            assert_eq!(service_ended(service).await, 0);
+        lore::runtime().block_on(async {
+            let _stops = StopsTheService;
+            let service = run_service_here().await;
+            let ours = Schemas::THIS_BUILD;
+            assert_eq!(
+                exchange(hello_of([ours.to_server, ours.to_client]), read_answer).await,
+                Answer::Hello(ours)
+            );
+            stop_over_ipc(service).await;
         });
     }
 
