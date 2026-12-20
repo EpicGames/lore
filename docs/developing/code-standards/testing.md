@@ -48,7 +48,7 @@ Edge cases belong in unit tests. The smoke test covers the happy path only.
 
 ### Build profile
 
-Build and run tests on the `release` profile, one test or a full suite alike. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and one build serves every test run. Its code runs slower than that of `release-lto`, the shipped build's profile. While iterating on a change, run only the tests it touches: a unit test by its name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
+Build and run tests on the `release` profile, one test or a full suite alike. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and the same builds serve every test run. Its code runs slower than that of `release-lto`, the shipped build's profile. While iterating on a change, run only the tests it touches: a unit test by its name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
 
 ```bash
 # One unit test, in whichever test binary of its package holds it
@@ -60,20 +60,24 @@ cargo test --release -p lore-telemetry --test unit observe::result::can_observe_
 # One test of lore-client or lore-server, from the package that holds their tests
 cargo test --release -p lore-server-tests --test unit topology::
 
-# One smoke test (lore.exe and loreserver.exe on Windows)
+# One smoke test, against the smoke binaries in target/smoke
 cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
-uv run pytest "scripts/test/<file>.py::<test>" \
-    --lore-client-binary=target/smoke/release/lore --lore-server-binary=target/smoke/release/loreserver
+uv run pytest "scripts/test/<file>.py::<test>" --lore-client-binary=smoke --lore-server-binary=smoke
 
-# The full unit and smoke suites
+# The full unit and smoke suites: both builds at once, then both suites
+python3 scripts/build-both.py --unit --smoke
+
+# The full unit suite, its test binaries in parallel
 cargo unit
-uv run pytest scripts/test/ \
-    --lore-client-binary=target/smoke/release/lore --lore-server-binary=target/smoke/release/loreserver
 ```
 
-The smoke binaries have a target directory of their own, `target/smoke`, so that their build runs beside a build of the unit tests: cargo locks a target directory for the whole of a build. A test build writes no smoke binary into either directory (see [A crate that holds a smoke binary keeps its tests in a package of their own](#a-crate-that-holds-a-smoke-binary-keeps-its-tests-in-a-package-of-their-own)), so the smoke tests run what the smoke build built, without test hooks. `target/smoke` holds a build of every dependency of the two binaries of its own, so the first smoke build into it compiles them all. The smoke tests of the C API load `liblore` from `target/release`, where `cargo build --release -p lore-capi` builds it, or from the path `LORE_LIBRARY_PATH` names, and skip without it.
+The two suites need two builds: the smoke binaries without test hooks, and the unit tests with them. A test build writes no smoke binary (see [A crate that holds a smoke binary keeps its tests in a package of their own](#a-crate-that-holds-a-smoke-binary-keeps-its-tests-in-a-package-of-their-own)), so the smoke tests run what the smoke build built. Cargo locks the `release` directory of a target directory for the whole of a build, so in one target directory a second release build waits for the first. The smoke binaries therefore build into a target directory of their own, `target/smoke`.
 
-Where the smoke build doesn't run beside a test build, `cargo build --release` builds the smoke binaries into `target/release`, and the smoke suite with its defaults, which name `release`, runs them:
+`scripts/build-both.py` runs the two builds at once, within one job limit: `--jobs`, else `CARGO_BUILD_JOBS`, else `build.jobs` in a cargo configuration file (not in a file it includes), else the processors available. Both cargo processes take their jobs from one job server that the script creates, so together they run no more jobs than one build would. `--unit` then runs `cargo unit`, which runs the test binaries of the unit tests' build, and `--smoke` runs the smoke suite against the smoke binaries, with the options after `--`, such as `-- -n 8 -k <expression>`. A test file or node ID among them, such as `-- "scripts/test/<file>.py::<test>"`, runs in place of the whole suite. `target/smoke` holds a build of every dependency of the smoke binaries, so the first build into empty target directories compiles the dependencies that the two builds share twice, once in each.
+
+The value `smoke` of `--lore-client-binary` and `--lore-server-binary` names the smoke binaries. Like `release` and `debug`, it looks in the target directory that `cargo metadata` reports from the repository's root, as the script does: `target`, unless `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or a `build.target-dir` in a cargo configuration file names another. The smoke binaries are then in `smoke/release` inside that directory. Where one of these names the target directory, the smoke build by hand passes `--target-dir` with `smoke` inside that directory, as in `--target-dir "$CARGO_TARGET_DIR/smoke"`, since `--target-dir` takes precedence over all three. The smoke tests of the C API load `liblore` from beside the client binary that `release`, `debug` or `smoke` names, from `release` in the target directory for a path, or from the path `LORE_LIBRARY_PATH` names, and skip without it. The smoke build builds no `liblore`: `cargo build --release --target-dir target/smoke -p lore-capi` builds it beside the smoke binaries.
+
+Where no test build shares the target directory, as in CI, a plain `cargo build --release` builds the smoke binaries into `target/release`, and the smoke suite run with its defaults, which name `release`, runs them:
 
 ```bash
 cargo build --release
@@ -497,8 +501,8 @@ Tests require Python 3.13 or 3.14. Use `uv` to manage dependencies and run tests
 # Install dependencies
 uv sync
 
-# Run all smoke tests with local server
-uv run pytest scripts/test/ --lore-client-binary=release --lore-server-binary=release
+# Run all smoke tests with local server, against the smoke binaries in target/smoke
+uv run pytest scripts/test/ --lore-client-binary=smoke --lore-server-binary=smoke
 
 # Run only tests marked as smoke
 uv run pytest scripts/test/ -m smoke
@@ -513,12 +517,14 @@ uv run pytest scripts/test/ -n auto
 uv run pytest scripts/test/ --disable-local-server --lore-remote-url=lore://host:port
 ```
 
+A command that names no binary runs `lore` and `loreserver` from `release` in the target directory, which a plain `cargo build --release` writes. Pass `--lore-client-binary=smoke --lore-server-binary=smoke` to run the smoke binaries that [Build profile](#build-profile) describes.
+
 ### Command-line options
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--lore-client-binary` | `release` | Path or "release"/"debug" |
-| `--lore-server-binary` | `release` | Path or "release"/"debug" |
+| `--lore-client-binary` | `release` | Path, or `release`, `debug` or `smoke`: `release`, `debug` or `smoke/release` in the target directory, `target` by default |
+| `--lore-server-binary` | `release` | Path, or `release`, `debug` or `smoke`: `release`, `debug` or `smoke/release` in the target directory, `target` by default |
 | `--lore-remote-url` | `lore://127.0.0.1:41338` | Server address |
 | `--disable-local-server` | `false` | Use external server |
 | `--disable-auto-server` | `false` | Don't auto start the server |

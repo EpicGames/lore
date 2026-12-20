@@ -61,7 +61,7 @@ You must review every change locally with the `review-change` skill (`.claude/sk
 
 ## Submitting a change
 
-1. Run all the tests: the full unit and smoke test suites, run as `docs/developing/code-standards/testing.md` describes, and `cargo clippy --all-targets -- -D warnings --no-deps`.
+1. Run all the tests: the full unit and smoke test suites, run as `docs/developing/code-standards/testing.md` describes in *Build profile*, and `cargo clippy --all-targets -- -D warnings --no-deps`. `python3 scripts/build-both.py --unit --smoke` builds the unit tests and the smoke binaries at once, the smoke binaries into `target/smoke`, then runs both suites.
 2. Verify the work by hand to prove it works. Run the changed behaviour and check the result. These steps become the CR's test plan.
 3. Commit with a message that carries no authorship or tool attribution, such as a `Written with`, `Generated with` or `Co-Authored-By` line. Record a co-author as revision metadata instead, with `lore revision metadata set co-author "<name> <email>"` before `lore commit`.
 4. Create the CR, with a description that follows `.crowd/change_request_template.md` and carries no such attribution either.

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 import atexit
 import collections
+import functools
 import json
 import logging
 import os
@@ -44,6 +45,8 @@ from lore import Lore, lore_test_env
 
 logger = logging.getLogger(__name__)
 
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
 # The tests fork a child for every lore they run, while gRPC may serve or call
 # in this process. With fork support on, gRPC restarts its poller in each child,
 # and on macOS the poller logs to the child's stderr before it execs, which the
@@ -61,13 +64,17 @@ def pytest_addoption(parser):
         "--lore-client-binary",
         action="store",
         default="release",
-        help="Which version of lore client binary to use. Options include release, debug, or path to the binary file.",
+        help="Which lore client binary to use: release or debug (the binary in that directory "
+        "of the target directory cargo reports, target/ by default), smoke (the binary in "
+        "smoke/release there, where scripts/build-both.py builds it), or a path.",
     )
     parser.addoption(
         "--lore-server-binary",
         action="store",
         default="release",
-        help="Which version of lore server binary to use. Options include release, debug, or path to the binary file.",
+        help="Which lore server binary to use: release or debug (the binary in that directory "
+        "of the target directory cargo reports, target/ by default), smoke (the binary in "
+        "smoke/release there, where scripts/build-both.py builds it), or a path.",
     )
     parser.addoption(
         "--test-base-directory",
@@ -726,16 +733,54 @@ def lore_executable_path(request):
     return _lore_executable_path(request.config)
 
 
+def _build_dir(choice: str) -> Path | None:
+    """The directory that `choice`, a value of `--lore-client-binary` or `--lore-server-binary`,
+    names in the target directory (`_cargo_target_dir`): `release` and `debug` name that
+    profile's directory, and `smoke` names `smoke/release`, where `scripts/build-both.py` builds
+    the smoke binaries. None for any other value, which is a path."""
+    if choice in ("release", "debug"):
+        return _cargo_target_dir() / choice
+    if choice == "smoke":
+        return _cargo_target_dir() / "smoke" / "release"
+    return None
+
+
+def _binary_path(choice: str, name: str) -> str:
+    """The path that `choice`, a value of `--lore-client-binary` or `--lore-server-binary`, names
+    for the binary `name` (`lore` or `loreserver`, with `.exe` on Windows): the binary in the
+    directory `_build_dir` gives, else `choice` itself, a path."""
+    executable = f"{name}.exe" if sys.platform == "win32" else name
+    build_dir = _build_dir(choice)
+    return choice if build_dir is None else str(build_dir / executable)
+
+
+@functools.cache
+def _cargo_target_dir() -> Path:
+    """The target directory of the repository's builds: the one `cargo metadata` reports, run in
+    the repository's root, which reads `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and a
+    `build.target-dir` in a cargo configuration file. Where cargo can't be run, the first of the
+    two variables set, from the repository's root, else `target` there."""
+    try:
+        out = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            cwd=REPOSITORY_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        ).stdout
+        return Path(json.loads(out)["target_directory"])
+    except (OSError, subprocess.CalledProcessError):
+        named = os.environ.get("CARGO_TARGET_DIR") or os.environ.get(
+            "CARGO_BUILD_TARGET_DIR"
+        )
+        return REPOSITORY_ROOT / (named or "target")
+
+
 def _lore_executable_path(config) -> str:
     """The Lore executable under test, exiting the run if there is none."""
     executable_path = os.getenv("LORE_EXECUTABLE_PATH")
     if not executable_path:
-        binary = config.getoption("--lore-client-binary")
-        if binary in ("release", "debug"):
-            executable = "lore.exe" if sys.platform == "win32" else "lore"
-            executable_path = str(Path.cwd() / "target" / binary / executable)
-        else:
-            executable_path = binary
+        executable_path = _binary_path(config.getoption("--lore-client-binary"), "lore")
     executable_path = str(Path(executable_path).resolve())
     logger.debug("lore client executable path: %s", executable_path)
     if not os.path.exists(executable_path):
@@ -756,12 +801,9 @@ def lore_server_executable_path(request):
     """
     executable_path = os.getenv("LORE_SERVER_EXECUTABLE_PATH")
     if not executable_path:
-        binary = request.config.getoption("--lore-server-binary")
-        if binary in ("release", "debug"):
-            executable = "loreserver.exe" if sys.platform == "win32" else "loreserver"
-            executable_path = str(Path.cwd() / "target" / binary / executable)
-        else:
-            executable_path = binary
+        executable_path = _binary_path(
+            request.config.getoption("--lore-server-binary"), "loreserver"
+        )
         executable_path = str(Path(executable_path).resolve())
         logger.debug("lore server executable path: %s", executable_path)
         if not os.path.exists(executable_path):
@@ -787,9 +829,10 @@ def lore_library_path(request):
 
     library_path = os.getenv("LORE_LIBRARY_PATH")
     if not library_path:
-        binary = request.config.getoption("--lore-client-binary")
-        build = binary if binary in ("release", "debug") else "release"
-        library_path = str(Path.cwd() / "target" / build / library_filename())
+        build_dir = _build_dir(request.config.getoption("--lore-client-binary"))
+        library_path = str(
+            (build_dir or _cargo_target_dir() / "release") / library_filename()
+        )
     library_path = str(Path(library_path).resolve())
     if not os.path.exists(library_path):
         pytest.skip(

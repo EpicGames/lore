@@ -23,7 +23,7 @@ Closes #
 - [ ] `cargo clippy --all-targets -- -D warnings --no-deps` passes
 - [ ] A change to a dependency or a feature regenerates the feature sections, and `python3 scripts/workspace-hack/generate.py --check` passes ([testing.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/testing.md#one-feature-set-for-every-command))
 - [ ] `cargo unit` passes (or `cargo test --release`, which runs the same tests one binary after another)
-- [ ] `uv run pytest scripts/test/ --lore-client-binary=release --lore-server-binary=release` passes
+- [ ] `uv run pytest scripts/test/ --lore-client-binary=smoke --lore-server-binary=smoke` passes, against the smoke binaries in `target/smoke` (`python3 scripts/build-both.py --unit --smoke` builds both and runs both suites)
 - [ ] Each behavior the change adds or changes has a test, and a fix has a test that fails without it ([testing.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/testing.md#what-a-change-tests))
 - [ ] The change was reviewed against [code-review.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/code-review.md) before opening this PR
 - [ ] A change to async code reports its future sizes against the base, and its allocation counts when it adds or removes a box, in its commit message ([async-futures.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/async-futures.md#10-measurement-and-tests))

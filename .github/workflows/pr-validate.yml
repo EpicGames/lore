@@ -169,21 +169,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # Build on /mnt. See the unit job for the reason. conftest resolves the
-      # `release` binary keyword to <cwd>/target/release, which stays empty when
-      # CARGO_TARGET_DIR points elsewhere, so name the binaries directly.
-      # LORE_EXECUTABLE_PATH and LORE_SERVER_EXECUTABLE_PATH take precedence
-      # over the --lore-*-binary flags below.
+      # Build on /mnt. See the unit job for the reason. The `release` value of
+      # the --lore-*-binary options below names the binaries in the target
+      # directory cargo reports, which follows CARGO_TARGET_DIR.
       - name: Build on the larger /mnt volume
         if: runner.os == 'Linux'
         run: |
           sudo mkdir -p /mnt/cargo-target
           sudo chown -R "$(id -u):$(id -g)" /mnt/cargo-target
-          {
-            echo "CARGO_TARGET_DIR=/mnt/cargo-target"
-            echo "LORE_EXECUTABLE_PATH=/mnt/cargo-target/release/lore"
-            echo "LORE_SERVER_EXECUTABLE_PATH=/mnt/cargo-target/release/loreserver"
-          } >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=/mnt/cargo-target" >> "$GITHUB_ENV"
           df -h / /mnt
 
       - uses: Swatinem/rust-cache@v2
