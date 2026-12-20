@@ -900,10 +900,12 @@ async fn a_modify_cancelled_while_its_handle_is_held_exclusively_rewrites_nothin
 }
 
 /// A modify whose entries fail for real, the State refusing a target staged for deletion once the
-/// checks pass, and that is cancelled at the check after the first rewrite it starts, reports the
-/// failure, not the cancel, for the batch and the call. Each entry reports once, its own result,
-/// the State's refusal or the cancel: the entry started first fails, and an entry checked after
-/// that is cancelled. Two entries per apply task, so the task that started first checks again.
+/// checks pass, and that is cancelled once an entry has reported that refusal, reports the
+/// failure, not the cancel, for the batch and the call. The targets are staged for deletion at the
+/// first check of the apply, and each entry that starts after that fails. A later check of an
+/// apply task waits for the refusal, then cancels the call, and its own entry reports the cancel.
+/// Each entry reports once, its own result, the refusal or the cancel. Two entries per apply task,
+/// so the task that checked first checks again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_modify_with_a_failed_entry_cancelled_later_reports_the_failure() {
     let token = lore::cancel::create();
@@ -924,6 +926,8 @@ async fn a_modify_with_a_failed_entry_cancelled_later_reports_the_failure() {
         blocks.push((block, node_id));
     }
 
+    let (reported_tx, reported_rx) = std::sync::mpsc::channel::<()>();
+    let reported_rx = Arc::new(Mutex::new(reported_rx));
     let failing: Arc<OnceLock<Arc<Sweep>>> = Arc::default();
     let cancelling: Arc<Mutex<Option<Arc<Sweep>>>> = Arc::default();
     let sweep = start_sweep_with(&within, count + 1, {
@@ -934,28 +938,42 @@ async fn a_modify_with_a_failed_entry_cancelled_later_reports_the_failure() {
                     NodeFlags::StagedDelete.bits();
             }
             end_sweep(failing.get().expect("the sweep is set"));
-            *cancelling.lock().unwrap() = Some(start_sweep(&within, 1));
+            let reported_rx = reported_rx.clone();
+            *cancelling.lock().unwrap() = Some(start_sweep_with(&within, 1, move |cancellation| {
+                let _ = reported_rx.lock().unwrap().recv();
+                cancellation.cancel();
+            }));
         }
     });
     assert!(failing.set(sweep.clone()).is_ok(), "set once");
     let (events, callback) = recording_callback();
-    let status = modify_with(
+    let call = lore_base::lore_spawn!(modify_with(
         handle,
         modify_entries(&targets, &vec![true; count]),
         token,
-        callback,
-    )
-    .await;
+        callback
+    ));
+    assert!(
+        super::until(|| events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            LoreEvent::RevisionTreeModifyComplete(data)
+                if data.error_code == LoreErrorCode::InvalidArguments
+        )))
+        .await,
+        "an entry reports the State's refusal"
+    );
+    reported_tx.send(()).expect("the sweeps hold the receiver");
+    let status = within_ten_seconds(call).await;
     end_sweep(&sweep);
     let cancelled = cancelling
         .lock()
         .unwrap()
         .take()
-        .expect("the targets are staged for deletion at the first rewrite");
+        .expect("the targets are staged for deletion at the first check of the apply");
     end_sweep(&cancelled);
     assert!(
         cancelled.stopped_at().is_some(),
-        "cancelled after the first rewrite"
+        "cancelled at a later check"
     );
 
     assert_eq!(status, Internal::FFI_CODE, "the call reports the failure");
