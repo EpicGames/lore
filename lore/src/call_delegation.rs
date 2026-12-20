@@ -14,6 +14,7 @@ use lore_base::runtime::OutstandingGuard;
 use lore_base::text::TextNotUtf8;
 use lore_base::text::ValidateText;
 use lore_error_set::prelude::*;
+use lore_revision::BoxFuture;
 use lore_revision::event::LoreCompleteEventData;
 use lore_revision::event::LoreEndEventData;
 use lore_revision::event::LoreErrorDetail;
@@ -527,19 +528,26 @@ pub(crate) async fn refuse_handed_back(
 async fn relayed_status(relayed: Relayed) -> i32 {
     match relayed {
         Relayed::Ran(status) => status,
-        Relayed::HandedBack(call) => Box::pin(handed_back_locally(*call)).await,
+        Relayed::HandedBack(call) => handed_back_locally(call).await,
     }
 }
 
 /// Runs `call`, which the service socket handed back during a move of the external root, in this
-/// process, with the move recorded for it.
-fn handed_back_locally(call: HandedBack) -> impl Future<Output = i32> {
+/// process, with the move recorded for it. A cold path: a call is handed back only during a move.
+///
+/// Returns the run boxed as `dyn Future` from a function that is neither generic nor inlined, so
+/// that a crate that polls the future of one of this crate's calls does not compile every
+/// command's handler again. Takes the call in its box, so a caller's frame holds no copy of it.
+#[inline(never)]
+fn handed_back_locally(call: Box<HandedBack>) -> BoxFuture<'static, i32> {
     let HandedBack {
         globals,
         command,
         callback,
-    } = call;
-    crate::call::during_external_root_move(command.invoke_local(globals, callback))
+    } = *call;
+    Box::pin(crate::call::during_external_root_move(
+        command.invoke_local(globals, callback),
+    ))
 }
 
 /// Runs `command` to completion, in the Lore service when the command requires one or one is in
@@ -575,9 +583,7 @@ fn run_forced(globals: LoreGlobalArgs, command: LoreCommand, callback: LoreEvent
 fn run_relayed(globals: LoreGlobalArgs, command: LoreCommand, callback: LoreEventCallback) -> i32 {
     match crate::runtime().block_on(pin!(run_service_call(None, globals, command, callback))) {
         Relayed::Ran(status) => status,
-        Relayed::HandedBack(call) => {
-            block_on_command(Box::pin(handed_back_locally(*call)).as_mut())
-        }
+        Relayed::HandedBack(call) => block_on_command(handed_back_locally(call).as_mut()),
     }
 }
 
@@ -720,5 +726,29 @@ pub(crate) fn on_running_service_or_here<
         }
         let handler = pin!(handler(globals, args, callback));
         handler.await
+    }
+}
+
+/// [`dispatch_command`], boxed so that a test binary awaits it without compiling it again.
+///
+/// Its future reaches the relay and every command's handler. Awaited inline, it is compiled again
+/// in every test binary that awaits it. The function here is neither generic nor inlined, so its
+/// boxed future is compiled once, in this crate.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use lore_revision::BoxFuture;
+
+    use crate::interface::LoreEventCallback;
+    use crate::interface::LoreGlobalArgs;
+    use crate::remote::command::LoreCommand;
+
+    /// [`dispatch_command`](super::dispatch_command), boxed.
+    #[inline(never)]
+    pub fn dispatch_command_boxed(
+        globals: LoreGlobalArgs,
+        command: LoreCommand,
+        callback: LoreEventCallback,
+    ) -> BoxFuture<'static, i32> {
+        Box::pin(super::dispatch_command(globals, command, callback))
     }
 }

@@ -510,7 +510,11 @@ async fn the_service_refuses_text_that_is_not_utf8() {
         environment: CallEnvironment::default(),
     };
 
-    let status = Box::pin(read_back::<MessageToServer>(&message).0.invoke(None)).await;
+    let status = lore::remote::message::test_util::invoke_boxed(
+        read_back::<MessageToServer>(&message).0,
+        None,
+    )
+    .await;
 
     assert_eq!(
         status,

@@ -510,3 +510,25 @@ pub enum MessageToClient<Event = LoreEvent> {
     /// runs, and the call didn't run.
     ExternalRootMove,
 }
+
+/// [`MessageToServer::invoke`], boxed so that a test binary awaits it without compiling it again.
+///
+/// Its future reaches every command's handler. Awaited inline, it is compiled again in every test
+/// binary that awaits it. The function here is neither generic nor inlined, so its boxed future is
+/// compiled once, in this crate.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use lore_revision::BoxFuture;
+
+    use super::MessageToServer;
+    use crate::interface::LoreEventCallback;
+
+    /// [`MessageToServer::invoke`], boxed.
+    #[inline(never)]
+    pub fn invoke_boxed(
+        message: MessageToServer,
+        callback: LoreEventCallback,
+    ) -> BoxFuture<'static, i32> {
+        Box::pin(message.invoke(callback))
+    }
+}

@@ -791,7 +791,7 @@ async fn a_fuse_clone_command_without_a_running_service_reports_the_clone_reason
     let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
     let (sink, callback, done) = recording_callback();
 
-    let status = dispatch_command(
+    let status = lore::call_delegation::test_util::dispatch_command_boxed(
         LoreGlobalArgs::default(),
         clone_command(lore::repository::LoreVfsType::Fuse),
         callback,
@@ -942,7 +942,7 @@ mod cancelled_token {
             &globals,
             &lore::storage::get::LoreStorageGetArgs::default(),
             config,
-            dispatch_command,
+            lore::call_delegation::test_util::dispatch_command_boxed,
         );
         let (status, _) = reported(sink, &done);
         cancel::destroy(globals.cancel_token);

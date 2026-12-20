@@ -224,6 +224,17 @@ Used this way the feature adds access and nothing else: wider visibility, access
 
 A crate may stop or fail its own code at a test point, so that its race tests run in every unit run. Make the point a call under `#[cfg(feature = "test-util")]` that returns at once unless a test armed it. lore-storage's `park_packfile_write` and `park_store_write`, and lore-revision's `test_util::BranchStep`, are such points. Put the scheduling points that the State's node operations need under `state-stress` instead, as the scenarios above describe.
 
+### Awaiting `lore`'s dispatch and the service's run
+
+A test binary compiles again every future it awaits, spawns or blocks on, and every future that future awaits inline, down to the first one boxed as `dyn Future` behind a function that is neither generic nor inlined. A test of `lore` takes the futures below in their boxed form, from the `test_util` module beside each under `lore`'s `test-util` feature, which is compiled once, in `lore`:
+
+| Future | Boxed form | Reaches |
+| --- | --- | --- |
+| `lore::call_delegation::dispatch_command` | `lore::call_delegation::test_util::dispatch_command_boxed` | The relay to the Lore service and every command's handler |
+| `lore::remote::message::MessageToServer::invoke` | `lore::remote::message::test_util::invoke_boxed` | Every command's handler |
+| `lore::service::run` | `lore::service::test_util::run` | The service's start-up and shutdown |
+| `lore::service::set_external_directory_until` | `lore::service::test_util::set_external_directory_until` | The move of the external directories, generic over its termination |
+
 ---
 
 ## 3. Rust async tests

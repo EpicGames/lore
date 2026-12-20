@@ -228,7 +228,7 @@ mod tests {
     /// Runs the service in this process on a task of its own, as an embedder
     /// would, and waits until it accepts connections.
     async fn run_service_here() -> tokio::task::JoinHandle<i32> {
-        let service = tokio::spawn(lore::service::run(
+        let service = tokio::spawn(lore::service::test_util::run(
             globals(),
             LoreServiceRunArgs {},
             lore_revision::event::convert_event_callback(no_callback()),
@@ -383,10 +383,11 @@ mod tests {
     /// The first run calls `entry` and records up to the first `End`. `entry` must pass
     /// `dispatch_command` to `run_asynchronously`. `run_asynchronously` drops the handle of the
     /// task it starts, and nothing signals the end of that task. The second run passes
-    /// `dispatch_command` to `run_asynchronously` itself.
+    /// `dispatch_command`, in its boxed form `dispatch_command_boxed`, to `run_asynchronously`
+    /// itself.
     ///
-    /// The second run waits up to 30 seconds for the future that `dispatch_command` returns to
-    /// resolve, and panics if it does not resolve by then. It returns what `record` has recorded
+    /// The second run waits up to 30 seconds for the future that `dispatch_command_boxed` returns
+    /// to resolve, and panics if it does not resolve by then. It returns what `record` has recorded
     /// when the wait ends. The future of a call that holds no `KeepOpen` resolves only after the
     /// callback has received `End`. The future of a call that holds one, such as a notification
     /// subscription, can resolve before `End`.
@@ -406,7 +407,9 @@ mod tests {
                 args,
                 callback,
                 move |globals, command, callback| {
-                    let call = lore::call_delegation::dispatch_command(globals, command, callback);
+                    let call = lore::call_delegation::test_util::dispatch_command_boxed(
+                        globals, command, callback,
+                    );
                     async move {
                         let status = call.await;
                         let _ = ended.send(());
@@ -493,7 +496,7 @@ mod tests {
     /// Runs the service on the socket and in the global directory this process inherited, until the
     /// service is stopped.
     fn run_the_service() {
-        let status = lore::runtime().block_on(lore::service::run(
+        let status = lore::runtime().block_on(lore::service::test_util::run(
             globals(),
             LoreServiceRunArgs {},
             lore_revision::event::convert_event_callback(no_callback()),
@@ -721,7 +724,7 @@ mod tests {
         let _settings = machine_settings("service-api-quit-starting-");
 
         lore::runtime().block_on(async {
-            let service = lore::service::run(
+            let service = lore::service::test_util::run(
                 globals(),
                 LoreServiceRunArgs {},
                 lore_revision::event::convert_event_callback(no_callback()),
@@ -764,7 +767,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
 
-            let second = lore::service::run(
+            let second = lore::service::test_util::run(
                 globals(),
                 LoreServiceRunArgs {},
                 lore_revision::event::convert_event_callback(no_callback()),
@@ -2313,19 +2316,20 @@ mod tests {
 
         let level = lore_base::log::log_level();
         lore::log::initialize();
-        let status = lore::runtime().block_on(lore::service::set_external_directory_until(
-            LoreGlobalArgs {
-                dry_run: 1,
-                ..globals()
-            },
-            lore::service::LoreServiceSetExternalDirectoryArgs {
-                path: LoreString::from(target.to_str().expect("UTF-8")),
-                adopt: 0,
-                abandon: 0,
-            },
-            callback,
-            std::future::ready(()),
-        ));
+        let status =
+            lore::runtime().block_on(lore::service::test_util::set_external_directory_until(
+                LoreGlobalArgs {
+                    dry_run: 1,
+                    ..globals()
+                },
+                lore::service::LoreServiceSetExternalDirectoryArgs {
+                    path: LoreString::from(target.to_str().expect("UTF-8")),
+                    adopt: 0,
+                    abandon: 0,
+                },
+                callback,
+                Box::pin(std::future::ready(())),
+            ));
         lore_base::log::set_log_level(level);
 
         assert_eq!(status, Cancelled.ffi_code());
@@ -2504,9 +2508,9 @@ mod tests {
         globals: LoreGlobalArgs,
         path: &str,
         (adopt, abandon): (bool, bool),
-        termination: impl Future<Output = ()> + 'static,
+        termination: impl Future<Output = ()> + Send + 'static,
     ) -> i32 {
-        lore::service::set_external_directory_until(
+        lore::service::test_util::set_external_directory_until(
             globals,
             lore::service::LoreServiceSetExternalDirectoryArgs {
                 path: LoreString::from(path),
@@ -2514,7 +2518,7 @@ mod tests {
                 abandon: u8::from(abandon),
             },
             lore_revision::event::convert_event_callback(no_callback()),
-            termination,
+            Box::pin(termination),
         )
         .await
     }
@@ -2576,7 +2580,7 @@ mod tests {
             let listened = &*lore::service::service_main::LISTENED;
             let _listened = listened.arm_while_held();
             let _stops = StopsTheService;
-            let mut service = tokio::spawn(lore::service::run(
+            let mut service = tokio::spawn(lore::service::test_util::run(
                 globals(),
                 LoreServiceRunArgs {},
                 lore_revision::event::convert_event_callback(no_callback()),
@@ -2585,7 +2589,7 @@ mod tests {
             let (messages, callback) = capturing();
             let status = tokio::time::timeout(
                 Duration::from_secs(30),
-                lore::service::set_external_directory_until(
+                lore::service::test_util::set_external_directory_until(
                     globals(),
                     lore::service::LoreServiceSetExternalDirectoryArgs {
                         path: LoreString::from(target.to_str().expect("UTF-8")),
@@ -2593,7 +2597,7 @@ mod tests {
                         abandon: 0,
                     },
                     callback,
-                    std::future::pending(),
+                    Box::pin(std::future::pending()),
                 ),
             )
             .await;
@@ -2626,7 +2630,7 @@ mod tests {
     ) -> (Option<T>, tokio::task::JoinHandle<i32>) {
         let listened = &*lore::service::service_main::LISTENED;
         let _listened = listened.arm_while_held();
-        let mut service = tokio::spawn(lore::service::run(
+        let mut service = tokio::spawn(lore::service::test_util::run(
             globals(),
             LoreServiceRunArgs {},
             lore_revision::event::convert_event_callback(no_callback()),
@@ -2749,7 +2753,7 @@ mod tests {
             let _stops = StopsTheService;
             let refused = &*lore::service::service_main::REFUSED;
             let _refused = refused.arm_while_held();
-            let mut service = tokio::spawn(lore::service::run(
+            let mut service = tokio::spawn(lore::service::test_util::run(
                 globals(),
                 LoreServiceRunArgs {},
                 lore_revision::event::convert_event_callback(no_callback()),
@@ -2803,7 +2807,7 @@ mod tests {
         let (_connecting, _claimed) = (connecting.arm_while_held(), claimed.arm_while_held());
         let mut call = tokio::spawn(call);
         until_reached(connecting, &mut call, "its connect").await;
-        let mut service = tokio::spawn(lore::service::run(
+        let mut service = tokio::spawn(lore::service::test_util::run(
             globals(),
             LoreServiceRunArgs {},
             lore_revision::event::convert_event_callback(no_callback()),
@@ -2906,7 +2910,7 @@ mod tests {
         lore::runtime().block_on(async {
             let _stops = StopsTheService;
             let (status, service) =
-                racing_this_programs_claim(lore::service::set_external_directory_until(
+                racing_this_programs_claim(lore::service::test_util::set_external_directory_until(
                     globals(),
                     lore::service::LoreServiceSetExternalDirectoryArgs {
                         path,
@@ -2914,7 +2918,7 @@ mod tests {
                         abandon: 0,
                     },
                     callback,
-                    std::future::pending(),
+                    Box::pin(std::future::pending()),
                 ))
                 .await;
             until_listening().await;
@@ -3023,7 +3027,7 @@ mod tests {
         lore::runtime().block_on(async {
             let _stops = StopsTheService;
             let (status, service) =
-                racing_this_programs_start(lore::service::set_external_directory_until(
+                racing_this_programs_start(lore::service::test_util::set_external_directory_until(
                     globals(),
                     lore::service::LoreServiceSetExternalDirectoryArgs {
                         path,
@@ -3031,7 +3035,7 @@ mod tests {
                         abandon: 0,
                     },
                     callback,
-                    std::future::pending(),
+                    Box::pin(std::future::pending()),
                 ))
                 .await;
             assert_eq!(quit().await, 0);
