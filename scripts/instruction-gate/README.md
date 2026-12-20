@@ -22,7 +22,7 @@ For each workload, in each checkout, it:
 1. Builds the bench with that workload alone (`STATE_BENCH_ONLY`), in one codegen unit and with
    no incremental compilation. The release profile's many units repartition when unrelated code
    changes, which moved counts by up to 8%; built alone in one unit, a workload's count moves only
-   when code it runs or inlines changes.
+   when code it runs or inlines changes. As in `release-lto`, the build checks no integer overflow.
 2. Runs it pinned to one core under `perf stat`, which counts only while the bench says, through
    the control FIFOs the benches take as `--perf-ctl` and `--perf-ack`: across the timed operations,
    with any setup between them left out. Each piece of setup left out is a bracket.
@@ -60,7 +60,7 @@ as in most virtual machines.
 
 ## Running
 
-From either checkout:
+From the newer checkout: the gate builds both checkouts with the settings its own `gate.py` sets.
 
 ```sh
 python3 scripts/instruction-gate/gate.py <base> <change>

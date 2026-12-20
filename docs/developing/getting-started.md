@@ -29,7 +29,7 @@ cargo build
 
 `cargo build -p lore-capi` builds the C library, `liblore.so` and `liblore.a`, and its header `lore.h`. Building only the `lore` crate, the CLI or the server doesn't build it.
 
-`--release` builds with the `release` profile, which tests and local builds use. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. Published releases are built with the `release-lto` profile, which optimizes across the whole program.
+`--release` builds with the `release` profile, which tests and local builds use. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. Published releases are built with the `release-lto` profile, which optimizes across the whole program. An integer overflow panics in a `--release` build, as in a plain `cargo build`, and wraps in a published release.
 
 Where a build keeps its debug information depends on the platform and the profile. `cargo build` and `cargo test` use the `dev` profile, and `--release` the `release` profile:
 

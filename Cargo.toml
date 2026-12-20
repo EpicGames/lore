@@ -295,6 +295,9 @@ debug = "line-tables-only"
 split-debuginfo = "unpacked"
 incremental = true
 debug-assertions = true
+# Integer overflow panics, as in `dev`. Unset, Cargo turns overflow checks off here even with
+# `debug-assertions = true`.
+overflow-checks = true
 # Off, even the thin link-time optimization that rustc applies by default across the code
 # generation units of each crate: with that, a crate rebuilt after an edit generates about half of
 # its units again or more. `release-lto` sets its own. See ADR-00066.
@@ -313,6 +316,8 @@ split-debuginfo = "off"
 lto = "fat"
 codegen-units = 4
 debug-assertions = false
+# Overrides `release`: integer overflow wraps in the shipped binaries.
+overflow-checks = false
 # Only here, not in `release`: tests always build with unwind, so an abort in `release` makes
 # `cargo test --release` compile every library twice, once per panic strategy. See ADR-00063.
 panic = "abort"

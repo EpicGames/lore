@@ -240,10 +240,11 @@ python3 scripts/store-stress/stress.py all --minutes 20   # every mode in turn, 
 
 `build` makes two harness builds:
 
-- **Production, `target/stress-production/`.** Debug assertions off, as in a release. The
-  workload modes use it, so that a defect shows as the damage it does rather than a failed assertion.
-- **Assertions, `target/release/`.** The `release` profile builds with debug assertions on.
-  Scenarios also run under this build, where an assertion can fail first.
+- **Production, `target/stress-production/`.** Debug assertions and integer overflow checks off, as
+  in a release. The workload modes use it, so that a defect shows as the damage it does rather than a
+  failed assertion.
+- **Assertions, `target/release/`.** The `release` profile builds with debug assertions and integer
+  overflow checks on. Scenarios also run under this build, where an assertion can fail first.
 
 The modes:
 
