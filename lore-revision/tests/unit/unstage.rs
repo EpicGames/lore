@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #![allow(clippy::disallowed_methods)] // Test fixture writes; not subject to repository write-token discipline.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -663,6 +664,181 @@ async fn a_forced_unstage_drops_a_registered_link_the_commit_refuses() {
         assert!(!holds(&repository, &committed, "Mnt").await);
         assert!(holds(&repository, &committed, "README.txt").await);
         assert!(!root.join("Mnt").exists());
+    })
+    .await;
+}
+
+/// What the unstage of [`staged_link_add_and_edit`] leaves: whether the staged tree holds the link
+/// add at `Mnt` staged, whether it holds the edit of `b.txt` staged, and whether the working tree
+/// holds the folder the link pins at the mount.
+#[derive(Debug, PartialEq)]
+struct LinkUnstageLeaves {
+    link_staged: bool,
+    edit_staged: bool,
+    mount_holds: bool,
+}
+
+/// What the instance at `root` holds of [`LinkUnstageLeaves`].
+async fn link_unstage_leaves(
+    repository: &Arc<RepositoryContext>,
+    root: &Path,
+) -> LinkUnstageLeaves {
+    let tree = next_tree(repository).await;
+    let staged = async |path: &str| match tree.find_node_link(repository.clone(), path).await {
+        Ok(link) => tree
+            .node(repository.clone(), link.node)
+            .await
+            .is_ok_and(|node| node.is_staged()),
+        Err(_) => false,
+    };
+    LinkUnstageLeaves {
+        link_staged: staged("Mnt").await,
+        edit_staged: staged("b.txt").await,
+        mount_holds: root.join("Mnt/x").exists(),
+    }
+}
+
+/// An instance whose staged tree holds the add of a link at `Mnt`, pinning a revision that holds
+/// the folder `x`, which the working tree holds at the mount, and a staged edit of `b.txt`.
+async fn staged_link_add_and_edit() -> (Arc<RepositoryContext>, TempDir) {
+    let (repository, tempdir) =
+        committed_repository("", &["README.txt".to_string(), "b.txt".to_string()]).await;
+    let root = tempdir.to_path_buf();
+    test_file_write(root.join("b.txt").as_path(), b"edited");
+    stage_paths(&repository, &root, &["b.txt"], false, false).await;
+    let linked_id = RepositoryId::from(uuid::Uuid::now_v7());
+    let (pin, _) = linked_tree(&repository, linked_id, &[("x", in_memory::directory("x"))]).await;
+    mount_at(&repository, "Mnt", linked_id, pin, ROOT_NODE, true).await;
+    std::fs::create_dir_all(root.join("Mnt/x")).expect("Failed to create the mount's folder");
+    (repository, tempdir)
+}
+
+/// Unstages the link add at `Mnt` and then the edit of `b.txt` from the instance at `root`.
+async fn unstage_link_add_and_edit(
+    repository: &Arc<RepositoryContext>,
+    root: &Path,
+) -> Result<(), unstage::UnstageError> {
+    let token = repository
+        .try_write_token()
+        .expect("The repository was opened for writing");
+    unstage::unstage(
+        repository.clone(),
+        token,
+        path_arguments(root, &["Mnt", "b.txt"]),
+        UnstageOptions::default(),
+    )
+    .await
+}
+
+/// Once an unstage puts a staged link change back at its mount, it takes no cancel until it has
+/// stored what it leaves staged: stopped at each of its checks in turn, it either leaves the link
+/// add, the edit and the mount's folder as they were, or, stopped past the start of that stretch,
+/// goes on to unstage both and take the folder away. It never leaves the mount reset with the link
+/// add still staged.
+#[tokio::test]
+async fn an_unstage_stopped_once_it_put_a_link_change_back_goes_on_to_store_what_it_leaves() {
+    in_execution(async {
+        let before = LinkUnstageLeaves {
+            link_staged: true,
+            edit_staged: true,
+            mount_holds: true,
+        };
+        let done = LinkUnstageLeaves {
+            link_staged: false,
+            edit_staged: false,
+            mount_holds: false,
+        };
+        let stops = crate::staging_stops::stop_at_each_check(
+            staged_link_add_and_edit,
+            async |(repository, tempdir): &(Arc<RepositoryContext>, TempDir)| {
+                unstage_link_add_and_edit(repository, tempdir.path())
+                    .await
+                    .map_err(|err| err.is_cancelled())
+            },
+            async |(repository, tempdir): &(Arc<RepositoryContext>, TempDir)| {
+                link_unstage_leaves(repository, tempdir.path()).await
+            },
+            &[before],
+            done,
+        )
+        .await;
+        assert!(
+            stops.iter().any(|stop| stop.went_on),
+            "No stop fell past the start of the stretch"
+        );
+    })
+    .await;
+}
+
+/// The directories of the add of `new`, `new` included, each holding a file.
+const ADDED_DIRECTORIES: [&str; 5] = ["new", "new/a", "new/b", "new/b/c", "new/d"];
+
+/// An instance whose staged tree holds the add of the directory `new`, with the directories of
+/// [`ADDED_DIRECTORIES`] and a file in each.
+async fn staged_directory_add() -> (Arc<RepositoryContext>, TempDir) {
+    let (repository, tempdir) = committed_repository("", &["README.txt".to_string()]).await;
+    let root = tempdir.to_path_buf();
+    for directory in ADDED_DIRECTORIES {
+        std::fs::create_dir_all(root.join(directory)).expect("Failed to create a directory");
+        test_file_write(root.join(directory).join("file.txt").as_path(), b"added");
+    }
+    stage_paths(&repository, &root, &["new"], true, false).await;
+    (repository, tempdir)
+}
+
+/// Whether the staged tree of `repository` holds the add of `new`, and the add of the file of its
+/// deepest directory, staged.
+async fn directory_add_staged(repository: &Arc<RepositoryContext>) -> (bool, bool) {
+    (
+        next_node(repository, "new").await.is_staged(),
+        next_node(repository, "new/b/c/file.txt").await.is_staged(),
+    )
+}
+
+/// An unstage of a staged directory add stops at one check before each directory of the add, and
+/// a stop leaves the add staged, the files below it included. Run to its end, it leaves the add
+/// unstaged.
+#[tokio::test]
+async fn an_unstage_of_a_staged_directory_add_stops_before_each_directory_of_the_add() {
+    in_execution(async {
+        let stops = crate::staging_stops::stop_at_each_check(
+            staged_directory_add,
+            async |(repository, tempdir): &(Arc<RepositoryContext>, TempDir)| {
+                unstage::unstage(
+                    repository.clone(),
+                    repository
+                        .try_write_token()
+                        .expect("The repository was opened for writing"),
+                    path_arguments(tempdir.path(), &["new"]),
+                    UnstageOptions::default(),
+                )
+                .await
+                .map_err(|err| err.is_cancelled())
+            },
+            async |(repository, _): &(Arc<RepositoryContext>, TempDir)| {
+                directory_add_staged(repository).await
+            },
+            &[(true, true)],
+            (false, false),
+        )
+        .await;
+        let mut stops_by_site = BTreeMap::<String, usize>::new();
+        for stop in stops.iter().filter(|stop| {
+            !stop.went_on
+                && stop
+                    .site
+                    .file()
+                    .replace('\\', "/")
+                    .ends_with("src/file/unstage.rs")
+        }) {
+            *stops_by_site.entry(stop.site.to_string()).or_default() += 1;
+        }
+        assert!(
+            stops_by_site
+                .values()
+                .any(|&count| count == ADDED_DIRECTORIES.len()),
+            "The unstage stops at one check before each directory of the add: {stops:?}"
+        );
     })
     .await;
 }

@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use crossbeam_queue::SegQueue;
 use futures::FutureExt;
+use lore_base::cancellation::no_cancel;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use serde::Serialize;
@@ -64,6 +65,7 @@ use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
 use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
 use crate::state;
 use crate::state::Clear;
 use crate::state::HeldNode;
@@ -1424,8 +1426,10 @@ async fn count_at_path_root(
 /// Count `work`'s direct children, honoring the repository's local view filter,
 /// adding files/directories to the shared totals and pushing each directory (or
 /// resolved link target) back onto the shared stack for later counting. A link
-/// node is counted as a directory and descended into.
+/// node is counted as a directory and descended into. Fails with `Cancelled`, before it reads the
+/// directory, once the call is cancelled.
 async fn count_node_children(work: &CountWork, shared: &CountShared) -> Result<(), StatusError> {
+    check_cancelled()?;
     let mut children = state::StateNodeChildrenWithNameIterator::new(
         work.state.clone(),
         work.repository.clone(),
@@ -1669,8 +1673,8 @@ async fn on_first_parent_history(
 /// `paths` is an antichain in lexicographic order, as [`RelativePath::dedup_to_supersets`]
 /// leaves it, or the repository root alone. The paths are scanned in parallel, at most
 /// [`MAX_CONCURRENT_TREE_TASKS`] at once, once the directory nodes their scans would race to
-/// create exist. No scan starts after the first failure, which is the one returned once the
-/// scans in flight have finished.
+/// create exist. No scan starts after the first failure, or once the call is cancelled, and the
+/// failure, `Cancelled` for a cancel, is the one returned once the scans in flight have finished.
 ///
 /// What the scans find stale is discarded, and the unstaged dirty moves they find removed are
 /// returned, once all of them have drained, since a discard clears marks other scans may still be
@@ -1702,6 +1706,10 @@ pub(crate) async fn scan_paths(
     let mut tasks = JoinSet::new();
     let mut failure = None;
     for target in targets {
+        if let Err(cancelled) = check_cancelled() {
+            failure = Some(cancelled.into());
+            break;
+        }
         lore_spawn!(
             tasks,
             scan_path(
@@ -2189,12 +2197,24 @@ async fn report_tree_diffs(
     .await
 }
 
+/// Reports the status of the instance, and with a scan, a check of dirty marks or a reset, stores
+/// the staged tree they leave.
+///
+/// Until it stores anything, a cancel stops it at a check: before a reset drops the staged anchor,
+/// and in the reads, the comparisons and the scans that follow. What it marks it holds in memory
+/// until then, so a stop stores none of it: the staged anchor, the layers' staged pins and the
+/// links' staged states stay as they were, but for a staged anchor a reset dropped, which leaves
+/// nothing staged or marked in the instance. The scans write true modified-time records as they
+/// find files holding the current revision's content. Once they end it takes no cancel: it settles
+/// the links whose marks a check cleared and stores the staged tree and each layer's, which bounds
+/// the stretch by the links settled, the blocks of the staged trees it changed and the layers.
 pub(crate) async fn status(
     repository: Arc<RepositoryContext>,
     paths: Option<Vec<RelativePath>>,
     options: StatusOptions,
 ) -> Result<(), StatusError> {
     if options.reset {
+        check_cancelled()?;
         crate::instance::delete_staged_anchor(&repository)
             .await
             .forward::<StatusError>("dropping staged anchor for status reset")?;
@@ -2436,6 +2456,7 @@ pub(crate) async fn status(
     }
 
     if options.revision_only {
+        check_cancelled()?;
         return Ok(());
     }
 
@@ -2453,6 +2474,8 @@ pub(crate) async fn status(
         current_branch,
     )
     .await?;
+    check_cancelled()?;
+    let _stored_to_its_end = no_cancel();
 
     // Emit the aggregate dirty-node summary for reconciling status runs. For
     // a scan these are the changes detected against the filesystem; for

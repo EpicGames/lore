@@ -4258,7 +4258,8 @@ async fn unclaimed_child(
 /// `states` is the filter verdict for `relative_path`, which each child steps
 /// from rather than folding its whole path.
 ///
-/// Answers whether the tree keeps anything below the directory.
+/// Answers whether the tree keeps anything below the directory, and fails with `Cancelled`, before
+/// it reads the directory, once the call is cancelled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stage_directory(
     operation: Arc<InstanceOperationImpl>,
@@ -4275,6 +4276,7 @@ pub(crate) async fn stage_directory(
     discards: PendingDiscards,
     states: FilterStates,
 ) -> Result<bool, StageError> {
+    check_cancelled()?;
     let (listing, since) = state
         .node_children_with_name_hash_marked(repository.clone(), directory_node)
         .await

@@ -58,6 +58,7 @@ use super::globals_with_token;
 use super::name_the_remote_at;
 use super::online_at;
 use super::served_remote::serve;
+use super::settled;
 use super::stage_and_commit;
 use super::stop_once_at_each;
 use super::working_tree;
@@ -874,6 +875,21 @@ impl MergeSweep<'_> {
             }
         }
     }
+
+    /// Waits for the library's work on the template to end ([`flushed`]), or makes the flush call
+    /// alone ([`settled`]) where the sweep's remote serves the template's repository and so holds
+    /// the template open.
+    async fn template_settled(&self) {
+        if self
+            .served
+            .iter()
+            .any(|&(source, _)| source == self.template)
+        {
+            settled(self.template).await;
+        } else {
+            flushed(self.template).await;
+        }
+    }
 }
 
 /// A stop of a sweep: the site it stopped the call at, whether the call ended as cancelled, whether
@@ -917,7 +933,7 @@ async fn count_merge(
         None,
         "the instance carries no dirty marks"
     );
-    flushed(sweep.template).await;
+    sweep.template_settled().await;
     let (_done_directory, done_root) = copy_of(sweep.template);
     let (events, callback) = recording_callback();
     assert_eq!(
@@ -1349,14 +1365,15 @@ async fn marked_dirty(root: &Path) {
     assert_eq!(marked, 0, "mark a file dirty");
 }
 
-/// Where a merge of every link checks with dirty marks alone staged: as without them, and once more
+/// Where a merge of every link checks with dirty marks alone staged: as without them, once more
 /// before it stores the marks it carries to its commit, which a stop at any later site before the
-/// apply leaves.
+/// apply leaves, and, where it takes no cancel, as its commit marks the carried paths dirty again.
 const MERGE_CARRYING_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 3),
         ("lore-revision/src/commit.rs", 18),
+        ("lore-revision/src/file/dirty.rs", 2),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
         ("lore-storage/src/defragment.rs", 16),
@@ -1437,13 +1454,14 @@ async fn the_sweep_stops_a_revert_before_it_applies() {
     .await;
 }
 
-/// Where a cherry-pick checks with dirty marks alone staged: as without them, and once more before
-/// it stores the marks it carries to its commit, which a stop at any later site before the apply
-/// leaves.
+/// Where a cherry-pick checks with dirty marks alone staged: as without them, once more before it
+/// stores the marks it carries to its commit, which a stop at any later site before the apply
+/// leaves, and, where it takes no cancel, as its commit marks the carried paths dirty again.
 const CHERRY_PICK_CARRYING_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch/merge.rs", 1),
         ("lore-revision/src/commit.rs", 18),
+        ("lore-revision/src/file/dirty.rs", 2),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/cherry_pick.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
@@ -1480,13 +1498,14 @@ async fn the_sweep_stops_a_cherry_pick_carrying_dirty_marks_only_before_it_appli
     .await;
 }
 
-/// Where a revert checks with dirty marks alone staged: as without them, and once more before it
-/// stores the marks it carries to its commit, which a stop at any later site before the apply
-/// leaves.
+/// Where a revert checks with dirty marks alone staged: as without them, once more before it stores
+/// the marks it carries to its commit, which a stop at any later site before the apply leaves, and,
+/// where it takes no cancel, as its commit marks the carried paths dirty again.
 const REVERT_CARRYING_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch/merge.rs", 1),
         ("lore-revision/src/commit.rs", 13),
+        ("lore-revision/src/file/dirty.rs", 2),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/revert.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),

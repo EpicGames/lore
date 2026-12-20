@@ -60,6 +60,7 @@
         "service_state",
         "shared_store",
         "stage_intent",
+        "staging_stops",
         "store",
         "store_error",
         "swfs_record_diff",

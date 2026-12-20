@@ -4,9 +4,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use lore_base::cancellation::NoCancel;
+use lore_base::cancellation::no_cancel;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use serde::Serialize;
@@ -42,6 +45,7 @@ use crate::path::resolve_user_paths;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::repository::is_reserved_node_name;
+use crate::runtime::check_cancelled;
 use crate::state;
 use crate::state::Clear;
 use crate::state::FoundNode;
@@ -189,6 +193,18 @@ pub struct UnstageOptions {
     pub past_filter: bool,
 }
 
+/// Unstages `paths`, the parent's first and each layer's after it, and stores what each leaves
+/// staged.
+///
+/// What it unstages in a repository it holds in memory until it stores that repository's staged
+/// tree, and a cancel stops it at a check before then: before each path and each layer, before each
+/// directory it walks, just before it puts back the first staged link change of that repository,
+/// and once its walk of that repository ends. A stop stores nothing for that repository. Putting a
+/// staged link change back realizes the change at its mount, and from just before the first one
+/// the call takes no cancel until it has stored that repository's staged tree, as the mount and
+/// the staged tree disagree until then: the stretch grows with the paths and directories still to
+/// unstage, the content each link change puts back, the links settled and the blocks of the staged
+/// tree. An unstage with no link change takes no cancel from the end of its walk to that store.
 pub async fn unstage(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -230,6 +246,7 @@ pub(crate) async fn unstage_paths(
     }
 
     for (layer_index, remains) in layer_jobs {
+        check_cancelled()?;
         Box::pin(unstage_from_layer(
             repository.clone(),
             token,
@@ -322,6 +339,8 @@ async fn unstage_parent(
             link_tracker: &link_tracker,
         })
         .await?;
+        check_cancelled()?;
+        let _stored_to_its_end = no_cancel();
 
         // After the discards, which change the linked states, and before the check, which a link
         // settled at its committed pin leaves clear. Without one, a cleared anchor discards all.
@@ -439,6 +458,7 @@ async fn unstage_from_layer(
     // [`unstage_parent`]: an SWFS instance serves links from what is stored when it finalizes.
     let signature = with_operation(repository.file_system(), async |operation| {
         for remain in remains {
+            check_cancelled()?;
             Box::pin(unstage_path(
                 operation.clone(),
                 layer_state.repository.clone(),
@@ -452,6 +472,8 @@ async fn unstage_from_layer(
             ))
             .await?;
         }
+        check_cancelled()?;
+        let _stored_to_its_end = no_cancel();
 
         discard_nodes(&discard).await?;
 
@@ -511,7 +533,8 @@ struct UnstagePaths<'a> {
     link_tracker: &'a Arc<LinkTracker>,
 }
 
-/// Unstage each path in turn, reporting progress while one runs.
+/// Unstage each path in turn, reporting progress while one runs. Fails with `Cancelled` before a
+/// path once the call is cancelled.
 async fn unstage_each_path(args: UnstagePaths<'_>) -> Result<(), UnstageError> {
     let UnstagePaths {
         operation,
@@ -525,6 +548,7 @@ async fn unstage_each_path(args: UnstagePaths<'_>) -> Result<(), UnstageError> {
         link_tracker,
     } = args;
     for relative_path in paths {
+        check_cancelled()?;
         let relative_path = relative_path.clone();
 
         lore_debug!("Unstage options: {:?}", options);
@@ -870,7 +894,8 @@ async fn resolve_unstage_target(
     }))
 }
 
-/// Each child of `at`'s path steps from the verdict `states` carries.
+/// Each child of `at`'s path steps from the verdict `states` carries. Fails with `Cancelled`,
+/// before it lists the directory, once the call is cancelled.
 #[allow(clippy::too_many_arguments)]
 async fn unstage_directory(
     operation: Arc<InstanceOperationImpl>,
@@ -895,6 +920,7 @@ async fn unstage_directory(
         repository.id
     );
 
+    check_cancelled()?;
     let mut children = StateNodeChildrenWithNameIterator::new(
         state_staged.clone(),
         repository.clone(),
@@ -1268,6 +1294,7 @@ async fn unstage_node(
                 path: node_path.clone(),
                 node: node_id,
             };
+            discard.begin_link_reset()?;
             if relinked {
                 link::reset::reset_staged_relink(
                     &operation,
@@ -1440,6 +1467,7 @@ async fn unstage_node(
             // A link added and replaced before it was committed has nothing to restore.
             queue_discard(&discard, &repository, &state_staged, node_id);
         } else if was_staged_delete {
+            discard.begin_link_reset()?;
             link::reset::reset_staged_remove_link(
                 &operation,
                 NodeMapping {
@@ -1823,7 +1851,8 @@ struct LinkDiscard<'a> {
 ///
 /// Where `view` carries the states of the walk at `relative_path` ([`view_below`]), a descendant
 /// the view excludes stays staged, as the walk leaves it, and so does every directory above it.
-/// Returns whether anything below stays staged.
+/// Returns whether anything below stays staged. Fails with `Cancelled`, before it reads a
+/// directory, once the call is cancelled.
 fn demote_subnodes_to_dirty<'a>(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -1834,6 +1863,7 @@ fn demote_subnodes_to_dirty<'a>(
     links: LinkDiscard<'a>,
 ) -> Pin<Box<dyn Future<Output = Result<bool, UnstageError>> + Send + 'a>> {
     Box::pin(async move {
+        check_cancelled()?;
         let mut kept = false;
         let block_index = NodeBlock::index(node_id);
         let node_index = Node::index(node_id);
@@ -1956,6 +1986,7 @@ async fn discard_staged_add(
 ) -> Result<(), UnstageError> {
     lore_debug!("Discarding staged add {}", at.node);
     if node.is_link() {
+        discard.begin_link_reset()?;
         link::reset::reset_staged_add_link(
             operation,
             at.clone(),
@@ -2004,17 +2035,35 @@ async fn discard_staged_add(
     Ok(())
 }
 
-/// The nodes an unstage discards once it ends, by the repository and the state holding them.
+/// What the unstage of one repository leaves to its end: the nodes it discards, by the repository
+/// and the state holding them, and the stretch it takes no cancel in once it puts a staged link
+/// change back.
 #[derive(Default)]
-struct Discards(parking_lot::Mutex<Vec<(crate::link::LinkedState, Vec<NodeID>)>>);
+struct Discards {
+    queued: parking_lot::Mutex<Vec<(crate::link::LinkedState, Vec<NodeID>)>>,
+    link_reset: OnceLock<NoCancel>,
+}
 
 impl Discards {
     /// Whether `node_id` of `state` is queued, so it is counted as discarded, not unstaged.
     fn holds(&self, state: &Arc<State>, node_id: NodeID) -> bool {
-        self.0
+        self.queued
             .lock()
             .iter()
             .any(|((_, holding), nodes)| Arc::ptr_eq(holding, state) && nodes.contains(&node_id))
+    }
+
+    /// Starts the stretch the unstage takes no cancel in, where it has not started, just before
+    /// a staged link change is put back at its mount: from there the mount and the staged tree
+    /// disagree until the staged tree is stored. The stretch lasts until these are dropped, once
+    /// the unstage of the repository returns. Fails with `Cancelled`, starting nothing, where the
+    /// call is cancelled before the stretch starts.
+    fn begin_link_reset(&self) -> Result<(), UnstageError> {
+        if self.link_reset.get().is_none() {
+            check_cancelled()?;
+            self.link_reset.get_or_init(no_cancel);
+        }
+        Ok(())
     }
 }
 
@@ -2024,7 +2073,7 @@ fn queue_discard(
     state: &Arc<State>,
     node_id: NodeID,
 ) {
-    let mut discards = discard.0.lock();
+    let mut discards = discard.queued.lock();
     match discards
         .iter_mut()
         .find(|((_, holding), _)| Arc::ptr_eq(holding, state))
@@ -2036,7 +2085,7 @@ fn queue_discard(
 
 // TODO(vri): UCS-12299 - Unify codepaths to discard nodes
 async fn discard_nodes(discard: &Discards) -> Result<(), UnstageError> {
-    let discards = std::mem::take(&mut *discard.0.lock());
+    let discards = std::mem::take(&mut *discard.queued.lock());
     for ((repository, state), nodes) in discards {
         lore_debug!(
             "Discarding {} nodes in repository {}",

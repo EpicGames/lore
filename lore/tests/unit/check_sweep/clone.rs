@@ -53,6 +53,7 @@ use lore_revision::util::path::RelativePath;
 use super::Recorded;
 use super::add_and_commit_link;
 use super::assert_completed_once;
+use super::at_rest;
 use super::by_file;
 use super::distinct_sites;
 use super::globals_at;
@@ -61,6 +62,7 @@ use super::online_at;
 use super::served_remote::ServedRecords;
 use super::served_remote::ServedRemote;
 use super::served_remote::serve;
+use super::settled;
 use super::stage_and_commit;
 use super::stage_and_commit_with;
 use super::stop_once_at_each;
@@ -605,34 +607,6 @@ async fn carry_on_after_clone(
     std::fs::write(target.join(ROOT_FILE), "changed after a stop").expect("change a file");
     stage_and_commit_with(online_at(target), "after a stop").await;
     settled(target).await;
-}
-
-/// Makes the flush call at `root`, which waits for the work the library runs after calls, such as
-/// the flush after a status, unless a flush call another test makes at the same time has taken
-/// that work over.
-async fn settled(root: &Path) {
-    let flushed = lore::repository::flush(
-        globals_at(root),
-        lore::repository::LoreRepositoryFlushArgs {},
-        None,
-    )
-    .await;
-    assert_eq!(flushed, 0, "the flush of the library's work");
-}
-
-/// Waits until no command of this process holds the instance at `root`, the flush the library runs
-/// after a status on it included, by opening the instance alone, so that a copy of the instance
-/// reads it as it rests.
-async fn at_rest(root: &Path) {
-    let execution = lore::call::setup_execution(globals_at(root), None);
-    LORE_CONTEXT
-        .scope(execution, async {
-            let token = repository::RepositoryWriteToken::acquire(root).await;
-            repository::load_and_connect_exclusive(root, token)
-                .await
-                .expect("open the instance alone");
-        })
-        .await;
 }
 
 /// The target of run `run` of a sweep under `root`: a copy of the instance `over` where given, which

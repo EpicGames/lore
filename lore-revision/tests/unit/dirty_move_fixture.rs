@@ -234,6 +234,14 @@ pub async fn statused(
     instance: &TestRepository,
     options: lore_revision::repository::status::StatusOptions,
 ) {
+    record_branch_metadata(instance).await;
+    lore_revision::repository::status::status_boxed(instance.repository.clone(), None, options)
+        .await
+        .expect("the status");
+}
+
+/// Records the metadata of the instance's branch, which a status reads.
+pub async fn record_branch_metadata(instance: &TestRepository) {
     let (_, branch) = lore_revision::instance::load_current_anchor_boxed(&instance.repository)
         .await
         .expect("the current anchor");
@@ -255,9 +263,6 @@ pub async fn statused(
     lore_revision::branch::mutable_store_metadata(instance.repository.clone(), branch, hash)
         .await
         .expect("the branch metadata recorded");
-    lore_revision::repository::status::status_boxed(instance.repository.clone(), None, options)
-        .await
-        .expect("the status");
 }
 
 /// Asserts that the instance's staged tree, where it holds one, marks no node dirty with an action

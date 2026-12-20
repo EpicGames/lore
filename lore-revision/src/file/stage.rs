@@ -699,8 +699,9 @@ impl TargetDirectories {
 ///
 /// The shared ancestors exist by now and the targets are disjoint, so every remaining
 /// creation is single-writer or a distinct sibling, which `node_add` publishes with an
-/// atomic CAS prepend. Reports the first failure, having stopped spawning at it; what is
-/// already in flight is the caller's to drain.
+/// atomic CAS prepend. Reports the first failure, having stopped spawning at it, and `Cancelled`
+/// where the call is cancelled before a walk is spawned; what is already in flight is the caller's
+/// to drain.
 async fn spawn_target_walks(
     walk: &StageWalk,
     antichain: Vec<RelativePath>,
@@ -711,6 +712,10 @@ async fn spawn_target_walks(
     let mut failure = None;
     let mut directories = TargetDirectories::default();
     for target in antichain {
+        if let Err(cancelled) = check_cancelled() {
+            failure = Some(cancelled.into());
+            break;
+        }
         let walk_path = walk.walk(target, ancestors);
         let known = match directories.known(&walk_path.at, &walk_path.remainder).await {
             Ok(known) => known,
@@ -867,6 +872,10 @@ async fn spawn_layer_walks(
 ) -> Option<StageError> {
     let mut failure = None;
     for (layer_index, remain) in layer_paths {
+        if let Err(cancelled) = check_cancelled() {
+            failure = Some(cancelled.into());
+            break;
+        }
         let (layer, layer_state) = &layers[layer_index];
         if let Err(err) = stage_into_single_layer(
             walk.operation.clone(),
@@ -1014,6 +1023,15 @@ async fn mark_through_provider_diff(
 ///
 /// Where it saves the State, the stage first sweeps the slots its walks left detached or in
 /// flight, once every walk drained, as nothing else frees them.
+///
+/// What it stages it holds in memory until its walks end, and a cancel stops it at a check before
+/// then: before each path it resolves, each target or layer it walks, and each directory a walk
+/// reads. A stop stores nothing: the staged anchor and the layers' staged pins stay as they were.
+/// Names whose case a stage with case handling changed on disk stay changed, and the walks write
+/// modified-time records as they find files holding the current revision's content, each of which
+/// is true. Once the walks end it takes no cancel: it settles the links the walks changed and
+/// stores the staged tree and each layer's, which bounds the stretch by the links settled, the
+/// blocks of the staged trees it changed and the layers.
 pub async fn stage(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1198,6 +1216,8 @@ pub async fn stage(
         Ok::<_, StageError>((diff_discarded, main_count, staged_layers))
     })
     .await?;
+    check_cancelled()?;
+    let _stored_to_its_end = no_cancel();
     let (diff_discarded, main_count, staged_layers) = walked;
 
     let queued = discards.take();
@@ -1374,7 +1394,8 @@ struct RoutedTargets {
 ///
 /// A failure is the first to land rather than the first in input order, and does
 /// not return until every resolution in flight has finished, since each is
-/// reading state it has to finish reading.
+/// reading state it has to finish reading. A cancel of the call is a failure
+/// before the next path is resolved.
 async fn route_and_resolve_targets(
     repository: &Arc<RepositoryContext>,
     state_current: &Arc<State>,
@@ -1398,6 +1419,10 @@ async fn route_and_resolve_targets(
 
     for path in paths.as_slice().iter() {
         if failure.is_some() {
+            break;
+        }
+        if let Err(cancelled) = check_cancelled() {
+            failure = Some(cancelled.into());
             break;
         }
         let Some(relative_path) = normalize_stage_path(repository, path).await else {
@@ -1990,6 +2015,10 @@ async fn refuse_moving_onto_a_merge_copy(
 ///
 /// One operation covers the move: measuring the target and staging the directory it lands in both
 /// read the working tree, and a filesystem holds one operation at a time.
+///
+/// The move is marked in memory, and a cancel stops it before it is stored, which leaves the staged
+/// changes as they were. From there it takes no cancel: it stores the staged tree, a stretch bounded
+/// by the blocks of the tree the move changed.
 #[allow(clippy::too_many_arguments)]
 pub async fn stage_move(
     repository: Arc<RepositoryContext>,
@@ -2223,6 +2252,8 @@ pub async fn stage_move(
     // TODO(vri): UCS-18009 - Implement stage move for linked changes
     // Serialize all staged links states recursively
 
+    check_cancelled()?;
+    let _stored_to_its_end = no_cancel();
     let count = LoreFileStageCountData::new(stats.clone());
     event::LoreEvent::FileStageEnd(LoreFileStageEndEventData { count }).send();
 

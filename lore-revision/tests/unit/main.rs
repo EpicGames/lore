@@ -146,6 +146,7 @@ mod stage {
     }
 }
 mod stage_intent;
+mod staging_stops;
 #[allow(dead_code, unused_imports)]
 mod state {
     mod fixture;

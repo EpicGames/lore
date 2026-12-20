@@ -42,6 +42,7 @@ use lore_revision::util::config::SaveableConfig;
 use lore_revision::util::path::RelativePath;
 
 use crate::call::armed;
+use crate::call::armed_on_ordinary_instance;
 use crate::call::missing_repository;
 use crate::call::no_repository_call;
 use crate::call::open_without_waiting;
@@ -1291,7 +1292,7 @@ async fn status_local(
         // Scan and check_dirty persist refreshed dirty flags in the staged
         // state and reset drops the staged anchor; all require write capability
         // (same pattern as verify_state + heal).
-        repository_call_write(
+        armed_on_ordinary_instance(repository_call_write(
             globals,
             callback,
             args,
@@ -1308,7 +1309,7 @@ async fn status_local(
                 };
                 status_impl(repository, args.paths, options)
             },
-        )
+        ))
         .await
     } else {
         repository_call_read(globals, callback, args, status, move |repository, args| {

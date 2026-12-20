@@ -3225,7 +3225,21 @@ pub type LoreFileStageArgs = crate::file::LoreFileStageArgs;
 
 /// Stage files for the next commit.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path it resolves, each path and layer it walks and each directory a walk
+/// lists, and once its walks end. Stopped there, it stages nothing: the staged changes and dirty
+/// marks of the instance and of its layers stay as they were, and the `LORE_EVENT_FILE_STAGE_FILE`
+/// events it sent name changes it did not store. A stage with `case_change` can leave the spellings
+/// it merged or renamed on disk as they are, and the call can leave modified-time records for files
+/// it found holding the current revision's content. The directories in flight finish first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Once its walks end it takes no cancel:
+/// it settles the links the walks changed and stores the staged changes of the instance and of each
+/// layer, which the links settled, the staged changes it changed and the layers bound. Events sent
+/// before the cancel are still delivered. On a virtual instance the call does not take a cancel
+/// yet.
 ///
 /// # Events
 ///
@@ -3262,7 +3276,21 @@ pub extern "C" fn lore_file_stage(
 
 /// Asynchronous version of `lore_file_stage`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path it resolves, each path and layer it walks and each directory a walk
+/// lists, and once its walks end. Stopped there, it stages nothing: the staged changes and dirty
+/// marks of the instance and of its layers stay as they were, and the `LORE_EVENT_FILE_STAGE_FILE`
+/// events it sent name changes it did not store. A stage with `case_change` can leave the spellings
+/// it merged or renamed on disk as they are, and the call can leave modified-time records for files
+/// it found holding the current revision's content. The directories in flight finish first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Once its walks end it takes no cancel:
+/// it settles the links the walks changed and stores the staged changes of the instance and of each
+/// layer, which the links settled, the staged changes it changed and the layers bound. Events sent
+/// before the cancel are still delivered. On a virtual instance the call does not take a cancel
+/// yet.
 ///
 /// # Events
 ///
@@ -3393,7 +3421,15 @@ pub type LoreFileStageMoveArgs = crate::file::LoreFileStageMoveArgs;
 
 /// Stage a file move (rename) operation for commit.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops once it has marked the move, before it stores it. Stopped there, it stages nothing: the
+/// staged changes and dirty marks of the instance stay as they were. Marking the move, which grows
+/// with what a moved directory holds, bounds the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// From there it takes no cancel: it stores the staged changes, which the staged changes it changed
+/// bound. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3428,7 +3464,15 @@ pub extern "C" fn lore_file_stage_move(
 
 /// Asynchronous version of `lore_file_stage_move`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops once it has marked the move, before it stores it. Stopped there, it stages nothing: the
+/// staged changes and dirty marks of the instance stay as they were. Marking the move, which grows
+/// with what a moved directory holds, bounds the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// From there it takes no cancel: it stores the staged changes, which the staged changes it changed
+/// bound. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3465,7 +3509,17 @@ pub type LoreFileDirtyArgs = crate::file::LoreFileDirtyArgs;
 
 /// Mark files as dirty in the staged state without staging their content.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path and each layer it marks and each directory it walks, before it stores a
+/// layer's marks, and once it has marked every path. Stopped there, it marks and clears nothing in
+/// the instance or a layer it had not stored: the instance's marks are stored after every layer's,
+/// so a stop can leave the marks of the layers stored before it. The directories in flight finish
+/// first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Storing the marks of a
+/// layer, and those of the instance, takes no cancel, and the staged changes it changed bound each.
+/// On a virtual instance the call does not take a cancel yet.
 ///
 /// Action is determined by checking filesystem existence and current revision state
 /// (modify, add, delete, or revert-add). Respects ignore and view filters. With `check_dirty`, a
@@ -3506,7 +3560,17 @@ pub extern "C" fn lore_file_dirty(
 
 /// Asynchronous version of `lore_file_dirty`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path and each layer it marks and each directory it walks, before it stores a
+/// layer's marks, and once it has marked every path. Stopped there, it marks and clears nothing in
+/// the instance or a layer it had not stored: the instance's marks are stored after every layer's,
+/// so a stop can leave the marks of the layers stored before it. The directories in flight finish
+/// first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Storing the marks of a
+/// layer, and those of the instance, takes no cancel, and the staged changes it changed bound each.
+/// On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3541,7 +3605,15 @@ pub type LoreFileDirtyMoveArgs = crate::file::LoreFileDirtyMoveArgs;
 
 /// Mark a file as dirty-moved from one path to another in the staged state.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops once it has marked the move, before it stores it. Stopped there, it marks nothing: the
+/// staged changes and dirty marks of the instance stay as they were. Marking the move, which grows
+/// with what a moved directory holds, bounds the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// From there it takes no cancel: it stores the staged changes, which the staged changes it changed
+/// bound. On a virtual instance the call does not take a cancel yet.
 ///
 /// Updates the source node's parent/name and flags it with `DirtyMove`, propagating
 /// `Dirty` to both the old and new parent directories. For directories, the move
@@ -3589,7 +3661,15 @@ pub extern "C" fn lore_file_dirty_move(
 
 /// Asynchronous version of `lore_file_dirty_move`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops once it has marked the move, before it stores it. Stopped there, it marks nothing: the
+/// staged changes and dirty marks of the instance stay as they were. Marking the move, which grows
+/// with what a moved directory holds, bounds the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// From there it takes no cancel: it stores the staged changes, which the staged changes it changed
+/// bound. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3627,7 +3707,14 @@ pub type LoreFileDirtyCopyArgs = crate::file::LoreFileDirtyCopyArgs;
 
 /// Mark a file as dirty-copied from one path to another in the staged state.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops once it has marked the copy, before it stores it. Stopped there, it marks nothing: the
+/// staged changes and dirty marks of the instance stay as they were. From there it takes no cancel:
+/// it stores the staged changes, which the staged changes it changed bound. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// Creates a new destination node flagged `DirtyCopy`; the source node is unchanged.
 /// No filesystem access is performed.
@@ -3656,7 +3743,14 @@ pub extern "C" fn lore_file_dirty_copy(
 
 /// Asynchronous version of `lore_file_dirty_copy`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops once it has marked the copy, before it stores it. Stopped there, it marks nothing: the
+/// staged changes and dirty marks of the instance stay as they were. From there it takes no cancel:
+/// it stores the staged changes, which the staged changes it changed bound. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3684,7 +3778,25 @@ pub type LoreFileUnstageArgs = crate::file::LoreFileUnstageArgs;
 
 /// Remove files from the staging area without discarding local changes.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path and each layer it unstages, before each directory it walks, just before
+/// it puts back the first staged link change of the instance or of a layer, and once its walk of
+/// the instance or of a layer ends. Stopped there, it stores nothing for the instance or for the
+/// layer it was unstaging: their staged changes stay as they were. The instance is unstaged before
+/// its layers, so a stop at a layer leaves what the call stored for the instance and for the layers
+/// before it. Putting a staged link change back removes the link's files from its mount for a
+/// staged link add, and puts the link's content back at its mount as the current revision holds it
+/// for any other link change. From just before it puts back the first, the call takes no cancel
+/// until it has stored the staged changes of the instance or layer that holds the link: until then
+/// the mount and the staged changes disagree. That stretch grows with the paths and directories
+/// still to unstage, the files each link change writes or removes at its mount, the links settled
+/// and the staged changes it changed, and bounds the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// An unstage with no link change takes no cancel from the end of its walk until it has stored the
+/// staged changes. Events sent before the cancel are still delivered. On a virtual instance the
+/// call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3720,7 +3832,25 @@ pub extern "C" fn lore_file_unstage(
 
 /// Asynchronous version of `lore_file_unstage`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path and each layer it unstages, before each directory it walks, just before
+/// it puts back the first staged link change of the instance or of a layer, and once its walk of
+/// the instance or of a layer ends. Stopped there, it stores nothing for the instance or for the
+/// layer it was unstaging: their staged changes stay as they were. The instance is unstaged before
+/// its layers, so a stop at a layer leaves what the call stored for the instance and for the layers
+/// before it. Putting a staged link change back removes the link's files from its mount for a
+/// staged link add, and puts the link's content back at its mount as the current revision holds it
+/// for any other link change. From just before it puts back the first, the call takes no cancel
+/// until it has stored the staged changes of the instance or layer that holds the link: until then
+/// the mount and the staged changes disagree. That stretch grows with the paths and directories
+/// still to unstage, the files each link change writes or removes at its mount, the links settled
+/// and the staged changes it changed, and bounds the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// An unstage with no link change takes no cancel from the end of its walk until it has stored the
+/// staged changes. Events sent before the cancel are still delivered. On a virtual instance the
+/// call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6287,7 +6417,28 @@ pub type LoreRepositoryStatusArgs = crate::repository::LoreRepositoryStatusArgs;
 
 /// Show the working directory status, including staged, dirty, and conflicted files.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops a call with `scan`, `check_dirty` or `reset` set, as `lore_cancel` describes, and
+/// the call completes with `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another
+/// call of the process that changes the instance, for another call or process to let go of the
+/// instance or of one of its stores, and for the connection to the remote to be established as it
+/// opens the instance. It also stops before `reset` drops the staged changes of the instance, while
+/// its query of the branch's remote latest waits to be sent again after the remote asked it to slow
+/// down or while the connection reconnects, before each path it scans, each directory it counts and
+/// each step of the comparison of the staged changes, once its scans end, and with `revision_only`
+/// once it has reported the revision. Stopped there, it stores nothing: the staged changes and
+/// dirty marks of the instance, of its layers and of its links stay as they were. Once `reset` has
+/// dropped the staged changes of the instance, a stop leaves nothing staged and no file marked
+/// dirty in the instance, while its layers keep theirs, and files changed on disk stay unmarked
+/// until a status with `scan` finds them again. It can leave modified-time records for files it
+/// found holding the current revision's content. The scans of the paths in flight, the reads of the
+/// stores and the requests to the remote up to that point finish first, which bounds the time from
+/// the cancel to `LORE_EVENT_COMPLETE`. Once its scans end it takes no cancel: it settles the links
+/// whose dirty marks `check_dirty` cleared and stores the staged changes of the instance and of
+/// each layer, which the links settled, the staged changes it changed and the layers bound. Events
+/// sent before the cancel are still delivered.
+///
+/// The call does not take a cancel yet without `scan`, `check_dirty` and `reset`, or on a virtual
+/// instance.
 ///
 /// # Events
 ///
@@ -6321,7 +6472,28 @@ pub extern "C" fn lore_repository_status(
 
 /// Asynchronous version of `lore_repository_status`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops a call with `scan`, `check_dirty` or `reset` set, as `lore_cancel` describes, and
+/// the call completes with `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another
+/// call of the process that changes the instance, for another call or process to let go of the
+/// instance or of one of its stores, and for the connection to the remote to be established as it
+/// opens the instance. It also stops before `reset` drops the staged changes of the instance, while
+/// its query of the branch's remote latest waits to be sent again after the remote asked it to slow
+/// down or while the connection reconnects, before each path it scans, each directory it counts and
+/// each step of the comparison of the staged changes, once its scans end, and with `revision_only`
+/// once it has reported the revision. Stopped there, it stores nothing: the staged changes and
+/// dirty marks of the instance, of its layers and of its links stay as they were. Once `reset` has
+/// dropped the staged changes of the instance, a stop leaves nothing staged and no file marked
+/// dirty in the instance, while its layers keep theirs, and files changed on disk stay unmarked
+/// until a status with `scan` finds them again. It can leave modified-time records for files it
+/// found holding the current revision's content. The scans of the paths in flight, the reads of the
+/// stores and the requests to the remote up to that point finish first, which bounds the time from
+/// the cancel to `LORE_EVENT_COMPLETE`. Once its scans end it takes no cancel: it settles the links
+/// whose dirty marks `check_dirty` cleared and stores the staged changes of the instance and of
+/// each layer, which the links settled, the staged changes it changed and the layers bound. Events
+/// sent before the cancel are still delivered.
+///
+/// The call does not take a cancel yet without `scan`, `check_dirty` and `reset`, or on a virtual
+/// instance.
 ///
 /// # Events
 ///

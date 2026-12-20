@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 use futures::future::Either;
+use lore_base::cancellation::NoCancel;
+use lore_base::cancellation::no_cancel;
 use lore_error_set::prelude::*;
 use smallvec::SmallVec;
 
@@ -55,6 +57,7 @@ use crate::node::SiblingCycleGuard;
 use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
 use crate::repository::is_reserved_node_name;
+use crate::runtime::check_cancelled;
 use crate::stage::DirectoryChildren;
 use crate::stage::KnownChild;
 use crate::stage::LoreFileStageBeginEventData;
@@ -318,6 +321,8 @@ struct Marked {
     /// The staged tree, where its signature differs from the current revision's and from the one
     /// the instance had staged: only such a tree is anchored.
     changed: Option<Arc<State>>,
+    /// Keeps the call from taking a cancel until the staged anchor is written or dropped.
+    _stored_to_its_end: NoCancel,
 }
 
 impl Marked {
@@ -334,6 +339,12 @@ impl Marked {
 
 /// [`dirty_relative_paths_in_operation`] settling each file both the working tree and the current
 /// revision hold by `C`, leaving the staged anchor to the caller.
+///
+/// What it marks in the parent's tree it holds in memory, and a cancel stops it at a check before
+/// it is anchored: before each path and each layer it marks, in the walks, and once they all end.
+/// A stop leaves the staged anchor as it was, and the staged pin of each layer not yet stored
+/// ([`dirty_into_layer`]). Once it answers, the call takes no cancel until the answer is dropped,
+/// which the caller does once it wrote or dropped the staged anchor.
 async fn mark_paths_in_operation<C: FileCheck>(
     operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
@@ -418,6 +429,7 @@ async fn mark_paths_in_operation<C: FileCheck>(
     };
 
     for (layer_index, remains) in layer_jobs {
+        check_cancelled()?;
         dirty_into_layer::<C>(
             operation,
             repository.clone(),
@@ -427,6 +439,7 @@ async fn mark_paths_in_operation<C: FileCheck>(
         .await?;
     }
 
+    check_cancelled()?;
     // Current is never anchored as staged, and matching either input state
     // means nothing was dirtied.
     let changed =
@@ -435,6 +448,7 @@ async fn mark_paths_in_operation<C: FileCheck>(
         signature,
         current_revision,
         changed,
+        _stored_to_its_end: no_cancel(),
     })
 }
 
@@ -608,6 +622,10 @@ async fn staged_apart(
 ///
 /// A staged tree left holding nothing, as a cleared mark or a discarded add can leave it, is stored
 /// as no staged revision ([`layer::store_staged_or_clear`]). A dry run stores nothing.
+///
+/// A cancel stops it before each path it marks, in the walk, and once more before it stores the
+/// layer's staged tree, which leaves the layer as it was. The store takes no cancel, a stretch
+/// bounded by the blocks of the layer's staged tree the marks changed.
 async fn dirty_into_layer<C: FileCheck>(
     operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
@@ -656,6 +674,7 @@ async fn dirty_into_layer<C: FileCheck>(
     .await;
 
     for remain in remains {
+        check_cancelled()?;
         let path = mount_path.join(remain.as_str());
         dirty_named_path(&walk, source_root, remain, &path).await?;
     }
@@ -681,6 +700,8 @@ async fn dirty_into_layer<C: FileCheck>(
     let token = repository
         .try_write_token()
         .expect("dirty requires write access");
+    check_cancelled()?;
+    let _stored_to_its_end = no_cancel();
     let signature = layer::store_staged_or_clear(repository.clone(), token, layer, &layer_state)
         .await
         .forward::<DirtyError>("Failed to store layer staged state")?;
@@ -794,6 +815,7 @@ pub(crate) async fn dirty_drawn_paths_in<C: FileCheck>(
     let source_root = dirty_nodes_below(&walk, root, source_path).await;
 
     for (names, path) in paths {
+        check_cancelled()?;
         dirty_named_path(&walk, source_root, names, path).await?;
     }
     repin_dirty_links(&walk).await?;
@@ -2545,7 +2567,8 @@ async fn dirty_delete_node(
 /// Marks the children of `deleted` deleted as [`dirty_delete`] does, each the view keeps, the
 /// directory standing at `path`, where the view answers `states`, unless it went back elsewhere,
 /// and then a deferred directory where it marked a child. Answers whether the directory is marked.
-/// Only a directory below takes another box.
+/// Only a directory below takes another box. Fails with `Cancelled`, before it reads the
+/// directory's children, once the call is cancelled.
 fn dirty_delete_below<'a>(
     walk: &'a DirtyWalk,
     deleted: DeletedDirectory,
@@ -2554,6 +2577,7 @@ fn dirty_delete_below<'a>(
     name: &'a mut String,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, DirtyError>> + Send + 'a>> {
     Box::pin(async move {
+        check_cancelled()?;
         let DirtyWalk {
             repository,
             state_staged: state,
@@ -3106,7 +3130,8 @@ const SEARCHED_CHILDREN: usize = 8;
 /// replaced node it marks, drops the mark first, as the mark may free a node only marked added.
 ///
 /// Where the walk cleared a mark while in the directory, the directory's mark is settled last,
-/// as `parent` says it was reached ([`settle_directory`]).
+/// as `parent` says it was reached ([`settle_directory`]). Fails with `Cancelled`, before it lists
+/// the directory, once the call is cancelled.
 #[lore_macro::test_pub]
 fn dirty_directory<'a, C: FileCheck>(
     walk: &'a CheckedWalk<C>,
@@ -3116,6 +3141,7 @@ fn dirty_directory<'a, C: FileCheck>(
     (states, moved_here): (FilterStates, bool),
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DirtyError>> + Send + 'a>> {
     Box::pin(async move {
+        check_cancelled()?;
         let cleared = walk.stats.clear_count.load(Ordering::Relaxed);
         let entries = directory_entries(walk, dir_path).await?;
         let mut listed = if entries.len() > SEARCHED_CHILDREN {
@@ -4368,6 +4394,9 @@ async fn stage_moved_directory(
 /// Saves `state` as the staged tree on top of `current_revision`, storing the staged anchor
 /// where it differs from that revision; answers its signature.
 ///
+/// A call cancelled before it starts fails with `Cancelled` and stores nothing. From there it takes
+/// no cancel, a stretch bounded by the blocks of the staged tree the marks changed.
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn save_staged<'a>(
@@ -4376,6 +4405,8 @@ fn save_staged<'a>(
     current_revision: Hash,
 ) -> impl Future<Output = Result<Hash, DirtyError>> + 'a {
     async move {
+        check_cancelled()?;
+        let _stored_to_its_end = no_cancel();
         let signature = serialize_staged(repository, state, current_revision)?
             .await
             .forward::<DirtyError>("Failed to serialize staged revision state")?;

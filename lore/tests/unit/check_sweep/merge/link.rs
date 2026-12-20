@@ -106,6 +106,7 @@ async fn linked_instance(root: &Path, unbranched: &Path, feature: BranchId, work
         )
         .await;
     }
+    flushed(root).await;
 }
 
 /// An instance under `root` whose default branch and [`FEATURE`] each changed files of its own
@@ -163,7 +164,6 @@ async fn instance_with_link(root: &Path, conflicting: bool, work: LinkWork) -> I
     .await;
     write_main_changes(&instance, conflicting);
     stage_and_commit(&instance, "main").await;
-    flushed(&linked).await;
     InstanceWithLink {
         _remote: remote,
         instance,
@@ -360,10 +360,11 @@ async fn the_sweep_stops_a_merge_start_of_a_link_alone_out_of_reach_before_it_re
 
 /// Where the abort of every link's merge, made after a merge of the link alone, checks: before it
 /// aborts the merges of the links alone; where it takes no cancel, before the first write of the
-/// link's abort, and the diff it rolls the link back with.
+/// link's abort, the diff it rolls the link back with, and its unstage of the link.
 const ABORT_LINK_ALONE_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch/merge.rs", 2),
+        ("lore-revision/src/file/unstage.rs", 4),
         ("lore-revision/src/state/diff.rs", 4),
     ],
     cancelled: &[("lore-revision/src/branch/merge.rs", 1)],
@@ -385,10 +386,12 @@ async fn the_sweep_stops_a_merge_abort_after_a_merge_of_a_link_alone_before_it_w
 }
 
 /// Where the abort of the link's merge alone, made after a merge of the link alone, checks: before
-/// its first write; where it takes no cancel, the diff it rolls the link back with.
+/// its first write; where it takes no cancel, the diff it rolls the link back with and its unstage
+/// of the link.
 const ABORT_OF_THE_LINK_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/file/unstage.rs", 4),
         ("lore-revision/src/state/diff.rs", 4),
     ],
     cancelled: &[("lore-revision/src/branch/merge.rs", 1)],

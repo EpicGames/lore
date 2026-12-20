@@ -4447,10 +4447,10 @@ async fn a_reset_cancelled_before_it_reads_another_mount_of_a_link_fails_as_canc
 }
 
 /// A reset of two staged link adds, each with its content at its mount, beside a staged edit it
-/// leaves, takes no cancel while it puts the links back. Cancelled at the last check it makes
-/// there, in the diff of the second link once the first is put back, it puts back the second and
-/// stores the staged tree that drops both and keeps the edit, then fails as cancelled at its next
-/// check and checks nothing more.
+/// leaves, takes no cancel while it puts the links back. Cancelled at the last check of the second
+/// link's diff, once the first is put back, it puts back the second and stores the staged tree that
+/// drops both and keeps the edit, then fails as cancelled at its first check once it has stored
+/// that tree and checks nothing more.
 #[tokio::test]
 async fn a_reset_cancelled_while_it_puts_back_two_staged_links_puts_back_both_before_it_stops() {
     use lore_base::cancellation::test_util;
@@ -4504,11 +4504,15 @@ async fn a_reset_cancelled_while_it_puts_back_two_staged_links_puts_back_both_be
                 .iter()
                 .position(|site| in_source(site, &Path::new("src").join("file").join("reset.rs")))
                 .expect("the reset checks again once it has put the links back");
+        let in_last_diff = sites[..through_put_back]
+            .iter()
+            .rposition(|site| in_source(site, &diff))
+            .expect("the reset diffs a link before it checks again");
 
         stage_links().await;
         let call = lore_revision::runtime::Cancellation::new();
         let held_at_stop = Arc::new(AtomicUsize::new(0));
-        let stopping = test_util::start_sweep_with(&call, through_put_back, {
+        let stopping = test_util::start_sweep_with(&call, in_last_diff + 1, {
             let held_at_stop = held_at_stop.clone();
             let root = fixture.path.clone();
             move |cancellation| {
@@ -4525,11 +4529,10 @@ async fn a_reset_cancelled_while_it_puts_back_two_staged_links_puts_back_both_be
         let stopped = reset_to_in_call(&fixture, &mounts, "", call).await;
         test_util::end_sweep(&stopping);
 
-        assert!(
-            stopping
-                .stopped_at()
-                .is_some_and(|site| in_source(&site, &diff)),
-            "the cancel comes at a check of a link's diff"
+        assert_eq!(
+            stopping.stopped_at(),
+            Some(sites[in_last_diff]),
+            "the cancel comes at the last check of the second link's diff"
         );
         assert_eq!(
             held_at_stop.load(Ordering::Relaxed),
@@ -4567,7 +4570,8 @@ async fn a_reset_cancelled_while_it_puts_back_two_staged_links_puts_back_both_be
         assert_eq!(
             stopping.sites(),
             sites[..=through_put_back],
-            "the reset stops at its first check once the links are put back and checks nothing more"
+            "the reset stops at its first check once it has stored the staged tree and checks nothing \
+             more"
         );
     })
     .await;

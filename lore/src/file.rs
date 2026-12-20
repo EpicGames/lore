@@ -729,7 +729,7 @@ fn stage_local(
     args: LoreFileStageArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -745,7 +745,7 @@ fn stage_local(
 
             file::stage::stage(repository, &token, args.paths, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for staging one or more files as merge resolutions.
@@ -853,7 +853,7 @@ fn stage_move_local(
     args: LoreFileStageMoveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -871,7 +871,7 @@ fn stage_move_local(
 
             file::stage::stage_move(repository, &token, from, to, options).await
         },
-    )
+    ))
 }
 
 // ---- Dirty API ----
@@ -907,7 +907,7 @@ fn dirty_local(
     args: LoreFileDirtyArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -919,7 +919,7 @@ fn dirty_local(
                 Either::Right(file::dirty::dirty(repository, args.paths))
             }
         },
-    )
+    ))
 }
 
 /// Arguments for marking a file dirty-moved (relocates the staged node, no filesystem checks).
@@ -948,7 +948,7 @@ fn dirty_move_local(
     args: LoreFileDirtyMoveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -958,7 +958,7 @@ fn dirty_move_local(
             let to = args.to_path.to_string();
             file::dirty::dirty_move(repository, from, to)
         },
-    )
+    ))
 }
 
 /// Arguments for marking a file dirty-copied (creates a new staged destination node, no filesystem checks).
@@ -987,7 +987,7 @@ fn dirty_copy_local(
     args: LoreFileDirtyCopyArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -997,7 +997,7 @@ fn dirty_copy_local(
             let to = args.to_path.to_string();
             file::dirty::dirty_copy(repository, from, to)
         },
-    )
+    ))
 }
 
 // ---- Unstage API ----
@@ -1049,7 +1049,7 @@ fn unstage_local(
     args: LoreFileUnstageArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1058,7 +1058,7 @@ fn unstage_local(
             let options = UnstageOptions::default();
             file::unstage::unstage(repository, &token, args.paths, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for resetting files to a revision, optionally deleting what the revision does not

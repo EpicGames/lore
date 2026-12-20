@@ -35,6 +35,7 @@ use lore_base::cancellation::test_util::start_sweep;
 use lore_base::cancellation::test_util::start_sweep_at;
 use lore_base::cancellation::test_util::start_sweep_with;
 use lore_base::error::Cancelled;
+use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_base::types::Hash;
 use lore_error_set::FfiError;
@@ -57,6 +58,7 @@ mod merge;
 mod reset;
 mod revision_tree;
 mod served_remote;
+mod staged_changes;
 mod storage;
 mod storage_open;
 
@@ -466,20 +468,40 @@ fn copy_directory(from: &Path, to: &Path) {
     }
 }
 
-/// Flushes, waiting for the library's work on the instance at `root` to end: the flush the library
-/// runs after a call holds the instance's write access until it ends, so a call made next waits
-/// for nothing.
+/// Makes the flush call ([`settled`]) and waits for the library's work on the instance at `root` to
+/// end ([`at_rest`]), so a call made next waits for nothing and a copy of the instance reads it as
+/// it rests. Not for an instance a served remote holds open, which [`at_rest`] waits for forever.
 async fn flushed(root: &Path) {
+    settled(root).await;
+    at_rest(root).await;
+}
+
+/// Makes the flush call at `root`, which waits for the work the library runs after calls, such as
+/// the flush after a status, unless a flush call another test makes at the same time has taken
+/// that work over.
+async fn settled(root: &Path) {
     let flushed = lore::repository::flush(
         globals_at(root),
         lore::repository::LoreRepositoryFlushArgs {},
         None,
     )
     .await;
-    assert_eq!(flushed, 0, "the flush");
-    let path = lore_revision::util::path::make_absolute_from(root.display().to_string(), None)
-        .expect("the instance's path");
-    drop(lore_revision::repository::RepositoryWriteToken::acquire(&path).await);
+    assert_eq!(flushed, 0, "the flush of the library's work");
+}
+
+/// Waits until nothing in this process holds the instance at `root` open, the flush the library
+/// runs after a call on it included, by opening the instance alone, so that a copy of the instance
+/// reads it as it rests.
+async fn at_rest(root: &Path) {
+    let execution = lore::call::setup_execution(globals_at(root), None);
+    LORE_CONTEXT
+        .scope(execution, async {
+            let token = lore_revision::repository::RepositoryWriteToken::acquire(root).await;
+            lore_revision::repository::load_and_connect_exclusive(root, token)
+                .await
+                .expect("open the instance alone");
+        })
+        .await;
 }
 
 fn revision_info_event(event: &LoreEvent) -> bool {
