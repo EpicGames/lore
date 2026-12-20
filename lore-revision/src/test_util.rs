@@ -17,6 +17,8 @@ use lore_storage::MutableStore;
 use lore_storage::WriteOptions;
 use lore_transport::ProtocolError;
 use tokio::sync::Notify;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 
 use crate::fs::filesystem_provider::FsError;
 use crate::instance;
@@ -268,6 +270,63 @@ pub(crate) struct Live<'a>(&'a TaskProbe);
 impl Drop for Live<'_> {
     fn drop(&mut self) {
         self.0.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The permits of a semaphore a task is about to wait on, taken where a test armed it and held
+/// until the test releases them, so the test acts while the task waits. The code that waits holds
+/// one in a `static`, shared by the whole process, so a test using one runs alone in its process.
+pub struct PermitHold {
+    armed: AtomicBool,
+    held: parking_lot::Mutex<Option<OwnedSemaphorePermit>>,
+    taken: Notify,
+}
+
+impl PermitHold {
+    /// A hold not armed, holding nothing.
+    pub(crate) const fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            held: parking_lot::Mutex::new(None),
+            taken: Notify::const_new(),
+        }
+    }
+
+    /// Has the next `take_free` take the free permits, once.
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Takes and holds every permit `semaphore` has free, where armed, which disarms it.
+    pub(crate) fn take_free(&self, semaphore: &Arc<Semaphore>) {
+        if !self.armed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let free = u32::try_from(semaphore.available_permits()).expect("a semaphore's permits");
+        let taken = Arc::clone(semaphore)
+            .try_acquire_many_owned(free)
+            .expect("the free permits");
+        *self.held.lock() = Some(taken);
+        self.taken.notify_waiters();
+    }
+
+    /// Waits until the permits are taken. The wakeup is registered before the permits are read,
+    /// so a take between the two is not missed.
+    pub async fn wait_taken(&self) {
+        loop {
+            let taken = self.taken.notified();
+            tokio::pin!(taken);
+            taken.as_mut().enable();
+            if self.held.lock().is_some() {
+                return;
+            }
+            taken.await;
+        }
+    }
+
+    /// Gives back the permits taken.
+    pub fn release(&self) {
+        drop(self.held.lock().take());
     }
 }
 

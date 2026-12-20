@@ -62,7 +62,10 @@ use crate::revision;
 use crate::revision::sync::KeptRename;
 use crate::revision::sync::KeptRenames;
 use crate::revision::sync::SyncRealizeStats;
+use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
 use crate::runtime::execution_context;
+use crate::runtime::no_cancel;
 use crate::state;
 use crate::state::Clear;
 use crate::state::FoundNode;
@@ -513,6 +516,9 @@ async fn reset_walk_each_path(walk: ResetWalk) -> Option<ResetError> {
 /// repository is reported ignored and skipped.
 async fn reset_walk_paths(walk: &ResetWalk) -> Option<ResetError> {
     for (relative_path, state_path, state_target) in walk.paths.iter() {
+        if let Err(cancelled) = check_cancelled() {
+            return Some(cancelled.into());
+        }
         let walked =
             reset_walk_path_to(walk, state_target.clone(), relative_path, state_path).await;
 
@@ -524,12 +530,18 @@ async fn reset_walk_paths(walk: &ResetWalk) -> Option<ResetError> {
     }
 
     for layer in walk.layer_walks.iter() {
+        if let Err(cancelled) = check_cancelled() {
+            return Some(cancelled.into());
+        }
         if let Err(err) = clear_for_directory(&walk.operation, &walk.stats, &layer.mount).await {
             return wrap_path_error(&walk.operation, &layer.mount, err)
                 .await
                 .err();
         }
         for (mount_path, state_path) in layer.paths.iter() {
+            if let Err(cancelled) = check_cancelled() {
+                return Some(cancelled.into());
+            }
             let walked = reset_walk_path(
                 ResetContext {
                     operation: walk.operation.clone(),
@@ -669,6 +681,8 @@ fn layer_mounts(layers: &[layer::Layer]) -> Result<Vec<RelativePath>, ResetError
         .collect()
 }
 
+/// The walk of each layer of `layers` that `layer_jobs` routes paths to, with the layer's states
+/// read. It checks for a cancel before each layer.
 async fn resolve_layer_walks(
     repository: Arc<RepositoryContext>,
     layers: &[layer::Layer],
@@ -676,6 +690,7 @@ async fn resolve_layer_walks(
 ) -> Result<Vec<ResetLayerWalk>, ResetError> {
     let mut walks = Vec::with_capacity(layer_jobs.len());
     for (layer_index, remains) in layer_jobs {
+        check_cancelled()?;
         let layer = &layers[*layer_index];
 
         let mount_path = RelativePath::new_from_initial_path(&layer.target_path)
@@ -759,6 +774,24 @@ struct ResetFileWorkItem {
 }
 
 /// Resets one or more files to a specified revision, optionally purging untracked files.
+///
+/// A cancel of the call stops it before each layer whose states it reads
+/// ([`resolve_layer_walks`]), as it looks for a file of the target in place of a layer's mount
+/// ([`files_over_mounts`], [`refuse_files_over_mounts`]), before each path, and each staged
+/// directory, node and link, it reads to find the staged content below the paths
+/// ([`refuse_staged_content`]), as it lists the staged links and before it puts back the staged
+/// link changes below the paths ([`reset_staged_links_under_paths`]), as it finds and undoes the
+/// dirty moves below them ([`walk_paths_returning_moves`]), at the checks of the walk and its
+/// consumer, and once the walk has drained, whatever the walk answered; stopped there, it
+/// stores no staged changes, so those of the instance and of its layers stay as they were but for
+/// the staged link changes put back, and the working tree is left part reset; a reset to the
+/// current revision stopped there stores the modified-time records of the files it wrote, which
+/// takes a time that grows with those files and can include a short wait for the file system's
+/// clock. Each directory whose removal it had started, such as an untracked one a purge removes, is
+/// removed to its end, so the size of those directories bounds the time the stop takes. Once the
+/// walk has drained it takes no cancel until it returns, the modified-time records it stores after
+/// the filesystem operation ends included: storing the staged changes of the instance and of each
+/// layer, and those records, grows with the staged changes it changed and the layers.
 ///
 /// # Events
 ///
@@ -955,6 +988,8 @@ pub async fn reset(
         })
         .await;
         modified_times.absorb(operation.take_modified_times());
+        check_cancelled()?;
+        let tail = no_cancel();
         // Within the operation: an SWFS instance serves links from what is stored when the
         // operation finalizes.
         store_staged_tree(
@@ -965,7 +1000,7 @@ pub async fn reset(
         )
         .await?;
         store_layer_walk_states(repository.clone(), token, &layer_walks).await?;
-        walked
+        walked.map(|()| tail)
     })
     .await;
 
@@ -991,7 +1026,7 @@ pub async fn reset(
         modified_times.discard();
     }
 
-    result
+    result.map(drop)
 }
 
 /// Settles the links `tracker` holds the walks changed into `state_staged`, staged on
@@ -1067,6 +1102,17 @@ async fn store_staged_tree(
 /// held a conflict: the merge revision holds what the conflict was resolved with, and the other
 /// side survives only as a parent of it. Where no merge from the branch is found the branch
 /// point is restored whatever `merge_side` names, the branch having contributed nothing else.
+///
+/// A cancel of the call stops it before each path it resolves the last merge for and at the checks
+/// of the history it walks ([`last_merged_targets`]), as it looks for a file of the revision it
+/// resets a path to in place of a layer's mount, before each path, and each staged directory, node
+/// and link, it reads to find the staged content below the paths ([`refuse_staged_content`]), as it
+/// finds and undoes the dirty moves below them ([`walk_paths_returning_moves`]), at the checks of
+/// the walk and of its consumer, and once the walk has drained, whatever the walk answered; stopped
+/// there, it stores no staged changes and the working tree is left part reset. Each directory whose
+/// removal it had started, such as an untracked one a purge removes, is removed to its end, so the
+/// size of those directories bounds the time the stop takes. Once the walk has drained it takes no
+/// cancel: storing the staged changes grows with the staged changes it changed.
 ///
 /// # Events
 ///
@@ -1243,6 +1289,8 @@ pub async fn reset_to_last_merged(
         })
         .await;
         modified_times.absorb(operation.take_modified_times());
+        check_cancelled()?;
+        let tail = no_cancel();
         // Within the operation, as for a reset to a named revision.
         store_staged_tree(
             &repository,
@@ -1251,7 +1299,7 @@ pub async fn reset_to_last_merged(
             &tracker,
         )
         .await?;
-        walked
+        walked.map(|()| tail)
     })
     .await;
 
@@ -1261,13 +1309,19 @@ pub async fn reset_to_last_merged(
     })
     .send();
 
-    result
+    result.map(drop)
 }
 
 /// Resets the staged link nodes under `paths`, paths of the working tree, by delegating them to
 /// `unstage`, which holds the add/remove/pin-change rollbacks. Answers `None` where no staged link
 /// is under `paths`, and otherwise the number reset that the caller can read, which the reset
 /// summary counts. The staged links are listed from `state_current` and `state_staged`.
+///
+/// Checks for a cancel before each row of the link registries it lists
+/// ([`link::list_staged_node_paths`]) and once before the unstage, and takes none from there to its
+/// end: the unstage writes the links' content at their mounts before it stores the staged tree that
+/// drops their changes, and the two disagree until it has. The stretch grows with the link changes
+/// put back.
 async fn reset_staged_links_under_paths(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1279,7 +1333,7 @@ async fn reset_staged_links_under_paths(
         link::list_staged_node_paths(state_current, state_staged, repository.clone())
             .await
             .map_err(|err| {
-                forward_refusal_or(err, "listing staged link nodes", |err| {
+                forward_refusal_or_cancel(err, "listing staged link nodes", |err| {
                     ResetError::internal_with_context(err, "listing staged link nodes")
                 })
             })?;
@@ -1292,6 +1346,8 @@ async fn reset_staged_links_under_paths(
         return Ok(None);
     }
 
+    check_cancelled()?;
+    let _put_back = no_cancel();
     Box::pin(unstage::unstage_paths(
         repository,
         token,
@@ -1323,6 +1379,9 @@ async fn reset_staged_links_under_paths(
 /// so a node moved beside one marked deleted there is read apart ([`beside_deleted`]). A move
 /// waits while the working tree holds something at its committed path, and goes back once a move
 /// undone before it frees the path; where none frees it, the move stays.
+///
+/// It changes nothing before it undoes the first move, and checks for a cancel before each path it
+/// lists the changes below, each staged node it reads to find the moves, and each move it undoes.
 async fn walk_paths_returning_moves(
     operation: &InstanceOperationImpl,
     repository: &Arc<RepositoryContext>,
@@ -1339,6 +1398,7 @@ async fn walk_paths_returning_moves(
     }
     let mut moved = Vec::new();
     for (at, (path, _)) in paths.iter().enumerate() {
+        check_cancelled()?;
         // The diff below a mount reads the linked repository, which may refuse the caller, and
         // holds no move of this tree.
         if at_or_below_a_mount(state_staged, repository, path).await? {
@@ -1383,6 +1443,7 @@ async fn walk_paths_returning_moves(
     let mut found = std::collections::BTreeMap::<NodeID, Vec<usize>>::new();
     for (mut id, at) in moved {
         while id.is_valid_node_id() && visited.insert((id, at)) {
+            check_cancelled()?;
             let node = state_staged
                 .node(repository.clone(), id)
                 .await
@@ -1406,6 +1467,7 @@ async fn walk_paths_returning_moves(
         let mut progressed = false;
         let mut waiting = Vec::new();
         for (id, found_by) in pending {
+            check_cancelled()?;
             let targets: Vec<&State> = found_by.iter().map(|&at| &*paths[at].1).collect();
             match Box::pin(return_dirty_move(
                 operation,
@@ -1466,13 +1528,14 @@ enum Returned {
     Stays,
 }
 
-/// Undoes the move of `id` as [`walk_paths_returning_moves`] describes, moving the working tree's entry
-/// first and putting it back where the staged tree's half fails. A move stays where its committed
-/// parent is marked deleted, where the staged tree holds another node at its place, and where one
-/// of `targets`, the trees the paths that found it are reset to, is another revision than
-/// `state_current` and holds its path in the staged tree, which the walk resets. A dry run reports the move and changes nothing, and the walk
-/// reports what it finds at the move's path in the working tree at its committed path
-/// ([`ResetStats::reported`]).
+/// Undoes the move of `id` as [`walk_paths_returning_moves`] describes, moving the working tree's
+/// entry first and putting it back where the staged tree's half fails. A move stays where its
+/// committed parent is marked deleted, where the staged tree holds another node at its place, and
+/// where one of `targets`, the trees the paths that found it are reset to, is another revision than
+/// `state_current` and holds its path in the staged tree, which the walk resets. A dry run reports
+/// the move and changes nothing, and the walk reports what it finds at the move's path in the
+/// working tree at its committed path ([`ResetStats::reported`]). It checks for a cancel before
+/// each of `targets`.
 async fn return_dirty_move(
     operation: &InstanceOperationImpl,
     repository: &Arc<RepositoryContext>,
@@ -1489,6 +1552,7 @@ async fn return_dirty_move(
         return Ok(Returned::Stays);
     };
     for state_target in targets {
+        check_cancelled()?;
         if state_target.revision() != state_current.revision()
             && state_target
                 .locate_node(repository.clone(), from.as_str())
@@ -1653,7 +1717,8 @@ async fn merge_search_bound(
 
 /// Each of `paths` with the tree [`resolve_last_merged_target`] resets it to, all resolved, and
 /// refused as [`refuse_files_over_mounts`] refuses them, before the reset changes anything. A path
-/// whose tree cannot be resolved fails the reset, named as a walk's failure names it.
+/// whose tree cannot be resolved fails the reset, named as a walk's failure names it. It checks
+/// for a cancel before it resolves each path.
 async fn last_merged_targets(
     operation: &InstanceOperationImpl,
     repository: &Arc<RepositoryContext>,
@@ -1664,6 +1729,7 @@ async fn last_merged_targets(
 ) -> Result<Vec<(RelativePath, Arc<State>)>, ResetError> {
     let mut targets = Vec::with_capacity(paths.len());
     for path in paths {
+        check_cancelled()?;
         match resolve_last_merged_target(
             repository.clone(),
             last_merge.state_current.clone(),
@@ -1755,7 +1821,7 @@ async fn resolve_last_merged_target(
                 relative_path,
             )
             .await,
-            |err| is_refusal(err) || err.is_not_supported(),
+            |err| refused_or_cancelled(err) || err.is_not_supported(),
             "finding the last merge from the branch",
         )? {
             lore_debug!(
@@ -1877,6 +1943,7 @@ async fn find_start_state(
 ) -> Result<Arc<State>, ResetError> {
     let mut parent = parent;
     while !parent.is_zero() {
+        check_cancelled()?;
         let state_parent = state::State::deserialize(repository.clone(), parent)
             .await
             .forward::<ResetError>("Failed to deserialize revision state")?;
@@ -1912,6 +1979,7 @@ async fn find_merge_state(
 ) -> Result<Arc<State>, ResetError> {
     let mut state = state_start;
     while state.revision_number() > state_end.revision_number() {
+        check_cancelled()?;
         lore_debug!(
             "Check if revision {} -> {} is a merge from branch {}: merge {} parents are {} and {}",
             state.revision(),
@@ -2479,13 +2547,14 @@ fn staged_content_refusal(content: link::StagedContent) -> ResetError {
 /// at `state_path`, where it would discard staged content, inside the links below it too
 /// ([`link::staged_content_below`]). A path the staged tree does not hold, or holds in a linked
 /// repository the caller cannot read, holds none, nor does a file the walk leaves out
-/// ([`link::walk_skips`]).
+/// ([`link::walk_skips`]). It checks for a cancel before it reads the staged tree.
 async fn refuse_staged_content(
     tracker: &link::LinkTracker,
     (repository, state_staged): (&Arc<RepositoryContext>, &Arc<State>),
     relative_path: &RelativePath,
     state_path: &RelativePath,
 ) -> Result<(), ResetError> {
+    check_cancelled()?;
     let content = if state_path.is_empty() {
         link::staged_content_below(
             tracker,
@@ -3191,7 +3260,7 @@ struct FileOverMount<'a> {
 
 /// Appends to `hits` the file `state_target` holds on the way down from `relative_path`, which
 /// `state_path` names there, to each layer mount at or below it, as [`file_on_the_way`] finds it.
-/// Reads the tree alone.
+/// Reads the tree alone, and checks for a cancel before each mount.
 async fn files_over_mounts<'a>(
     hits: &mut Vec<FileOverMount<'a>>,
     repository: &Arc<RepositoryContext>,
@@ -3202,6 +3271,7 @@ async fn files_over_mounts<'a>(
     single_node: bool,
 ) -> Result<(), ResetError> {
     for mount in layer_mounts {
+        check_cancelled()?;
         if !mount_at_or_below(relative_path, mount) {
             continue;
         }
@@ -3229,7 +3299,8 @@ async fn files_over_mounts<'a>(
 /// itself included, as a working tree path: each name below `relative_path` spelled as the target
 /// spells it. `None` where a name on the way is missing before a file is reached, where the view
 /// excludes a node on the way, asked as the walk asks it, or where `single_node` stops the way at
-/// the path. A link on the way is crossed, as [`State::locate_node_below`] crosses one.
+/// the path. A link on the way is crossed, as [`State::locate_node_below`] crosses one. It checks
+/// for a cancel before each node it reads on the way.
 async fn file_on_the_way(
     repository: &Arc<RepositoryContext>,
     state_target: &Arc<State>,
@@ -3256,6 +3327,7 @@ async fn file_on_the_way(
     };
     let mut names = mount.as_str().split('/').skip(depth);
     loop {
+        check_cancelled()?;
         let node = state
             .node(repository.clone(), node_id)
             .await
@@ -3310,12 +3382,14 @@ async fn file_on_the_way(
 /// Refuses the first of `hits` where the working tree holds a directory at the file, and the layer
 /// at its mount: realizing the file would delete the directory, and the layer's files with it. The
 /// path a hit names is spelled as the working tree spells it, as the walk spells it, and the
-/// refusal names that path as a walk's failure does. Cold.
+/// refusal names that path as a walk's failure does. It checks for a cancel before each hit.
+/// Cold.
 async fn refuse_files_over_mounts(
     operation: &InstanceOperationImpl,
     hits: &[FileOverMount<'_>],
 ) -> Result<(), ResetError> {
     for hit in hits {
+        check_cancelled()?;
         let named = if hit.named.is_empty() {
             hit.named.clone()
         } else {
@@ -3709,7 +3783,8 @@ async fn linked_staged_root(
 /// Whether another mount of the repository the link `staged` of `state_staged` pins exposes the
 /// node it mounts in `shared`, the staged state its mounts share, where the reset doesn't name
 /// that mount: a marker cleared against one working tree copy of a folder may stand for a change
-/// in the other. The working tree holds `staged` at `relative_path`.
+/// in the other. The working tree holds `staged` at `relative_path`. It checks for a cancel before
+/// each other mount it reads the path of.
 async fn shared_with_an_unnamed_mount(
     (repository, state_staged): (&Arc<RepositoryContext>, &Arc<State>),
     (staged, relative_path): (NodeID, &RelativePath),
@@ -3736,6 +3811,7 @@ async fn shared_with_an_unnamed_mount(
                 .await
                 .forward::<ResetError>("Failed to read the mounts of a link")?;
                 for other in others {
+                    check_cancelled()?;
                     if !named_by_reset(
                         repository,
                         state_staged,
@@ -3904,6 +3980,10 @@ fn reset_walk_directory(
             };
 
         while let Some(child_node_id) = child_node_iter {
+            if let Err(cancelled) = check_cancelled() {
+                failure = Some(cancelled.into());
+                break;
+            }
             let child_node = match state_target.node(repository.clone(), child_node_id).await {
                 Ok(child_node) => child_node,
                 Err(err) => {
@@ -4155,6 +4235,10 @@ fn purge_untracked_children<'a>(
         let mut failure = None;
         while let Some(filesystem_child) = filesystem_children.next(operation, directory_path).await
         {
+            if let Err(cancelled) = check_cancelled() {
+                failure = Some(cancelled.into());
+                break;
+            }
             #[cfg(feature = "test-util")]
             let filesystem_child = PURGE_TASKS.entry(filesystem_child);
             let filesystem_child =
@@ -4266,6 +4350,10 @@ fn purge_untracked_children<'a>(
 /// Counts and holds the removal tasks purges spawn, and fails a purge's listing, for a test.
 #[cfg(feature = "test-util")]
 pub static PURGE_TASKS: crate::test_util::TaskProbe = crate::test_util::TaskProbe::new();
+
+/// Holds the permits a reset's file consumer has free as it waits for one, for a test.
+#[cfg(feature = "test-util")]
+pub static RESET_FILE_PERMITS: crate::test_util::PermitHold = crate::test_util::PermitHold::new();
 
 /// A child the target revision holds in a directory a purge lists.
 #[lore_macro::test_pub]
@@ -4441,7 +4529,9 @@ impl PurgeEntries {
 /// `acquire_owned()`s a permit from `file_inflight` before being spawned;
 /// the permit is dropped when the task completes, which back-pressures the
 /// loop and ultimately the directory walker producing the items. Permits
-/// grow with queue backlog up to `RESET_FILE_MAX`, mirroring clone.
+/// grow with queue backlog up to `RESET_FILE_MAX`, mirroring clone. It checks for a cancel as it
+/// takes each item, before it waits for the item's permit, and again once it holds the permit; at a
+/// cancel of the call it starts no further item and waits for the tasks in flight.
 async fn reset_file_consume(
     operation: Arc<InstanceOperationImpl>,
     mut rx: mpsc::Receiver<ResetFileWorkItem>,
@@ -4450,8 +4540,13 @@ async fn reset_file_consume(
     let mut tasks: JoinSet<Result<(), ResetError>> = JoinSet::new();
     let mut current_permits = stats.file_inflight.available_permits();
     let mut consume_error: Option<ResetError> = None;
+    let cancellation = CancellationCheck::current();
 
     while let Some(item) = rx.recv().await {
+        if let Err(cancelled) = cancellation.check() {
+            consume_error = Some(cancelled.into());
+            break;
+        }
         let target =
             (rx.len() + 1 + RESET_FILE_DISCOVERY).clamp(RESET_FILE_DISCOVERY, RESET_FILE_MAX);
         if target > current_permits {
@@ -4459,10 +4554,16 @@ async fn reset_file_consume(
             current_permits = target;
         }
 
+        #[cfg(feature = "test-util")]
+        RESET_FILE_PERMITS.take_free(&stats.file_inflight);
         let permit = Arc::clone(&stats.file_inflight)
             .acquire_owned()
             .await
             .expect("file_inflight semaphore closed unexpectedly");
+        if let Err(cancelled) = cancellation.check() {
+            consume_error = Some(cancelled.into());
+            break;
+        }
 
         stats.file_inflight_count.fetch_add(1, Ordering::Relaxed);
         let task_stats = stats.clone();

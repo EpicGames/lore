@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -40,6 +41,7 @@ use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
 use crate::helper::RepositoryContextCreationArgsExt;
 use crate::helper::TempDir;
+use crate::helper::cancellable_test_execution;
 use crate::helper::committed_repository;
 use crate::helper::default_repository_creation_args;
 use crate::helper::in_memory;
@@ -3016,6 +3018,153 @@ async fn of_two_links_holding_staged_content_the_first_by_mount_path_is_named() 
             assert_eq!(
                 staged_content(&repository, &state, 0).await,
                 Some(StagedContent::Node(path("a/baz")))
+            );
+        })
+        .await;
+}
+
+/// Below two links holding staged content, the walk checks for a cancel before it resolves the mount
+/// of each link and the path of the node staged inside each; stopped at either check, it fails as
+/// cancelled.
+#[tokio::test]
+async fn the_staged_content_below_two_links_is_found_with_a_check_before_each_path_it_resolves() {
+    use lore_base::cancellation::test_util;
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (first, first_pin) = linked_with_foo(&repository).await;
+            let (second, second_pin) = linked_with_foo(&repository).await;
+            let first_staged = staged_on(&first, first_pin, "baz").await;
+            let second_staged = staged_on(&second, second_pin, "qux").await;
+            let (state, _) = staged_links_at(
+                &repository,
+                &[
+                    ("a", &first, first_pin, first_staged),
+                    ("b", &second, second_pin, second_staged),
+                ],
+            )
+            .await;
+            let found_in_call = async |call| {
+                let (tracker, root) = (LinkTracker::new(), RelativePath::new());
+                LORE_CONTEXT
+                    .scope(
+                        cancellable_test_execution(call),
+                        staged_content_below(
+                            &tracker,
+                            (&repository, &state),
+                            (ROOT_NODE, &root),
+                            0,
+                        ),
+                    )
+                    .await
+            };
+
+            let call = lore_revision::runtime::Cancellation::new();
+            let counting = test_util::start_sweep(&call, 0);
+            let found = found_in_call(call).await;
+            test_util::end_sweep(&counting);
+            assert_eq!(
+                found.expect("finding the staged content"),
+                Some(StagedContent::Node(path("a/baz")))
+            );
+            let in_the_walk: Vec<_> = counting
+                .sites()
+                .into_iter()
+                .filter(|site| Path::new(site.file()).ends_with(Path::new("src").join("link.rs")))
+                .collect();
+            let mut sites = in_the_walk.clone();
+            sites.sort_unstable_by_key(|site| site.line());
+            sites.dedup();
+            let [node, mount] = sites[..] else {
+                panic!("the walk checks before a node's path and a mount: {in_the_walk:?}");
+            };
+            let checked_at = |site| in_the_walk.iter().filter(|&&at| at == site).count();
+            assert_eq!(checked_at(mount), 2, "once for the mount of each link");
+            assert_eq!(checked_at(node), 2, "once for the node staged in each link");
+
+            for site in [mount, node] {
+                let call = lore_revision::runtime::Cancellation::new();
+                let stopping = test_util::start_sweep_at(&call, site);
+                let stopped = found_in_call(call).await;
+                test_util::end_sweep(&stopping);
+                assert!(
+                    stopped.as_ref().is_err_and(|err| err.is_cancelled()),
+                    "{stopped:?}"
+                );
+                assert_eq!(stopping.stopped_at(), Some(site));
+            }
+        })
+        .await;
+}
+
+/// Listing the staged links of a staged tree that holds two links checks for a cancel before each
+/// row of the staged and of the committed registry it reads; stopped at the first of those checks,
+/// it fails as cancelled and checks nothing more.
+#[tokio::test]
+async fn the_staged_links_are_listed_with_a_check_before_each_row() {
+    use lore_base::cancellation::test_util;
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (first, first_pin) = linked_with_foo(&repository).await;
+            let (second, second_pin) = linked_with_foo(&repository).await;
+            let first_staged = staged_on(&first, first_pin, "baz").await;
+            let second_staged = staged_on(&second, second_pin, "qux").await;
+            let (state, _) = staged_links_at(
+                &repository,
+                &[
+                    ("a", &first, first_pin, first_staged),
+                    ("b", &second, second_pin, second_staged),
+                ],
+            )
+            .await;
+            let current = in_memory::revision_state(&repository, state.committed_revision()).await;
+            let listed_in_call = async |call| {
+                LORE_CONTEXT
+                    .scope(
+                        cancellable_test_execution(call),
+                        list_staged_node_paths(&current, &state, repository.clone()),
+                    )
+                    .await
+            };
+
+            let call = lore_revision::runtime::Cancellation::new();
+            let counting = test_util::start_sweep(&call, 0);
+            let listed = listed_in_call(call).await;
+            test_util::end_sweep(&counting);
+            let mut listed: Vec<_> = listed
+                .expect("listing the staged links")
+                .into_iter()
+                .map(|(path, _)| path.to_string())
+                .collect();
+            listed.sort();
+            assert_eq!(listed, ["a", "b"]);
+            let sites = counting.sites();
+            assert!(
+                sites.len() == 4
+                    && sites.iter().all(|&site| site == sites[0])
+                    && Path::new(sites[0].file()).ends_with(Path::new("src").join("link.rs")),
+                "once for each row of the two registries: {sites:?}"
+            );
+
+            let call = lore_revision::runtime::Cancellation::new();
+            let stopping = test_util::start_sweep(&call, 1);
+            let stopped = listed_in_call(call).await;
+            test_util::end_sweep(&stopping);
+            assert!(
+                stopped.as_ref().is_err_and(|err| err.is_cancelled()),
+                "{stopped:?}"
+            );
+            assert_eq!(
+                stopping.sites(),
+                sites[..1],
+                "the listing checks nothing once stopped"
             );
         })
         .await;

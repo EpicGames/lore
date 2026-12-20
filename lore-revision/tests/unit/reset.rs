@@ -3879,3 +3879,696 @@ async fn a_reset_cancelled_while_it_resolves_its_revision_fails_as_cancelled() {
     })
     .await;
 }
+
+/// A reset of files edited and marked dirty, with no dirty move, cancelled once it has listed the
+/// staged changes below its path, stops at its next check, before it reads a node it found and
+/// before its walk: it fails as cancelled there, checks nothing more, and leaves the files and
+/// their marks as they were.
+#[tokio::test]
+async fn a_reset_cancelled_while_it_finds_the_dirty_moves_fails_as_cancelled_there() {
+    use lore_base::cancellation::test_util;
+
+    with_fixture(async |fixture| {
+        let edited = ["a.txt", "b.txt", "c.txt"];
+        for name in edited {
+            test_file_write(&fixture.path.join(name), b"committed");
+        }
+        test_commit_tree(&fixture, "committed").await;
+        let edit = async || {
+            for name in edited {
+                test_file_write(&fixture.path.join(name), b"local");
+            }
+            file::dirty::dirty(
+                fixture.repository.clone(),
+                path_arguments(&fixture.path, &edited),
+            )
+            .await
+            .expect("Dirty failed");
+        };
+        let counted_sites = async || {
+            let call = lore_revision::runtime::Cancellation::new();
+            let counting = test_util::start_sweep(&call, 0);
+            let counted = reset_to_in_call(&fixture, &[""], "", call).await;
+            test_util::end_sweep(&counting);
+            assert!(counted.is_ok(), "{counted:?}");
+            counting.sites()
+        };
+        let in_source = |site: &&'static std::panic::Location<'static>, source: &Path| {
+            Path::new(site.file()).ends_with(source)
+        };
+
+        let walk = counted_sites()
+            .await
+            .into_iter()
+            .find(|site| in_source(site, &Path::new("src").join("file").join("reset.rs")))
+            .expect("the walk checks");
+        edit().await;
+        let sites = counted_sites().await;
+        let walked = sites
+            .iter()
+            .position(|&site| site == walk)
+            .expect("the reset walks");
+        let listed = sites[..walked]
+            .iter()
+            .rposition(|site| in_source(site, &Path::new("src").join("state").join("diff.rs")))
+            .expect("the reset lists the staged changes below its path");
+        let finding = &sites[listed + 1..walked];
+        assert!(
+            finding.len() >= edited.len(),
+            "the reset checks before each node it reads to find the moves: {finding:?}"
+        );
+
+        edit().await;
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep_at(&call, finding[0]);
+        let stopped = reset_to_in_call(&fixture, &[""], "", call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            stopping.sites().last().copied(),
+            Some(finding[0]),
+            "the reset checks nothing once stopped"
+        );
+        for name in edited {
+            assert_eq!(
+                std::fs::read(fixture.path.join(name)).expect("read the file"),
+                b"local"
+            );
+        }
+        assert!(!nothing_left_marked(&fixture).await, "the marks stay");
+    })
+    .await;
+}
+
+/// A reset of the tree, refused for the files staged in three directories, checks for a cancel
+/// before each staged directory it reads to find the staged content below its path; stopped at
+/// the first of those checks, it fails as cancelled there, checks nothing more, and leaves the
+/// files and their staged changes as they were.
+#[tokio::test]
+async fn a_reset_cancelled_while_it_reads_the_staged_content_below_its_path_fails_as_cancelled() {
+    use lore_base::cancellation::test_util;
+
+    with_fixture(async |fixture| {
+        let staged = ["a/a.txt", "b/b.txt", "c/c.txt"];
+        for path in staged {
+            let path = fixture.path.join(path);
+            test_directory_create(path.parent().expect("a file in a directory"));
+            test_file_write(&path, b"committed");
+        }
+        test_commit_tree(&fixture, "committed").await;
+        for path in staged {
+            test_file_write(&fixture.path.join(path), b"staged");
+        }
+        file::stage::stage(
+            fixture.repository.clone(),
+            &fixture.write_token,
+            path_arguments(&fixture.path, &staged),
+            StageOptions {
+                scan: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Stage failed");
+        let refused = async || {
+            reset_to_in_call(
+                &fixture,
+                &[""],
+                "",
+                lore_revision::runtime::Cancellation::new(),
+            )
+            .await
+            .is_err_and(|err| err.is_invalid_arguments())
+        };
+
+        let call = lore_revision::runtime::Cancellation::new();
+        let counting = test_util::start_sweep(&call, 0);
+        let counted = reset_to_in_call(&fixture, &[""], "", call).await;
+        test_util::end_sweep(&counting);
+        assert!(
+            counted.is_err_and(|err| err.is_invalid_arguments()),
+            "the reset is refused"
+        );
+        let sites = counting.sites();
+        let reading = *sites
+            .iter()
+            .find(|site| Path::new(site.file()).ends_with(Path::new("src").join("state.rs")))
+            .expect("the reset checks as it reads the staged content");
+        assert!(
+            sites.iter().filter(|&&site| site == reading).count() > staged.len(),
+            "the reset checks before the root and each staged directory: {sites:?}"
+        );
+
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep_at(&call, reading);
+        let stopped = reset_to_in_call(&fixture, &[""], "", call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            stopping.sites().last().copied(),
+            Some(reading),
+            "the reset checks nothing once stopped"
+        );
+        for path in staged {
+            assert_eq!(
+                std::fs::read(fixture.path.join(path)).expect("read the file"),
+                b"staged"
+            );
+        }
+        assert!(refused().await, "the staged changes stay");
+    })
+    .await;
+}
+
+/// A reset naming three files, refused for the staged change of the last, checks for a cancel once
+/// for each before it reads the staged tree at its path; stopped at the last of those checks, it
+/// fails as cancelled there, checks nothing more, and leaves the files and the staged change as
+/// they were.
+#[tokio::test]
+async fn a_reset_of_several_files_cancelled_before_it_reads_the_last_fails_as_cancelled() {
+    use lore_base::cancellation::test_util;
+
+    with_fixture(async |fixture| {
+        let named = ["a.txt", "b.txt", "c.txt"];
+        for name in named {
+            test_file_write(&fixture.path.join(name), b"committed");
+        }
+        test_commit_tree(&fixture, "committed").await;
+        for name in named {
+            test_file_write(&fixture.path.join(name), b"local");
+        }
+        file::stage::stage(
+            fixture.repository.clone(),
+            &fixture.write_token,
+            path_arguments(&fixture.path, &named[named.len() - 1..]),
+            StageOptions {
+                scan: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Stage failed");
+
+        let call = lore_revision::runtime::Cancellation::new();
+        let counting = test_util::start_sweep(&call, 0);
+        let counted = reset_to_in_call(&fixture, &named, "", call).await;
+        test_util::end_sweep(&counting);
+        assert!(
+            counted.is_err_and(|err| err.is_invalid_arguments()),
+            "the reset is refused"
+        );
+        let sites = counting.sites();
+        assert_eq!(
+            sites.len(),
+            named.len(),
+            "the reset checks once for each path it names: {sites:?}"
+        );
+        assert!(
+            sites.iter().all(|&site| site == sites[0])
+                && Path::new(sites[0].file())
+                    .ends_with(Path::new("src").join("file").join("reset.rs")),
+            "the reset checks at one site of its own: {sites:?}"
+        );
+
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep(&call, named.len());
+        let stopped = reset_to_in_call(&fixture, &named, "", call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            stopping.sites(),
+            sites,
+            "the reset checks nothing once stopped"
+        );
+        for name in named {
+            assert_eq!(
+                std::fs::read(fixture.path.join(name)).expect("read the file"),
+                b"local"
+            );
+        }
+        assert!(
+            reset_to_in_call(
+                &fixture,
+                &named,
+                "",
+                lore_revision::runtime::Cancellation::new(),
+            )
+            .await
+            .is_err_and(|err| err.is_invalid_arguments()),
+            "the staged change stays"
+        );
+    })
+    .await;
+}
+
+/// A reset to the last merge from a branch, cancelled in its walk back through the history of the
+/// path it resets, fails as cancelled there, checking nothing more, and leaves the file as it was:
+/// the cancel of the walk does not read as no merge found, which would go on to reset the file to
+/// the branch point. The branch holds two revisions past the branch point, so the walk checks twice
+/// in a row, before each, where the reset checks nowhere else twice in a row.
+#[tokio::test]
+async fn a_reset_to_the_last_merge_cancelled_in_its_walk_of_history_fails_as_cancelled() {
+    use lore_base::cancellation::test_util;
+
+    in_execution(async move {
+        let (repository, tempdir) = committed_repository("", &[]).await;
+        let root = tempdir.to_path_buf();
+        let file = root.join("a.txt");
+        test_file_write(&file, b"first");
+        commit_tree(&repository, &root, "First").await;
+        create_branch_on_instance(&repository, "feature", None, "", false)
+            .await
+            .expect("Branch create failed");
+        test_file_write(&file, b"second");
+        commit_tree(&repository, &root, "Second").await;
+        test_file_write(&file, b"third");
+        commit_tree(&repository, &root, "Third").await;
+        let reset_in_call = |call: lore_revision::runtime::Cancellation| {
+            LORE_CONTEXT.scope(
+                cancellable_test_execution(call),
+                reset::reset_to_last_merged(
+                    repository.clone(),
+                    path_arguments(&root, &["a.txt"]),
+                    LoreString::from(branch::DEFAULT_DEFAULT_NAME),
+                    ResetMergeSide::Resolved,
+                    ResetOptions::default(),
+                ),
+            )
+        };
+        let in_the_reset = |site: &&'static std::panic::Location<'static>| {
+            Path::new(site.file()).ends_with(Path::new("src").join("file").join("reset.rs"))
+        };
+
+        test_file_write(&file, b"local");
+        let call = lore_revision::runtime::Cancellation::new();
+        let counting = test_util::start_sweep(&call, 0);
+        let counted = reset_in_call(call).await;
+        test_util::end_sweep(&counting);
+        assert!(counted.is_ok(), "{counted:?}");
+        let walk = counting
+            .sites()
+            .into_iter()
+            .filter(in_the_reset)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find(|pair| pair[0] == pair[1])
+            .map(|pair| pair[0])
+            .expect("the walk of the history checks before each revision");
+
+        test_file_write(&file, b"local");
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep_at(&call, walk);
+        let stopped = reset_in_call(call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            stopping.sites().last().copied(),
+            Some(walk),
+            "the reset checks nothing once stopped"
+        );
+        assert_eq!(std::fs::read(&file).expect("read the file"), b"local");
+    })
+    .await;
+}
+
+/// A reset to the last merge from the branch the current branch was created from, of three files
+/// on the branch point itself, where it walks no history, the first of them staged, checks for a
+/// cancel before it resolves each path, ahead of any other check of its own; stopped at the second
+/// of those checks, it fails as cancelled before it resolves the second path rather than refused
+/// for the staged change once it has resolved them all, checks nothing more, and leaves the files
+/// and the staged change as they were.
+#[tokio::test]
+async fn a_reset_to_the_last_merge_cancelled_between_two_paths_fails_as_cancelled() {
+    use lore_base::cancellation::test_util;
+
+    in_execution(async move {
+        let (repository, tempdir) = committed_repository("", &[]).await;
+        let root = tempdir.to_path_buf();
+        let named = ["a.txt", "b.txt", "c.txt"];
+        for name in named {
+            test_file_write(&root.join(name), b"committed");
+        }
+        commit_tree(&repository, &root, "Committed").await;
+        create_branch_on_instance(&repository, "feature", None, "", false)
+            .await
+            .expect("Branch create failed");
+        for name in named {
+            test_file_write(&root.join(name), b"local");
+        }
+        file::stage::stage(
+            repository.clone(),
+            repository
+                .try_write_token()
+                .expect("The repository was opened for writing"),
+            path_arguments(&root, &named[..1]),
+            StageOptions {
+                scan: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Stage failed");
+        let reset_in_call = |call: lore_revision::runtime::Cancellation| {
+            LORE_CONTEXT.scope(
+                cancellable_test_execution(call),
+                reset::reset_to_last_merged(
+                    repository.clone(),
+                    path_arguments(&root, &named),
+                    LoreString::from(branch::DEFAULT_DEFAULT_NAME),
+                    ResetMergeSide::Resolved,
+                    ResetOptions::default(),
+                ),
+            )
+        };
+        let in_the_reset = |site: &&'static std::panic::Location<'static>| {
+            Path::new(site.file()).ends_with(Path::new("src").join("file").join("reset.rs"))
+        };
+
+        let call = lore_revision::runtime::Cancellation::new();
+        let counting = test_util::start_sweep(&call, 0);
+        let counted = reset_in_call(call).await;
+        test_util::end_sweep(&counting);
+        assert!(
+            counted.is_err_and(|err| err.is_invalid_arguments()),
+            "the reset is refused"
+        );
+        let sites = counting.sites();
+        let own: Vec<_> = sites.iter().copied().filter(in_the_reset).collect();
+        assert!(
+            own.len() > named.len()
+                && own[..named.len()].iter().all(|&site| site == own[0])
+                && !own[named.len()..].contains(&own[0]),
+            "the reset checks before it resolves each path, ahead of any other check of its own: \
+             {own:?}"
+        );
+        let second = sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| **site == own[0])
+            .nth(1)
+            .map(|(at, _)| at + 1)
+            .expect("the reset checks before it resolves the second path");
+
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep(&call, second);
+        let stopped = reset_in_call(call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            stopping.sites(),
+            sites[..second],
+            "the reset checks nothing once stopped"
+        );
+        for name in named {
+            assert_eq!(
+                std::fs::read(root.join(name)).expect("read the file"),
+                b"local"
+            );
+        }
+        assert!(
+            reset_in_call(lore_revision::runtime::Cancellation::new())
+                .await
+                .is_err_and(|err| err.is_invalid_arguments()),
+            "the staged change stays"
+        );
+    })
+    .await;
+}
+
+/// A reset of a file of an instance holding a committed link, cancelled at the check the listing
+/// of the links of its trees makes, fails as cancelled rather than as an internal error, and leaves
+/// the file as it was.
+#[tokio::test]
+async fn a_reset_cancelled_while_it_lists_the_links_fails_as_cancelled() {
+    use lore_base::cancellation::test_util;
+
+    with_fixture(async |fixture| {
+        test_file_write(&fixture.path.join("a.txt"), b"committed");
+        test_commit_tree(&fixture, "committed").await;
+        mount_intermediate_at(
+            &fixture.repository,
+            "lib",
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            true,
+        )
+        .await;
+        test_commit(&fixture, "Link").await;
+
+        test_file_write(&fixture.path.join("a.txt"), b"local");
+        let call = lore_revision::runtime::Cancellation::new();
+        let counting = test_util::start_sweep(&call, 0);
+        let counted = reset_to_in_call(&fixture, &["a.txt"], "", call).await;
+        test_util::end_sweep(&counting);
+        assert!(counted.is_ok(), "{counted:?}");
+        let listing = counting
+            .sites()
+            .into_iter()
+            .find(|site| Path::new(site.file()).ends_with(Path::new("src").join("link.rs")))
+            .expect("the reset checks as it lists the links");
+
+        test_file_write(&fixture.path.join("a.txt"), b"local");
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep_at(&call, listing);
+        let stopped = reset_to_in_call(&fixture, &["a.txt"], "", call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            stopping.sites().last().copied(),
+            Some(listing),
+            "the reset checks nothing once stopped"
+        );
+        assert_eq!(
+            std::fs::read(fixture.path.join("a.txt")).expect("read the file"),
+            b"local"
+        );
+    })
+    .await;
+}
+
+/// A reset of the root of an instance mounting the root of a linked repository at two paths checks
+/// for a cancel before it reads the path of the other mount of each link it walks into: a check of
+/// its own the reset makes only once the instance holds the two mounts. Stopped there, it fails
+/// as cancelled.
+#[tokio::test]
+async fn a_reset_cancelled_before_it_reads_another_mount_of_a_link_fails_as_cancelled() {
+    use lore_base::cancellation::test_util;
+
+    with_fixture(async |fixture| {
+        test_file_write(&fixture.path.join("a.txt"), b"committed");
+        test_commit_tree(&fixture, "committed").await;
+        let own_sites = async || {
+            test_file_write(&fixture.path.join("a.txt"), b"local");
+            let call = lore_revision::runtime::Cancellation::new();
+            let counting = test_util::start_sweep(&call, 0);
+            let counted = reset_to_in_call(&fixture, &[""], "", call).await;
+            test_util::end_sweep(&counting);
+            assert!(counted.is_ok(), "{counted:?}");
+            let mut sites: Vec<_> = counting
+                .sites()
+                .into_iter()
+                .filter(|site| {
+                    Path::new(site.file()).ends_with(Path::new("src").join("file").join("reset.rs"))
+                })
+                .collect();
+            sites.sort_unstable_by_key(|site| site.line());
+            sites.dedup();
+            sites
+        };
+        let without_links = own_sites().await;
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let (revision, _) = linked_tree(
+            &fixture.repository,
+            linked,
+            &[("src", in_memory::directory("src"))],
+        )
+        .await;
+        for mount in ["one", "two"] {
+            mount_at(
+                &fixture.repository,
+                mount,
+                linked,
+                revision,
+                ROOT_NODE,
+                true,
+            )
+            .await;
+        }
+        test_commit(&fixture, "Links").await;
+        let with_links = own_sites().await;
+        let other_mount = match with_links
+            .iter()
+            .filter(|site| !without_links.contains(site))
+            .collect::<Vec<_>>()[..]
+        {
+            [&site] => site,
+            ref added => panic!(
+                "the reset checks before it reads the path of the other mount, at a site of its \
+                 own: {added:?}"
+            ),
+        };
+
+        test_file_write(&fixture.path.join("a.txt"), b"local");
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep_at(&call, other_mount);
+        let stopped = reset_to_in_call(&fixture, &[""], "", call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(stopping.stopped_at(), Some(other_mount));
+    })
+    .await;
+}
+
+/// A reset of two staged link adds, each with its content at its mount, beside a staged edit it
+/// leaves, takes no cancel while it puts the links back. Cancelled at the last check it makes
+/// there, in the diff of the second link once the first is put back, it puts back the second and
+/// stores the staged tree that drops both and keeps the edit, then fails as cancelled at its next
+/// check and checks nothing more.
+#[tokio::test]
+async fn a_reset_cancelled_while_it_puts_back_two_staged_links_puts_back_both_before_it_stops() {
+    use lore_base::cancellation::test_util;
+
+    with_fixture(async |fixture| {
+        test_file_write(&fixture.path.join("a.txt"), b"committed");
+        test_commit_tree(&fixture, "committed").await;
+        test_file_write(&fixture.path.join("a.txt"), b"edited");
+        stage_paths(&fixture.repository, &fixture.path, &["a.txt"], true, false).await;
+        let mounts = ["one", "two"];
+        let stage_links = async || {
+            for mount in mounts {
+                let linked = RepositoryId::from(uuid::Uuid::now_v7());
+                let (revision, _) = linked_tree(
+                    &fixture.repository,
+                    linked,
+                    &[("x", in_memory::directory("x"))],
+                )
+                .await;
+                mount_at(
+                    &fixture.repository,
+                    mount,
+                    linked,
+                    revision,
+                    ROOT_NODE,
+                    true,
+                )
+                .await;
+                std::fs::create_dir_all(fixture.path.join(mount).join("x"))
+                    .expect("write the link's content at its mount");
+            }
+        };
+        let diff = Path::new("src").join("state").join("diff.rs");
+        let in_source = |site: &&'static std::panic::Location<'static>, source: &Path| {
+            Path::new(site.file()).ends_with(source)
+        };
+
+        stage_links().await;
+        let call = lore_revision::runtime::Cancellation::new();
+        let counting = test_util::start_sweep(&call, 0);
+        let counted = reset_to_in_call(&fixture, &mounts, "", call).await;
+        test_util::end_sweep(&counting);
+        assert!(counted.is_ok(), "{counted:?}");
+        let sites = counting.sites();
+        let put_back = sites
+            .iter()
+            .position(|site| in_source(site, &diff))
+            .expect("the reset diffs the first link it puts back");
+        let through_put_back = put_back
+            + sites[put_back..]
+                .iter()
+                .position(|site| in_source(site, &Path::new("src").join("file").join("reset.rs")))
+                .expect("the reset checks again once it has put the links back");
+
+        stage_links().await;
+        let call = lore_revision::runtime::Cancellation::new();
+        let held_at_stop = Arc::new(AtomicUsize::new(0));
+        let stopping = test_util::start_sweep_with(&call, through_put_back, {
+            let held_at_stop = held_at_stop.clone();
+            let root = fixture.path.clone();
+            move |cancellation| {
+                held_at_stop.store(
+                    mounts
+                        .iter()
+                        .filter(|mount| root.join(mount).exists())
+                        .count(),
+                    Ordering::Relaxed,
+                );
+                cancellation.cancel();
+            }
+        });
+        let stopped = reset_to_in_call(&fixture, &mounts, "", call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            stopping
+                .stopped_at()
+                .is_some_and(|site| in_source(&site, &diff)),
+            "the cancel comes at a check of a link's diff"
+        );
+        assert_eq!(
+            held_at_stop.load(Ordering::Relaxed),
+            1,
+            "the cancel comes once the first link is put back and before the second is"
+        );
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        for mount in mounts {
+            assert!(
+                !fixture.path.join(mount).exists(),
+                "the link at {mount} is put back"
+            );
+        }
+        let tree = next_tree(&fixture.repository).await;
+        for mount in mounts {
+            assert!(
+                !holds(&fixture.repository, &tree, mount).await,
+                "the staged tree drops the link at {mount}"
+            );
+        }
+        assert!(
+            tree.link_list(fixture.repository.clone())
+                .await
+                .expect("list the staged links")
+                .is_empty(),
+            "the staged tree registers neither link"
+        );
+        assert!(
+            next_node(&fixture.repository, "a.txt").await.is_staged(),
+            "the staged tree keeps the edit"
+        );
+        assert_eq!(
+            stopping.sites(),
+            sites[..=through_put_back],
+            "the reset stops at its first check once the links are put back and checks nothing more"
+        );
+    })
+    .await;
+}

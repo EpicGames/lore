@@ -54,6 +54,7 @@ mod commit;
 mod create;
 mod flush_and_gc;
 mod merge;
+mod reset;
 mod revision_tree;
 mod served_remote;
 mod storage;

@@ -2883,3 +2883,127 @@ async fn a_layer_commit_with_no_local_latest_stores_the_layers_revision() {
 async fn a_layer_commit_over_a_latest_another_writer_moved_stores_the_layers_revision() {
     assert_a_layer_commit_over(PriorLatest::MovedByAnotherWriter).await;
 }
+
+/// A reset of [`BRANCH_DIRECTORY`], which the revision holds as a file and the working tree as a
+/// directory holding a mount, with a second layer mounted at [`MOUNT`] ahead of it, checks for a
+/// cancel before it reads the layer's states, before each mount for each path it looks below, the
+/// directory and the layer's own, before each node it reads on the way down to a mount, and before
+/// the file it finds over one; stopped at the check before the mount the file stands over, or at
+/// the first check of each of those sites, it fails as cancelled rather than refused, checks nothing
+/// more, and leaves the directory and the mount's content as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_cancelled_before_it_looks_at_a_later_mount_fails_as_cancelled() {
+    use lore_base::cancellation::test_util;
+
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let fixture = Fixture::create_mounted_at(
+                immutable_store,
+                mutable_store,
+                MOUNT_IN_BRANCH_DIRECTORY,
+                None,
+            )
+            .await;
+            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+            let layer = fixture.mounted_layer(fixture.layer_revision, Hash::default());
+            fixture
+                .save_layers(vec![
+                    Layer {
+                        target_path: MOUNT.to_string(),
+                        ..layer.clone()
+                    },
+                    layer,
+                ])
+                .await;
+            let reset_in_call = |call: lore_revision::runtime::Cancellation| {
+                LORE_CONTEXT.scope(
+                    cancellable_test_execution(call),
+                    reset::reset(
+                        fixture.reopened(),
+                        &fixture.instance.write_token,
+                        LoreArray::from_vec(vec![LoreString::from(
+                            &fixture.working(BRANCH_DIRECTORY),
+                        )]),
+                        LoreString::default(),
+                        ResetOptions::default(),
+                    ),
+                )
+            };
+            let in_the_reset = |site: &&'static std::panic::Location<'static>| {
+                std::path::Path::new(site.file())
+                    .ends_with(std::path::Path::new("src").join("file").join("reset.rs"))
+            };
+
+            let call = lore_revision::runtime::Cancellation::new();
+            let counting = test_util::start_sweep(&call, 0);
+            let counted = reset_in_call(call).await;
+            test_util::end_sweep(&counting);
+            assert!(
+                counted.as_ref().is_err_and(ResetError::is_not_supported),
+                "the reset refuses the file in place of the mount, got {counted:?}"
+            );
+            let sites = counting.sites();
+            let own: Vec<_> = sites.iter().copied().filter(in_the_reset).collect();
+            let checked_at = |site| own.iter().filter(|&&at| at == site).count();
+            let mut per_site: Vec<_> = own.iter().map(|&site| (checked_at(site), site)).collect();
+            per_site.sort_unstable_by_key(|&(count, site)| (count, site.line()));
+            per_site.dedup();
+            let counts: Vec<_> = per_site.iter().map(|&(count, _)| count).collect();
+            assert_eq!(
+                counts,
+                [1, 1, 2, 4],
+                "the reset checks once before the layer's states and once before the file over the \
+                 mount, before the node it reads on the way down to a mount for each path, and \
+                 before each mount for each path: {own:?}"
+            );
+            let mounts = per_site[3].1;
+            let later_mount = sites
+                .iter()
+                .enumerate()
+                .filter(|(_, site)| **site == mounts)
+                .nth(1)
+                .map(|(at, _)| at + 1)
+                .expect("the reset checks before the later mount");
+
+            let call = lore_revision::runtime::Cancellation::new();
+            let stopping = test_util::start_sweep(&call, later_mount);
+            let stopped = reset_in_call(call).await;
+            test_util::end_sweep(&stopping);
+
+            assert!(
+                matches!(stopped, Err(ResetError::Cancelled(_))),
+                "{stopped:?}"
+            );
+            assert_eq!(
+                stopping.sites(),
+                sites[..later_mount],
+                "the reset checks nothing once stopped"
+            );
+            assert!(fixture.working(BRANCH_DIRECTORY).is_dir());
+            fixture.assert_mount_left("cancelled before the later mount");
+
+            for &(_, site) in &per_site {
+                let call = lore_revision::runtime::Cancellation::new();
+                let stopping = test_util::start_sweep_at(&call, site);
+                let stopped = reset_in_call(call).await;
+                test_util::end_sweep(&stopping);
+
+                assert!(
+                    matches!(stopped, Err(ResetError::Cancelled(_))),
+                    "stopped at {site}: {stopped:?}"
+                );
+                assert_eq!(
+                    stopping.sites().last().copied(),
+                    Some(site),
+                    "the reset checks nothing once stopped at {site}"
+                );
+                assert!(fixture.working(BRANCH_DIRECTORY).is_dir());
+                fixture.assert_mount_left(&format!("cancelled at {site}"));
+            }
+        }))
+        .await
+        .expect("Test task failed");
+}

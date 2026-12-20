@@ -5775,7 +5775,8 @@ impl State {
     /// [`Self::holds_staged_content`] finds one, but for a staged link, which it adds to `links`
     /// and walks past, and a directory staged with a change of its own, `directory` included,
     /// which counts only where nothing below it is staged: unstaging what it holds unstages the
-    /// directory too, as for the directories a link add stages.
+    /// directory too, as for the directories a link add stages. It checks for a cancel before each
+    /// directory it reads.
     #[lore_macro::test_pub]
     pub(crate) async fn staged_content_or_links(
         &self,
@@ -5786,6 +5787,7 @@ impl State {
     ) -> Result<(), StateError> {
         let mut pending = vec![(directory, None)];
         while let Some((parent, own_change)) = pending.pop() {
+            check_cancelled()?;
             let block = self
                 .block(repository.clone(), NodeBlock::index(parent))
                 .await?;

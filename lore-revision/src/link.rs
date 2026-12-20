@@ -54,6 +54,7 @@ use crate::revision::sync::SyncOptions;
 use crate::revision::sync::SyncVerifyArgs;
 use crate::revision::sync::sync_verify_filesystem;
 use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
 use crate::stage;
 use crate::state;
 use crate::state::Clear;
@@ -2346,7 +2347,8 @@ pub(crate) fn walk_skips(
 /// working tree holds at `path`, then inside the staged links below it, by mount path, or the
 /// mount of one a merge, cherry-pick or revert is in progress in ([`staged_content_in_link`]),
 /// `depth` links below the top. A node the walk leaves out ([`walk_skips`]) counts only inside a
-/// link: putting a link back detaches its staged state whatever the view leaves out.
+/// link: putting a link back detaches its staged state whatever the view leaves out. It checks for
+/// a cancel before it resolves the path of each node and each staged link it found.
 #[lore_macro::test_pub]
 pub(crate) async fn staged_content_below(
     tracker: &LinkTracker,
@@ -2366,6 +2368,7 @@ pub(crate) async fn staged_content_below(
             .map_or_else(|| path.clone(), |below| path.join(below.as_str())))
     };
     for found in found {
+        check_cancelled()?;
         let found_path = path_of(found).await?;
         let is_directory = state.node(repository.clone(), found).await?.is_directory();
         if depth > 0 || !walk_skips(repository, &found_path, is_directory) {
@@ -2374,6 +2377,7 @@ pub(crate) async fn staged_content_below(
     }
     let mut mounts = Vec::with_capacity(links.len());
     for link in links {
+        check_cancelled()?;
         mounts.push((path_of(link).await?, link));
     }
     mounts.sort_unstable_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
@@ -3392,7 +3396,8 @@ pub(crate) async fn staged_link_node(
 }
 
 /// Returns the path of every staged link node (add, delete, or update) across both states' link
-/// registries, with the repository it links.
+/// registries, with the repository it links. It checks for a cancel before each row of the
+/// registries it reads.
 pub async fn list_staged_node_paths(
     state_current: &Arc<State>,
     state_staged: &Arc<State>,
@@ -3411,6 +3416,7 @@ pub async fn list_staged_node_paths(
     let mut paths = Vec::new();
 
     for link_reference in staged_links.iter().chain(current_links.iter()) {
+        check_cancelled()?;
         if !seen.insert(link_reference.local_node) {
             continue;
         }

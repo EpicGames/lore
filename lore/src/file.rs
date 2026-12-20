@@ -1117,7 +1117,7 @@ fn reset_local(
     args: LoreFileResetArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1130,7 +1130,7 @@ fn reset_local(
 
             file::reset::reset(repository, &token, args.paths, args.revision, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for resetting files to the last merged revision on a branch.
@@ -1189,7 +1189,7 @@ fn reset_to_last_merged_local(
     args: LoreFileResetToLastMergedArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1208,7 +1208,7 @@ fn reset_to_last_merged_local(
                 options,
             )
         },
-    )
+    ))
 }
 
 /// Arguments for writing a file to a destination by path/revision or by address.
@@ -1274,7 +1274,7 @@ async fn write_local(
         });
 
     if output_inside_repo {
-        repository_call_write(
+        armed_on_ordinary_instance(repository_call_write(
             globals,
             callback,
             args,
@@ -1282,16 +1282,16 @@ async fn write_local(
             |repository, token, args| async move {
                 write_impl(repository, Some(&token), args).await
             },
-        )
+        ))
         .await
     } else {
-        repository_call_read(
+        armed_on_ordinary_instance(repository_call_read(
             globals,
             callback,
             args,
             write,
             |repository, args| async move { write_impl(repository, None, args).await },
-        )
+        ))
         .await
     }
 }

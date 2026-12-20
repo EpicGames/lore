@@ -37,6 +37,7 @@ mod fuse_test_util;
 mod helper;
 mod instance_delete_swfs_guard;
 mod path_allocations;
+mod reset_file_permits;
 mod reset_purge_tasks;
 mod resolve_one_side;
 mod stage_dirty_steps;
