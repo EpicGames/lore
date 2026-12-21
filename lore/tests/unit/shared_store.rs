@@ -201,8 +201,8 @@ async fn move_root_to(global: &Path, target: &Path) {
 /// listing, this function moves the external root between two configured roots and removes the
 /// ordinary instance's directory. The FUSE instance's config names the shared store, so the move's
 /// final switch takes that store's locks, as it does for any virtual instance. The pauses apply to
-/// the whole process. The caller holds [`crate::SERVICE_SOCKET_TESTS`]. Every test that runs a
-/// listing in this process holds it, so no other listing reaches the pauses.
+/// the whole process. The caller holds [`crate::service_socket::SERVICE_SOCKET_TESTS`]. Every test
+/// that runs a listing in this process holds it, so no other listing reaches the pauses.
 async fn listed_across_a_move(
     pause: &ArmedPause,
 ) -> [(LoreRepositoryInstanceVfs, LoreRepositoryInstanceMountState); 2] {
@@ -263,7 +263,7 @@ async fn listed_across_a_move(
 /// instances and without a warning.
 #[tokio::test]
 async fn a_listing_reports_the_stores_another_process_holds_rather_than_waiting() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let global = TempDir::new("lore-shared-store-list-held-");
     let stores = [
         global.child("first"),
@@ -316,7 +316,7 @@ async fn a_listing_reports_the_stores_another_process_holds_rather_than_waiting(
 /// its instances once that process lets it go, without a warning.
 #[tokio::test]
 async fn a_listing_waits_for_a_store_held_for_a_moment() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let global = TempDir::new("lore-shared-store-list-moment-");
     let store = global.child("store");
     register_instance(global.path(), &store, &global.child("instance")).await;
@@ -377,7 +377,7 @@ async fn locking_a_store_no_process_holds_takes_nothing_off_the_wait() {
 /// instances lists here, without asking the socket.
 #[tokio::test]
 async fn a_listing_with_instances_asks_a_running_service_once_and_lists_here_when_handed_back() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let replier = crate::test_util::Replier::move_reply(lore::remote::service_socket_name());
     let global = TempDir::new("lore-shared-store-list-handed-back-");
     let store = global.child("store");
@@ -404,7 +404,7 @@ async fn a_listing_with_instances_asks_a_running_service_once_and_lists_here_whe
 /// service's status and lists nothing here.
 #[tokio::test]
 async fn a_listing_with_instances_returns_the_status_of_the_service_that_ran_it() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let mut reply = Vec::new();
     lore::remote::message::write_payload(
         &mut reply,
@@ -435,7 +435,7 @@ async fn a_listing_with_instances_reports_the_vfs_and_the_mount_state_of_each() 
     use LoreRepositoryInstanceMountState as Mount;
     use LoreRepositoryInstanceVfs as Vfs;
 
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let global = TempDir::new("lore-shared-store-list-vfs-");
     let store = global.child("store");
     let ordinary_path = global.child("ordinary");
@@ -503,7 +503,7 @@ async fn a_listing_reads_the_vfs_in_the_root_a_move_switched_to_before_it_took_t
     use LoreRepositoryInstanceMountState as Mount;
     use LoreRepositoryInstanceVfs as Vfs;
 
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let listed = tokio::time::timeout(PATIENCE, listed_across_a_move(&lore::shared_store::LOCKING))
         .await
         .expect("the listing completes");
@@ -523,7 +523,7 @@ async fn a_listing_holds_the_store_until_it_has_read_the_vfs() {
     use LoreRepositoryInstanceMountState as Mount;
     use LoreRepositoryInstanceVfs as Vfs;
 
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let global = TempDir::new("lore-shared-store-list-held-vfs-");
     let store = global.child("store");
     let fuse = register_instance(global.path(), &store, &global.child("fuse")).await;
@@ -576,7 +576,7 @@ async fn a_listing_reads_the_vfs_before_it_releases_the_store_and_the_path_after
     use LoreRepositoryInstanceMountState as Mount;
     use LoreRepositoryInstanceVfs as Vfs;
 
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let listed = tokio::time::timeout(
         PATIENCE,
         listed_across_a_move(&lore::shared_store::RELEASED),

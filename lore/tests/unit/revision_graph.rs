@@ -14,4 +14,7 @@ mod locations;
 mod record;
 mod revision_find;
 mod revision_resolve;
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
 pub(crate) mod support;

@@ -263,7 +263,7 @@ async fn a_call_the_service_refuses_ends_once() {
     for (test, start) in services {
         let (status, events) = relay_to_service(test, start).await;
 
-        let unavailable = crate::service_unavailable();
+        let unavailable = crate::service_socket::service_unavailable();
         assert_eq!(status, unavailable, "{test}");
         assert_eq!(delivered(&events), failed_with(unavailable), "{test}");
     }

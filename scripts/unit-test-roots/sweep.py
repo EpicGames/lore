@@ -100,31 +100,45 @@ def timed(command: list[str], cwd: Path, env: dict[str, str]) -> dict[str, float
     }
 
 
-def target_dir(crate: Path) -> Path:
-    metadata = subprocess.run(
+def build_dir(crate: Path) -> Path:
+    """The directory cargo builds the crate's intermediate artifacts in: the `build_directory` that
+    `cargo metadata` reports, else its `target_directory`."""
+    metadata = json.loads(subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--no-deps"],
         cwd=crate, check=True, capture_output=True, text=True,
-    )
-    return Path(json.loads(metadata.stdout)["target_directory"])
+    ).stdout)
+    return Path(metadata.get("build_directory") or metadata["target_directory"])
+
+
+def unit_test_binary(fingerprint: Path) -> str | None:
+    """The name of the unit test binary (`unit` or `unit_*`) whose fingerprint is in the directory
+    `fingerprint`, if it holds one."""
+    for file in fingerprint.iterdir():
+        match = re.fullmatch(r"test-integration-test-(unit(?:_\w+)?)", file.name)
+        if match:
+            return match.group(1)
+    return None
 
 
 def remove_unit_test_binaries(release: Path, package: str) -> list[str]:
     """Removes the fingerprints, executables and incremental directories of `package`'s unit test
-    binaries, so that the next build compiles them from nothing, and answers their names. Every
-    incremental directory of a crate named `unit` goes too: another package's `unit` binary keeps
-    its fingerprint, so it isn't compiled again."""
+    binaries, so that the next build compiles them from nothing, and answers their names. It reads
+    both of cargo's layouts of a build directory: `build/<package>/<hash>/` for each unit, and
+    `.fingerprint/` beside `deps/`. Every incremental directory of a crate named `unit` goes too:
+    another package's `unit` binary keeps its fingerprint, so it isn't compiled again."""
     removed = []
-    for fingerprint in (release / ".fingerprint").glob(f"{package}-*"):
-        for file in fingerprint.iterdir():
-            match = re.fullmatch(r"test-integration-test-(unit\w*)", file.name)
-            if not match:
-                continue
-            name, hash_ = match.group(1), fingerprint.name.rsplit("-", 1)[1]
-            shutil.rmtree(fingerprint, ignore_errors=True)
-            for executable in (release / "deps").glob(f"{name}-{hash_}*"):
-                executable.unlink()
+    for unit in (release / "build" / package).glob("*"):
+        if (unit / "fingerprint").is_dir() and (name := unit_test_binary(unit / "fingerprint")):
+            shutil.rmtree(unit)
             removed.append(name)
-            break
+    for fingerprint in (release / ".fingerprint").glob(f"{package}-*"):
+        stem, hash_ = fingerprint.name.rsplit("-", 1)
+        if stem != package or not (name := unit_test_binary(fingerprint)):
+            continue
+        shutil.rmtree(fingerprint)
+        for executable in (release / "deps").glob(f"{name}-{hash_}*"):
+            executable.unlink()
+        removed.append(name)
     for incremental in (release / "incremental").glob("unit*-*"):
         if incremental.name.rsplit("-", 1)[0] in set(removed) | {"unit"}:
             shutil.rmtree(incremental, ignore_errors=True)
@@ -146,7 +160,7 @@ def main() -> int:
     parser.add_argument("--edit", type=Path, help="a file in the crate's tests/unit/ to time the rebuild after an edit of")
     args = parser.parse_args()
     crate = args.crate.resolve()
-    release = target_dir(crate) / "release"
+    release = build_dir(crate) / "release"
     edit = args.edit.resolve() if args.edit else None
     results = []
     try:
@@ -155,6 +169,8 @@ def main() -> int:
             write_roots(crate, table)
             for jobs in [int(jobs) for jobs in args.jobs.split(",")]:
                 removed = remove_unit_test_binaries(release, crate.name)
+                if not removed:
+                    sys.exit(f"no unit test binary of {crate.name} found in {release} to remove")
                 env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs))
                 cold = timed(["cargo", "test", "--release", "--no-run"], crate, env)
                 results.append({"binaries": binaries, "jobs": jobs, "step": "cold", "removed": removed, **cold})

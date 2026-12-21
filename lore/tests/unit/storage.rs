@@ -10,6 +10,10 @@ use lore_storage::StorageError;
 
 mod call;
 mod close;
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
+mod fixture;
 mod get;
 pub(crate) mod get_file;
 mod get_resolved;
@@ -26,17 +30,12 @@ mod upload;
 
 use std::sync::Arc;
 
-use lore::call::setup_execution_with;
-use lore::interface::LoreGlobalArgs;
+pub(crate) use fixture::*;
 use lore::storage::store::BoundFlags;
 use lore::storage::store::StoreInternal;
 use lore::storage::store::in_memory_for_tests;
 use lore::storage::*;
-use lore_base::runtime::LORE_CONTEXT;
 use lore_error_set::FfiError;
-use lore_revision::protocol::RemoteEndpoint;
-use lore_revision::relay::EventDispatcher;
-use lore_storage::local::store_lock::StoreHold;
 
 use crate::revision_tree::support::load_tree;
 
@@ -294,27 +293,4 @@ async fn build_connection_store(connection_id: u64) -> Arc<StoreInternal> {
             .await
             .with_connection_id(connection_id),
     )
-}
-
-/// A storage handle's state over new in-memory stores, reaching `remote` and opened with `bound`.
-pub(crate) async fn in_memory_store(
-    remote: Option<Arc<RemoteEndpoint>>,
-    bound: BoundFlags,
-) -> StoreInternal {
-    let bare = in_memory_for_tests("in-memory").await;
-    StoreInternal::new(
-        bare.identity.clone(),
-        bare.immutable.clone(),
-        bare.mutable.clone(),
-        remote,
-        bound,
-        false,
-        StoreHold::default(),
-    )
-}
-
-/// Runs `body` under an execution context of its own with `globals`, which sends no events.
-pub(crate) async fn under_globals<T>(globals: LoreGlobalArgs, body: impl Future<Output = T>) -> T {
-    let execution = setup_execution_with(globals, EventDispatcher::no_dispatch());
-    LORE_CONTEXT.scope(execution, body).await
 }

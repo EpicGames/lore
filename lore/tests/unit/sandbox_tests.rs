@@ -25,3 +25,69 @@ fn the_service_socket_is_this_processs_own() {
         "the default socket is the one every service on the machine answers on"
     );
 }
+
+/// A new process of this binary removes its sandbox when it exits.
+#[test]
+fn a_test_process_removes_its_sandbox_when_it_exits() {
+    let temp = lore_base::test_util::TempDir::new("lore-sandbox-exit-");
+    run_in_a_new_process(temp.path(), None);
+    assert_eq!(
+        sandboxes_in(temp.path()),
+        0,
+        "the process removes its sandbox"
+    );
+}
+
+/// A new process of this binary keeps its sandbox when `LORE_KEEP_TEST_DATA` is set.
+#[test]
+fn a_test_process_keeps_its_sandbox_when_test_data_is_kept() {
+    let temp = lore_base::test_util::TempDir::new("lore-sandbox-keep-");
+    run_in_a_new_process(temp.path(), Some("1"));
+    assert_eq!(
+        sandboxes_in(temp.path()),
+        1,
+        "the process keeps its sandbox"
+    );
+}
+
+/// Runs one test of this binary in a new process whose temp directory is `temp`, with
+/// `LORE_KEEP_TEST_DATA` set to `keep`, or unset where `keep` is `None`.
+fn run_in_a_new_process(temp: &std::path::Path, keep: Option<&str>) {
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    command
+        .args([
+            "sandbox_tests::the_service_socket_is_this_processs_own",
+            "--exact",
+        ])
+        .env("TMPDIR", temp)
+        .env("TMP", temp)
+        .env("TEMP", temp);
+    if let Some(value) = keep {
+        command.env(lore_base::test_util::KEEP_TEST_DATA_VAR, value);
+    } else {
+        command.env_remove(lore_base::test_util::KEEP_TEST_DATA_VAR);
+    }
+    let output = command.output().expect("run a new process of this binary");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "the new process runs the test: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// How many sandboxes of test processes are left in `temp`.
+fn sandboxes_in(temp: &std::path::Path) -> usize {
+    std::fs::read_dir(temp)
+        .expect("read the temp directory")
+        .filter(|entry| {
+            entry.as_ref().is_ok_and(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("lore-unit-tests-")
+            })
+        })
+        .count()
+}

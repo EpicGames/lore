@@ -62,10 +62,16 @@ repos:
       # table, from which its roots are written. The check fails roots that differ from the table,
       # and a test file declared by no root, whose tests never run, or by two, which run them twice.
       - id: unit-test-roots
-        name: each unit test is in exactly one test binary
+        name: each unit test of lore-revision is in exactly one test binary
         language: system
         entry: python3 scripts/unit-test-roots/generate.py lore-revision --check
         files: ^(lore-revision/(Cargo\.toml|tests/(unit|support)/)|scripts/unit-test-roots/)
+        pass_filenames: false
+      - id: unit-test-roots-lore
+        name: each unit test of lore is in exactly one test binary
+        language: system
+        entry: python3 scripts/unit-test-roots/generate.py lore --check
+        files: ^(lore/(Cargo\.toml|tests/(unit|support)/)|scripts/unit-test-roots/)
         pass_filenames: false
 
   - repo: https://github.com/EmbarkStudios/cargo-deny

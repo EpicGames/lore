@@ -54,7 +54,7 @@ state-stress = ["lore-revision/state-stress"]
 
 [dev-dependencies]
 async-trait = { workspace = true }
-# The unit-test binary's process sandbox, set up before the harness starts; see tests/unit/main.rs.
+# The unit test binaries' process sandbox, set up before the harness starts; see tests/unit/sandbox.rs.
 ctor = { workspace = true }
 lore-base = { workspace = true, features = ["test-util"] }
 # The scratch directories on a verified volume that the external root's tests move in.
@@ -83,6 +83,16 @@ required-features = ["revision-tree-bench"]
 name = "state_scenarios"
 path = "tests/state_scenarios/main.rs"
 required-features = ["state-stress"]
+
+# BEGIN unit test binaries: written by scripts/unit-test-roots/generate.py
+# The unit tests in `tests/unit/`, split into binaries that compile in parallel. Cargo finds
+# `unit` (`tests/unit/main.rs`) by itself; these are the others. Each module's tests are in
+# exactly one of them, as `scripts/unit-test-roots/lore.json` says.
+[[test]]
+name = "unit_check_sweep"
+path = "tests/unit/main_check_sweep.rs"
+
+# END unit test binaries
 
 [lints]
 workspace = true

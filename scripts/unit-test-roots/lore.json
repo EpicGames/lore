@@ -1,0 +1,61 @@
+{
+  "binaries": [
+    {
+      "name": "unit",
+      "root": "main.rs",
+      "modules": [
+        "auth",
+        "branch",
+        "call",
+        "call_delegation",
+        "cancel",
+        "close_race",
+        "file",
+        "file_write",
+        "in_memory",
+        "log",
+        "metadata",
+        "remote",
+        "remote_message",
+        "repository",
+        "revision",
+        "revision_graph",
+        "revision_tree",
+        "sandbox_tests",
+        "service",
+        "service_socket",
+        "shared_store",
+        "spawn_inventory",
+        "storage",
+        "test_util"
+      ]
+    },
+    {
+      "name": "unit_check_sweep",
+      "root": "main_check_sweep.rs",
+      "modules": [
+        "check_sweep"
+      ]
+    }
+  ],
+  "helpers": [
+    "call/fixture",
+    "call/test_support",
+    "storage/fixture",
+    "storage/get_file/fixture",
+    "revision_graph/support",
+    "revision_tree/support"
+  ],
+  "attrs": {
+    "test_util": [
+      "/// The helpers these tests share with the tests that need a process of their own.",
+      "#[path = \"../support/test_util.rs\"]"
+    ]
+  },
+  "tail": [
+    "",
+    "/// The process-wide setup every unit test binary of the crate runs before its tests.",
+    "mod sandbox;",
+    ""
+  ]
+}
