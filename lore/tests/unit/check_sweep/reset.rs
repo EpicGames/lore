@@ -14,6 +14,14 @@
 //! where it takes no cancel included, completes with its own status and leaves what the call run
 //! to its end leaves. Nothing of the call changes the instance once it has completed.
 //!
+//! One sweep runs on an instance whose fourth revision links a repository the served remote
+//! serves, with a change of the link's pin staged and local work beside it. The reset puts the pin
+//! change back before it walks, and takes no cancel from its first check there to the storing of
+//! the staged tree that drops the change. A reset stopped before that leaves the instance as it was
+//! before the call. One stopped from there on leaves the staged changes and the dirty marks as the
+//! instance holds them without the pin change, the mount holding the content of the committed pin,
+//! and each other file of the working tree whole, as above.
+//!
 //! After each run the process carries on with a fixed set of calls: a status with scan, the read of
 //! a committed file, the swept call with no token, the listing of the working tree, a status with
 //! scan, and a stage and commit of a new file. A new process makes the same calls on a copy of the
@@ -24,6 +32,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::hash::Hash as _;
 use std::hash::Hasher as _;
+use std::panic::Location;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -41,11 +50,19 @@ use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreGlobalArgs;
 
 use super::PASSES;
+use super::add_and_commit_link;
 use super::assert_completed_once;
 use super::by_file;
+use super::clone::linked_instance;
 use super::distinct_sites;
 use super::globals_at;
 use super::globals_with_token;
+use super::merge::LinkRow;
+use super::merge::links;
+use super::name_the_remote_at;
+use super::online_at;
+use super::served_remote::ServedRemote;
+use super::served_remote::serve;
 use super::stage_and_commit;
 use super::stage_and_commit_with;
 use crate::call::test_support::recording_callback;
@@ -66,6 +83,8 @@ const MOVED_TO: &str = "dir2/moved.txt";
 const FEATURE_BRANCH: &str = "feature";
 /// Where a write puts the file it writes in the working tree, and beside the instance.
 const WRITTEN: &str = "written.bin";
+/// The path at which the instance of [`instance_with_a_link`] mounts the linked repository.
+const LINK: &str = "lib";
 /// The variables naming, to a new process of this binary, the instance it carries on in, the call
 /// it makes, and the file it writes what its calls report to.
 const NEW_PROCESS_INSTANCE: &str = "LORE_SWEEP_RESET_NEW_PROCESS_INSTANCE";
@@ -205,17 +224,19 @@ fn digests(tree: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, u64> {
 type ReportedFile = (String, u32, bool, bool);
 
 /// The records of the instance at `root` a status without scan reports: the anchor's revision,
-/// the staged revision, and the files the staged changes and the dirty marks name.
+/// the staged revision, and the files the staged changes and the dirty marks name; and its links,
+/// staged or current, as a link listing reports them.
 #[derive(Clone, Debug, PartialEq)]
 struct Records {
     revision: Hash,
     staged: Hash,
     files: BTreeSet<ReportedFile>,
+    links: Vec<LinkRow>,
 }
 
-/// What a status of the instance at `root`, with `scan` as given, reports of its files and its
-/// revisions.
-async fn status(root: &Path, scan: bool) -> (Records, Vec<LoreEvent>) {
+/// What a status of the instance at `root`, with `scan` as given, reports: the anchor's revision
+/// and the staged revision, and its files.
+async fn status(root: &Path, scan: bool) -> ([Hash; 2], BTreeSet<ReportedFile>) {
     let (events, callback) = recording_callback();
     let reported = lore::repository::status(
         globals_at(root),
@@ -233,11 +254,13 @@ async fn status(root: &Path, scan: bool) -> (Records, Vec<LoreEvent>) {
     )
     .await;
     assert_eq!(reported, 0, "the status");
-    let events = events.lock().unwrap().clone();
-    let revision = events
+    let events = events.lock().unwrap();
+    let revisions = events
         .iter()
         .find_map(|event| match event {
-            LoreEvent::RepositoryStatusRevision(data) => Some(data.clone()),
+            LoreEvent::RepositoryStatusRevision(data) => {
+                Some([data.revision, data.revision_staged])
+            }
             _ => None,
         })
         .expect("the status reports the revision");
@@ -257,24 +280,24 @@ async fn status(root: &Path, scan: bool) -> (Records, Vec<LoreEvent>) {
             _ => None,
         })
         .collect();
-    (
-        Records {
-            revision: revision.revision,
-            staged: revision.revision_staged,
-            files,
-        },
-        events,
-    )
+    (revisions, files)
 }
 
-/// The records of the instance at `root`, which a status without scan reports.
+/// The records of the instance at `root`: what a status without scan reports, and the links a
+/// link listing reports.
 async fn records(root: &Path) -> Records {
-    status(root, false).await.0
+    let ([revision, staged], files) = status(root, false).await;
+    Records {
+        revision,
+        staged,
+        files,
+        links: links(root).await,
+    }
 }
 
 /// The files a status with scan of the instance at `root` reports.
 async fn scanned(root: &Path) -> BTreeSet<ReportedFile> {
-    status(root, true).await.0.files
+    status(root, true).await.1
 }
 
 /// A call the sweeps make, on the paths `.` names where it names paths.
@@ -419,6 +442,73 @@ struct SweptChange<Setup> {
     call: SweptCall,
     /// Each file the call checks or waits in, with how many times it does so there run to its end.
     checks: &'static [(&'static str, usize)],
+    /// What a reset leaves from where it puts back the staged link change the setup stages, where
+    /// the setup stages one.
+    put_back: Option<PutBack>,
+}
+
+/// What a reset leaves from where it puts back a staged link change: the records the instance
+/// holds without the change.
+struct PutBack {
+    records: Records,
+}
+
+/// The files of `tree` below [`LINK`].
+fn in_mount(tree: &BTreeMap<String, Vec<u8>>) -> BTreeMap<&str, &[u8]> {
+    let below = format!("{LINK}/");
+    tree.iter()
+        .filter(|(path, _)| path.starts_with(&below))
+        .map(|(path, content)| (path.as_str(), content.as_slice()))
+        .collect()
+}
+
+impl PutBack {
+    /// Asserts what a reset stopped at `site` leaves where it has `begun` putting back the link
+    /// change: the records as the instance holds them without the change, each file of `tree`
+    /// whole as [`assert_stopped_reset`] says, and the files below [`LINK`] as in `to`, the working
+    /// tree the call run to its end leaves. Where it has not begun: the records as `before`, and
+    /// the working tree as `from`, the one the call started from.
+    fn assert_stopped(
+        &self,
+        (site, begun): (&str, bool),
+        (before, after): (&Records, &Records),
+        tree: &BTreeMap<String, Vec<u8>>,
+        [from, to]: [&BTreeMap<String, Vec<u8>>; 2],
+    ) {
+        if !begun {
+            assert_eq!(
+                (after, tree),
+                (before, from),
+                "the instance at a stop at {site}, before the link change is put back"
+            );
+            return;
+        }
+        assert_stopped_reset(site, (&self.records, after), tree, [from, to]);
+        assert_eq!(
+            in_mount(tree),
+            in_mount(to),
+            "the mount holds the content of the committed pin at a stop at {site}"
+        );
+    }
+}
+
+/// Whether a reset stopped at the first check at `site` has begun putting back a staged link
+/// change: whether `counted`, the checks of the reset in the order counted, holds that check no
+/// earlier than the first check of the unstage that puts the change back, the first check the
+/// reset makes where it takes no cancel.
+fn has_begun_putting_back(
+    counted: &[&'static Location<'static>],
+    site: &'static Location<'static>,
+) -> bool {
+    let stopped = counted
+        .iter()
+        .position(|place| *place == site)
+        .expect("the site is counted");
+    let put_back = counted
+        .iter()
+        .position(|place| place.file().replace('\\', "/") == "lore-revision/src/file/unstage.rs")
+        .expect("the reset unstages the link change it puts back");
+    stopped >= put_back
 }
 
 /// What the fixed set of later calls reports: the files a status with scan reports, the content of
@@ -699,9 +789,17 @@ async fn sweep_change(root: &Path, swept: SweptChange<impl AsyncFn()>) {
                 );
             } else {
                 assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
-                match swept.call.written(root) {
-                    Some(written) => assert_stopped_write(site, &written, &tree, &from),
-                    None => assert_stopped_reset(site, (&before, &after), &tree, [&from, &to]),
+                match (swept.call.written(root), &swept.put_back) {
+                    (Some(written), _) => assert_stopped_write(site, &written, &tree, &from),
+                    (None, None) => {
+                        assert_stopped_reset(site, (&before, &after), &tree, [&from, &to]);
+                    }
+                    (None, Some(put_back)) => put_back.assert_stopped(
+                        (site, has_begun_putting_back(&counted, location)),
+                        (&before, &after),
+                        &tree,
+                        [&from, &to],
+                    ),
                 }
             }
             let in_a_new_process = reported_by_a_new_process(root, &swept.call);
@@ -805,6 +903,7 @@ async fn the_sweep_stops_a_reset_of_local_work_at_each_of_its_checks() {
             ("lore-revision/src/state/diff.rs", 4),
             ("lore-storage/src/defragment.rs", 16),
         ],
+        put_back: None,
     };
     sweep_change(&root, swept).await;
 }
@@ -824,6 +923,7 @@ async fn the_sweep_stops_a_reset_to_an_earlier_revision_at_each_of_its_checks() 
             ("lore-revision/src/file/reset.rs", 25),
             ("lore-storage/src/defragment.rs", 20),
         ],
+        put_back: None,
     };
     sweep_change(&root, swept).await;
 }
@@ -860,6 +960,7 @@ async fn the_sweep_stops_a_reset_undoing_a_dirty_move_at_each_of_its_checks() {
             ("lore-revision/src/state.rs", 1),
             ("lore-revision/src/state/diff.rs", 4),
         ],
+        put_back: None,
     };
     sweep_change(&root, swept).await;
 }
@@ -879,6 +980,78 @@ async fn the_sweep_stops_a_reset_to_the_last_merge_at_each_of_its_checks() {
             ("lore-revision/src/state.rs", 1),
             ("lore-storage/src/defragment.rs", 20),
         ],
+        put_back: None,
+    };
+    sweep_change(&root, swept).await;
+}
+
+/// An instance below `scratch` with the three revisions of [`instance_with_three_revisions`] and a
+/// fourth that mounts at [`LINK`] the first revision of a linked repository ([`linked_instance`])
+/// beside it, added through a remote that serves that repository alone. The instance keeps the
+/// payloads it fetches in its store, so that an offline call reads the linked content there.
+/// Answers the remote and the fourth revision.
+async fn instance_with_a_link(scratch: &TempDir) -> (ServedRemote, Hash) {
+    let root = instance_root(scratch);
+    let linked = scratch.path().join("linked");
+    instance_with_three_revisions(&root).await;
+    linked_instance(&linked, "linked").await;
+    let remote = serve(&[(&linked, "linked")]).await;
+    name_the_remote_at(&root, &remote.server);
+    enable_in_config(&root, "store", "cache_payloads");
+    add_and_commit_link(&root, LINK, true).await;
+    (remote, super::latest_revision(&root).await)
+}
+
+/// Puts the instance of [`instance_with_a_link`] at `root` at `latest` with local work
+/// ([`with_local_work`]) and the change of the link's pin to the second revision of the linked
+/// repository staged, which puts the content of that revision at the mount.
+async fn with_a_staged_pin_change(root: &Path, latest: Hash) {
+    with_local_work(root, latest).await;
+    let updated = lore::link::update(
+        online_at(root),
+        lore::link::LoreLinkUpdateArgs {
+            link_path: root.join(LINK).display().to_string().as_str().into(),
+            pin: format!("{}@2", lore_revision::branch::DEFAULT_DEFAULT_NAME).into(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(updated, 0, "stage the change of the link's pin");
+}
+
+/// Where a reset of local work that puts back a staged change of a link's pin checks: as it reads
+/// the staged content below the path, inside the link too, and lists the rows of the link
+/// registries of the staged and current trees, once before it puts the change back, in the unstage
+/// that puts the change back and in the diff of the link it makes there, where it takes no cancel,
+/// in the diff of the staged tree it finds the moves in, at the checks of the walk and its
+/// consumer, the files of the mount included, between the fragments of the file of several
+/// fragments it writes, and once the walk has drained.
+const RESET_PUTTING_BACK_A_PIN_CHANGE_CHECKS: &[(&str, usize)] = &[
+    ("lore-revision/src/file/reset.rs", 50),
+    ("lore-revision/src/file/unstage.rs", 4),
+    ("lore-revision/src/link.rs", 3),
+    ("lore-revision/src/state.rs", 2),
+    ("lore-revision/src/state/diff.rs", 8),
+    ("lore-storage/src/defragment.rs", 16),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_a_reset_putting_back_a_staged_pin_change_at_each_of_its_checks() {
+    let scratch = TempDir::new("lore-check-sweep-reset-pin-change-");
+    let root = instance_root(&scratch);
+    let (_remote, latest) = instance_with_a_link(&scratch).await;
+    with_local_work(&root, latest).await;
+    let put_back = PutBack {
+        records: records(&root).await,
+    };
+    let swept = SweptChange {
+        setup: async || with_a_staged_pin_change(&root, latest).await,
+        call: SweptCall::Reset {
+            revision: None,
+            purge: false,
+        },
+        checks: RESET_PUTTING_BACK_A_PIN_CHANGE_CHECKS,
+        put_back: Some(put_back),
     };
     sweep_change(&root, swept).await;
 }
@@ -898,6 +1071,7 @@ async fn the_sweep_stops_a_write_beside_the_instance_at_each_of_its_checks() {
             ("lore-revision/src/file/write.rs", 1),
             ("lore-storage/src/defragment.rs", 20),
         ],
+        put_back: None,
     };
     sweep_change(&root, swept).await;
 }
@@ -917,6 +1091,7 @@ async fn the_sweep_stops_a_write_into_the_working_tree_at_each_of_its_checks() {
             ("lore-revision/src/file/write.rs", 1),
             ("lore-storage/src/defragment.rs", 20),
         ],
+        put_back: None,
     };
     sweep_change(&root, swept).await;
 }
@@ -960,16 +1135,22 @@ async fn a_reset_cancelled_once_it_has_walked_the_paths_reports_its_own_status()
     );
 }
 
+/// Sets `key` of the table `table` of the config of the instance at `root` to true.
+fn enable_in_config(root: &Path, table: &str, key: &str) {
+    let config = root.join(".lore").join("config.toml");
+    let text = std::fs::read_to_string(&config).expect("read the config");
+    let mut held: toml::Table = text.parse().expect("parse the config");
+    held.entry(table)
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .expect("a table of the config")
+        .insert(key.to_string(), toml::Value::Boolean(true));
+    std::fs::write(&config, held.to_string()).expect("write the config");
+}
+
 /// Makes each file write of the instance at `root` write the file in place.
 fn write_in_place(root: &Path) {
-    let config = root.join(".lore").join("config.toml");
-    let held = std::fs::read_to_string(&config).expect("read the config");
-    let direct = if held.contains("direct_write = false") {
-        held.replace("direct_write = false", "direct_write = true")
-    } else {
-        format!("{held}\n[file]\ndirect_write = true\n")
-    };
-    std::fs::write(&config, direct).expect("write each file in place");
+    enable_in_config(root, "file", "direct_write");
 }
 
 /// The status `call` completes with on the instance at `root`, put where it starts from by `setup`,
@@ -1148,6 +1329,7 @@ async fn the_sweep_stops_a_write_of_an_address_at_each_of_its_checks() {
             ("lore-revision/src/file/write.rs", 1),
             ("lore-storage/src/defragment.rs", 20),
         ],
+        put_back: None,
     };
     sweep_change(&root, swept).await;
 }

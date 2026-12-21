@@ -950,7 +950,7 @@ fn linked_files() -> Tree {
 
 /// An instance at `root` of a repository named `name`, created offline, whose first revision holds
 /// [`linked_files`], and whose second, its latest, changes one of them.
-async fn linked_instance(root: &Path, name: &str) {
+pub(super) async fn linked_instance(root: &Path, name: &str) {
     let created = lore::repository::create(globals_at(root), create_args(name), None).await;
     assert_eq!(created, 0, "create the linked repository");
     write_tree(root, &linked_files());

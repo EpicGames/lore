@@ -537,7 +537,7 @@ struct InstanceState {
 /// A link of an instance: where it mounts which repository, the branch it reads, whether it
 /// follows the branch of the repository holding it, the revision it pins and its flags.
 #[derive(Clone, Debug, PartialEq)]
-struct LinkRow {
+pub(super) struct LinkRow {
     path: String,
     repository: RepositoryId,
     branch: BranchId,
@@ -635,7 +635,7 @@ async fn instance_state(root: &Path) -> InstanceState {
 }
 
 /// The links of the instance at `root`, staged or current, as a link listing reports them.
-async fn links(root: &Path) -> Vec<LinkRow> {
+pub(super) async fn links(root: &Path) -> Vec<LinkRow> {
     let (events, callback) = recording_callback();
     let status =
         lore::link::list(globals_at(root), lore::link::LoreLinkListArgs {}, callback).await;
