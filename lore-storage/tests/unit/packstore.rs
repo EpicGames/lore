@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use lore_base::test_util::TempDir;
+use lore_storage::CallerBuffer;
 use lore_storage::fs_util::RETRY_LIMIT;
 use lore_storage::packstore::PackStore;
 use lore_storage::packstore::PackfileSize;
@@ -598,6 +599,97 @@ async fn a_packfile_in_memory_stops_at_the_size_limit() {
             payload(byte)
         );
     }
+}
+
+/// A packfile held in memory reads back each payload whole, by `load` and by `load_into`, a payload
+/// that lies across two of its segments included, and the whole of what it holds in one read, and
+/// reserves less than twice what it holds. Payloads of 4, 4 and 6 bytes go in segments of 4, 4 and
+/// 8 bytes, so the next payload of 4 bytes lies in the last 2 bytes of the third segment and the
+/// first 2 of a fourth, of 16 bytes. A read of a range it does not hold all of fails: before any
+/// write, at or past the end, and running past the end from inside a segment.
+#[tokio::test]
+async fn a_packfile_in_memory_reads_back_payloads_across_its_segments() {
+    let packstore = PackStore::new(None, 1, None);
+    assert!(packstore.load(1, 0, 4).await.unwrap_err().is_internal());
+
+    let mut stored = vec![];
+    let mut written = vec![];
+    for (byte, size) in (1u8..).zip([4usize, 4, 6, 4, 9, 1, 30, 17]) {
+        let payload = Bytes::from(vec![byte; size]);
+        stored.push((packstore.store(payload.clone()).await.unwrap(), payload));
+        written.extend(vec![byte; size]);
+    }
+
+    for (at, payload) in &stored {
+        let size = payload.len() as u32;
+        assert_eq!(
+            &packstore.load(at.id, at.offset, size).await.unwrap(),
+            payload
+        );
+        let mut buffer = vec![0u8; payload.len()];
+        // SAFETY: the buffer outlives the read and nothing else touches it until `dst` is dropped.
+        let mut dst = unsafe { CallerBuffer::new(buffer.as_mut_ptr(), buffer.len()) };
+        packstore
+            .load_into(at.id, at.offset, size, &mut dst)
+            .await
+            .unwrap();
+        drop(dst);
+        assert_eq!(buffer, payload.as_ref());
+    }
+    assert_eq!(
+        packstore.load(1, 0, written.len() as u32).await.unwrap(),
+        written
+    );
+
+    let (held, reserved) = packstore.memory_held_and_reserved().await;
+    assert_eq!(held, 75);
+    assert!(reserved < 2 * held, "{reserved} bytes reserved for {held}");
+    for (offset, size) in [(75, 1), (76, 1), (100, 1), (73, 4), (62, 14)] {
+        assert!(
+            packstore
+                .load(1, offset, size)
+                .await
+                .unwrap_err()
+                .is_internal(),
+            "{size} bytes at {offset}"
+        );
+    }
+    let mut buffer = vec![0u8; 4];
+    // SAFETY: the buffer outlives the read and nothing else touches it until `dst` is dropped.
+    let mut dst = unsafe { CallerBuffer::new(buffer.as_mut_ptr(), buffer.len()) };
+    assert!(
+        packstore
+            .load_into(1, 73, 4, &mut dst)
+            .await
+            .unwrap_err()
+            .is_internal()
+    );
+}
+
+/// A packfile held in memory opens no segment larger than it takes before its size limit, unless a
+/// payload needs it: with a limit of 96 bytes, payloads of 48 and 40 bytes go in segments of 48,
+/// and the next payload of 16 bytes, which still starts below the limit, fills the second segment
+/// and puts its last 8 bytes in a segment of 8 bytes, not one of 96.
+#[tokio::test]
+async fn a_packfile_in_memory_reserves_less_than_its_size_limit_and_a_payload() {
+    limit_packfile_size(96);
+    let packstore = PackStore::new(None, 1, None);
+
+    for (byte, size) in (1u8..).zip([48usize, 40, 16]) {
+        let at = packstore
+            .store(Bytes::from(vec![byte; size]))
+            .await
+            .unwrap();
+        assert_eq!(at.id, 1);
+    }
+    limit_packfile_size(0);
+
+    let (held, reserved) = packstore.memory_held_and_reserved().await;
+    assert_eq!(held, 104);
+    assert!(
+        reserved < 96 + 48,
+        "{reserved} bytes reserved for {held}, under a limit of 96"
+    );
 }
 
 /// A write abandoned in flight holds the packfile list until the driver is done with its buffer,

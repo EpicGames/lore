@@ -44,6 +44,7 @@ use crate::store_fixture::COMPACTION_HANG_TIMEOUT;
 use crate::store_fixture::assert_payloads_read_back;
 use crate::store_fixture::compact_group_toward;
 use crate::store_fixture::group_entries;
+use crate::store_fixture::payload_in_groups;
 use crate::store_fixture::payloads_in_one_group;
 use crate::store_fixture::payloads_in_two_groups;
 use crate::store_fixture::payloads_of_size_in_one_group;
@@ -2383,6 +2384,38 @@ async fn capacity_eviction_with_nothing_evictable_reports_nothing() {
         sink.begins.load(atomic::Ordering::Relaxed),
         0,
         "no eviction is announced"
+    );
+}
+
+/// A store held in memory reserves for its packfiles in proportion to what they hold: one payload
+/// of 4 KiB in each group reserves less than twice the bytes the groups hold.
+#[tokio::test]
+async fn an_in_memory_store_reserves_what_its_writes_hold() {
+    let store = LocalImmutableStore::new(None, ImmutableStoreSettings::default())
+        .await
+        .unwrap();
+
+    let partition = Partition::from([0x17u8; 16]);
+    for group_index in 0..GROUP_COUNT {
+        let payload = payload_in_groups(group_index..group_index + 1);
+        put_payload(&store, partition, Context::default(), &payload, false).await;
+    }
+
+    let mut held = 0;
+    let mut reserved = 0;
+    for group in &store.group {
+        let (group_held, group_reserved) = group.packstore.memory_held_and_reserved().await;
+        held += group_held;
+        reserved += group_reserved;
+    }
+    assert_eq!(
+        held,
+        GROUP_COUNT * 4096,
+        "the groups hold one 4 KiB payload each"
+    );
+    assert!(
+        reserved < 2 * held,
+        "the store reserves {reserved} bytes for the {held} it holds"
     );
 }
 
