@@ -46,21 +46,27 @@ DISABLE_AUTO_FOLLOW = 1
 def make_repo(
     new_lore_repo, files: dict, message: str = "Initial commit", **new_repo_kwargs
 ) -> Lore:
-    """A new repository holding `files`, committed and pushed."""
+    """A new repository holding `files`, staged and committed offline, then pushed."""
     repo: Lore = new_lore_repo(**new_repo_kwargs)
-    repo.write_commit_push(message, files)
+    repo.write_commit_push(message, files, offline=True)
+    repo.push()
     return repo
 
 
 def push_revision(repo: Lore, message: str, files: dict) -> str:
-    """Commits `files` and pushes, and returns the revision committed."""
-    repo.write_commit_push(message, files)
-    return repo.branch_info().local_latest
+    """Commits `files`, staged offline, and pushes, and returns the revision committed. The commit
+    stays online: a commit through a link that follows a branch asks the linked remote for it."""
+    repo.write_files(files)
+    if files:
+        repo.stage(list(files), offline=True)
+    repo.commit(message=message)
+    repo.push()
+    return repo.branch_info(offline=True).local_latest
 
 
 def assert_nothing_staged(repo: Lore, message: str = "nothing may be staged"):
     """`repo` stages nothing, failing with `message` otherwise."""
-    staged = parse_status_json(repo.status(json=True))
+    staged = parse_status_json(repo.status(json=True, offline=True))
     assert staged == [], f"{message}, got {staged}"
 
 

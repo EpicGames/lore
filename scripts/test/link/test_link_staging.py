@@ -1170,7 +1170,7 @@ def test_link_add_in_a_dirty_moved_directory_stages_its_whole_move(new_lore_repo
 
     parent.link_add("b/lib", link_repo.get_id(), "/")
 
-    entries = status_by_path(parent, offline=True)
+    entries = status_by_path(parent)
     moved = entries.get("b")
     assert moved is not None, f"b is not in the status: {sorted(entries)}"
     assert moved["action"] == "move" and moved.get("fromPath") == "a", (
@@ -1185,7 +1185,7 @@ def test_link_add_in_a_dirty_moved_directory_stages_its_whole_move(new_lore_repo
     )
 
     parent.commit("Add a link in the moved directory")
-    left = status_by_path(parent, offline=True)
+    left = status_by_path(parent)
     assert not any(entry.get("flagStaged") for entry in left.values()), (
         f"the commit takes every staged move: {left}"
     )
@@ -1307,7 +1307,7 @@ def test_link_stage_does_not_wait_on_the_remote(
             lambda: parent.stage(list(files)),
         )
 
-    assert status_paths(parent, "flagStaged", offline=True) == sorted(files)
+    assert status_paths(parent, "flagStaged") == sorted(files)
 
 
 @pytest.mark.smoke

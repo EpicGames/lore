@@ -39,12 +39,12 @@ def commit_and_push_files(
     repo: "Lore", files: list[str], directories: tuple[str, ...] = ()
 ) -> None:
     """Commits and pushes `files`, each holding its own path, and the empty
-    `directories`."""
+    `directories`, staged and committed offline."""
     repo.write_files({path: path for path in files})
     for path in directories:
         repo.make_dirs(path)
-    repo.stage(scan=True)
-    repo.commit()
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
     repo.push()
 
 
@@ -91,8 +91,9 @@ def unstaged_actions(repo: "Lore", path: str) -> list[tuple[str, str]]:
     return [(entry["path"], entry["action"]) for entry in unstaged_entries(repo, path)]
 
 
-def status_paths(repo: "Lore", flag: str, offline: bool = False) -> list[str]:
-    """The paths `status` reports with `flag` set, sorted."""
+def status_paths(repo: "Lore", flag: str, offline: bool = True) -> list[str]:
+    """The paths of the local file entries `status` reports with `flag` set, sorted. Runs `status`
+    with `--offline` where `offline`."""
     return sorted(
         entry["path"]
         for entry in parse_status_json(repo.status(json=True, offline=offline))
@@ -139,10 +140,12 @@ def view_file(scratch_dir, name: str, rules: list[str]) -> str:
     return path
 
 
-def status_by_path(repo: "Lore", **kwargs) -> dict[str, dict]:
-    """The `status` entries keyed by path."""
+def status_by_path(repo: "Lore", offline: bool = True, **kwargs) -> dict[str, dict]:
+    """The local file entries `status` reports, keyed by path. Runs `status` with `--offline`
+    where `offline`."""
     return {
-        e.get("path"): e for e in parse_status_json(repo.status(json=True, **kwargs))
+        e.get("path"): e
+        for e in parse_status_json(repo.status(json=True, offline=offline, **kwargs))
     }
 
 
@@ -217,7 +220,9 @@ def hold_large_metadata(repo: "Lore") -> None:
     """Sets the keys `held-<index>` on the staged revision of `repo`, one command per key, to
     `HELD_METADATA_VALUES` values of `HELD_METADATA_VALUE_SIZE` characters."""
     for index in range(HELD_METADATA_VALUES):
-        repo.revision_metadata_set([f"held-{index}", "h" * HELD_METADATA_VALUE_SIZE])
+        repo.revision_metadata_set(
+            [f"held-{index}", "h" * HELD_METADATA_VALUE_SIZE], offline=True
+        )
 
 
 def metadata_value(output: str) -> str:

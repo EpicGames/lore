@@ -314,7 +314,7 @@ def test_obliterate_in_a_dirty_moved_directory_stages_its_whole_move(new_lore_re
 
     repo.file_obliterate(path="b/x.txt", offline=True)
 
-    entries = status_by_path(repo, offline=True)
+    entries = status_by_path(repo)
     moved = entries.get("b")
     assert moved is not None, f"b is not in the status: {sorted(entries)}"
     assert moved["action"] == "move" and moved.get("fromPath") == "a", (
