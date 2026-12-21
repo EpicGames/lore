@@ -31,7 +31,7 @@ pub fn spawn_gc(store: &Arc<dyn ImmutableStore>, options: &ImmutableStoreCreateO
     let max_size = options.max_size.unwrap_or(0);
     counters.set_caps(max_size, max_capacity, false);
     if max_capacity > 0 {
-        lore_base::lore_debug!(
+        lore_base::lore_trace!(
             "Store evictor enforcing max capacity of {}",
             evictor_capacity(max_capacity)
         );
@@ -45,7 +45,7 @@ pub fn spawn_gc(store: &Arc<dyn ImmutableStore>, options: &ImmutableStoreCreateO
         }
     }
     if max_size > 0 {
-        lore_base::lore_debug!("Store compactor enforcing max size of {max_size}");
+        lore_base::lore_trace!("Store compactor enforcing max size of {max_size}");
         if !counters.compactor_spawned.swap(true, Ordering::AcqRel) {
             drop(lore_base::lore_spawn_nocontext!(compactor(
                 Arc::downgrade(store),

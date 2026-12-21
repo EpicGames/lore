@@ -104,7 +104,7 @@ pub fn file_count_limiter() -> &'static Semaphore {
             if limit == 0 {
                 limit = FILE_COUNT_LIMIT_DEFAULT;
             }
-            lore_base::lore_debug!("File parallel count limit set to {limit}");
+            lore_base::lore_trace!("File parallel count limit set to {limit}");
             limit
         })
     })
@@ -142,7 +142,7 @@ fn fragment_limiter_arc() -> &'static Arc<Semaphore> {
 pub(crate) fn fragment_budget_kib() -> usize {
     *FRAGMENT_BUDGET_KIB.get_or_init(|| {
         let budget = fragment_budget_kib_from(std::env::var_os(FRAGMENT_BUDGET_VAR).as_deref());
-        lore_base::lore_debug!("Fragment budget set to {budget} KiB");
+        lore_base::lore_trace!("Fragment budget set to {budget} KiB");
         budget
     })
 }
