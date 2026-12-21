@@ -761,7 +761,7 @@ async fn session_credentials_sign_their_token() {
     );
 
     client
-        .delete_item("state", &key(), None)
+        .delete_item("state", &key(), None, None)
         .await
         .expect("the stub answers");
 

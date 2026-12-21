@@ -349,9 +349,9 @@ const BLOB_SCRATCH: usize = BLOB_INLINE + 4;
 
 /// Decode a base64 attribute into a [`Blob`].
 ///
-/// Every binary value Lore writes is a hash or a key, which lands in the blob's inline bytes and so
-/// allocates nothing. A longer value — a foreign row holding something Lore never writes — spills
-/// to a single allocation.
+/// A hash or a key lands in the blob's inline bytes and so allocates nothing. A longer value — the
+/// causal lock store's `held` sort key, or a foreign row holding something Lore never writes —
+/// spills to a single allocation.
 #[lore_macro::test_pub]
 fn decode_blob(encoded: &str) -> Result<Blob, ParseError> {
     // Base64 expands by four thirds, and `decode_slice` rejects an output slice shorter than this.

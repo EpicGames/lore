@@ -165,12 +165,12 @@ impl CausalLockMetrics {
 
     /// Records one [`super::CausalLockStore::reap`] of every listed repository that ran from
     /// `started` until now, failed where any repository's reap failed.
-    pub fn record_reap(&self, started: Instant, reaped: Reaped) {
+    pub fn record_reap(&self, started: Instant, reaped: &Reaped) {
         self.record(Operation::Reap, started, reaped.failed > 0);
     }
 
     /// Counts what one sweep of the reaper released, and the repositories it skipped.
-    pub fn count_reaped(&self, reaped: Reaped) {
+    pub fn count_reaped(&self, reaped: &Reaped) {
         self.abandoned.add(reaped.abandoned, &[]);
         self.expired.add(reaped.expired, &[]);
         self.reap_failed.add(reaped.failed, &[]);

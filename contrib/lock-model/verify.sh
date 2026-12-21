@@ -336,10 +336,20 @@ partition() {
     b64 "$(id16 "$1")" $'\x07'
 }
 
-# held_sort BRANCH FILE — a held-index sort key: the holder branch's id and the
-# file's.
+# held_sort BRANCH FILE — a held-index sort key: the scope's id, the holder
+# branch's and the file's. Every lock here is in scope-main.
 held_sort() {
-    b64 "$(id16 "$1")" "$(id16 "$2")"
+    b64 "$(id16 scope-main)" "$(id16 "$1")" "$(id16 "$2")"
+}
+
+# held_prefix [BRANCH] — a held-index sort-key prefix: scope-main's id, and the
+# branch's after it where one is named.
+held_prefix() {
+    if [ $# -eq 0 ]; then
+        b64 "$(id16 scope-main)"
+    else
+        b64 "$(id16 scope-main)" "$(id16 "$1")"
+    fi
 }
 
 # has_attributes — whether a response returned a prior state at all.
@@ -781,12 +791,14 @@ r="$(delete_guarded "AAAAAAAAAAE=" "$(bid branch-D)")"
 check "delete refused where a chain exists" "ConditionalCheckFailedException" "$(printf '%s' "$r" | error)"
 
 echo
-echo "one index serves both lock queries"
+echo "one index serves the repository, scope and branch lock queries"
 index_check "Query(repository)" "1" query_held "hp = :p" "{\":p\":{\"B\":\"$(partition repository-x)\"}}"
+index_check "Query(scope) by sort-key prefix" "1" \
+    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-x)\"},\":b\":{\"B\":\"$(held_prefix)\"}}"
 index_check "Query(branch) by sort-key prefix" "1" \
-    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-x)\"},\":b\":{\"B\":\"$(bid branch-D)\"}}"
+    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-x)\"},\":b\":{\"B\":\"$(held_prefix branch-D)\"}}"
 index_check "Query(branch) misses another branch" "0" \
-    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-x)\"},\":b\":{\"B\":\"$(bid branch-Z)\"}}"
+    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-x)\"},\":b\":{\"B\":\"$(held_prefix branch-Z)\"}}"
 
 echo
 echo "move — a held lock moves to another branch at confirm, never free in between"
@@ -806,9 +818,9 @@ r="$(confirm_move "AAAAAAAAAAM=" 1000 "$(bid branch-A)" "$(bid txn-A)" "$(bid br
 check "move: confirm moves the lock" "none" "$(printf '%s' "$r" | error)"
 report "move: write units to confirm a move" "$(printf '%s' "$r" | capacity)"
 index_check "move: held index lists it under branch B" "1" \
-    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-y)\"},\":b\":{\"B\":\"$(bid branch-B)\"}}"
+    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-y)\"},\":b\":{\"B\":\"$(held_prefix branch-B)\"}}"
 index_check "move: held index doesn't list it under A" "0" \
-    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-y)\"},\":b\":{\"B\":\"$(bid branch-A)\"}}"
+    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-y)\"},\":b\":{\"B\":\"$(held_prefix branch-A)\"}}"
 r="$(confirm_move "AAAAAAAAAAM=" 1000 "$(bid branch-A)" "$(bid txn-A)" "$(bid branch-C)" "$(bid txn-C)" 99999 "$(held_sort branch-C file-0003)")"
 check "move: a second move from A is refused" "ConditionalCheckFailedException" "$(printf '%s' "$r" | error)"
 check "move: the lock stays where the first left it" "$(id16 branch-B)" "$(printf '%s' "$r" | binary Item holder)"

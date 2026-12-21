@@ -246,6 +246,14 @@ pub struct ServiceUnavailable {
 #[ffi_code(33)]
 pub struct Cancelled;
 
+/// A store the server needs couldn't be reached, didn't answer in time, or failed on its side,
+/// so the operation didn't complete. Unlike [`SlowDown`], which reports a store declining work
+/// under load, this reports a store that isn't serving. Retrying later is the right response.
+#[derive(Debug, Clone, Error, FfiError)]
+#[error("A store the operation needs is unavailable")]
+#[ffi_code(34)]
+pub struct Unavailable;
+
 // ---------------------------------------------------------------------------
 // Repository state (40–55)
 //
@@ -684,6 +692,9 @@ pub enum LoreErrorCode {
     ServiceUnavailable = 32,
     /// The caller cancelled the call, or left or timed out, so the operation stopped before its end.
     Cancelled = 33,
+    /// A store the server needs couldn't be reached, timed out or failed on its side; the caller
+    /// should retry later.
+    Unavailable = 34,
     /// Nothing is staged for commit.
     NothingStaged = 40,
     /// The branch's latest revision has moved on.
@@ -800,6 +811,7 @@ impl LoreErrorCode {
             SlowDown::FFI_CODE => Self::SlowDown,
             ServiceUnavailable::FFI_CODE => Self::ServiceUnavailable,
             Cancelled::FFI_CODE => Self::Cancelled,
+            Unavailable::FFI_CODE => Self::Unavailable,
             NothingStaged::FFI_CODE => Self::NothingStaged,
             BranchAdvanced::FFI_CODE => Self::BranchAdvanced,
             Divergent::FFI_CODE => Self::Divergent,

@@ -101,7 +101,9 @@ mod native_client_tests {
                     "a binary key must survive the round trip byte for byte"
                 );
 
-                client.delete_item(FRAGMENTS_TABLE_NAME, &key, None).await?;
+                client
+                    .delete_item(FRAGMENTS_TABLE_NAME, &key, None, None)
+                    .await?;
                 assert!(
                     client
                         .get_item(FRAGMENTS_TABLE_NAME, &key, true)
@@ -167,7 +169,9 @@ mod native_client_tests {
                     "the losing row is how a lock's current owner is identified"
                 );
 
-                client.delete_item(FRAGMENTS_TABLE_NAME, &key, None).await?;
+                client
+                    .delete_item(FRAGMENTS_TABLE_NAME, &key, None, None)
+                    .await?;
 
                 Ok(())
             })
@@ -202,6 +206,7 @@ mod native_client_tests {
                         select: None,
                         consistent: true,
                         exclusive_start_key: None,
+                        keep: ItemAttributes::All,
                     })
                     .await?;
 
@@ -233,7 +238,9 @@ mod native_client_tests {
                 assert_eq!(served, written, "the rows served are the rows asked for");
 
                 for key in &keys {
-                    client.delete_item(FRAGMENTS_TABLE_NAME, key, None).await?;
+                    client
+                        .delete_item(FRAGMENTS_TABLE_NAME, key, None, None)
+                        .await?;
                 }
 
                 Ok(())
@@ -275,6 +282,7 @@ mod native_client_tests {
                         select: None,
                         consistent: true,
                         exclusive_start_key: None,
+                        keep: ItemAttributes::All,
                     })
                     .await?;
 
@@ -282,7 +290,7 @@ mod native_client_tests {
 
                 for item in query.items.into_iter().flatten() {
                     client
-                        .delete_item(FRAGMENTS_TABLE_NAME, &item, None)
+                        .delete_item(FRAGMENTS_TABLE_NAME, &item, None, None)
                         .await?;
                 }
 

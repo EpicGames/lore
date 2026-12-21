@@ -37,6 +37,15 @@ parentheses:
   Page size  (page-size) what listing a scope through its 64 shards of the
           scope index costs at several Query page sizes.
 
+  Held scope  (held-scope) what listing one scope's locks costs in the store's
+          own layout: the held index's binary sort key is the scope id, the
+          holder branch id and the file id, so a Query of each of the 64
+          shards with begins_with on the scope id reads only that scope's
+          rows, while as many locks sit in another scope of the repository.
+          The index rows' read units and the read units of reading each
+          listed lock's item, strongly consistent, 100 to a BatchGetItem, as
+          the server reads them, are reported apart.
+
   Throttle  (throttle) sustained reservation load on one scope: the acquire
           UpdateItem on distinct files of one scope, each followed by its
           release, at --throttle-rate operations a second (200) for
@@ -175,6 +184,7 @@ SECTIONS = (
     "force-release",
     "cancel",
     "page-size",
+    "held-scope",
     "throttle",
 )
 SHARDS = 64
@@ -490,10 +500,12 @@ def delete_tables(tables):
     return left
 
 
-def create_table():
+def create_table(key_type="S", held=("held_pk", "held_sk")):
     """Creates the run's next table, makes it TABLE, and waits until it and its
-    indexes are ACTIVE. In local mode a table of the same name an earlier run
-    left is deleted first; in aws mode one that exists stops the run."""
+    indexes are ACTIVE, with index key attributes of `key_type` and the held
+    index keyed by the two attributes `held` names. In local mode a table of the
+    same name an earlier run left is deleted first; in aws mode one that exists
+    stops the run."""
     global TABLE, table_count
     table_count += 1
     TABLE = f"{PREFIX}scale-locks-{table_count}"
@@ -511,18 +523,18 @@ def create_table():
         "BillingMode": "PAY_PER_REQUEST",
         "AttributeDefinitions": [
             {"AttributeName": "k", "AttributeType": "B"},
-            {"AttributeName": "held_pk", "AttributeType": "S"},
-            {"AttributeName": "held_sk", "AttributeType": "S"},
-            {"AttributeName": "scope_pk", "AttributeType": "S"},
-            {"AttributeName": "scope_sk", "AttributeType": "S"},
+            {"AttributeName": held[0], "AttributeType": key_type},
+            {"AttributeName": held[1], "AttributeType": key_type},
+            {"AttributeName": "scope_pk", "AttributeType": key_type},
+            {"AttributeName": "scope_sk", "AttributeType": key_type},
         ],
         "KeySchema": [{"AttributeName": "k", "KeyType": "HASH"}],
         "GlobalSecondaryIndexes": [
             {
                 "IndexName": "held",
                 "KeySchema": [
-                    {"AttributeName": "held_pk", "KeyType": "HASH"},
-                    {"AttributeName": "held_sk", "KeyType": "RANGE"},
+                    {"AttributeName": held[0], "KeyType": "HASH"},
+                    {"AttributeName": held[1], "KeyType": "RANGE"},
                 ],
                 "Projection": {"ProjectionType": "KEYS_ONLY"},
             },
@@ -1628,6 +1640,126 @@ def measure_page_size(count):
         note(label, tally.summary("read units"))
 
 
+def id_bytes(name):
+    """A 16-byte id named `name`."""
+    return f"{name:<16.16}".encode()
+
+
+def held_lock_item(index, scope):
+    """A confirmed lock on file `index` of `scope`, as the store writes one: the
+    lock attributes with their names and sizes, a 17-byte held partition key
+    `hp` of the repository and the entry key's shard, and a 48-byte sort key
+    `hs` of the scope, the holder branch and the file."""
+    entry = struct.pack(">QQQQ", 0, 0, scope, index)
+    blob = lambda data: {"B": base64.b64encode(data).decode()}
+    return {
+        "k": blob(entry),
+        "holder": blob(id_bytes("branch-main")),
+        "owner_id": {"S": "alice"},
+        "transaction": blob(id_bytes("transaction")),
+        "confirmed": {"BOOL": True},
+        "expires_at": {"N": "9999999999999"},
+        "observed_latest": blob(bytes(32)),
+        "granted_content": blob(bytes(32)),
+        "node_id": {"N": str(index)},
+        "resolved_revision": blob(bytes(32)),
+        "hp": blob(id_bytes("repository") + bytes([entry[31] % SHARDS])),
+        "hs": blob(
+            id_bytes(f"scope-{scope}") + id_bytes("branch-main") + struct.pack(">QQ", 0, index)
+        ),
+    }
+
+
+def list_held_scope(scope):
+    """Lists the locks of `scope` through every shard of the held index by the
+    sort key's prefix, then reads each listed item strongly consistent, 100 to
+    a BatchGetItem. Returns how many rows it listed, how many items it read,
+    the scopes the rows named, the index tally and the item tally."""
+    index_tally, item_tally = Tally(), Tally()
+    prefix = base64.b64encode(id_bytes(f"scope-{scope}")).decode()
+
+    def list_shard(suffix):
+        rows, start_key = [], None
+        while True:
+            body = {
+                "TableName": TABLE,
+                "IndexName": "held",
+                "KeyConditionExpression": "hp = :p AND begins_with(hs, :s)",
+                "ExpressionAttributeValues": {
+                    ":p": {
+                        "B": base64.b64encode(id_bytes("repository") + bytes([suffix])).decode()
+                    },
+                    ":s": {"B": prefix},
+                },
+                "ReturnConsumedCapacity": "INDEXES",
+            }
+            if start_key:
+                body["ExclusiveStartKey"] = start_key
+            response = require_ok("Query", index_tally.call("Query", body))
+            rows.extend(response.get("Items", []))
+            start_key = response.get("LastEvaluatedKey")
+            if not start_key:
+                return rows
+
+    rows = [
+        row
+        for rows in in_window(list_shard, range(SHARDS), window=SHARDS // 2)
+        for row in rows
+    ]
+    index_tally.stop()
+    scopes = {base64.b64decode(row["hs"]["B"])[:16] for row in rows}
+
+    def read(batch):
+        request = {TABLE: {"Keys": [{"k": row["k"]} for row in batch], "ConsistentRead": True}}
+        read_count, attempt = 0, 0
+        while request:
+            response = require_ok(
+                "BatchGetItem",
+                item_tally.call(
+                    "BatchGetItem",
+                    {"RequestItems": request, "ReturnConsumedCapacity": "TOTAL"},
+                ),
+            )
+            read_count += len(response.get("Responses", {}).get(TABLE, []))
+            request = response.get("UnprocessedKeys") or None
+            if request:
+                time.sleep(backoff(attempt))
+                attempt += 1
+        return read_count
+
+    items = sum(in_window(read, chunks(rows, 100)))
+    return len(rows), items, scopes, index_tally, item_tally.stop()
+
+
+def measure_held_scope(count):
+    print(
+        f"\nHeld scope — listing a scope holding {count:,} locks, with {count:,} more in "
+        "another scope, by the held index's sort-key prefix"
+    )
+    create_table("B", ("hp", "hs"))
+    seeded = time.time()
+    throttled = put_items(
+        [held_lock_item(i, scope) for scope in (1, 2) for i in range(count)]
+    )
+    note("seeding took", f"{time.time() - seeded:.1f}s")
+    note_throttling(*throttled)
+    await_index(
+        "the held index lists every lock",
+        lambda: count_where({"IndexName": "held"}),
+        2 * count,
+    )
+    listed, items, scopes, index_tally, item_tally = list_held_scope(1)
+    check("every lock of the scope is listed", count, listed)
+    check("every listed row names the scope", {id_bytes("scope-1")}, scopes)
+    check("every listed lock's item is read", count, items)
+    note("index", index_tally.summary("read units"))
+    note("items", item_tally.summary("read units"))
+    note(
+        "read units per 1,000 locks, index and items",
+        f"{index_tally.units / count * 1000:.2f} and {item_tally.units / count * 1000:.2f}",
+    )
+
+
 def throttle_reserve(index, now):
     """The acquire UpdateItem on file `index` of the throttle scope."""
     file_key = key(index, THROTTLE_SCOPE)
@@ -1883,6 +2015,9 @@ def run(options):
 
     if "page-size" in sections:
         measure_page_size(locks)
+
+    if "held-scope" in sections:
+        measure_held_scope(locks)
 
     if "throttle" in sections:
         measure_throttle(options.throttle_rate, options.throttle_seconds)

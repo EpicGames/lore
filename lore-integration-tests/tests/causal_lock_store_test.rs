@@ -4,6 +4,7 @@
 mod causal_lock_store_tests {
     use std::error::Error;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use lore_aws::aws::item::AttributeValue;
@@ -11,6 +12,7 @@ mod causal_lock_store_tests {
     use lore_aws::aws::item::Item;
     use lore_aws::dynamodb::DynamoDb;
     use lore_aws::store::causal_lock_store::DynamoDbCausalLockStore;
+    use lore_aws::store::causal_lock_store::HELD_SK;
     use lore_aws::store::causal_lock_store::KEY;
     use lore_base::types::Context;
     use lore_base::types::Hash;
@@ -38,7 +40,26 @@ mod causal_lock_store_tests {
     use crate::common::aws_common::LOCKS_TABLE_NAME;
     use crate::common::aws_common::client_core;
     use crate::common::aws_common::create_causal_locks_table;
+    use crate::common::aws_common::dynamodb_client;
+    use crate::common::aws_common::dynamodb_client_with_unprocessed_keys_retry;
     use crate::common::aws_common::dynamodb_setup;
+
+    /// How long the suite's clients wait for one `DynamoDB` Local operation. `DynamoDB` Local can
+    /// stall for several seconds while the suite's tests run at once, past the client's default.
+    /// A write the client gives up on and sends again may have applied, which a release then
+    /// reports refused and a force-release leaves out, so the suite waits a stall out instead.
+    const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// A client of `DynamoDB` Local that waits [`OPERATION_TIMEOUT`] for each operation.
+    async fn client() -> Result<DynamoDb, Box<dyn Error>> {
+        dynamodb_client_with_unprocessed_keys_retry(
+            DYNAMODB_ENDPOINT.to_string(),
+            Vec::new(),
+            None,
+            Some(OPERATION_TIMEOUT),
+        )
+        .await
+    }
 
     const LEASE: Lease = Lease {
         reservation_ms: 30_000,
@@ -91,11 +112,7 @@ mod causal_lock_store_tests {
                     .expect("DynamoDB Local is reachable");
             })
             .await;
-        let client = || async {
-            dynamodb_setup(Vec::new())
-                .await
-                .expect("DynamoDB Local is reachable")
-        };
+        let client = || async { client().await.expect("DynamoDB Local is reachable") };
         DynamoDbHarness {
             store: DynamoDbCausalLockStore::new(
                 client().await,
@@ -164,6 +181,7 @@ mod causal_lock_store_tests {
                 branch,
                 &owner,
                 repository,
+                scope,
                 &Reservation {
                     key: concluded_key,
                     file: concluded,
@@ -176,7 +194,7 @@ mod causal_lock_store_tests {
         assert!(matches!(reserved, Ok(Chain::None)), "found {reserved:?}");
         assert_eq!(
             store.confirm(transaction, &[(concluded_key, None)]).await?,
-            1
+            []
         );
         let mover = TransactionId::now();
         let moved = store
@@ -184,6 +202,7 @@ mod causal_lock_store_tests {
                 mover,
                 moved_to,
                 &owner,
+                scope,
                 &[Move {
                     key: concluded_key,
                     file: concluded,
@@ -195,7 +214,7 @@ mod causal_lock_store_tests {
                 }],
             )
             .await?;
-        assert_eq!(moved, 1);
+        assert_eq!(moved, []);
         let holder = store
             .holders(&[concluded_key])
             .await?
@@ -257,14 +276,17 @@ mod causal_lock_store_tests {
         Ok(name)
     }
 
-    /// The plugin's configuration naming `table` as the causal table, on `DynamoDB` Local. The
-    /// plugin takes its credentials from the environment, which the suite's CI job sets.
+    /// The plugin's configuration naming `table` as the causal table, on `DynamoDB` Local, with the
+    /// suite's [`OPERATION_TIMEOUT`]. The plugin takes its credentials from the environment, which
+    /// the suite's CI job sets.
     fn plugin_config(table: &str) -> toml::Value {
         toml::from_str(&format!(
             "dynamodb_table = \"{LOCKS_TABLE_NAME}\"\n\
              causal_dynamodb_table = \"{table}\"\n\
              dynamodb_endpoint_url = \"{DYNAMODB_ENDPOINT}\"\n\
-             dynamodb_region = \"us-east-1\""
+             timeout_millis = {}\n\
+             dynamodb_region = \"us-east-1\"",
+            OPERATION_TIMEOUT.as_millis()
         ))
         .expect("the configuration is TOML")
     }
@@ -315,6 +337,108 @@ mod causal_lock_store_tests {
             .expect("a missing table builds no store");
 
         assert!(error.is_plugin_init_error(), "found {error:?}");
+        Ok(())
+    }
+
+    /// The `held` sort key a reservation writes, and a move rewrites, as the item carries it.
+    async fn held_sort_key(harness: &DynamoDbHarness, key: Hash) -> Vec<u8> {
+        let key = Item::from([(ByteStr::from_static(KEY), AttributeValue::blob(key.data()))]);
+        harness
+            .dynamodb
+            .get_item(&Arc::from(CAUSAL_LOCKS_TABLE_NAME), key, true)
+            .await
+            .expect("reading the item succeeds")
+            .item
+            .and_then(|item| {
+                item.get(HELD_SK)
+                    .and_then(AttributeValue::as_blob)
+                    .map(<[u8]>::to_vec)
+            })
+            .expect("the item carries a held sort key")
+    }
+
+    /// A reservation writes the `held` sort key as the scope, the holder branch and the file, 48
+    /// bytes, and a move rewrites the branch in it and keeps the scope.
+    #[tokio::test]
+    async fn the_held_sort_key_is_the_scope_the_branch_and_the_file() -> Result<(), Box<dyn Error>>
+    {
+        let harness = harness().await;
+        let store = harness.store();
+        let repository = RepositoryId::from(uuid::Uuid::new_v4());
+        let [scope, branch, moved_to, file] = std::array::from_fn(|_| random_context());
+        let key = entry_key(repository, scope, file);
+        let owner: Arc<str> = "alice".into();
+        let transaction = TransactionId::now();
+        let reserved = store
+            .reserve_one(
+                transaction,
+                branch,
+                &owner,
+                repository,
+                scope,
+                &Reservation {
+                    key,
+                    file,
+                    granted_content: None,
+                    node_id: 4,
+                    resolved_revision: Hash::from([5; 32]),
+                },
+            )
+            .await;
+        assert!(reserved.is_ok(), "found {reserved:?}");
+        assert_eq!(
+            held_sort_key(&harness, key).await,
+            [scope.data().as_slice(), branch.data(), file.data()].concat()
+        );
+
+        assert_eq!(store.confirm(transaction, &[(key, None)]).await?, []);
+        let not_moved = store
+            .confirm_moves(
+                TransactionId::now(),
+                moved_to,
+                &owner,
+                scope,
+                &[Move {
+                    key,
+                    file,
+                    from: branch,
+                    from_transaction: transaction,
+                    granted_content: None,
+                    node_id: 6,
+                    resolved_revision: Hash::from([7; 32]),
+                }],
+            )
+            .await?;
+        assert_eq!(not_moved, []);
+        assert_eq!(
+            held_sort_key(&harness, key).await,
+            [scope.data().as_slice(), moved_to.data(), file.data()].concat()
+        );
+        Ok(())
+    }
+
+    /// A store whose table can't be reached reports each call as unavailable once its back-off
+    /// ladder runs out: nothing listens on the endpoint, so every connection is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreachable_table_is_unavailable() -> Result<(), Box<dyn Error>> {
+        let unreachable = dynamodb_client("http://127.0.0.1:1".to_string(), Vec::new()).await?;
+        let store = DynamoDbCausalLockStore::new(
+            unreachable,
+            CAUSAL_LOCKS_TABLE_NAME,
+            LEASE,
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        );
+
+        let error = store
+            .latest(
+                RepositoryId::from(uuid::Uuid::new_v4()),
+                &[Hash::from([1; 32])],
+            )
+            .await
+            .expect_err("an unreachable table answers nothing");
+
+        assert!(error.is_unavailable(), "found {error:?}");
         Ok(())
     }
 }

@@ -65,10 +65,11 @@ impl CausalLockStore for FaultyCausalStore {
         holder: BranchId,
         owner: &Arc<str>,
         repository: RepositoryId,
+        scope: Context,
         entry: &Reservation,
     ) -> Result<Chain, ReservationFailure> {
         self.inner
-            .reserve_one(transaction, holder, owner, repository, entry)
+            .reserve_one(transaction, holder, owner, repository, scope, entry)
             .await
     }
 
@@ -76,12 +77,16 @@ impl CausalLockStore for FaultyCausalStore {
         &self,
         transaction: TransactionId,
         entries: &[(Hash, Option<Hash>)],
-    ) -> Result<u32, LockError> {
+    ) -> Result<Vec<Hash>, LockError> {
         self.inner.confirm(transaction, entries).await
     }
 
-    async fn cancel(&self, transaction: TransactionId, keys: &[Hash]) -> Result<(), LockError> {
-        self.inner.cancel(transaction, keys).await
+    async fn cancel(
+        &self,
+        transaction: TransactionId,
+        entries: &[(Hash, bool)],
+    ) -> Result<(), LockError> {
+        self.inner.cancel(transaction, entries).await
     }
 
     async fn confirm_moves(
@@ -89,10 +94,11 @@ impl CausalLockStore for FaultyCausalStore {
         transaction: TransactionId,
         holder: BranchId,
         owner: &str,
+        scope: Context,
         moves: &[Move],
-    ) -> Result<u32, LockError> {
+    ) -> Result<Vec<Hash>, LockError> {
         self.inner
-            .confirm_moves(transaction, holder, owner, moves)
+            .confirm_moves(transaction, holder, owner, scope, moves)
             .await
     }
 
@@ -110,7 +116,7 @@ impl CausalLockStore for FaultyCausalStore {
         holder: BranchId,
         owner: Option<&str>,
         keys: &[Hash],
-    ) -> Result<(), LockError> {
+    ) -> Result<Vec<Hash>, LockError> {
         self.inner.release(holder, owner, keys).await
     }
 

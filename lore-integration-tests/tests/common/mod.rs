@@ -731,6 +731,7 @@ pub(crate) mod aws_common {
     use lore_aws::aws::s3::S3Protocol;
     use lore_aws::clients::AwsClientBuilder;
     use lore_aws::clients::HttpClientSettings;
+    use lore_aws::clients::TimeoutConfig;
     use lore_aws::dynamodb::DynamoDb;
     use lore_aws::s3::S3;
     use lore_aws::store::immutable_store::FRAGMENTS_DYNAMO_PARTITION_KEY_ATTRIBUTE;
@@ -1119,21 +1120,26 @@ pub(crate) mod aws_common {
         endpoint_url: String,
         tables: Vec<&str>,
     ) -> Result<DynamoDb, Box<dyn Error + 'static>> {
-        dynamodb_client_with_unprocessed_keys_retry(endpoint_url, tables, None).await
+        dynamodb_client_with_unprocessed_keys_retry(endpoint_url, tables, None, None).await
     }
 
     /// Connects to `DynamoDB` at `endpoint_url`, creating any of `tables` that is missing. The
-    /// client resends unprocessed `BatchGetItem` keys with `unprocessed_keys_retry`, or with the
-    /// client default when it is `None`.
+    /// client resends unprocessed `BatchGetItem` keys with `unprocessed_keys_retry`, and gives each
+    /// operation `operation_timeout`, each the client default when it is `None`.
     pub(crate) async fn dynamodb_client_with_unprocessed_keys_retry(
         endpoint_url: String,
         tables: Vec<&str>,
         unprocessed_keys_retry: Option<RetryPolicy>,
+        operation_timeout: Option<Duration>,
     ) -> Result<DynamoDb, Box<dyn Error + 'static>> {
         let http_settings = HttpClientSettings::default();
+        let timeout = operation_timeout.map_or_else(TimeoutConfig::default, |timeout| {
+            TimeoutConfig::builder().operation_timeout(timeout).build()
+        });
 
         let client = AwsClientBuilder::builder()
             .with_http_settings(&http_settings)
+            .with_timeout_config(timeout)
             .with_static_credentials(credentials())
             .region(REGION)
             .endpoint(endpoint_url.clone())

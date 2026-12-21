@@ -67,19 +67,24 @@ fn reservation(key: Hash) -> Reservation {
 /// Reserves a fresh key of `repository`, confirms it where `confirm` is set, and returns it.
 async fn lock(store: &CausalStore, repository: RepositoryId, confirm: bool) -> Hash {
     let transaction = TransactionId::now();
-    let key = entry_key(repository, random_context(), random_context());
+    let scope = random_context();
+    let key = entry_key(repository, scope, random_context());
     let outcome = store
         .reserve_one(
             transaction,
             random_context(),
             &"alice".into(),
             repository,
+            scope,
             &reservation(key),
         )
         .await;
     assert!(outcome.is_ok());
     if confirm {
-        assert_eq!(store.confirm(transaction, &[(key, None)]).await.unwrap(), 1);
+        assert_eq!(
+            store.confirm(transaction, &[(key, None)]).await.unwrap(),
+            []
+        );
     }
     key
 }
@@ -101,13 +106,11 @@ async fn a_reap_of_every_held_repository_counts_abandoned_and_expired_locks() {
         .await
         .unwrap();
 
+    assert_eq!((reaped.abandoned, reaped.expired, reaped.failed), (1, 2, 0));
     assert_eq!(
-        reaped,
-        Reaped {
-            abandoned: 1,
-            expired: 2,
-            failed: 0
-        }
+        reaped.released.len(),
+        3,
+        "the sweep reports each released lock"
     );
     assert_eq!(recorder.counter("test.lock.abandoned"), 1);
     assert_eq!(recorder.counter("test.lock.expired"), 2);
@@ -282,11 +285,12 @@ async fn a_reap_that_skipped_a_repository_counts_it_and_records_an_error() {
         abandoned: 1,
         expired: 0,
         failed: 2,
+        released: Vec::new(),
     };
 
-    metrics.record_reap(Instant::now(), reaped);
-    metrics.record_reap(Instant::now(), Reaped::default());
-    metrics.count_reaped(reaped);
+    metrics.record_reap(Instant::now(), &reaped);
+    metrics.record_reap(Instant::now(), &Reaped::default());
+    metrics.count_reaped(&reaped);
 
     let latency = "test.store.latency";
     assert_eq!(recorder.counter("test.reap.failed"), 2);

@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::aws::dynamodb::BatchGetItemOutput;
 use crate::aws::dynamodb::Condition;
+pub use crate::aws::dynamodb::DeleteItemOutput;
 use crate::aws::dynamodb::DynamoClient;
 use crate::aws::dynamodb::DynamoResult;
 pub use crate::aws::dynamodb::ExprNames;
@@ -141,6 +142,11 @@ pub trait DynamoDbQuery {
 
     fn consistent_read(&self) -> bool {
         false
+    }
+
+    /// The attributes of each returned item to decode.
+    fn kept_attributes(&self) -> ItemAttributes {
+        ItemAttributes::All
     }
 }
 
@@ -522,7 +528,7 @@ impl DynamoDbImpl {
         key: Item,
     ) -> Result<WriteOutput, DynamoError> {
         self.client
-            .delete_item(table_name, &key, None)
+            .delete_item(table_name, &key, None, None)
             .observe(
                 self.instruments.operation_latency_histogram.clone(),
                 self.write_labels(METRICS_DELETE_ITEM_CONTEXT, table_name, false),
@@ -530,10 +536,14 @@ impl DynamoDbImpl {
             )
             .await
             .output
+            .map(|output| WriteOutput {
+                request_id: output.request_id,
+            })
             .map_err(AwsError::Aws)
     }
 
-    /// Deletes the item at `key` when it meets `condition`. A refused condition fails with
+    /// Deletes the item at `key` when it meets `condition`, handing back the attributes `returned`
+    /// names of the item as it was where `returned` is given. A refused condition fails with
     /// `ConditionalCheckFailedException` carrying the item as the condition found it, or no item
     /// when there was none.
     #[tracing::instrument(name = "DynamoDbImpl::delete_item_conditional", skip_all)]
@@ -542,7 +552,8 @@ impl DynamoDbImpl {
         table_name: &Arc<str>,
         key: &Item,
         condition: &ConditionParts,
-    ) -> Result<WriteOutput, DynamoError> {
+        returned: Option<ItemAttributes>,
+    ) -> Result<DeleteItemOutput, DynamoError> {
         let condition = Condition {
             expression: condition.condition_expression,
             names: &condition.expression_names,
@@ -551,7 +562,7 @@ impl DynamoDbImpl {
         };
 
         self.client
-            .delete_item(table_name, key, Some(&condition))
+            .delete_item(table_name, key, Some(&condition), returned)
             .observe(
                 self.instruments.operation_latency_histogram.clone(),
                 self.write_labels(METRICS_DELETE_ITEM_CONTEXT, table_name, true),
@@ -1144,6 +1155,7 @@ fn query_request<'a, T: DynamoDbQuery>(
         select: query.select(),
         consistent: query.consistent_read(),
         exclusive_start_key,
+        keep: query.kept_attributes(),
     }
 }
 
@@ -1249,7 +1261,8 @@ mock! {
             table_name: &Arc<str>,
             key: &Item,
             condition: &ConditionParts,
-        ) -> Result<WriteOutput, DynamoError>;
+            returned: Option<ItemAttributes>,
+        ) -> Result<DeleteItemOutput, DynamoError>;
 
         pub async fn update_item(
             &self,

@@ -296,6 +296,37 @@ mod lock {
 
         assert_eq!(refused.code(), Code::OutOfRange);
     }
+
+    /// A lock the store can't serve, because it is unavailable, is answered with the retryable
+    /// `UNAVAILABLE`.
+    #[tokio::test]
+    async fn a_lock_on_an_unavailable_store_is_answered_unavailable() {
+        let mut lock_store = store::with_limit(None);
+        lock_store
+            .expect_lock_resources()
+            .return_once(|_, _, _| Err(lore_base::error::Unavailable.into()));
+        let lock_service = lock_service_forwarding(
+            lock_store,
+            Arc::new(AllowAllRepositoryAuthorizer),
+            RpcFlags {
+                lock_lock: false,
+                ..every_rpc()
+            },
+            MockLockClient::new(),
+        );
+
+        let refused = lock_service
+            .lock(from_caller(
+                LockRequest {
+                    resources: one_resource(),
+                },
+                random::<RepositoryId>(),
+            ))
+            .await
+            .expect_err("an unavailable store fails the lock");
+
+        assert_eq!(refused.code(), Code::Unavailable);
+    }
 }
 
 mod status {

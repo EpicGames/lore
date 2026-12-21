@@ -260,6 +260,9 @@ typedef enum lore_error_code_t {
   LORE_ERROR_CODE_SERVICE_UNAVAILABLE = 32,
   // The caller cancelled the call, or left or timed out, so the operation stopped before its end.
   LORE_ERROR_CODE_CANCELLED = 33,
+  // A store the server needs couldn't be reached, timed out or failed on its side; the caller
+  // should retry later.
+  LORE_ERROR_CODE_UNAVAILABLE = 34,
   // Nothing is staged for commit.
   LORE_ERROR_CODE_NOTHING_STAGED = 40,
   // The branch's latest revision has moved on.

@@ -340,6 +340,7 @@ impl AwsMutableStore {
                         &self.mutable_store_table_name,
                         &item,
                         &condition.into_parts(),
+                        None,
                     )
                     .await;
                 return match result {

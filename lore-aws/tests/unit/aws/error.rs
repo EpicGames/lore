@@ -433,3 +433,82 @@ mod is_key_range_throttle {
         assert_eq!(ThrottlingReason::from_wire("SomeFutureLimitExceeded"), None);
     }
 }
+
+fn dynamo_service_error(
+    status: StatusCode,
+    code: DynamoErrorCode,
+) -> AwsCallError<DynamoErrorCode> {
+    AwsCallError::service(ServiceError {
+        status,
+        code,
+        message: None,
+        request_id: None,
+        payload: ErrorPayload::None,
+    })
+}
+
+/// A service that failed on its side, a request that never reached it or wasn't answered in
+/// time, and a credential provider that couldn't be reached are unavailable. A throttle, a 429
+/// and a request the client's connection limit held back unsent are shed. A request the limit
+/// kept waiting until too little of its budget was left may have been sent, so it is unavailable.
+#[test]
+fn transient_failures_are_told_apart_as_unavailable_or_shed() {
+    let transport = |error| transient(&AwsCallError::<DynamoErrorCode>::Transport(error));
+    let credentials = |transient_provider| {
+        transient(&AwsCallError::<DynamoErrorCode>::Credentials {
+            detail: "provider".to_owned(),
+            transient: transient_provider,
+        })
+    };
+
+    assert_eq!(
+        transient(&dynamo_service_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            DynamoErrorCode::InternalServerError
+        )),
+        Some(Transient::Unavailable)
+    );
+    assert_eq!(
+        transient(&dynamo_service_error(
+            StatusCode::BAD_REQUEST,
+            DynamoErrorCode::ThrottlingException
+        )),
+        Some(Transient::Shed)
+    );
+    assert_eq!(
+        transient(&dynamo_service_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            DynamoErrorCode::from_wire("SomeFutureException", StatusCode::TOO_MANY_REQUESTS)
+        )),
+        Some(Transient::Shed)
+    );
+    assert_eq!(
+        transient(&dynamo_service_error(
+            StatusCode::BAD_REQUEST,
+            DynamoErrorCode::ValidationException
+        )),
+        None
+    );
+    assert_eq!(
+        transport(TransportError::ConnectionLimit),
+        Some(Transient::Shed)
+    );
+    assert_eq!(
+        transport(TransportError::ConnectionLimitTimeout),
+        Some(Transient::Unavailable)
+    );
+    assert_eq!(
+        transport(TransportError::Io("connection reset".to_owned())),
+        Some(Transient::Unavailable)
+    );
+    assert_eq!(
+        transport(TransportError::Protocol("the body is not JSON".to_owned())),
+        None
+    );
+    assert_eq!(
+        transient(&AwsCallError::<DynamoErrorCode>::Timeout),
+        Some(Transient::Unavailable)
+    );
+    assert_eq!(credentials(true), Some(Transient::Unavailable));
+    assert_eq!(credentials(false), None);
+}

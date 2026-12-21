@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use lore_base::retry::Retry;
+use lore_base::types::Context;
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
 
@@ -50,20 +51,21 @@ impl Reserve for Interleaved<'_> {
         holder: BranchId,
         owner: &'a Arc<str>,
         repository: RepositoryId,
+        scope: Context,
         entry: &'a Reservation,
     ) -> Result<Chain, ReservationFailure> {
         tokio::task::yield_now().await;
         self.0
-            .reserve_one(transaction, holder, owner, repository, entry)
+            .reserve_one(transaction, holder, owner, repository, scope, entry)
             .await
     }
 
     async fn cancel<'a>(
         &'a self,
         transaction: TransactionId,
-        keys: &'a [Hash],
+        entries: &'a [(Hash, bool)],
     ) -> Result<(), LockError> {
-        self.0.cancel(transaction, keys).await
+        self.0.cancel(transaction, entries).await
     }
 }
 
@@ -93,7 +95,7 @@ fn assert_settled_by_tiebreak(outcomes: &[Result<Chain, ReservationFailure>]) {
 /// Between attempts it cancels what it holds, keeping its id.
 async fn complete(
     store: &Interleaved<'_>,
-    repository: RepositoryId,
+    scene: &Scene,
     transaction: TransactionId,
     holder: BranchId,
     entries: &[Reservation],
@@ -105,7 +107,8 @@ async fn complete(
             transaction,
             holder,
             &owner,
-            repository,
+            scene.repository,
+            scene.scope,
             entries,
             backoff(),
         )
@@ -116,9 +119,11 @@ async fn complete(
         };
         assert_settled_by_tiebreak(&outcomes);
         if held.len() == entries.len() {
-            let entries: Vec<(Hash, Option<Hash>)> = held.iter().map(|key| (*key, None)).collect();
+            let entries: Vec<(Hash, Option<Hash>)> =
+                held.iter().map(|(key, _)| (*key, None)).collect();
+            let keys: Vec<Hash> = held.iter().map(|(key, _)| *key).collect();
             store.0.confirm(transaction, &entries).await.unwrap();
-            store.0.release(holder, Some(ALICE), &held).await.unwrap();
+            store.0.release(holder, Some(ALICE), &keys).await.unwrap();
             return;
         }
         store.0.cancel(transaction, &held).await.unwrap();
@@ -148,6 +153,7 @@ pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harne
                 scene.a,
                 &owner,
                 scene.repository,
+                scene.scope,
                 &older_entries,
                 backoff(),
             )
@@ -155,7 +161,7 @@ pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harne
             .expect("reserving succeeds");
             if let Reserved::Settled { held, .. } = &reserved {
                 let entries: Vec<(Hash, Option<Hash>)> =
-                    held.iter().map(|key| (*key, None)).collect();
+                    held.iter().map(|(key, _)| (*key, None)).collect();
                 store.0.confirm(older, &entries).await.unwrap();
             }
             reserved
@@ -166,6 +172,7 @@ pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harne
             scene.b,
             &owner,
             scene.repository,
+            scene.scope,
             &newer_entries,
             backoff(),
         );
@@ -208,6 +215,7 @@ pub async fn reserve_all_reserves_a_key_listed_twice(harness: &dyn Harness) {
         scene.a,
         &ALICE.into(),
         scene.repository,
+        scene.scope,
         &[entry, entry],
         backoff(),
     )
@@ -229,6 +237,61 @@ pub async fn reserve_all_reserves_a_key_listed_twice(harness: &dyn Harness) {
     );
 }
 
+/// A transaction holds each key it reserved with whether the reservation found a chain or a
+/// pending mark, as a cancel takes it.
+pub async fn reserve_all_holds_each_key_with_whether_it_found_a_chain(harness: &dyn Harness) {
+    let scene = Scene::new();
+    let [chained, pending, fresh] = [scene.file(), scene.file(), scene.file()];
+    let store = harness.store();
+    let latest = crate::lock::causal::Latest {
+        revision: Hash::from([1; 32]),
+        content: Hash::from([2; 32]),
+        deleted: None,
+        off_protocol: None,
+    };
+    store
+        .set_if_absent(
+            scene.repository,
+            scene.scope,
+            &[crate::lock::causal::Seed {
+                key: chained.key,
+                file: chained.file,
+                latest,
+            }],
+        )
+        .await
+        .unwrap();
+    store
+        .mark_pending(scene.repository, scene.scope, &[pending])
+        .await
+        .unwrap();
+
+    let reserved = reserve_all(
+        store,
+        TransactionId::now(),
+        scene.a,
+        &ALICE.into(),
+        scene.repository,
+        scene.scope,
+        &[
+            reservation(&chained),
+            reservation(&pending),
+            reservation(&fresh),
+        ],
+        backoff(),
+    )
+    .await
+    .expect("reserving succeeds");
+
+    let Reserved::Settled { held, .. } = reserved else {
+        panic!("the transaction gave up");
+    };
+    assert_eq!(
+        held,
+        [(chained.key, true), (pending.key, true), (fresh.key, false)]
+    );
+}
+
 /// A transaction that meets a newer transaction's reservation and runs out of backoff while it
 /// waits cancels what it holds and gives up, leaving the newer reservation in place.
 pub async fn reserve_all_gives_up_holding_nothing_once_its_backoff_runs_out(harness: &dyn Harness) {
@@ -244,6 +307,7 @@ pub async fn reserve_all_gives_up_holding_nothing_once_its_backoff_runs_out(harn
         scene.a,
         &ALICE.into(),
         scene.repository,
+        scene.scope,
         &[reservation(&k1), reservation(&k2)],
         lore_base::retry::retry(1, 1, 1),
     )
@@ -276,7 +340,7 @@ async fn eight_transactions_complete(harness: &dyn Harness, shuffled: bool) {
         .collect();
 
     futures::future::join_all(racers.iter().rev().map(|(transaction, holder, entries)| {
-        complete(&store, scene.repository, *transaction, *holder, entries)
+        complete(&store, &scene, *transaction, *holder, entries)
     }))
     .await;
 

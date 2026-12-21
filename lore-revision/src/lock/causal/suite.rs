@@ -18,12 +18,14 @@ use super::Clock;
 use super::Conclusion;
 use super::FileKey;
 use super::HeldFilter;
+use super::HeldRange;
 use super::Latest;
 use super::Lease;
 use super::LockHolder;
 use super::Move;
 use super::OffProtocol;
 use super::Reaped;
+use super::ReapedLock;
 use super::Reservation;
 use super::ReservationConflict;
 use super::ReservationFailure;
@@ -63,6 +65,7 @@ macro_rules! causal_lock_store_suite {
             @tests $harness;
             reserve_returns_the_chain_with_the_grant,
             reserve_contention_returns_the_holder_and_the_chain,
+            reserve_of_a_lock_its_branch_holds_for_its_user_writes_nothing,
             reserve_again_under_its_transaction_rewrites_its_unconfirmed_reservation,
             expiry_takeover_keeps_the_chain,
             confirm_holds_only_the_transactions_unexpired_reservations,
@@ -70,11 +73,15 @@ macro_rules! causal_lock_store_suite {
             confirm_moves_leaves_a_key_concluded_released_or_retaken_in_between,
             confirm_moves_first_of_two_moves_takes_the_key,
             confirm_moves_counts_a_key_listed_twice_each_time,
+            confirm_moves_replayed_past_its_lease_leaves_the_key_not_moved,
             confirm_moves_refuses_another_user_an_unconfirmed_lock_and_an_expired_one,
             release_and_cancel_leave_no_item_for_a_file_with_no_chain,
             release_is_conditional_on_holder_and_owner,
             release_removes_a_reservation_and_an_expired_lock,
             pending_mark_reads_as_pending_and_seeding_clears_it,
+            cancel_keeps_the_chain_or_mark_its_reservation_found,
+            cancel_keeps_a_chain_or_mark_written_after_its_reservation,
+            cancel_leaves_another_reservation_and_a_confirmed_lock_either_way,
             cancel_drops_only_its_transactions_reservations_at_ten_keys,
             cancel_drops_only_its_transactions_reservations_at_ten_thousand_keys,
             an_abandoned_reservation_is_never_pushable_and_is_reaped,
@@ -87,11 +94,13 @@ macro_rules! causal_lock_store_suite {
             scope_entries_lists_only_the_scopes_keys,
             the_same_scope_and_file_in_two_repositories_stay_apart,
             force_release_releases_without_a_holder_check,
-            held_lists_unexpired_locks_by_branch_and_owner,
+            held_lists_unexpired_locks_by_scope_branch_and_owner,
+            held_lists_a_moved_lock_under_its_new_branch,
             clear_latest_removes_the_chain_and_keeps_the_lock,
             backfill_marker_records_completion_and_pending_extensions,
             adding_a_listed_pending_extension_keeps_it_listed_once,
             reserve_all_reserves_a_key_listed_twice,
+            reserve_all_holds_each_key_with_whether_it_found_a_chain,
             reserve_all_gives_up_holding_nothing_once_its_backoff_runs_out,
             tiebreak_two_overlapping_transactions_converge_oldest_winning,
             tiebreak_eight_transactions_complete_in_ascending_order,
@@ -217,6 +226,7 @@ async fn reserve(
                 holder,
                 &owner,
                 scene.repository,
+                scene.scope,
                 &reservation(file),
             )
             .await;
@@ -236,16 +246,12 @@ async fn acquire(
     let transaction = TransactionId::now();
     reserve(harness, scene, transaction, holder, owner, files).await;
     let entries: Vec<(Hash, Option<Hash>)> = files.iter().map(|file| (file.key, None)).collect();
-    let confirmed = harness
+    let not_confirmed = harness
         .store()
         .confirm(transaction, &entries)
         .await
         .expect("confirming succeeds");
-    assert_eq!(
-        confirmed as usize,
-        files.len(),
-        "every reservation is confirmed"
-    );
+    assert_eq!(not_confirmed, [], "every reservation is confirmed");
     transaction
 }
 
@@ -300,6 +306,7 @@ async fn conflict(
             holder,
             &owner.into(),
             scene.repository,
+            scene.scope,
             &reservation(file),
         )
         .await;
@@ -320,6 +327,46 @@ async fn scope_entries(harness: &dyn Harness, scene: &Scene) -> Vec<Hash> {
         .expect("every key is read");
     keys.sort();
     keys
+}
+
+/// What a reap counted: abandoned reservations, expired locks and failed repositories.
+fn counts(reaped: &Reaped) -> (u64, u64, u64) {
+    (reaped.abandoned, reaped.expired, reaped.failed)
+}
+
+/// The locks a reap reports, in a set order.
+fn released(reaped: Reaped) -> Vec<ReapedLock> {
+    let mut released = reaped.released;
+    released.sort_by_key(|lock| lock.file);
+    released
+}
+
+/// The locks a reap of `files`, reserved with [`reservation`] in `scene` by `branch` for `owner`,
+/// reports, in the order [`released`] gives.
+fn released_locks(
+    scene: &Scene,
+    branch: BranchId,
+    owner: &str,
+    confirmed: bool,
+    files: &[FileKey],
+) -> Vec<ReapedLock> {
+    let mut locks: Vec<ReapedLock> = files
+        .iter()
+        .map(|file| {
+            let granted = reservation(file);
+            ReapedLock {
+                repository: scene.repository,
+                branch,
+                owner: owner.into(),
+                file: file.file,
+                node_id: granted.node_id,
+                confirmed,
+                resolved_revision: granted.resolved_revision,
+            }
+        })
+        .collect();
+    locks.sort_by_key(|lock| lock.file);
+    locks
 }
 
 /// A reservation returns each key's chain, and records the grant unconfirmed for a reservation
@@ -412,6 +459,51 @@ pub async fn reserve_contention_returns_the_holder_and_the_chain(harness: &dyn H
     );
 }
 
+/// A reservation under a new transaction of a key whose confirmed lock its own branch holds for
+/// its own user fails with that lock, unchanged, and writes nothing: the conflict alone tells the
+/// caller the branch already holds the lock in that user's session.
+pub async fn reserve_of_a_lock_its_branch_holds_for_its_user_writes_nothing(harness: &dyn Harness) {
+    let scene = Scene::new();
+    let file = scene.file();
+    seed(harness, &scene, std::slice::from_ref(&file), latest(1)).await;
+    acquire(harness, &scene, scene.a, ALICE, std::slice::from_ref(&file)).await;
+    let held = holder(harness, &file).await.expect("the key is held");
+    harness.clock().advance(1_000);
+
+    let outcome = harness
+        .store()
+        .reserve_one(
+            TransactionId::now(),
+            scene.a,
+            &ALICE.into(),
+            scene.repository,
+            scene.scope,
+            &Reservation {
+                granted_content: Some(hash(40)),
+                node_id: 8,
+                resolved_revision: hash(41),
+                ..reservation(&file)
+            },
+        )
+        .await;
+
+    let Err(ReservationFailure::Conflict(found)) = outcome else {
+        panic!("expected a conflict, found {outcome:?}");
+    };
+    assert_eq!(
+        *found,
+        ReservationConflict {
+            holder: held.clone(),
+            chain: Chain::Latest(latest(1)),
+        }
+    );
+    assert_eq!(
+        holder(harness, &file).await,
+        Some(held),
+        "the lock is left as it was"
+    );
+}
+
 /// A reservation under the transaction that holds the key unconfirmed reserves it again,
 /// returning its chain and rewriting its grant and expiry, and leaves one reservation; once the
 /// transaction confirms the key, reserving it again is a conflict.
@@ -446,6 +538,7 @@ pub async fn reserve_again_under_its_transaction_rewrites_its_unconfirmed_reserv
             scene.a,
             &ALICE.into(),
             scene.repository,
+            scene.scope,
             &regranted,
         )
         .await
@@ -455,7 +548,7 @@ pub async fn reserve_again_under_its_transaction_rewrites_its_unconfirmed_reserv
     assert_eq!(again, Chain::Latest(latest(1)));
     let held: Vec<LockHolder> = harness
         .store()
-        .held(scene.repository, HeldFilter::All)
+        .held(scene.repository, HeldFilter::of(HeldRange::Repository))
         .await
         .expect("listing succeeds")
         .map_ok(|lock| lock.holder)
@@ -530,7 +623,8 @@ pub async fn expiry_takeover_keeps_the_chain(harness: &dyn Harness) {
 }
 
 /// Confirm promotes the transaction's unexpired reservations, recording the observed latest and
-/// a lock lease, and a repeat counts them again without changing them.
+/// a lock lease, and returns the keys it couldn't confirm: another transaction's, and one whose
+/// reservation lapsed. A repeat counts the confirmed keys again without changing them.
 pub async fn confirm_holds_only_the_transactions_unexpired_reservations(harness: &dyn Harness) {
     let scene = Scene::new();
     let [mine, also_mine, theirs, late] = [scene.file(), scene.file(), scene.file(), scene.file()];
@@ -560,12 +654,12 @@ pub async fn confirm_holds_only_the_transactions_unexpired_reservations(harness:
         (also_mine.key, None),
         (theirs.key, None),
     ];
-    let confirmed = harness
+    let not_confirmed = harness
         .store()
         .confirm(transaction, &entries)
         .await
         .unwrap();
-    assert_eq!(confirmed, 2);
+    assert_eq!(not_confirmed, [theirs.key]);
     let lock = holder(harness, &mine).await.expect("the key is held");
     assert!(lock.confirmed);
     assert_eq!(lock.observed_latest, Some(hash(1)));
@@ -581,7 +675,7 @@ pub async fn confirm_holds_only_the_transactions_unexpired_reservations(harness:
         .confirm(transaction, &entries)
         .await
         .unwrap();
-    assert_eq!(again, 2);
+    assert_eq!(again, [theirs.key]);
     assert_eq!(holder(harness, &mine).await, Some(lock));
 
     let late_transaction = TransactionId::now();
@@ -595,12 +689,12 @@ pub async fn confirm_holds_only_the_transactions_unexpired_reservations(harness:
     )
     .await;
     harness.clock().advance(harness.lease().reservation_ms + 1);
-    let expired = harness
+    let lapsed = harness
         .store()
         .confirm(late_transaction, &[(late.key, None)])
         .await
         .unwrap();
-    assert_eq!(expired, 0);
+    assert_eq!(lapsed, [late.key]);
 }
 
 /// A move takes a held lock to the new branch and transaction, rewrites what the grant names,
@@ -628,18 +722,19 @@ pub async fn confirm_moves_moves_a_held_lock_keeping_owner_and_observed_latest(
     harness.clock().advance(1_000);
 
     let transaction = TransactionId::now();
-    let moved = harness
+    let not_moved = harness
         .store()
         .confirm_moves(
             transaction,
             scene.b,
             ALICE,
+            scene.scope,
             &[move_from(&file, scene.a, from_transaction)],
         )
         .await
         .unwrap();
 
-    assert_eq!(moved, 1);
+    assert_eq!(not_moved, []);
     assert_eq!(
         holder(harness, &file).await,
         Some(LockHolder {
@@ -684,11 +779,12 @@ pub async fn confirm_moves_leaves_a_key_concluded_released_or_retaken_in_between
         .await
         .unwrap();
     assert!(refused.is_empty());
-    harness
+    let refused = harness
         .store()
         .release(scene.a, Some(ALICE), &[released.key, retaken.key])
         .await
         .unwrap();
+    assert_eq!(refused, []);
     let fresh = acquire(
         harness,
         &scene,
@@ -702,13 +798,16 @@ pub async fn confirm_moves_leaves_a_key_concluded_released_or_retaken_in_between
         .iter()
         .map(|file| move_from(file, scene.a, session))
         .collect();
-    let moved = harness
+    let mut not_moved = harness
         .store()
-        .confirm_moves(TransactionId::now(), scene.b, ALICE, &moves)
+        .confirm_moves(TransactionId::now(), scene.b, ALICE, scene.scope, &moves)
         .await
         .unwrap();
 
-    assert_eq!(moved, 0);
+    not_moved.sort();
+    let mut every_key = keys(&[concluded, released, retaken]);
+    every_key.sort();
+    assert_eq!(not_moved, every_key);
     assert_eq!(holder(harness, &concluded).await, None);
     assert_eq!(
         chain(harness, &scene, &concluded).await,
@@ -735,25 +834,25 @@ pub async fn confirm_moves_first_of_two_moves_takes_the_key(harness: &dyn Harnes
     let store = harness.store();
     assert_eq!(
         store
-            .confirm_moves(first, scene.b, ALICE, &entry)
+            .confirm_moves(first, scene.b, ALICE, scene.scope, &entry)
             .await
             .unwrap(),
-        1
+        []
     );
     assert_eq!(
         store
-            .confirm_moves(second, scene.c, ALICE, &entry)
+            .confirm_moves(second, scene.c, ALICE, scene.scope, &entry)
             .await
             .unwrap(),
-        0
+        [file.key]
     );
 
     let lock = holder(harness, &file).await.expect("the key is held");
     assert_eq!((lock.branch, lock.transaction), (scene.b, first));
 }
 
-/// A key listed twice in one call counts as moved twice: once its first write has applied, the
-/// second listing finds it held by the new branch under the moving transaction.
+/// A key listed twice in one call moves both times: once its first write has applied, the second
+/// listing finds it held by the new branch under the moving transaction.
 pub async fn confirm_moves_counts_a_key_listed_twice_each_time(harness: &dyn Harness) {
     let scene = Scene::new();
     let file = scene.file();
@@ -761,15 +860,42 @@ pub async fn confirm_moves_counts_a_key_listed_twice_each_time(harness: &dyn Har
     let entry = move_from(&file, scene.a, session);
     let transaction = TransactionId::now();
 
-    let moved = harness
+    let not_moved = harness
         .store()
-        .confirm_moves(transaction, scene.b, ALICE, &[entry, entry])
+        .confirm_moves(transaction, scene.b, ALICE, scene.scope, &[entry, entry])
         .await
         .unwrap();
 
-    assert_eq!(moved, 2);
+    assert_eq!(not_moved, []);
     let lock = holder(harness, &file).await.expect("the key is held");
     assert_eq!((lock.branch, lock.transaction), (scene.b, transaction));
+}
+
+/// A move sent again once the lock it moved has passed its lease, before the reaper releases
+/// it, finds no live lock and reports the key not moved.
+pub async fn confirm_moves_replayed_past_its_lease_leaves_the_key_not_moved(harness: &dyn Harness) {
+    let scene = Scene::new();
+    let file = scene.file();
+    let session = acquire(harness, &scene, scene.a, ALICE, std::slice::from_ref(&file)).await;
+    let entry = [move_from(&file, scene.a, session)];
+    let transaction = TransactionId::now();
+    let store = harness.store();
+    assert_eq!(
+        store
+            .confirm_moves(transaction, scene.b, ALICE, scene.scope, &entry)
+            .await
+            .unwrap(),
+        []
+    );
+
+    harness.clock().advance(harness.lease().lock_ms + 1);
+    let replayed = store
+        .confirm_moves(transaction, scene.b, ALICE, scene.scope, &entry)
+        .await
+        .unwrap();
+
+    assert_eq!(replayed, [file.key]);
+    assert_eq!(holder(harness, &file).await, None);
 }
 
 /// A move refuses a key held for another user, by another branch, unconfirmed, or past its
@@ -797,6 +923,7 @@ pub async fn confirm_moves_refuses_another_user_an_unconfirmed_lock_and_an_expir
             TransactionId::now(),
             scene.b,
             BOB,
+            scene.scope,
             &[move_from(&held, scene.a, session)],
         )
         .await
@@ -806,6 +933,7 @@ pub async fn confirm_moves_refuses_another_user_an_unconfirmed_lock_and_an_expir
             TransactionId::now(),
             scene.b,
             ALICE,
+            scene.scope,
             &[move_from(&held, scene.c, session)],
         )
         .await
@@ -815,11 +943,15 @@ pub async fn confirm_moves_refuses_another_user_an_unconfirmed_lock_and_an_expir
             TransactionId::now(),
             scene.b,
             ALICE,
+            scene.scope,
             &[move_from(&reserved, scene.a, reservation_session)],
         )
         .await
         .unwrap();
-    assert_eq!((other_user, other_branch, unconfirmed), (0, 0, 0));
+    assert_eq!(
+        (other_user, other_branch, unconfirmed),
+        (vec![held.key], vec![held.key], vec![reserved.key])
+    );
     let lock = holder(harness, &held).await.expect("the key is held");
     assert_eq!((lock.branch, lock.transaction), (scene.a, session));
 
@@ -837,11 +969,12 @@ pub async fn confirm_moves_refuses_another_user_an_unconfirmed_lock_and_an_expir
             TransactionId::now(),
             scene.b,
             ALICE,
+            scene.scope,
             &[move_from(&expired, scene.a, expired_session)],
         )
         .await
         .unwrap();
-    assert_eq!(past_lease, 0);
+    assert_eq!(past_lease, [expired.key]);
 }
 
 /// Releasing or cancelling the lock of a file with no chain removes its item; a file with a
@@ -875,7 +1008,10 @@ pub async fn release_and_cancel_leave_no_item_for_a_file_with_no_chain(harness: 
         .await
         .unwrap();
     store
-        .cancel(transaction, &[cancelled.key, cancelled_chain.key])
+        .cancel(
+            transaction,
+            &[(cancelled.key, false), (cancelled_chain.key, true)],
+        )
         .await
         .unwrap();
 
@@ -906,15 +1042,21 @@ pub async fn release_removes_a_reservation_and_an_expired_lock(harness: &dyn Har
     )
     .await;
 
-    store
-        .release(scene.a, Some(BOB), &[reserved.key])
-        .await
-        .unwrap();
+    assert_eq!(
+        store
+            .release(scene.a, Some(BOB), &[reserved.key])
+            .await
+            .unwrap(),
+        [reserved.key]
+    );
     assert!(holder(harness, &reserved).await.is_some());
-    store
-        .release(scene.a, Some(ALICE), &[reserved.key])
-        .await
-        .unwrap();
+    assert_eq!(
+        store
+            .release(scene.a, Some(ALICE), &[reserved.key])
+            .await
+            .unwrap(),
+        []
+    );
     assert_eq!(holder(harness, &reserved).await, None);
     assert!(!harness.has_item(reserved.key).await);
 
@@ -933,12 +1075,8 @@ pub async fn release_removes_a_reservation_and_an_expired_lock(harness: &dyn Har
 
     assert!(!harness.has_item(released.key).await);
     assert_eq!(
-        store.reap(&[scene.repository]).await,
-        Reaped {
-            abandoned: 0,
-            expired: 1,
-            failed: 0
-        },
+        counts(&store.reap(&[scene.repository]).await),
+        (0, 1, 0),
         "the releases by another branch and another user left the expired lock"
     );
     assert_eq!(
@@ -947,23 +1085,35 @@ pub async fn release_removes_a_reservation_and_an_expired_lock(harness: &dyn Har
     );
 }
 
-/// A release by another branch, or by another user where one is given, leaves the lock held.
+/// A release by another branch, or by another user where one is given, leaves the lock held and
+/// reports the key, as a release of a key holding no lock does; a release that holds reports
+/// nothing.
 pub async fn release_is_conditional_on_holder_and_owner(harness: &dyn Harness) {
     let scene = Scene::new();
     let file = scene.file();
     acquire(harness, &scene, scene.a, ALICE, std::slice::from_ref(&file)).await;
     let store = harness.store();
 
-    store.release(scene.b, None, &[file.key]).await.unwrap();
-    store
-        .release(scene.a, Some(BOB), &[file.key])
-        .await
-        .unwrap();
+    assert_eq!(
+        store.release(scene.b, None, &[file.key]).await.unwrap(),
+        [file.key]
+    );
+    assert_eq!(
+        store
+            .release(scene.a, Some(BOB), &[file.key])
+            .await
+            .unwrap(),
+        [file.key]
+    );
     assert!(holder(harness, &file).await.is_some());
 
-    store.release(scene.a, None, &[file.key]).await.unwrap();
+    assert_eq!(store.release(scene.a, None, &[file.key]).await.unwrap(), []);
     assert_eq!(holder(harness, &file).await, None);
-    store.release(scene.a, None, &[file.key]).await.unwrap();
+    assert_eq!(
+        store.release(scene.a, None, &[file.key]).await.unwrap(),
+        [file.key],
+        "a key holding no lock is reported"
+    );
 }
 
 /// A pending mark reads as pending, not as a chain, and seeding replaces it in one write; a
@@ -1023,6 +1173,163 @@ pub async fn pending_mark_reads_as_pending_and_seeding_clears_it(harness: &dyn H
     );
 }
 
+/// A cancel of a key whose reservation found a chain removes the lock and keeps the chain, and
+/// one of a key whose reservation found a pending mark keeps the mark; a key whose reservation
+/// found neither leaves no item.
+pub async fn cancel_keeps_the_chain_or_mark_its_reservation_found(harness: &dyn Harness) {
+    let scene = Scene::new();
+    let [chained, pending, fresh] = [scene.file(), scene.file(), scene.file()];
+    seed(harness, &scene, std::slice::from_ref(&chained), latest(1)).await;
+    let store = harness.store();
+    store
+        .mark_pending(
+            scene.repository,
+            scene.scope,
+            std::slice::from_ref(&pending),
+        )
+        .await
+        .unwrap();
+    let transaction = TransactionId::now();
+    let chains = reserve(
+        harness,
+        &scene,
+        transaction,
+        scene.a,
+        ALICE,
+        &[chained, pending, fresh],
+    )
+    .await;
+    let entries: Vec<(Hash, bool)> = [chained, pending, fresh]
+        .iter()
+        .zip(&chains)
+        .map(|(file, chain)| (file.key, *chain != Chain::None))
+        .collect();
+    assert_eq!(
+        entries,
+        [(chained.key, true), (pending.key, true), (fresh.key, false)]
+    );
+
+    store.cancel(transaction, &entries).await.unwrap();
+
+    assert_eq!(
+        store
+            .holders(&keys(&[chained, pending, fresh]))
+            .await
+            .unwrap(),
+        [None, None, None]
+    );
+    assert_eq!(
+        chain(harness, &scene, &chained).await,
+        Chain::Latest(latest(1))
+    );
+    assert_eq!(chain(harness, &scene, &pending).await, Chain::Pending);
+    assert!(!harness.has_item(fresh.key).await);
+}
+
+/// A cancel of a key whose reservation found no chain keeps a chain or a pending mark written
+/// onto the key since, by a seed or a mark, and removes only the lock.
+pub async fn cancel_keeps_a_chain_or_mark_written_after_its_reservation(harness: &dyn Harness) {
+    let scene = Scene::new();
+    let [seeded, marked] = [scene.file(), scene.file()];
+    let transaction = TransactionId::now();
+    let chains = reserve(
+        harness,
+        &scene,
+        transaction,
+        scene.a,
+        ALICE,
+        &[seeded, marked],
+    )
+    .await;
+    assert_eq!(chains, [Chain::None, Chain::None]);
+    seed(harness, &scene, std::slice::from_ref(&seeded), latest(1)).await;
+    let store = harness.store();
+    store
+        .mark_pending(scene.repository, scene.scope, std::slice::from_ref(&marked))
+        .await
+        .unwrap();
+
+    store
+        .cancel(transaction, &[(seeded.key, false), (marked.key, false)])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.holders(&keys(&[seeded, marked])).await.unwrap(),
+        [None, None]
+    );
+    assert_eq!(
+        chain(harness, &scene, &seeded).await,
+        Chain::Latest(latest(1))
+    );
+    assert_eq!(chain(harness, &scene, &marked).await, Chain::Pending);
+    let mut listed = keys(&[seeded, marked]);
+    listed.sort();
+    assert_eq!(scope_entries(harness, &scene).await, listed);
+}
+
+/// A cancel leaves another transaction's reservation and its own confirmed lock as they are,
+/// whatever it says its reservation found.
+pub async fn cancel_leaves_another_reservation_and_a_confirmed_lock_either_way(
+    harness: &dyn Harness,
+) {
+    let scene = Scene::new();
+    let [theirs, theirs_chained, confirmed, confirmed_chained] =
+        [scene.file(), scene.file(), scene.file(), scene.file()];
+    seed(
+        harness,
+        &scene,
+        &[theirs_chained, confirmed_chained],
+        latest(1),
+    )
+    .await;
+    let other = TransactionId::now();
+    reserve(
+        harness,
+        &scene,
+        other,
+        scene.b,
+        BOB,
+        &[theirs, theirs_chained],
+    )
+    .await;
+    let transaction = acquire(
+        harness,
+        &scene,
+        scene.a,
+        ALICE,
+        &[confirmed, confirmed_chained],
+    )
+    .await;
+
+    let mut entries = Vec::new();
+    for file in [theirs, theirs_chained, confirmed, confirmed_chained] {
+        entries.extend([(file.key, false), (file.key, true)]);
+    }
+    harness.store().cancel(transaction, &entries).await.unwrap();
+
+    for file in [theirs, theirs_chained] {
+        assert!(
+            holder(harness, &file)
+                .await
+                .is_some_and(|lock| lock.transaction == other)
+        );
+    }
+    for file in [confirmed, confirmed_chained] {
+        assert!(
+            holder(harness, &file)
+                .await
+                .is_some_and(|lock| lock.transaction == transaction && lock.confirmed)
+        );
+    }
+    for file in [theirs_chained, confirmed_chained] {
+        assert_eq!(
+            chain(harness, &scene, &file).await,
+            Chain::Latest(latest(1))
+        );
+    }
+}
+
 /// Cancel at 10 keys: see [`cancel_drops_only_its_transactions_reservations`].
 pub async fn cancel_drops_only_its_transactions_reservations_at_ten_keys(harness: &dyn Harness) {
     cancel_drops_only_its_transactions_reservations(harness, 10).await;
@@ -1063,9 +1370,9 @@ async fn cancel_drops_only_its_transactions_reservations(harness: &dyn Harness, 
         .await
         .unwrap();
 
-    let mut cancelled = keys(&mine);
-    cancelled.extend(keys(&theirs));
-    cancelled.push(confirmed.key);
+    let mut cancelled: Vec<(Hash, bool)> = mine.iter().map(|file| (file.key, true)).collect();
+    cancelled.extend(theirs.iter().map(|file| (file.key, false)));
+    cancelled.push((confirmed.key, false));
     store.cancel(transaction, &cancelled).await.unwrap();
 
     let mine_keys = keys(&mine);
@@ -1143,13 +1450,12 @@ pub async fn an_abandoned_reservation_is_never_pushable_and_is_reaped(harness: &
     harness.clock().advance(harness.lease().reservation_ms);
     assert_eq!(store.reap(&[scene.repository]).await, Reaped::default());
     harness.clock().advance(1);
+    let reaped = store.reap(&[scene.repository]).await;
+    assert_eq!(counts(&reaped), (2, 0, 0));
     assert_eq!(
-        store.reap(&[scene.repository]).await,
-        Reaped {
-            abandoned: 2,
-            expired: 0,
-            failed: 0
-        }
+        released(reaped),
+        released_locks(&scene, scene.a, ALICE, false, &[with_chain, without_chain]),
+        "the reap reports each abandoned reservation"
     );
     assert_eq!(
         chain(harness, &scene, &with_chain).await,
@@ -1205,13 +1511,12 @@ pub async fn an_expired_lock_is_reaped_and_a_renewed_one_is_not(harness: &dyn Ha
     assert_eq!(expiry, [Some(harness.clock().now() + lease)]);
     harness.clock().advance(11);
 
+    let reaped = store.reap(&[scene.repository]).await;
+    assert_eq!(counts(&reaped), (0, 2, 0));
     assert_eq!(
-        store.reap(&[scene.repository]).await,
-        Reaped {
-            abandoned: 0,
-            expired: 2,
-            failed: 0
-        }
+        released(reaped),
+        released_locks(&scene, scene.a, ALICE, true, &[with_chain, without_chain]),
+        "the reap reports each expired lock, and not the renewed one"
     );
     assert_eq!(
         chain(harness, &scene, &with_chain).await,
@@ -1224,13 +1529,12 @@ pub async fn an_expired_lock_is_reaped_and_a_renewed_one_is_not(harness: &dyn Ha
         Some(session)
     );
     assert!(harness.has_item(other_repository.key).await);
+    let reaped = store.reap(&[scene.repository, elsewhere.repository]).await;
+    assert_eq!(counts(&reaped), (0, 1, 0));
     assert_eq!(
-        store.reap(&[scene.repository, elsewhere.repository]).await,
-        Reaped {
-            abandoned: 0,
-            expired: 1,
-            failed: 0
-        }
+        released(reaped),
+        released_locks(&elsewhere, elsewhere.a, ALICE, true, &[other_repository]),
+        "the reap reports the other repository's lock with its repository"
     );
 }
 
@@ -1583,13 +1887,23 @@ pub async fn force_release_releases_without_a_holder_check(harness: &dyn Harness
     assert!(!harness.has_item(without_chain.key).await);
 }
 
-/// The held listing gives the repository's unexpired locks and reservations, all of them, one
-/// branch's, or one user's.
-pub async fn held_lists_unexpired_locks_by_branch_and_owner(harness: &dyn Harness) {
+/// The held listing gives the repository's unexpired locks and reservations in the range it
+/// names, the whole repository, one scope or one branch of a scope, and of those one user's where
+/// it names a user. A branch's listing names the branch's scope, and leaves out locks a branch of
+/// the same id holds in another scope; no listing reaches another repository.
+pub async fn held_lists_unexpired_locks_by_scope_branch_and_owner(harness: &dyn Harness) {
     let scene = Scene::new();
-    let elsewhere = Scene::new();
+    let other_scope = Scene {
+        repository: scene.repository,
+        ..Scene::new()
+    };
+    let elsewhere = Scene {
+        scope: scene.scope,
+        ..Scene::new()
+    };
     let [expired, alice_a, bob_a, alice_b] =
         [scene.file(), scene.file(), scene.file(), scene.file()];
+    let [alice_a_other, bob_c_other] = [other_scope.file(), other_scope.file()];
     acquire(
         harness,
         &scene,
@@ -1624,9 +1938,29 @@ pub async fn held_lists_unexpired_locks_by_branch_and_owner(harness: &dyn Harnes
         std::slice::from_ref(&alice_b),
     )
     .await;
+    acquire(
+        harness,
+        &other_scope,
+        scene.a,
+        ALICE,
+        std::slice::from_ref(&alice_a_other),
+    )
+    .await;
+    acquire(
+        harness,
+        &other_scope,
+        other_scope.c,
+        BOB,
+        std::slice::from_ref(&bob_c_other),
+    )
+    .await;
     acquire(harness, &elsewhere, scene.a, ALICE, &[elsewhere.file()]).await;
 
-    let listed = async |filter: HeldFilter| {
+    let listed = async |range: HeldRange, owner: Option<&str>| {
+        let filter = HeldFilter {
+            range,
+            owner: owner.map(str::to_string),
+        };
         let mut files: Vec<Context> = harness
             .store()
             .held(scene.repository, filter)
@@ -1644,19 +1978,83 @@ pub async fn held_lists_unexpired_locks_by_branch_and_owner(harness: &dyn Harnes
         files.sort();
         files
     };
+    let branch_a = HeldRange::Branch {
+        scope: scene.scope,
+        branch: scene.a,
+    };
 
     assert_eq!(
-        listed(HeldFilter::All).await,
+        listed(HeldRange::Repository, None).await,
+        files(&[alice_a, bob_a, alice_b, alice_a_other, bob_c_other])
+    );
+    assert_eq!(
+        listed(HeldRange::Scope(scene.scope), None).await,
         files(&[alice_a, bob_a, alice_b])
     );
     assert_eq!(
-        listed(HeldFilter::Branch(scene.a)).await,
-        files(&[alice_a, bob_a])
+        listed(HeldRange::Scope(other_scope.scope), None).await,
+        files(&[alice_a_other, bob_c_other])
+    );
+    assert_eq!(listed(branch_a, None).await, files(&[alice_a, bob_a]));
+    assert_eq!(
+        listed(
+            HeldRange::Branch {
+                scope: other_scope.scope,
+                branch: scene.a,
+            },
+            None
+        )
+        .await,
+        files(&[alice_a_other])
     );
     assert_eq!(
-        listed(HeldFilter::Owner(ALICE.to_string())).await,
-        files(&[alice_a, alice_b])
+        listed(HeldRange::Repository, Some(ALICE)).await,
+        files(&[alice_a, alice_b, alice_a_other])
     );
+    assert_eq!(listed(branch_a, Some(ALICE)).await, files(&[alice_a]));
+    assert_eq!(
+        listed(HeldRange::Scope(other_scope.scope), Some(BOB)).await,
+        files(&[bob_c_other])
+    );
+}
+
+/// A moved lock is listed under the branch it moved to, in its scope, and no longer under the
+/// branch it left.
+pub async fn held_lists_a_moved_lock_under_its_new_branch(harness: &dyn Harness) {
+    let scene = Scene::new();
+    let file = scene.file();
+    let session = acquire(harness, &scene, scene.a, ALICE, std::slice::from_ref(&file)).await;
+    let not_moved = harness
+        .store()
+        .confirm_moves(
+            TransactionId::now(),
+            scene.b,
+            ALICE,
+            scene.scope,
+            &[move_from(&file, scene.a, session)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_moved, []);
+
+    let listed = async |branch: BranchId| {
+        let range = HeldRange::Branch {
+            scope: scene.scope,
+            branch,
+        };
+        let files: Vec<Context> = harness
+            .store()
+            .held(scene.repository, HeldFilter::of(range))
+            .await
+            .expect("listing succeeds")
+            .map_ok(|lock| lock.file)
+            .try_collect()
+            .await
+            .expect("every lock is read");
+        files
+    };
+    assert_eq!(listed(scene.a).await, []);
+    assert_eq!(listed(scene.b).await, [file.file]);
 }
 
 /// Clearing removes latest entries and pending marks, keeping any lock, and removes an item left

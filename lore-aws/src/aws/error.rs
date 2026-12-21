@@ -435,7 +435,7 @@ pub enum Retryable {
 /// A failed call, whatever stage it failed at.
 ///
 /// One type covering service, transport, credential and timeout failures, so a store sorts every
-/// failure of a call in one place: [`is_overloaded`] says which of them mean back off and which are
+/// failure of a call in one place: [`transient`] says which of them mean back off and which are
 /// real failures.
 ///
 /// The service error is boxed so this type stays a machine word or two — it is the error half of
@@ -490,12 +490,34 @@ pub fn shed_by_status(status: StatusCode) -> bool {
     status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
 }
 
-/// Whether a failure means the service shed the request, so the caller should back off rather than
-/// treat it as a bug.
+/// Why a call failed in a way a retry after a wait can clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transient {
+    /// The service couldn't be reached, didn't answer in time or failed on its side.
+    Unavailable,
+    /// The service, or the client's connection limit, shed the request under load.
+    Shed,
+}
+
+/// Whether the caller should back off from a failure and try again rather than treat it as a bug:
+/// one [`transient`] classifies as either kind, a request the service or the connection limit shed
+/// or a service that couldn't be reached, didn't answer in time or failed on its side.
+pub fn is_overloaded<E: ServiceErrorCode>(error: &AwsCallError<E>) -> bool {
+    transient(error).is_some()
+}
+
+/// What kind of transient failure `error` is, or none where a retry can't clear it.
 ///
 /// The attempt loop waits out only a request that never reached the service; a service that answers
 /// with congestion answers the caller, whose own ladder is the one that paces the retries.
 ///
+/// [`Transient::Unavailable`]: an HTTP 5xx answer, a connection or a read that failed, the
+/// operation's spent budget, a request that waited for a connection until too little of its budget
+/// was left, or a credential provider that couldn't be reached. The signing material is a call
+/// away, and that call was shed or never arrived.
+///
+/// [`Transient::Shed`]: an HTTP 429, a code the service marks [`Retryable::Yes`], or a request the
+/// client's connection limit held back, since the limit sheds load as a service does.
 /// [`Retryable::Yes`] rather than "not [`Retryable::No`]": a rejected signature is also retryable,
 /// but after one clock correction it is a misconfiguration, and calling it backpressure would ask a
 /// caller to keep retrying something that cannot succeed.
@@ -505,25 +527,24 @@ pub fn shed_by_status(status: StatusCode) -> bool {
 /// protocol, names a shed request whatever it likes; the status is the part of that answer every
 /// one of them agrees on.
 ///
-/// A transport failure counts when it is worth resending — a connection or a read that failed — or
-/// when the client's connection limit held the request back, or kept it waiting until it ran out of
-/// time, since the limit sheds load as a service does. A request that could not be built, or a
-/// response this client will not read, fails the same way on every attempt, so backing off from it
-/// only delays the report.
-///
-/// A credential provider that could not be asked counts too: the signing material is a call away,
-/// and that call was shed or never arrived.
-pub fn is_overloaded<E: ServiceErrorCode>(error: &AwsCallError<E>) -> bool {
+/// A request that could not be built, or a response this client will not read, fails the same way
+/// on every attempt, so backing off from it only delays the report.
+pub fn transient<E: ServiceErrorCode>(error: &AwsCallError<E>) -> Option<Transient> {
     match error {
-        AwsCallError::Service(service) => {
-            service.code.retryable() == Retryable::Yes || shed_by_status(service.status)
+        AwsCallError::Service(service) if service.status.is_server_error() => {
+            Some(Transient::Unavailable)
         }
-        AwsCallError::Transport(
-            TransportError::ConnectionLimit | TransportError::ConnectionLimitTimeout,
-        )
-        | AwsCallError::Timeout => true,
-        AwsCallError::Transport(transport) => transport.is_worth_resending(),
-        AwsCallError::Credentials { transient, .. } => *transient,
+        AwsCallError::Service(service) => (service.code.retryable() == Retryable::Yes
+            || service.status == StatusCode::TOO_MANY_REQUESTS)
+            .then_some(Transient::Shed),
+        AwsCallError::Transport(TransportError::ConnectionLimit) => Some(Transient::Shed),
+        AwsCallError::Transport(TransportError::ConnectionLimitTimeout) | AwsCallError::Timeout => {
+            Some(Transient::Unavailable)
+        }
+        AwsCallError::Transport(transport) => transport
+            .is_worth_resending()
+            .then_some(Transient::Unavailable),
+        AwsCallError::Credentials { transient, .. } => transient.then_some(Transient::Unavailable),
     }
 }
 

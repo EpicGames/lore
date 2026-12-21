@@ -9,6 +9,7 @@ use crate::errors::InvalidArguments;
 use crate::errors::LockNotFound;
 use crate::errors::LockNotOwned;
 use crate::errors::SlowDown;
+use crate::errors::Unavailable;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -17,12 +18,18 @@ pub mod causal;
 pub mod file;
 pub mod util;
 
+/// What a lock store can fail with. [`InvalidArguments`] is a request the store refuses,
+/// [`LockNotFound`] a lock that doesn't exist and [`LockNotOwned`] one another owner holds.
+/// [`SlowDown`] is a store that sheds a call under load, and [`Unavailable`] one that couldn't be
+/// reached, didn't answer in time or failed on its side: a retry can clear either. Any other
+/// failure is internal.
 #[error_set]
 pub enum LockError {
     InvalidArguments,
     LockNotFound,
     LockNotOwned,
     SlowDown,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -27,7 +27,7 @@ pub const DEFAULT_REAP_INTERVAL_MS: u64 = 60_000;
 
 /// Reaps every repository the server's stores hold, in one call to the store, counting what it
 /// released in `lock.abandoned` and `lock.expired`, and the repositories whose reap failed in
-/// `reap.failed`. Returns what the sweep released.
+/// `reap.failed`. Returns what the sweep released, with each lock it released.
 ///
 /// # Errors
 ///
@@ -41,7 +41,7 @@ pub async fn reap_all(
 ) -> Result<Reaped, Status> {
     let (repositories, error) = list_held_until_error(immutable_store, mutable_store).await;
     let reaped = store.reap(&repositories).await;
-    metrics.count_reaped(reaped);
+    metrics.count_reaped(&reaped);
     error.map_or(Ok(reaped), Err)
 }
 

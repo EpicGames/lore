@@ -240,7 +240,9 @@ resource "aws_dynamodb_table" "locks" {
 # lore-aws/src/store/causal_lock_store.rs.
 # Both indexes are sparse and KEYS_ONLY: an item is in `held` while it carries a
 # lock and in `scope` while it carries a latest entry or a pending mark. Each index
-# partition key carries one of 64 shards.
+# partition key carries one of 64 shards. `held`'s sort key `hs` is the scope id,
+# the holder branch id and the file id, so a scope's or a branch's locks list by
+# its prefix.
 # =============================================================================
 
 resource "aws_dynamodb_table" "causal_locks" {

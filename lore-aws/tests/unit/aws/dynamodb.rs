@@ -185,7 +185,12 @@ fn parses_a_query_response_with_its_counts_and_cursor() {
     );
 
     let output: QueryOutput = parse(body, |deserializer, arena| {
-        QuerySeed { arena, capacity: 1 }.deserialize(deserializer)
+        QuerySeed {
+            arena,
+            capacity: 1,
+            keep: ItemAttributes::All,
+        }
+        .deserialize(deserializer)
     })
     .unwrap();
 
@@ -193,6 +198,38 @@ fn parses_a_query_response_with_its_counts_and_cursor() {
     assert_eq!(output.scanned_count(), 7);
     assert_eq!(output.items.as_ref().map(Vec::len), Some(1));
     assert!(output.last_evaluated_key.is_some());
+}
+
+/// A query that keeps only some attributes decodes only those of each row, and still decodes its
+/// cursor whole, since the next page's request sends it back as it came.
+#[test]
+fn a_query_decodes_only_the_attributes_it_keeps_of_each_row() {
+    let body = Bytes::from_static(
+        br#"{"Items":[{"k":{"B":"AQ=="},"hp":{"B":"Ag=="},"hs":{"B":"Aw=="}}],"Count":1,
+             "LastEvaluatedKey":{"k":{"B":"AQ=="},"hp":{"B":"Ag=="},"hs":{"B":"Aw=="}}}"#,
+    );
+
+    let output: QueryOutput = parse(body, |deserializer, arena| {
+        QuerySeed {
+            arena,
+            capacity: 1,
+            keep: ItemAttributes::Only(&["k"]),
+        }
+        .deserialize(deserializer)
+    })
+    .unwrap();
+
+    let rows = output.items.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 1);
+    assert_eq!(
+        rows[0].get("k").and_then(AttributeValue::as_blob),
+        Some(&[1u8][..])
+    );
+    assert_eq!(
+        output.last_evaluated_key.map(|cursor| cursor.len()),
+        Some(3)
+    );
 }
 
 /// The end of a scan is an absent `LastEvaluatedKey`, which is what stops the migrator's loop.
@@ -688,6 +725,7 @@ fn a_query_body_writes_every_field_it_sets() {
         select: Some(Select::Count),
         consistent: false,
         exclusive_start_key: Some(&start),
+        keep: ItemAttributes::All,
     };
 
     assert_eq!(
@@ -715,6 +753,7 @@ fn a_query_body_leaves_out_every_field_it_does_not_set() {
         select: None,
         consistent: true,
         exclusive_start_key: None,
+        keep: ItemAttributes::All,
     };
 
     assert_eq!(
@@ -850,12 +889,31 @@ fn a_put_item_body_carries_its_condition_after_the_item() {
     );
 }
 
-/// A delete asks for nothing back: the stores never read the deleted row.
+/// A delete asks for nothing back unless it asks for the deleted row.
 #[test]
 fn a_delete_item_body_names_its_key_and_asks_for_nothing_back() {
     assert_eq!(
-        text(delete_item_body("fragments", &key_item(), None)),
+        text(delete_item_body(
+            "fragments",
+            &key_item(),
+            None,
+            ReturnValue::None
+        )),
         r##"{"TableName":"fragments","Key":{"hash":{"B":"AQI="}},"ReturnValues":"NONE"}"##
+    );
+}
+
+/// A delete that asks for the deleted row asks for it as it was.
+#[test]
+fn a_delete_item_body_asks_for_the_deleted_row_where_told_to() {
+    assert_eq!(
+        text(delete_item_body(
+            "fragments",
+            &key_item(),
+            None,
+            ReturnValue::AllOld
+        )),
+        r##"{"TableName":"fragments","Key":{"hash":{"B":"AQI="}},"ReturnValues":"ALL_OLD"}"##
     );
 }
 
@@ -871,7 +929,12 @@ fn a_delete_item_body_carries_its_condition_after_the_key() {
     };
 
     assert_eq!(
-        text(delete_item_body("fragments", &key_item(), Some(&condition))),
+        text(delete_item_body(
+            "fragments",
+            &key_item(),
+            Some(&condition),
+            ReturnValue::None
+        )),
         concat!(
             r##"{"TableName":"fragments","Key":{"hash":{"B":"AQI="}},"ReturnValues":"NONE","##,
             r##""ConditionExpression":"#v = :value","##,

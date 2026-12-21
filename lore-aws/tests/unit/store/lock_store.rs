@@ -12,6 +12,7 @@ use lore_aws::aws::error::CancellationReason;
 use lore_aws::aws::error::DynamoErrorCode;
 use lore_aws::aws::error::ErrorPayload;
 use lore_aws::aws::error::ServiceError;
+use lore_aws::aws::error::TransportError;
 use lore_aws::aws::item::AttributeValue;
 use lore_aws::aws::item::ByteStr;
 use lore_aws::aws::item::Item;
@@ -1378,6 +1379,88 @@ async fn a_shed_lock_release_backs_off() {
         matches!(err, LockError::SlowDown(_)),
         "a shed release must be retryable, got {err:?}"
     );
+}
+
+/// Each failure of a table that couldn't be reached, didn't answer in time or failed on its side:
+/// a 5xx answer, a failed connection and a spent budget.
+const UNAVAILABLE_FAILURES: [fn() -> DynamoError; 3] = [
+    || {
+        AwsError::Aws(AwsCallError::service(ServiceError {
+            status: http::StatusCode::INTERNAL_SERVER_ERROR,
+            code: DynamoErrorCode::InternalServerError,
+            message: None,
+            request_id: None,
+            payload: ErrorPayload::None,
+        }))
+    },
+    || {
+        AwsError::Aws(AwsCallError::Transport(TransportError::Io(
+            "connection refused".to_string(),
+        )))
+    },
+    || AwsError::Aws(AwsCallError::Timeout),
+];
+
+/// A table that can't be reached, doesn't answer in time or fails on its side is unavailable once
+/// the ladder runs out, for an acquisition and a query alike, and an entry a cancelled transaction
+/// declines for a failure on the service's side is too; a refused request stays internal. Paused
+/// time, so the ladder isn't slept through.
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_table_is_unavailable() {
+    for failure in UNAVAILABLE_FAILURES {
+        let mut dynamodb_mock = MockDynamoDb::default();
+        dynamodb_mock
+            .expect_transact_write_items()
+            .returning(move |_: &Arc<str>, _: Vec<TransactWriteItem>, _: Uuid| Err(failure()));
+        dynamodb_mock
+            .expect_query_paginated::<LockQuery>()
+            .returning(move |_, _| Err(failure()));
+        let lock_store = DynamoDbLockStore {
+            dynamodb: dynamodb_mock,
+            table_name: Arc::from(TABLE_NAME),
+        };
+
+        let locked = lock_store
+            .lock_resources("some-owner", RepositoryId::default(), &[one_resource()])
+            .await
+            .expect_err("an unavailable table fails the acquisition");
+        let queried = lock_store
+            .query_locks(LockQuery::Repository(RepositoryId::default()))
+            .await
+            .expect_err("an unavailable table fails the query");
+
+        assert!(locked.is_unavailable(), "{locked:?}");
+        assert!(queried.is_unavailable(), "{queried:?}");
+    }
+
+    let mut dynamodb_mock = MockDynamoDb::default();
+    dynamodb_mock.expect_transact_write_items().returning(
+        move |_: &Arc<str>, _: Vec<TransactWriteItem>, _: Uuid| {
+            Err(transaction_canceled(vec![reason("InternalServerError")]))
+        },
+    );
+    dynamodb_mock
+        .expect_query_paginated::<LockQuery>()
+        .returning(|_, _| Err(service_failure(DynamoErrorCode::ValidationException)));
+    let lock_store = DynamoDbLockStore {
+        dynamodb: dynamodb_mock,
+        table_name: Arc::from(TABLE_NAME),
+    };
+    let declined = lock_store
+        .unlock_resources(
+            "some-owner",
+            true,
+            RepositoryId::default(),
+            &[one_resource()],
+        )
+        .await
+        .expect_err("a declined entry fails the release");
+    let refused = lock_store
+        .query_locks(LockQuery::Repository(RepositoryId::default()))
+        .await
+        .expect_err("a refused request fails the query");
+    assert!(declined.is_unavailable(), "{declined:?}");
+    assert!(refused.is_internal(), "{refused:?}");
 }
 
 /// A shed query is a back-off, which the ladder reconsiders, rather than an internal failure.

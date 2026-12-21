@@ -526,6 +526,7 @@ mod dynamo_tests {
                         DYNAMODB_ENDPOINT.to_string(),
                         vec![],
                         Some(retry),
+                        None,
                     )
                     .await
                 })

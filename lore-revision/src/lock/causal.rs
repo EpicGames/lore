@@ -297,15 +297,37 @@ pub struct FileKey {
     pub file: Context,
 }
 
-/// Which held locks of a repository [`CausalLockStore::held`] lists.
+/// Which held locks of a repository [`CausalLockStore::held`] lists: the locks in `range`, and of
+/// those, where `owner` is given, the ones that user acquired.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HeldFilter {
-    /// Every lock.
-    All,
-    /// The locks one branch holds.
-    Branch(BranchId),
-    /// The locks one user acquired.
-    Owner(String),
+pub struct HeldFilter {
+    /// The part of the repository listed.
+    pub range: HeldRange,
+    /// The user whose locks are kept, or every user's where absent.
+    pub owner: Option<String>,
+}
+
+impl HeldFilter {
+    /// Every lock in `range`, whoever acquired it.
+    pub fn of(range: HeldRange) -> Self {
+        Self { range, owner: None }
+    }
+}
+
+/// The part of a repository a listing of held locks reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldRange {
+    /// Every lock of the repository.
+    Repository,
+    /// The locks of one scope.
+    Scope(Context),
+    /// The locks one branch holds, in the scope the branch belongs to.
+    Branch {
+        /// The branch's scope.
+        scope: Context,
+        /// The holder branch.
+        branch: BranchId,
+    },
 }
 
 /// A lock [`CausalLockStore::held`] lists.
@@ -327,7 +349,7 @@ pub struct BackfillState {
 }
 
 /// What [`CausalLockStore::reap`] released.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reaped {
     /// Unconfirmed reservations past their expiry.
     pub abandoned: u64,
@@ -335,6 +357,28 @@ pub struct Reaped {
     pub expired: u64,
     /// Repositories whose reap failed and were skipped.
     pub failed: u64,
+    /// Each lock released, in no set order: one per reservation `abandoned` counts and per lock
+    /// `expired` counts. Empty, with nothing allocated, when nothing was released.
+    pub released: Vec<ReapedLock>,
+}
+
+/// A lock [`CausalLockStore::reap`] released, as the item it released carried it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReapedLock {
+    /// The repository the lock was in.
+    pub repository: RepositoryId,
+    /// The branch that held it.
+    pub branch: BranchId,
+    /// The user who acquired it.
+    pub owner: Arc<str>,
+    /// The locked file.
+    pub file: Context,
+    /// The file's node at the holder branch, at `resolved_revision`.
+    pub node_id: NodeID,
+    /// Whether the lock was confirmed, rather than an abandoned reservation.
+    pub confirmed: bool,
+    /// The revision `node_id` was resolved against.
+    pub resolved_revision: Hash,
 }
 
 /// The held locks [`CausalLockStore::held`] lists.
@@ -347,59 +391,109 @@ pub type KeyStream = BoxStream<'static, Result<Hash, LockError>>;
 /// `(repository, scope, file)` under its [`entry_key`].
 ///
 /// Every operation that takes several keys applies a separate conditional write per key: a key
-/// whose condition fails leaves the others as they are. A lock whose expiry is earlier than the
-/// store's clock is free: [`Self::reserve_one`] takes it over, [`Self::holders`] and [`Self::held`]
-/// report it absent, and [`Self::confirm`], [`Self::confirm_moves`] and [`Self::renew`] refuse it.
-/// An item left with no lock, no chain and no pending mark is deleted. Each call that completes
-/// records one `store.latency` sample through [`metrics::CausalLockMetrics`].
+/// whose condition fails leaves the others as they are. An operation that reports the keys whose
+/// condition failed returns an empty list, with nothing allocated, when every key's condition
+/// held. A lock whose expiry is earlier than the store's clock is free: [`Self::reserve_one`]
+/// takes it over, [`Self::holders`] and [`Self::held`] report it absent, and [`Self::confirm`],
+/// [`Self::confirm_moves`] and [`Self::renew`] refuse it. An item left with no lock, no chain and
+/// no pending mark is deleted, unless that delete fails after the write that emptied the item
+/// applied. The empty item then stays: [`Self::release`] reports the key released,
+/// [`Self::reap`] reports the lock released and counts its repository failed, and
+/// [`Self::cancel`], [`Self::force_release`] and [`Self::clear_latest`] return the failure. No
+/// listing returns the empty item, though [`Self::count`] counts it, and the file's next lock
+/// reuses it. Each call that completes records one `store.latency` sample through
+/// [`metrics::CausalLockMetrics`].
+///
+/// A store reports a failure a retry can clear as [`LockError::SlowDown`] where the store shed the
+/// call under load, and as [`LockError::Unavailable`] where it couldn't be reached, didn't answer
+/// in time or failed on its side.
+///
+/// The costs given are per key of the call unless stated: in memory, one map access under the
+/// key's shard lock, and an update of the repository's index under its lock where a write changes
+/// what the key is listed for: its lock's holder branch, or whether it carries a latest entry or a
+/// pending mark; on `DynamoDB`, the write and read units named. Every lock carries an
+/// entry in the store's index of held locks, by repository, scope and holder branch, and every
+/// latest entry and pending mark one in its index by repository and scope, which the listings
+/// read.
 #[async_trait]
 pub trait CausalLockStore: Send + Sync {
-    /// Reserves `entry.key` for `holder` and `owner` under `transaction`, unconfirmed, recording
-    /// what the grant names and an expiry one reservation lease from now. The condition is that
-    /// the key is unheld, its lock has expired, or `transaction` holds it unconfirmed; a takeover
-    /// keeps the key's chain. A key `transaction` holds unconfirmed is reserved again, with the
-    /// holder, the owner, the grant and the expiry rewritten.
+    /// Reserves `entry.key`, which derives from `repository`, `scope` and `entry.file`, for
+    /// `holder` and `owner` under `transaction`, unconfirmed, recording what the grant names and
+    /// an expiry one reservation lease from now. The condition is that the key is unheld, its
+    /// lock has expired, or `transaction` holds it unconfirmed; a takeover keeps the key's chain.
+    /// A key `transaction` holds unconfirmed is reserved again, with the holder, the owner, the
+    /// grant and the expiry rewritten.
     ///
     /// Returns the key's chain state where it was reserved, and otherwise the lock and the chain
     /// of the unexpired lock that holds it: one another transaction took, on any branch and for
     /// any user, or one `transaction` confirmed. The caller decides what a conflict means.
+    ///
+    /// One conditional write that returns the item as it was: on `DynamoDB` two write units where
+    /// the key holds no lock, the item's and the held index row's, one fewer where the lock it
+    /// replaces names the same branch, and one more where it names another.
     async fn reserve_one(
         &self,
         transaction: TransactionId,
         holder: BranchId,
         owner: &Arc<str>,
         repository: RepositoryId,
+        scope: Context,
         entry: &Reservation,
     ) -> Result<Chain, ReservationFailure>;
 
     /// Confirms each key reserved under `transaction` whose reservation hasn't expired,
     /// recording the given chain revision as its observed latest and an expiry one lock lease
-    /// from now. A key the transaction already confirmed keeps its state. Returns how many of
-    /// `entries` the transaction holds confirmed.
+    /// from now. A key the transaction already confirmed keeps its state and counts as
+    /// confirmed, as a key listed again finds it once its first write has applied.
+    ///
+    /// Returns the keys it couldn't confirm: those whose reservation lapsed before the call, and
+    /// those `transaction` doesn't hold. One conditional write per key, one write unit on
+    /// `DynamoDB`.
     async fn confirm(
         &self,
         transaction: TransactionId,
         entries: &[(Hash, Option<Hash>)],
-    ) -> Result<u32, LockError>;
+    ) -> Result<Vec<Hash>, LockError>;
 
-    /// Drops each key's unconfirmed reservation under `transaction`. Another transaction's
-    /// reservation, a confirmed lock and every chain are left as they are.
-    async fn cancel(&self, transaction: TransactionId, keys: &[Hash]) -> Result<(), LockError>;
+    /// Drops each key's unconfirmed reservation under `transaction`, given with whether the key's
+    /// reservation found a chain or a pending mark: [`Chain::Latest`] or [`Chain::Pending`]
+    /// rather than [`Chain::None`]. Another transaction's reservation, a confirmed lock and every
+    /// chain are left as they are.
+    ///
+    /// A key whose reservation found a chain or a mark has its lock removed with one conditional
+    /// write, on the reservation still being `transaction`'s and unconfirmed; where the chain was
+    /// cleared since, the item left bare is deleted with a second write, conditional on its being
+    /// bare. A key whose reservation found neither is deleted with one conditional write, on the
+    /// reservation still being `transaction`'s and unconfirmed and the item holding no chain and
+    /// no pending mark; where a chain or a mark was written onto the key since, the delete is
+    /// refused and the lock is removed with a second write, which keeps the chain; where that
+    /// chain or mark was cleared again before the second write, so it left the item bare, a third
+    /// write deletes the item, conditional on its being bare. No item is deleted unconditionally.
+    async fn cancel(
+        &self,
+        transaction: TransactionId,
+        entries: &[(Hash, bool)],
+    ) -> Result<(), LockError>;
 
-    /// Moves held locks to `holder` under `transaction`, each conditional on the key being held
-    /// by the move's source branch, for `owner`, confirmed, unexpired, and under the
-    /// transaction the reservation found. Rewrites what the grant names, sets an expiry one lock
-    /// lease from now, keeps the owner and the observed latest, and drops the lock's legacy path
-    /// where the store records one. Returns how many of `moves` moved, counting a move that
-    /// finds the key held, confirmed, by `holder` under `transaction`, as a key listed again
-    /// finds it once its first write has applied.
+    /// Moves held locks of `scope` to `holder` under `transaction`, each conditional on the key
+    /// being held by the move's source branch, for `owner`, confirmed, unexpired, and under the
+    /// transaction the reservation found. Rewrites what the grant names and the lock's entry in
+    /// the held index, which stays in `scope`, sets an expiry one lock lease from now, keeps the
+    /// owner and the observed latest, and drops the lock's legacy path where the store records
+    /// one. A move that finds the key held, confirmed and unexpired, by `holder` under
+    /// `transaction` counts as moved, as a key listed again finds it once its first write has
+    /// applied.
+    ///
+    /// Returns the keys that didn't move. One conditional write per key, on `DynamoDB` three
+    /// write units: the item's, and the held index row's removal and rewrite.
     async fn confirm_moves(
         &self,
         transaction: TransactionId,
         holder: BranchId,
         owner: &str,
+        scope: Context,
         moves: &[Move],
-    ) -> Result<u32, LockError>;
+    ) -> Result<Vec<Hash>, LockError>;
 
     /// Sets the expiry of each confirmed, unexpired lock `holder` holds to one lock lease from
     /// now, conditional also on the user when `owner` is given. The new expiry per key, absent
@@ -413,12 +507,21 @@ pub trait CausalLockStore: Send + Sync {
 
     /// Releases each key's lock, reserved or confirmed, expired or not, conditional on the
     /// holder branch and, when `owner` is given, on the user. Keeps the chain.
+    ///
+    /// Returns the keys whose condition failed: those holding no lock, and those whose lock
+    /// another branch, or another user where `owner` is given, holds. Per key, one conditional
+    /// delete where the item carries nothing else, and otherwise that refused delete and an
+    /// update that removes the lock; where the chain or the mark was cleared between the two, so
+    /// the update left the item bare, a delete conditional on its being bare follows. Where that
+    /// last delete fails, the key is reported released and the empty item stays.
+    /// A store that resends a write whose answer it lost reports a key that write released as
+    /// refused.
     async fn release(
         &self,
         holder: BranchId,
         owner: Option<&str>,
         keys: &[Hash],
-    ) -> Result<(), LockError>;
+    ) -> Result<Vec<Hash>, LockError>;
 
     /// Writes each entry's latest entry, clearing a pending mark, and releases its lock in one
     /// write per key, conditional on the lock being confirmed and held by `holder` for `owner`
@@ -440,12 +543,23 @@ pub trait CausalLockStore: Send + Sync {
     ) -> Result<Vec<Hash>, LockError>;
 
     /// Releases each key's lock without a holder check. Keeps the chain.
+    ///
+    /// Per key, one conditional delete where the item carries no chain and no pending mark, and
+    /// otherwise, where it carries a lock, that refused delete and an update that removes the
+    /// lock; where the chain or the mark was cleared between the two, so the update left the item
+    /// bare, a delete conditional on its being bare follows.
     async fn force_release(&self, keys: &[Hash]) -> Result<(), LockError>;
 
     /// Each key's unexpired lock, reserved or confirmed, absent where unheld.
     async fn holders(&self, keys: &[Hash]) -> Result<Vec<Option<LockHolder>>, LockError>;
 
     /// The repository's unexpired locks, reserved or confirmed, that `filter` selects.
+    ///
+    /// Reads the held index over `filter.range`, then each lock it lists: in memory, the locks in
+    /// the range; on `DynamoDB`, a query of each of the index's shards, by its sort key's prefix
+    /// for a scope or a branch, at the read units of the range's index rows, and one strongly
+    /// consistent read of each listed item. The owner is read from each item: there is no index
+    /// on the owner, so a listing for one user costs the listing of its range.
     async fn held(
         &self,
         repository: RepositoryId,
@@ -460,6 +574,11 @@ pub trait CausalLockStore: Send + Sync {
     ) -> Result<Vec<Chain>, LockError>;
 
     /// Removes each key's latest entry or pending mark, keeping any lock.
+    ///
+    /// Per key, one conditional delete where the item carries no lock, and otherwise, where it
+    /// carries a chain or a mark, that refused delete and an update that removes them; where the
+    /// lock was released between the two, so the update left the item bare, a delete conditional
+    /// on its being bare follows.
     async fn clear_latest(
         &self,
         repository: RepositoryId,
@@ -507,7 +626,9 @@ pub trait CausalLockStore: Send + Sync {
         remove: &[String],
     ) -> Result<(), LockError>;
 
-    /// The keys in the scope that carry a latest entry or a pending mark.
+    /// The keys in the scope that carry a latest entry or a pending mark, read from the scope
+    /// index alone: in memory, the scope's keys; on `DynamoDB`, a query of each of the index's
+    /// shards at the read units of the scope's index rows.
     async fn scope_entries(
         &self,
         repository: RepositoryId,
@@ -522,7 +643,19 @@ pub trait CausalLockStore: Send + Sync {
     /// the store's clock, each conditional on that holding when written, so a lock renewed or
     /// taken over meanwhile is left alone. Keeps the chain. A repository whose reap fails is
     /// logged, counted in [`Reaped::failed`] and skipped, so the others are still reaped.
-    /// Returns what it released.
+    /// Returns what it released, with each released lock as the write that released it found
+    /// it, which allocates only for a lock released.
+    ///
+    /// Reads every lock the held index lists for each repository, and writes each expired one:
+    /// one conditional delete where the item carries nothing else, handing back the item as it
+    /// was. Where a chain or a pending mark refuses the delete, an update removes the lock and
+    /// hands back the item as it was, and where the chain or the mark was cleared since, so the
+    /// update left the item bare, a delete conditional on its being bare follows, which asks for
+    /// nothing back. Where that last delete fails, the lock is reported released, its repository
+    /// is counted failed and the empty item stays. Handing back the item costs no capacity beyond
+    /// the write's.
+    /// A store that resends a write whose answer it lost leaves the lock that write released out
+    /// of the report.
     ///
     /// The call is one `store.latency` sample for all of `repositories`, whose outcome is `error`
     /// where any repository failed.

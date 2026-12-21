@@ -140,6 +140,7 @@ fn registry() -> Vec<(&'static str, Group, i32)> {
             ServiceUnavailable { reason: text() }.ffi_code(),
         ),
         ("Cancelled", Group::Connectivity, Cancelled.ffi_code()),
+        ("Unavailable", Group::Connectivity, Unavailable.ffi_code()),
         (
             "NothingStaged",
             Group::RepositoryState,

@@ -490,6 +490,8 @@ pub struct QueryRequest<'a> {
     pub select: Option<Select>,
     pub consistent: bool,
     pub exclusive_start_key: Option<&'a Item>,
+    /// The attributes of each returned item to decode. The cursor is decoded whole.
+    pub keep: ItemAttributes,
 }
 
 /// A `Scan` of one segment of a table.
@@ -689,6 +691,10 @@ impl crate::aws::error::RequestId for Option<TableDescription> {
     }
 }
 
+/// What `DeleteItem` answers: the item as it was before the delete where its `ReturnValues` asked
+/// for it, in the shape `UpdateItem` answers in.
+pub type DeleteItemOutput = UpdateItemOutput;
+
 /// What a write answers: nothing but its request id.
 #[derive(Debug, Default)]
 pub struct WriteOutput {
@@ -885,22 +891,42 @@ impl DynamoClient {
         })
     }
 
+    /// Delete one item, under `condition` where one is given.
+    ///
+    /// Where `returned` is given, asks for the item as it was before the delete, and hands back the
+    /// attributes `returned` names of it; a write's capacity is the same either way.
     pub async fn delete_item(
         &self,
         table: &str,
         key: &Item,
         condition: Option<&Condition<'_>>,
-    ) -> DynamoResult<WriteOutput> {
+        returned: Option<ItemAttributes>,
+    ) -> DynamoResult<DeleteItemOutput> {
         let response = self
             .call(
                 Operation::DeleteItem,
-                delete_item_body(table, key, condition),
+                delete_item_body(
+                    table,
+                    key,
+                    condition,
+                    returned.map_or(ReturnValue::None, |_| ReturnValue::AllOld),
+                ),
             )
             .await?;
+        let request_id = self.request_id(&response);
+        let Some(keep) = returned else {
+            return Ok(DeleteItemOutput {
+                attributes: None,
+                request_id,
+            });
+        };
 
-        Ok(WriteOutput {
-            request_id: self.request_id(&response),
-        })
+        let mut output: DeleteItemOutput = parse(response.body, |deserializer, arena| {
+            UpdateItemSeed { arena, keep }.deserialize(deserializer)
+        })?;
+        output.request_id = request_id;
+
+        Ok(output)
     }
 
     /// Update one item, under `update`'s condition where it has one.
@@ -935,7 +961,12 @@ impl DynamoClient {
             .map_or(0, |limit| usize::try_from(limit).unwrap_or(0));
 
         let mut output: QueryOutput = parse(response.body, |deserializer, arena| {
-            QuerySeed { arena, capacity }.deserialize(deserializer)
+            QuerySeed {
+                arena,
+                capacity,
+                keep: request.keep,
+            }
+            .deserialize(deserializer)
         })?;
         output.request_id = request_id;
 
@@ -1131,10 +1162,15 @@ fn put_item_body(table: &str, item: &Item, condition: Option<&Condition<'_>>) ->
     })
 }
 
-/// The body `DeleteItem` sends, asking for nothing back but, with a condition that asks for it,
-/// the item the condition refused.
+/// The body `DeleteItem` sends, asking for what `returned` names of the deleted item, and, with a
+/// condition that asks for it, for the item the condition refused.
 #[lore_macro::test_pub]
-fn delete_item_body(table: &str, key: &Item, condition: Option<&Condition<'_>>) -> Bytes {
+fn delete_item_body(
+    table: &str,
+    key: &Item,
+    condition: Option<&Condition<'_>>,
+    returned: ReturnValue,
+) -> Bytes {
     write_body(128, |body| {
         body.raw("{");
         body.string_field("TableName", table);
@@ -1142,7 +1178,7 @@ fn delete_item_body(table: &str, key: &Item, condition: Option<&Condition<'_>>) 
         body.key("Key");
         body.item(key);
         body.raw(",");
-        body.string_field("ReturnValues", ReturnValue::None.as_str());
+        body.string_field("ReturnValues", returned.as_str());
         write_condition(body, condition);
         body.raw("}");
     })
@@ -1570,18 +1606,21 @@ response_seed!(
 
 response_seed!(
     /// `capacity` is how many items the query asked for at most, which sizes the list up front.
-    QuerySeed { capacity: usize },
+    /// Of each item, only the attributes `keep` names are decoded.
+    QuerySeed {
+        capacity: usize,
+        keep: ItemAttributes
+    },
     QueryOutput,
     "a Query response",
     |map, arena, out| {
         while let Some(field) = map.next_key::<&str>()? {
             match field {
                 "Items" => {
-                    out.items =
-                        Some(map.next_value_seed(SeqSeed::with_capacity(
-                            ItemSeed::new(arena),
-                            capacity,
-                        ))?);
+                    out.items = Some(map.next_value_seed(SeqSeed::with_capacity(
+                        ItemSeed::keeping(arena, keep),
+                        capacity,
+                    ))?);
                 }
                 "Count" => out.count = map.next_value()?,
                 "ScannedCount" => out.scanned_count = map.next_value()?,

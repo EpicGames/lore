@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use lore_base::retry::Retry;
+use lore_base::types::Context;
 
 use super::CausalLockStore;
 use super::Chain;
@@ -50,10 +51,11 @@ pub enum Reserved {
         /// One outcome per entry, in order: the key's chain where it was reserved, and otherwise
         /// the confirmed lock that holds it or the store's failure.
         outcomes: Vec<Result<Chain, ReservationFailure>>,
-        /// The keys the transaction reserved, which the caller confirms or cancels. A key whose
-        /// reservation lapsed during a wait isn't confirmed, as [`CausalLockStore::confirm`]'s
-        /// count shows.
-        held: Vec<Hash>,
+        /// The keys the transaction reserved, each with whether its reservation found a chain or
+        /// a pending mark, which the caller confirms or cancels, as [`CausalLockStore::cancel`]
+        /// takes them. A key whose reservation lapsed during a wait isn't confirmed, as
+        /// [`CausalLockStore::confirm`] reports.
+        held: Vec<(Hash, bool)>,
     },
     /// The backoff ran out before every entry had an outcome. The transaction holds nothing.
     GaveUp,
@@ -69,6 +71,7 @@ pub trait Reserve: Sync {
         holder: BranchId,
         owner: &'a Arc<str>,
         repository: RepositoryId,
+        scope: Context,
         entry: &'a Reservation,
     ) -> impl Future<Output = Result<Chain, ReservationFailure>> + Send + 'a;
 
@@ -76,7 +79,7 @@ pub trait Reserve: Sync {
     fn cancel<'a>(
         &'a self,
         transaction: TransactionId,
-        keys: &'a [Hash],
+        entries: &'a [(Hash, bool)],
     ) -> impl Future<Output = Result<(), LockError>> + Send + 'a;
 }
 
@@ -88,17 +91,18 @@ impl Reserve for dyn CausalLockStore + '_ {
         holder: BranchId,
         owner: &'a Arc<str>,
         repository: RepositoryId,
+        scope: Context,
         entry: &'a Reservation,
     ) -> impl Future<Output = Result<Chain, ReservationFailure>> + Send + 'a {
-        CausalLockStore::reserve_one(self, transaction, holder, owner, repository, entry)
+        CausalLockStore::reserve_one(self, transaction, holder, owner, repository, scope, entry)
     }
 
     fn cancel<'a>(
         &'a self,
         transaction: TransactionId,
-        keys: &'a [Hash],
+        entries: &'a [(Hash, bool)],
     ) -> impl Future<Output = Result<(), LockError>> + Send + 'a {
-        CausalLockStore::cancel(self, transaction, keys)
+        CausalLockStore::cancel(self, transaction, entries)
     }
 }
 
@@ -136,7 +140,7 @@ fn contender(conflict: &ReservationConflict) -> Option<TransactionId> {
 async fn cancel_held<S: Reserve + ?Sized>(
     store: &S,
     transaction: TransactionId,
-    held: &[Hash],
+    held: &[(Hash, bool)],
 ) -> Result<(), LockError> {
     if held.is_empty() {
         return Ok(());
@@ -144,10 +148,11 @@ async fn cancel_held<S: Reserve + ?Sized>(
     store.cancel(transaction, held).await
 }
 
-/// Reserves `entries` for `holder` and `owner` under `transaction`, one key at a time in the
-/// order given, settling each meeting with another transaction's unconfirmed reservation by the
-/// oldest-wins tiebreak. A confirmed, unexpired lock is the entry's outcome, a conflict the caller
-/// decides on, and the transaction doesn't yield for it.
+/// Reserves `entries`, whose keys are in `scope` of `repository`, for `holder` and `owner` under
+/// `transaction`, one key at a time in the order given, settling each meeting with another
+/// transaction's unconfirmed reservation by the oldest-wins tiebreak. A confirmed, unexpired lock
+/// is the entry's outcome, a conflict the caller decides on, and the transaction doesn't yield for
+/// it.
 ///
 /// Each yield and each wait takes one backoff from `backoff`. Once it has none left, the
 /// transaction cancels what it holds and gives up. It keeps at most one outcome and one held key
@@ -155,13 +160,14 @@ async fn cancel_held<S: Reserve + ?Sized>(
 /// yields or waits.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
-#[allow(clippy::manual_async_fn)]
+#[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
 pub fn reserve_all<'a, S: Reserve + ?Sized>(
     store: &'a S,
     transaction: TransactionId,
     holder: BranchId,
     owner: &'a Arc<str>,
     repository: RepositoryId,
+    scope: Context,
     entries: &'a [Reservation],
     mut backoff: Retry,
 ) -> impl Future<Output = Result<Reserved, LockError>> + Send + 'a {
@@ -171,12 +177,12 @@ pub fn reserve_all<'a, S: Reserve + ?Sized>(
         while outcomes.len() < entries.len() {
             let entry = &entries[outcomes.len()];
             let outcome = store
-                .reserve_one(transaction, holder, owner, repository, entry)
+                .reserve_one(transaction, holder, owner, repository, scope, entry)
                 .await;
             let start_again = match step(transaction, outcome) {
                 Step::Next(outcome) => {
-                    if outcome.is_ok() {
-                        held.push(entry.key);
+                    if let Ok(chain) = &outcome {
+                        held.push((entry.key, *chain != Chain::None));
                     }
                     outcomes.push(outcome);
                     continue;

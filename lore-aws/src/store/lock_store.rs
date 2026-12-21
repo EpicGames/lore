@@ -8,6 +8,7 @@ use bytes::Bytes;
 use lore_base::error::LockNotFound;
 use lore_base::error::LockNotOwned;
 use lore_base::error::SlowDown;
+use lore_base::error::Unavailable;
 use lore_base::timestamp;
 use lore_base::types::Hash;
 use lore_base::types::LockData;
@@ -28,9 +29,12 @@ use tracing::warn;
 use uuid::Uuid;
 use zerocopy::IntoBytes;
 
+use crate::aws::error::AwsCallError;
 use crate::aws::error::BatchStatementErrorCode;
 use crate::aws::error::CancellationReason;
-use crate::aws::error::is_overloaded;
+use crate::aws::error::DynamoErrorCode;
+use crate::aws::error::Transient;
+use crate::aws::error::transient;
 use crate::aws::item::AttributeValue;
 use crate::aws::item::from_item;
 use crate::aws::item::to_item;
@@ -44,7 +48,7 @@ use crate::dynamodb::TransactDelete;
 use crate::dynamodb::TransactPut;
 use crate::dynamodb::TransactWriteItem;
 use crate::dynamodb::cancellation_reason::interesting_cancellation_reason_filter;
-use crate::store::is_store_overloaded;
+use crate::store::store_transient;
 use crate::store::with_backoff;
 
 // If there is no code to an AWS error, rather than having nothing (which won't get added to a trace
@@ -256,16 +260,13 @@ fn check_lock_already_owned(
     // Ensure we got a valid reason code and if so, that it was a conditional check failure
     let code = reason.code().map(BatchStatementErrorCode::from);
 
-    if code
-        .as_ref()
-        .is_some_and(BatchStatementErrorCode::is_transient)
-    {
+    if let Some(transient) = code.filter(BatchStatementErrorCode::is_transient) {
         debug!(
-            code = ?code,
+            code = ?transient,
             message = ?reason.message,
-            "DynamoDB declined a lock entry for load, backing off"
+            "DynamoDB declined a lock entry for a reason a retry can clear, backing off"
         );
-        return Err(SlowDown.into());
+        return Err(declined_entry(transient));
     }
 
     code.filter(|error_code| {
@@ -437,16 +438,17 @@ impl DynamoDbLockStore {
                                 ));
                             }
                         }
-                        // A transaction shed as a whole is a back-off for the ladder above.
-                        _ if is_overloaded(&error) => {
+                        // A transaction shed or unanswered as a whole is a back-off for the ladder
+                        // above.
+                        _ if let Some(failure) = transient_failure(&error) => {
                             debug!(
                                 owner_id,
                                 %repository,
                                 resources = resources.len(),
                                 error = ?error,
-                                "A lock acquisition was shed, backing off"
+                                "A lock acquisition was shed or went unanswered, backing off"
                             );
-                            return Err(SlowDown.into());
+                            return Err(failure);
                         }
                         Some(service) => {
                             warn!(
@@ -485,7 +487,7 @@ impl DynamoDbLockStore {
             .dynamodb
             .query_paginated(&self.table_name, query)
             .await
-            .map_err(shedding_or_internal("failed to query locks"))?;
+            .map_err(lock_failure("failed to query locks"))?;
 
         let mut locks = vec![];
 
@@ -525,7 +527,7 @@ impl DynamoDbLockStore {
             .dynamodb
             .batch_get_item(&self.table_name, items, false /* consistent */, None)
             .await
-            .map_err(shedding_or_internal("failed to batch get lock items"))?;
+            .map_err(lock_failure("failed to batch get lock items"))?;
 
         let mut output = Vec::with_capacity(results.len());
 
@@ -625,9 +627,10 @@ impl DynamoDbLockStore {
                         } else if batch_statement_error.is_transient() {
                             debug!(
                                 code = reason_code,
-                                "DynamoDB declined a lock release entry for load, backing off"
+                                "DynamoDB declined a lock release entry for a reason a retry can \
+                                 clear, backing off"
                             );
-                            return Err(SlowDown.into());
+                            return Err(declined_entry(batch_statement_error));
                         } else {
                             if let Some(item) = &reason.item {
                                 let lock_entry: LockEntry = from_item((**item).clone())
@@ -662,15 +665,15 @@ impl DynamoDbLockStore {
                     Err(LockError::internal(
                         "unlock transaction cancelled without a reason naming a requested resource",
                     ))
-                } else if is_overloaded(&error) {
+                } else if let Some(failure) = transient_failure(&error) {
                     debug!(
                         owner_id,
                         %repository,
                         resources = resources.len(),
                         error = ?error,
-                        "A lock release was shed, backing off"
+                        "A lock release was shed or went unanswered, backing off"
                     );
-                    Err(SlowDown.into())
+                    Err(failure)
                 } else if let Some(e) = error.as_service_error() {
                     warn!(
                         e = ?e,
@@ -695,24 +698,60 @@ impl DynamoDbLockStore {
     }
 }
 
-/// Report a shedding table as a back-off, and anything else as terminal.
+/// Report an unreachable or failing table as unavailable, a shedding table as a back-off, and
+/// anything else as terminal.
 ///
-/// A throttle means the question went unanswered rather than answered badly, so it belongs to
-/// [`with_backoff`]'s ladder — which only reconsiders a `SlowDown`. Flattening one to internal
-/// makes a busy table indistinguishable from a broken one and skips the wait entirely.
+/// Neither of the first two means the question was answered badly, so both belong to
+/// [`with_backoff`]'s ladder, which reconsiders what [`is_retried`] accepts. Flattening one to
+/// internal makes a busy or unreachable table indistinguishable from a broken one and skips the
+/// wait entirely. Once the ladder runs out, the caller learns which of the two it was:
+/// [`Unavailable`] for a connection failure, a timeout or a 5xx answer, [`SlowDown`] for a
+/// throttle.
 ///
 /// Shedding is ordinary under load and is already counted: every call labels its latency histogram
 /// with the service's own error code, so the rate is a metric rather than something to find by
-/// counting log lines. Warning per shed request would bury the failures worth reading.
-pub(crate) fn shedding_or_internal(context: &'static str) -> impl Fn(DynamoError) -> LockError {
+/// counting log lines. Warning per shed request would bury the failures worth reading. An
+/// unreachable table is logged at debug too: the ladder sends the call again, and the caller warns
+/// once of the failure that outlasts it.
+pub(crate) fn lock_failure(context: &'static str) -> impl Fn(DynamoError) -> LockError {
     move |error| {
-        if is_store_overloaded(&error) {
-            debug!(context, error = ?error, "A lock store call was shed, backing off");
-            SlowDown.into()
-        } else {
-            warn!(context, error = ?error, "Lock store call failed");
-            LockError::internal_with_context(error, context)
+        if let Some(kind) = store_transient(&error) {
+            debug!(context, error = ?error, ?kind, "A lock store call can be retried, backing off");
+            return transient_lock_error(kind);
         }
+        warn!(context, error = ?error, "Lock store call failed");
+        LockError::internal_with_context(error, context)
+    }
+}
+
+/// Whether the store's back-off ladder sends a call again after `error`: a call the table shed,
+/// and one that found it unavailable.
+pub(crate) fn is_retried(error: &LockError) -> bool {
+    error.is_slow_down() || error.is_unavailable()
+}
+
+/// The lock error for a whole call that failed with `error` that a retry can clear, as
+/// [`transient_lock_error`] names it, and none where a retry can't clear it.
+fn transient_failure(error: &AwsCallError<DynamoErrorCode>) -> Option<LockError> {
+    transient(error).map(transient_lock_error)
+}
+
+/// The lock error for a failure of `kind`: [`Unavailable`] where the table couldn't be reached,
+/// didn't answer in time or failed on its side, [`SlowDown`] where it shed the call.
+fn transient_lock_error(kind: Transient) -> LockError {
+    match kind {
+        Transient::Unavailable => Unavailable.into(),
+        Transient::Shed => SlowDown.into(),
+    }
+}
+
+/// The lock error for one entry of a cancelled transaction that `code` declined for a reason a
+/// retry can clear: [`Unavailable`] for a failure on the service's side, [`SlowDown`] for load.
+fn declined_entry(code: BatchStatementErrorCode) -> LockError {
+    if code == BatchStatementErrorCode::InternalServerError {
+        Unavailable.into()
+    } else {
+        SlowDown.into()
     }
 }
 
@@ -724,17 +763,14 @@ impl LockStore for DynamoDbLockStore {
         repository: RepositoryId,
         resources: &[LockResource],
     ) -> Result<Vec<LockData>, LockError> {
-        with_backoff(LockError::is_slow_down, || {
+        with_backoff(is_retried, || {
             self.lock_resources_once(owner_id, repository, resources)
         })
         .await
     }
 
     async fn query_locks(&self, query: LockQuery) -> Result<Vec<LockData>, LockError> {
-        with_backoff(LockError::is_slow_down, || {
-            self.query_locks_once(query.clone())
-        })
-        .await
+        with_backoff(is_retried, || self.query_locks_once(query.clone())).await
     }
 
     async fn check_locks_status(
@@ -742,7 +778,7 @@ impl LockStore for DynamoDbLockStore {
         repository: RepositoryId,
         resources: &[LockResource],
     ) -> Result<Vec<LockData>, LockError> {
-        with_backoff(LockError::is_slow_down, || {
+        with_backoff(is_retried, || {
             self.check_locks_status_once(repository, resources)
         })
         .await
@@ -756,7 +792,7 @@ impl LockStore for DynamoDbLockStore {
         resources: &[LockResource],
     ) -> Result<Vec<LockResource>, LockError> {
         let token = Uuid::new_v4();
-        with_backoff(LockError::is_slow_down, || {
+        with_backoff(is_retried, || {
             self.unlock_resources_once(owner_id, validate_user, repository, resources, token)
         })
         .await

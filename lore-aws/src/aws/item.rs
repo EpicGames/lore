@@ -247,21 +247,26 @@ impl fmt::Display for NumStr {
 
 /// How many bytes a binary attribute holds without allocating.
 ///
-/// Every binary value Lore stores is a `Hash` or a `Context` — 32 bytes at most, and the two
-/// together in `repository_context` are exactly 32. Sized to hold all of them.
+/// Every binary value the fragment and mutable stores keep is a `Hash` or a `Context` — 32 bytes
+/// at most, and the two together in `repository_context` are exactly 32. Sized to hold all of
+/// them. The causal lock store's `held` sort key, three ids, is 48 bytes and spills: those writes
+/// and reads are colder than the fragment and mutable-store paths, whose every attribute value
+/// would grow with a larger inline size.
 pub const BLOB_INLINE: usize = 32;
 
 /// A binary attribute's bytes, inline while they are small.
 ///
-/// Mirrors [`NumStr`]: the sizes that actually occur live in the value, and anything longer — a
-/// foreign row carrying something Lore never writes — spills to the heap rather than being refused.
+/// Mirrors [`NumStr`]: the sizes that occur on the fragment and mutable-store paths live in the
+/// value, and anything longer — the causal lock store's `held` sort key, or a foreign row carrying
+/// something Lore never writes — spills to the heap rather than being refused.
 ///
 /// This is deliberately not [`bytes::Bytes`], which has no inline representation, so every 32-byte
 /// hash would cost an allocation to build and a second one the first time it was cloned. It is also
 /// what lets a response made entirely of key-sized blobs decode without allocating at all.
 ///
 /// The trade is that a spilled blob copies when cloned where a `Bytes` would have shared. That only
-/// reaches values above [`BLOB_INLINE`], which no Lore table writes.
+/// reaches values above [`BLOB_INLINE`]: the causal lock store's `held` sort key, and foreign
+/// values.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Blob(SmallVec<[u8; BLOB_INLINE]>);
 

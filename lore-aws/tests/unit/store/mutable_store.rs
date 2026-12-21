@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use futures::StreamExt;
+use lore_aws::aws::dynamodb::DeleteItemOutput;
 use lore_aws::aws::dynamodb::GetItemOutput;
 use lore_aws::aws::dynamodb::QueryOutput;
 use lore_aws::aws::dynamodb::WriteOutput;
@@ -1319,9 +1320,10 @@ async fn a_swap_to_zero_deletes_the_item_on_its_condition() {
                 eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
                 eq(swap_item_key(repository, hash)),
                 eq(CompareAndSwapCondition::new(expected).unwrap().into_parts()),
+                eq(None),
             )
             .times(1)
-            .return_once(|_, _, _| Ok(WriteOutput::default()));
+            .return_once(|_, _, _, _| Ok(DeleteItemOutput::default()));
 
         assert_eq!(
             swap(dynamodb_mock, repository, hash, expected, Hash::default())
@@ -1342,7 +1344,7 @@ async fn a_refused_swap_to_zero_answers_the_held_value() {
     let mut dynamodb_mock = MockDynamoDb::default();
     dynamodb_mock
         .expect_delete_item_conditional()
-        .return_once(move |_, _, _| Err(conditional_check_failed(Some(returned))));
+        .return_once(move |_, _, _, _| Err(conditional_check_failed(Some(returned))));
 
     assert_eq!(
         swap(dynamodb_mock, repository, hash, expected, Hash::default())
@@ -1364,7 +1366,7 @@ async fn a_refused_swap_answers_zero_for_no_item_or_an_item_without_a_value() {
             if to_zero {
                 dynamodb_mock
                     .expect_delete_item_conditional()
-                    .return_once(move |_, _, _| Err(conditional_check_failed(returned)));
+                    .return_once(move |_, _, _, _| Err(conditional_check_failed(returned)));
             } else {
                 dynamodb_mock
                     .expect_put_item_conditional::<CompareAndSwapCondition>()
@@ -1405,7 +1407,7 @@ async fn a_refusal_that_answers_the_expected_value_fails_the_swap() {
             let value = if to_zero {
                 dynamodb_mock
                     .expect_delete_item_conditional()
-                    .return_once(move |_, _, _| Err(conditional_check_failed(returned)));
+                    .return_once(move |_, _, _, _| Err(conditional_check_failed(returned)));
                 Hash::default()
             } else {
                 dynamodb_mock
@@ -1434,7 +1436,7 @@ async fn a_swap_to_zero_the_service_refuses_is_internal_after_one_call() {
                 dynamodb_mock
                     .expect_delete_item_conditional()
                     .times(1)
-                    .return_once(move |_, _, _| Err(refusal));
+                    .return_once(move |_, _, _, _| Err(refusal));
 
                 let error = swap(dynamodb_mock, random(), random(), random(), Hash::default())
                     .await
@@ -1459,7 +1461,7 @@ async fn a_swap_to_zero_shed_past_the_ladder_backs_off() {
             let mut dynamodb_mock = MockDynamoDb::default();
             dynamodb_mock
                 .expect_delete_item_conditional()
-                .returning(move |_, _, _| {
+                .returning(move |_, _, _, _| {
                     seen.fetch_add(1, Ordering::SeqCst);
                     Err(shedding())
                 });
