@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use lore_base::lore_debug;
+use lore_base::lore_trace;
 use lore_base::lore_warn;
 use lore_base::types::BranchId;
 use lore_base::types::BranchPoint;
@@ -227,7 +228,7 @@ impl RevisionService {
         {
             record.id = branch;
         }
-        lore_debug!(
+        lore_trace!(
             "Query branch: id[{:?}] / name[{:?}] in repository {} complete: ID {} latest {} metadata {}",
             branch,
             name,

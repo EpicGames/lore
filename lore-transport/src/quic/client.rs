@@ -476,7 +476,7 @@ impl QuicQuinnConnection {
 
     async fn close(&mut self) {
         let connection_id = self.connection.stable_id();
-        lore_debug!(
+        lore_trace!(
             "QUIC connection {connection_id} stats: {:?}",
             self.connection.stats()
         );
@@ -1061,7 +1061,7 @@ pub async fn connect(
             .controller_factory(transport.initial_cwnd, send_window),
     );
 
-    lore_debug!("QUIC transport config: {transport_config:?}");
+    lore_trace!("QUIC transport config: {transport_config:?}");
 
     client_config.transport_config(Arc::new(transport_config));
 

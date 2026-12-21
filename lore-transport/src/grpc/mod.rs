@@ -492,7 +492,7 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         Box::pin(async move {
-            lore_debug!("gRPC request: {req:?}");
+            lore_trace!("gRPC request: {req:?}");
             let start = Instant::now();
             let result = inner.call(req).await;
             let elapsed = start.elapsed().as_millis();

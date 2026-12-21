@@ -635,7 +635,7 @@ async fn connect_impl(
         .get()
         .await
         .forward::<ProtocolError>("failed to get environment config")?;
-    lore_debug!("Server environment config from {remote_url}: {environment:?}");
+    lore_trace!("Server environment config from {remote_url}: {environment:?}");
     check_advertised_endpoints(&remote_url, &environment)?;
 
     let auth_endpoint = auth::authentication::select(auth_mode, &environment)

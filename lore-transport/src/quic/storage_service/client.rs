@@ -85,7 +85,7 @@ static INFLIGHT_COMMAND_LIMIT: LazyLock<usize> = LazyLock::new(|| {
             .map(|value| value.to_string_lossy())
             .as_deref(),
     );
-    lore_debug!("QUIC storage in-flight command limit set to {limit}");
+    lore_trace!("QUIC storage in-flight command limit set to {limit}");
     limit
 });
 
