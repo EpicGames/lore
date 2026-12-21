@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! Tests of a process that names its socket in `LORE_UDS_SOCKET`. The variable is read once per
-//! process, so they run in a process of their own that sets it before anything reads it.
+//! process, so they run in a process of their own that sets it before anything reads it. The
+//! process also sets `LORE_TCP_ZERO_LINGER`, which a process that names a socket doesn't follow
+//! for its gRPC channels.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,6 +17,7 @@ use lore_base::test_util::TempDir;
 use lore_base::types::Partition;
 use lore_transport::auth::AuthEndpoint;
 use lore_transport::connection::SuppliedCredentials;
+use lore_transport::grpc::tcp::ZERO_LINGER_ENV;
 use lore_transport::local_socket;
 use lore_transport::quic::storage_service::Command;
 use lore_transport::uds::CLIENT_HELLO_SIZE;
@@ -48,7 +51,10 @@ fn name_the_socket() {
     let dir = TempDir::new("lore-uds-route-");
     // Safety: constructors run before `main`, so this is the single-threaded window where writing
     // to the environment has no reader to race.
-    unsafe { std::env::set_var(SOCKET_ENV, dir.child("lore.sock")) };
+    unsafe {
+        std::env::set_var(SOCKET_ENV, dir.child("lore.sock"));
+        std::env::set_var(ZERO_LINGER_ENV, "1");
+    }
     *SOCKET_DIR.lock().unwrap() = Some(dir);
 }
 

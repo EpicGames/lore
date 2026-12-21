@@ -266,11 +266,12 @@ The Python test suite sets this per run, so running it leaves a service you have
 
 ## Environment variables
 
-`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote, how many QUIC storage commands it holds queued or in flight, and how much fragment data it holds in memory.
+`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote, how its gRPC connections close, how many QUIC storage commands it holds queued or in flight, and how much fragment data it holds in memory.
 
 | Variable | Effect |
 | --- | --- |
 | `LORE_UDS_SOCKET` | Names the socket of a machine server. Every gRPC channel the process opens goes through it, and a `lore-unix` remote requires it. |
+| `LORE_TCP_ZERO_LINGER` | Ends the TCP connections of the process's gRPC channels with a reset when set to `1`, or `true` in any letter case, so their ports aren't left in `TIME_WAIT`. For test machines, not production. |
 | `LORE_QUIC_CONGESTION_ALGORITHM` | Names the congestion controller a QUIC storage connection runs when the process establishes it, as the CLI or a program using the storage API does: `bbr`, the default, or `cubic`. |
 | `LORE_QUIC_INFLIGHT_COMMAND_LIMIT` | Sets the most commands one QUIC storage connection of the process holds queued or in flight. 10000 by default. |
 | `LORE_FRAGMENT_BUDGET_MIB` | Sets, in MiB, the process's fragment budget: how much fragment data it holds in memory at once across its writes, its streamed reads and its reads into a file. 1024 by default. |
@@ -282,6 +283,15 @@ The Python test suite sets this per run, so running it leaves a service you have
 - A process with the variable set reaches over gRPC only the hosts the machine server forwards to. It can use a remote of another scheme as well only if the machine server forwards that remote's host and the process has network access for the remote's QUIC storage, which it reaches over one storage connection. In a container with no network, as usual, only `lore-unix` remotes work.
 - Each process reads the variable once, from its own environment. The relay does not pass it to the Lore service, so set it for the service as well.
 - A Lore server refuses to start with the variable set in its own environment, since the variable would send the server's own gRPC into a socket (see [Container sockets](lore-server-config.md#container-sockets)).
+
+`LORE_TCP_ZERO_LINGER` is for a test machine whose clients open many short-lived connections to a server on the same machine, such as a test suite that runs thousands of `lore` commands. Each command's process opens gRPC connections of its own, and the side that closes a TCP connection first holds its port in `TIME_WAIT` for a while afterward: two minutes on Windows. With enough commands a minute, the machine runs out of ports for new connections. With the variable set, the process sets `SO_LINGER` to zero on the TCP connection of each gRPC channel it opens, so closing the connection ends it with a reset (RST) and no FIN, which frees the port at once.
+
+- `1`, or `true` in any letter case, turns it on. Unset, blank or any other value leaves the connections to close as usual.
+- A reset discards data the connection hasn't sent yet, and the server reads the end of the connection as an error. Don't set it for production use.
+- The process's connect timeout for a gRPC connection, 5 seconds, then bounds the name lookup, the TCP connect and the TLS handshake together, rather than the TCP connect alone.
+- It changes only the TCP connections of gRPC channels. QUIC storage connections use UDP and leave no port in `TIME_WAIT`. A process that names a socket in `LORE_UDS_SOCKET` connects its gRPC channels through the socket, and the variable changes nothing there.
+- Each process reads the variable once, from its own environment. The relay does not pass it to the Lore service, so set it for the service as well.
+- A Lore server reads it for the gRPC connections its `remote` store opens, to its upstream and to the authentication service it names. Its other gRPC connections close as usual.
 
 `LORE_QUIC_CONGESTION_ALGORITHM` decides how the process paces what it sends on its QUIC storage connections, which is the data of a put; the data of a get is paced by the server, as its endpoint's `congestion_algorithm` sets (see [QUIC endpoints](lore-server-config.md#quic-endpoints)). BBR paces at its estimate of the path's bandwidth, which packet loss alone doesn't lower. Cubic shrinks its window when it detects loss, which suits a path that drops datagrams under load, such as a full socket buffer on the way, where BBR retransmits what is dropped and so sends more bytes than the data holds.
 

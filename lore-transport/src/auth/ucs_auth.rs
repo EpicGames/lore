@@ -121,10 +121,7 @@ fn lazy_channel(auth_url: &str) -> Result<Channel, ProtocolError> {
     )
     .connect_timeout(crate::grpc::CONNECT_TIMEOUT)
     .executor(NetExecutor);
-    Ok(match crate::uds::route() {
-        Some(path) => endpoint.connect_with_connector_lazy(crate::uds::SocketConnector::new(path)),
-        None => endpoint.connect_lazy(),
-    })
+    Ok(crate::grpc::connect_channel_lazy(endpoint))
 }
 
 /// The channel to `url` this process shares, made on first use and after [`CHANNEL_IDLE_LIMIT`]

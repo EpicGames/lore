@@ -12,6 +12,7 @@ mod congestion_algorithm_env;
 mod discovery_cache;
 mod drop_connections;
 mod idle_connections;
+mod tcp_zero_linger;
 mod tls_roots;
 mod uds_route;
 mod uds_sigpipe;

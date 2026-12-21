@@ -21,6 +21,7 @@ mod environment_client;
 mod repository_client;
 mod revision_client;
 mod storage_client;
+mod tcp;
 
 use std::sync::atomic::AtomicUsize;
 

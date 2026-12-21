@@ -166,21 +166,6 @@ pub fn channel_uri(uri: String) -> String {
     uri
 }
 
-/// Connects `endpoint` through the socket the process names, or over the network where it names
-/// none.
-pub async fn connect_channel(
-    endpoint: tonic::transport::Endpoint,
-) -> Result<tonic::transport::Channel, tonic::transport::Error> {
-    match route() {
-        Some(path) => {
-            endpoint
-                .connect_with_connector(SocketConnector::new(path))
-                .await
-        }
-        None => endpoint.connect().await,
-    }
-}
-
 /// Dials the socket for a tonic channel, whatever URI the channel names.
 #[derive(Clone)]
 pub struct SocketConnector {

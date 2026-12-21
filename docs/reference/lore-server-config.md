@@ -66,13 +66,15 @@ Environment-variable overrides apply last, after every file layer, so they win o
 
 ## Runtime environment variables
 
-This variable is not a settings field, so it has no `LORE__` form and no config-file key. The server reads it once, when it builds its async runtime at startup.
+`LORE_CORE_TIMER` is not a settings field, so it has no `LORE__` form and no config-file key. The server reads it once, when it builds its async runtime at startup.
 
 | Variable | Values | Default | Effect |
 | --- | --- | --- | --- |
 | `LORE_CORE_TIMER` | `per-worker`, `shared` | `per-worker` | The timer the server's core runtime keeps its sleeps and timeouts in. `per-worker` gives each worker thread its own timer, which suits a server whose requests set many timers at once. `per-worker` is Tokio's unstable alternative timer; `shared` selects Tokio's default timer, one for the whole runtime, without a rebuild. |
 
 Unset or blank, `LORE_CORE_TIMER` is `per-worker`. Surrounding whitespace is ignored. Any other value keeps `per-worker`, and the server logs a warning once its logging is set up. Only the server reads it: the CLI and programs that embed Lore always use the shared timer.
+
+The gRPC connections a `remote` store opens also follow `LORE_TCP_ZERO_LINGER` (see [Environment variables](lore-cli-config.md#environment-variables)).
 
 ## Zero-config defaults
 
@@ -682,7 +684,7 @@ The `remote` mode keeps a store at another Lore server, the upstream, which the 
 | `remote_url` | required | both | URL of the upstream as a client names it, without a repository, for example `lores://lore.example.com:41337`. |
 | `verify` | `false` | immutable | Whether the store checks each payload the upstream serves against its address, decoding and hashing it. When `false`, the store trusts the upstream and checks only a payload's sizes. Either way, a client checks each payload it fetches from the server against its address, except a client that trusts its remote (`--trust-remote`, or `trust_remote` or `skip_verify` through the C API), which checks only the sizes. A client that finds a payload corrupt asks the server to heal it: the server drops its own copy only if that copy is corrupt, and asks the upstream to heal only where its own copy was corrupt or missing. |
 | `auth_url` | none | immutable | Despite its name, the identity the store authenticates at the upstream as, not a URL. The server uses the login stored for that identity in the token store of the user it runs as. When unset, the store uses the first identity stored there that the upstream accepts. The `remote` mutable store ignores the field and always uses that first identity. |
-| `congestion_algorithm` | `bbr` | both | Congestion controller a storage connection to the upstream runs when the store establishes it, which paces what the server sends there, such as content it writes through: `bbr` or `cubic`. A connection to the upstream already established is reused as it is, so where the immutable and mutable stores reach one upstream as the same identity, their connections run the controller of the store that established them. Any other value fails startup. The server reads no environment variable for it; `LORE_QUIC_CONGESTION_ALGORITHM` is for clients with no settings to name one. The most commands each of these connections holds queued or in flight follows `LORE_QUIC_INFLIGHT_COMMAND_LIMIT` (see [Environment variables](lore-cli-config.md#environment-variables)). |
+| `congestion_algorithm` | `bbr` | both | Congestion controller a storage connection to the upstream runs when the store establishes it, which paces what the server sends there, such as content it writes through: `bbr` or `cubic`. A connection to the upstream already established is reused as it is, so where the immutable and mutable stores reach one upstream as the same identity, their connections run the controller of the store that established them. Any other value fails startup. The server reads no environment variable for it; `LORE_QUIC_CONGESTION_ALGORITHM` is for clients with no settings to name one. The most commands each of these connections holds queued or in flight follows `LORE_QUIC_INFLIGHT_COMMAND_LIMIT`, and the gRPC connections to the upstream and to its authentication service follow `LORE_TCP_ZERO_LINGER` (see [Environment variables](lore-cli-config.md#environment-variables)). |
 
 ```toml
 [mutable_store]

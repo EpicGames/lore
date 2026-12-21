@@ -18,6 +18,10 @@ pub mod revision_client;
 mod storage_client;
 #[cfg(feature = "test-util")]
 pub mod storage_client;
+#[cfg(not(feature = "test-util"))]
+mod tcp;
+#[cfg(feature = "test-util")]
+pub mod tcp;
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -91,7 +95,9 @@ const RETRY_START_BACKOFF_MS: u64 = 50;
 const RETRY_MAX_BACKOFF_MS: u64 = 10_000;
 const RETRY_MAX_ATTEMPTS: usize = 60;
 /// How long the transport connect of a gRPC connection may take: the TCP connect, or the connect
-/// to the socket `LORE_UDS_SOCKET` names.
+/// to the socket `LORE_UDS_SOCKET` names. With `LORE_TCP_ZERO_LINGER` set and no socket named, it
+/// bounds the name lookup, the TCP connect and the TLS handshake together
+/// ([`tcp::ZeroLingerConnector`]).
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a whole gRPC connect attempt may take: the name lookup, the transport connect, the TLS
 /// handshake and the HTTP/2 handshake together.
@@ -836,8 +842,8 @@ pub(crate) fn with_keep_alive(endpoint: Endpoint) -> Endpoint {
 
 /// Opens a channel to `remote`. The name lookup, the transport connect, the TLS handshake and the
 /// HTTP/2 handshake together take at most [`CONNECT_ATTEMPT_TIMEOUT`], and the transport connect
-/// alone at most [`CONNECT_TIMEOUT`], in a net-runtime task that ends itself at the whole limit and
-/// is joined; a remote not reached within it fails as `Disconnected`.
+/// at most [`CONNECT_TIMEOUT`] (see its documentation), in a net-runtime task that ends itself at
+/// the whole limit and is joined; a remote not reached within it fails as `Disconnected`.
 async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
     let mut endpoint = with_keep_alive(
         tonic::transport::Channel::from_shared(crate::uds::channel_uri(remote.to_string()))
@@ -877,7 +883,7 @@ async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
     Ok(channel)
 }
 
-/// The channel [`crate::uds::connect_channel`] opens over `endpoint`, or `Elapsed` once
+/// The channel [`connect_channel`] opens over `endpoint`, or `Elapsed` once
 /// [`CONNECT_ATTEMPT_TIMEOUT`] has passed. The timer is made at the first poll, on the runtime that
 /// polls it, and `endpoint` is held only until then.
 fn connect_channel_within_limit(
@@ -890,11 +896,44 @@ fn connect_channel_within_limit(
 > + Send
 + 'static {
     futures::FutureExt::flatten(futures::future::lazy(move |_| {
-        tokio::time::timeout(
-            CONNECT_ATTEMPT_TIMEOUT,
-            crate::uds::connect_channel(endpoint),
-        )
+        tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, connect_channel(endpoint))
     }))
+}
+
+/// Connects `endpoint` through the socket the process names, or over the network where it names
+/// none, with [`tcp::ZeroLingerConnector`] where the process asks for it ([`tcp::zero_linger`]).
+#[lore_macro::test_pub]
+async fn connect_channel(
+    endpoint: tonic::transport::Endpoint,
+) -> Result<tonic::transport::Channel, tonic::transport::Error> {
+    match crate::uds::route() {
+        Some(path) => {
+            endpoint
+                .connect_with_connector(crate::uds::SocketConnector::new(path))
+                .await
+        }
+        None if tcp::zero_linger() => {
+            endpoint
+                .connect_with_connector(tcp::ZeroLingerConnector::new(&endpoint))
+                .await
+        }
+        None => endpoint.connect().await,
+    }
+}
+
+/// A channel to `endpoint` that connects at its first call, and again whenever its connection
+/// drops, as [`connect_channel`] connects.
+#[lore_macro::test_pub]
+pub(crate) fn connect_channel_lazy(
+    endpoint: tonic::transport::Endpoint,
+) -> tonic::transport::Channel {
+    match crate::uds::route() {
+        Some(path) => endpoint.connect_with_connector_lazy(crate::uds::SocketConnector::new(path)),
+        None if tcp::zero_linger() => {
+            endpoint.connect_with_connector_lazy(tcp::ZeroLingerConnector::new(&endpoint))
+        }
+        None => endpoint.connect_lazy(),
+    }
 }
 
 /// `Disconnected`, so the reconnect paths engage, for `remote` not reached for `reason`, which the
