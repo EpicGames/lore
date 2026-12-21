@@ -38,18 +38,16 @@ use lore_base::types::BranchId;
 use lore_base::types::Hash;
 use lore_error_set::FfiError;
 use lore_revision::event::LoreEvent;
-use lore_revision::instance::InstanceId;
-use lore_revision::instance::instance_key;
 use lore_revision::interface::LoreFileAction;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::repository;
 use lore_revision::repository::LoreSharedStoreMode;
 use lore_revision::repository::RepositoryAccess;
-use lore_revision::repository::SALT_LORE;
 use lore_revision::runtime::Cancellation;
 use lore_revision::util::path::RelativePath;
 
+use super::LostRegistrations;
 use super::Recorded;
 use super::add_and_commit_link;
 use super::assert_completed_once;
@@ -372,87 +370,9 @@ struct CloneSweep<'a> {
     expected: Tree,
     /// Each file the call checks or waits in, with how many times it does so there run to its end.
     checks: &'static [(&'static str, usize)],
-    /// Registrations of instances whose data the shared store lacks, stored before each run.
-    lost: Option<&'a LostRegistrations>,
-}
-
-/// Registrations of instances whose data a shared store lacks, which a call that clones over that
-/// store removes: each instance's key, with the value it holds until removed.
-struct LostRegistrations {
-    /// An instance over the store, through which the registrations are stored and read.
-    instance: PathBuf,
-    keys: Vec<(Hash, Hash)>,
-}
-
-impl LostRegistrations {
-    /// `count` registrations, stored through the instance at `instance`.
-    async fn new(instance: &Path, count: usize) -> Self {
-        let keys = (0..count)
-            .map(|index| {
-                let (key, _) = instance_key(SALT_LORE, InstanceId::generate());
-                (key, Hash::hash_buffer(format!("lost {index}").as_bytes()))
-            })
-            .collect();
-        let lost = Self {
-            instance: instance.to_path_buf(),
-            keys,
-        };
-        lost.store().await;
-        lost
-    }
-
-    /// Stores each registration with its value.
-    async fn store(&self) {
-        let execution = lore::call::setup_execution(globals_at(&self.instance), None);
-        LORE_CONTEXT
-            .scope(execution, async {
-                let instance =
-                    repository::load_and_connect(&self.instance, RepositoryAccess::ReadWrite)
-                        .await
-                        .expect("open the instance over the store");
-                for &(key, value) in &self.keys {
-                    instance
-                        .mutable_store
-                        .clone()
-                        .store(instance.id, key, value, lore_base::types::KeyType::Instance)
-                        .await
-                        .expect("store a registration");
-                }
-                instance
-                    .flush(lore_storage::FlushOptions::default())
-                    .await
-                    .expect("flush the registrations");
-            })
-            .await;
-    }
-
-    /// How many of the registrations are removed. Each is removed or holds its value.
-    async fn removed(&self) -> usize {
-        let execution = lore::call::setup_execution(globals_at(&self.instance), None);
-        LORE_CONTEXT
-            .scope(execution, async {
-                let instance =
-                    repository::load_and_connect(&self.instance, RepositoryAccess::ReadOnly)
-                        .await
-                        .expect("open the instance over the store");
-                let mut removed = 0;
-                for &(key, value) in &self.keys {
-                    let held = instance
-                        .mutable_store
-                        .clone()
-                        .load(instance.id, key, lore_base::types::KeyType::Instance)
-                        .await
-                        .unwrap_or_default();
-                    assert!(
-                        held == value || held.is_zero(),
-                        "a registration is removed or holds its value"
-                    );
-                    removed += usize::from(held.is_zero());
-                }
-                removed
-            })
-            .await
-    }
+    /// Registrations of instances whose data the shared store lacks, stored before each run through
+    /// the instance at the path beside them.
+    lost: Option<(&'a Path, &'a LostRegistrations)>,
 }
 
 /// The registrations of instances a clone call reports removing.
@@ -643,8 +563,8 @@ async fn count_clone(
     settled(root).await;
     let within = lore::cancel::find(token).expect("the token exists");
     let (target, before) = prepare_target(root, swept, 0);
-    if let Some(lost) = swept.lost {
-        lost.store().await;
+    if let Some((instance, lost)) = swept.lost {
+        lost.store(instance).await;
     }
     let counting = start_sweep(&within, 0);
     let (status, events) = clone_with(&target, token, swept.over.is_some(), &swept.args).await;
@@ -653,9 +573,9 @@ async fn count_clone(
     assert_eq!(status, 0, "the counted clone call succeeds");
     let left = assert_clone_left(&target, swept, records, &before, false).await;
     assert!(left.is_some(), "the counted clone call leaves an instance");
-    if let Some(lost) = swept.lost {
+    if let Some((instance, lost)) = swept.lost {
         assert_eq!(
-            lost.removed().await,
+            lost.removed(instance).await,
             lost.keys.len(),
             "every lost registration"
         );
@@ -688,8 +608,8 @@ async fn stop_clone(
     let records = swept.remote.served.records().await;
     let within = lore::cancel::find(token).expect("the token exists");
     let (target, before) = prepare_target(root, swept, run);
-    if let Some(lost) = swept.lost {
-        lost.store().await;
+    if let Some((instance, lost)) = swept.lost {
+        lost.store(instance).await;
     }
     let sweep = start(&within);
     let (status, events) = clone_with(&target, token, swept.over.is_some(), &swept.args).await;
@@ -701,9 +621,9 @@ async fn stop_clone(
     } else {
         assert_eq!(status, 0, "a clone call not stopped reports its own status");
     }
-    if let Some(lost) = swept.lost {
+    if let Some((instance, lost)) = swept.lost {
         assert_eq!(
-            lost.removed().await,
+            lost.removed(instance).await,
             removals_reported(&events),
             "each removal the clone call made is reported, stopped at {stop:?}"
         );
@@ -815,7 +735,8 @@ async fn the_sweep_stops_a_clone_over_a_shared_store_at_each_of_its_checks() {
     let first = root.path().join("first");
     let (status, _events) = clone_with(&first, 0, false, &args).await;
     assert_eq!(status, 0, "the clone call that makes the shared store");
-    let lost = LostRegistrations::new(&first, LOST).await;
+    let lost = LostRegistrations::generate(LOST);
+    lost.store(&first).await;
     sweep_clone(
         root.path(),
         CloneSweep {
@@ -826,7 +747,7 @@ async fn the_sweep_stops_a_clone_over_a_shared_store_at_each_of_its_checks() {
             over: None,
             expected: source_files(),
             checks: CLONE_OVER_A_SHARED_STORE_CHECKS,
-            lost: Some(&lost),
+            lost: Some((&first, &lost)),
         },
     )
     .await;

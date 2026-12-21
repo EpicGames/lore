@@ -12,6 +12,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidPath;
 use lore_base::error::NotSupported;
 use lore_error_set::prelude::*;
@@ -35,6 +36,7 @@ use crate::repository::DOT_URC;
 use crate::repository::INSTANCE;
 use crate::repository::SERVICE;
 use crate::repository::TEMP_FILE_EXTENSION;
+use crate::runtime::unless_cancelled;
 
 /// What a clone of an instance whose Lore directory is at `dot_dir` does with the entry at
 /// `relative`, both relative to the tree. The Lore directory and the directories in it are
@@ -263,7 +265,9 @@ pub(super) async fn answer(
 /// backends from `probe` into `parent`, the directory its copy is made in: where one shares blocks,
 /// with the directories `entry_by_entry` finds to clone entry by entry; where none does, with the
 /// size of what `visit` takes of the tree at `root`, against `parent`'s free space. Dropping the
-/// future stops the search or the measurement.
+/// future stops the search or the measurement, and so does a cancel of the call, which waits
+/// for the walk to stop before its next batch of entries, at most 256 of one directory, and answers
+/// `Cancelled`.
 pub(crate) async fn answer_between<V, E>(
     (probe, parent): (PathBuf, PathBuf),
     root: PathBuf,
@@ -275,8 +279,9 @@ where
     E: FnOnce(Backend, &Progress) -> std::io::Result<HashSet<PathBuf>> + Send + 'static,
 {
     let progress = Arc::new(Progress::default());
+    let stopping = Arc::clone(&progress);
     let mut stop = StopOnDrop(Some(Arc::clone(&progress)));
-    let answered = lore_base::lore_spawn_blocking!(move || {
+    let mut answering = lore_base::lore_spawn_blocking!(move || {
         let detection = lore_io::clone::detect(&probe, &parent)
             .map_err(|err| clone_io_failure(err, "probing how the instance can be cloned"))?;
         if detection.backend.shares_blocks() {
@@ -299,8 +304,15 @@ where
             volume: detection.destination,
             available: space.available,
         })
-    })
-    .await
+    });
+    let answered = tokio::select! {
+        answered = &mut answering => answered,
+        _ = unless_cancelled(std::future::pending::<()>()) => {
+            stopping.stop();
+            let _ = answering.await;
+            return Err(Cancelled.into());
+        }
+    }
     .internal("probing how the instance can be cloned")?;
     stop.0 = None;
     answered

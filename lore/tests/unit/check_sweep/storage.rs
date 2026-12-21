@@ -1217,12 +1217,13 @@ impl lore_proto::AdminService for ThrottlingAdmin {
     }
 }
 
-/// A remote whose server advertises no authentication and serves only the storage and the admin
-/// service it is given, refusing the others as disconnected.
+/// A remote whose server advertises no authentication and serves only the storage, the admin and
+/// the repository service it is given, refusing the others as disconnected.
 #[derive(Default)]
-struct Serving {
-    storage: Option<std::sync::Arc<dyn lore_transport::Storage>>,
-    admin: Option<std::sync::Arc<dyn lore_transport::Admin>>,
+pub(super) struct Serving {
+    pub(super) storage: Option<std::sync::Arc<dyn lore_transport::Storage>>,
+    pub(super) admin: Option<std::sync::Arc<dyn lore_transport::Admin>>,
+    pub(super) repository: Option<std::sync::Arc<dyn lore_transport::Repository>>,
 }
 
 #[async_trait::async_trait]
@@ -1263,7 +1264,9 @@ impl lore_transport::Protocol for Serving {
         _: &str,
         _: &std::sync::Arc<lore_transport::SuppliedCredentials>,
     ) -> Result<std::sync::Arc<dyn lore_transport::Repository>, lore_transport::ProtocolError> {
-        Err(lore_base::error::Disconnected.into())
+        self.repository
+            .clone()
+            .ok_or_else(|| lore_base::error::Disconnected.into())
     }
 
     async fn admin(

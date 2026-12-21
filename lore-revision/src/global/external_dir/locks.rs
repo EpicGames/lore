@@ -6,9 +6,11 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use lore_base::error::Cancelled;
 use lore_base::error::MountsBusy;
 use lore_base::fs::lock::LockWait;
@@ -22,6 +24,7 @@ use crate::instance::InstanceId;
 use crate::repository::CONFIG;
 use crate::repository::DOT_LORE;
 use crate::repository::RepositoryConfig;
+use crate::runtime::check_cancelled;
 
 #[error_set]
 pub enum LocksError {
@@ -161,45 +164,63 @@ fn refuse_a_dot_lore_that_is_no_directory(
 /// lock, then its mutable lock, nested in it, as a command claims them. Each lock is polled as
 /// [`LockWait`] paces it for up to [`LOCK_POLL`]. When a poll runs out, every lock is released,
 /// `on_held` is told the store, and the order starts over. A store this process holds refuses as
-/// `joining` says. Cancelled by dropping the future, which releases every lock.
-pub async fn lock_stores(
+/// `joining` says.
+///
+/// `cancel` is observed only while no attempt at a lock is in flight: in the delay between two
+/// attempts at a held lock, and before the order starts over, where a cancel of the call is taken
+/// as well. `None` where it is taken there, with every lock released. Free locks are taken whether
+/// or not `cancel` has completed, and an attempt that has begun ends before this returns.
+pub async fn lock_stores_until(
     stores: &[PathBuf],
     joining: Joining,
     mut on_held: impl FnMut(&Path),
-) -> Result<StoreLocks, LocksError> {
+    cancel: impl Future<Output = ()>,
+) -> Result<Option<StoreLocks>, LocksError> {
+    let mut cancel = std::pin::pin!(cancel);
     loop {
-        match try_lock_stores(stores, joining, LOCK_POLL).await? {
-            Taken::Locked(locks) => return Ok(locks),
-            Taken::Held(store) => on_held(&store),
+        match take_stores(stores, joining, LOCK_POLL, cancel.as_mut()).await {
+            Ok(Taken::Locked(locks)) => return Ok(Some(locks)),
+            Ok(Taken::Held(store)) => on_held(&store),
+            Err(err) if err.is_cancelled() => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        if cancelled_or_ended(cancel.as_mut()) {
+            return Ok(None);
         }
     }
 }
 
-/// The locks of `stores`, taken as [`lock_stores`] takes them after one attempt at each, so that
-/// free locks are taken whether or not `cancel` has completed. `None` where `cancel` completes
-/// while a held lock is waited for.
-pub async fn lock_stores_until(
-    stores: &[PathBuf],
-    joining: Joining,
-    on_held: impl FnMut(&Path),
-    cancel: impl Future<Output = ()>,
-) -> Result<Option<StoreLocks>, LocksError> {
-    if let Taken::Locked(locks) = try_lock_stores(stores, joining, Duration::ZERO).await? {
-        return Ok(Some(locks));
-    }
-    tokio::select! {
-        locks = lock_stores(stores, joining, on_held) => locks.map(Some),
-        () = cancel => Ok(None),
-    }
+/// Whether the current call has been cancelled or else `termination`, polled once, has completed.
+/// The termination is polled outside the task's budget of the runtime: within a spent budget, a
+/// termination that is ready but yields to the budget, as a `select!` or a Tokio channel does,
+/// answers pending.
+#[cfg_attr(feature = "test-util", track_caller)]
+pub(super) fn cancelled_or_ended(termination: Pin<&mut impl Future<Output = ()>>) -> bool {
+    check_cancelled().is_err()
+        || tokio::task::coop::unconstrained(termination)
+            .now_or_never()
+            .is_some()
 }
 
-/// One pass of [`lock_stores`], with each lock polled for up to `poll`: a zero `poll` makes one
-/// attempt at each. A store directory that no longer exists is skipped, since taking its lock
-/// would make it again.
-pub async fn try_lock_stores(
+/// One pass of [`lock_stores_until`] that nothing cancels, with each lock polled for up to `poll`:
+/// a zero `poll` makes one attempt at each. A store directory that no longer exists is skipped,
+/// since taking its lock would make it again.
+pub fn try_lock_stores(
     stores: &[PathBuf],
     joining: Joining,
     poll: Duration,
+) -> impl Future<Output = Result<Taken, LocksError>> + '_ {
+    take_stores(stores, joining, poll, std::future::pending())
+}
+
+/// One pass of [`lock_stores_until`], with each lock polled for up to `poll`, as
+/// [`try_lock_stores`] describes, failing with `Cancelled`, every lock released, where `cancel`
+/// completes in the delay between two attempts at a held lock.
+async fn take_stores(
+    stores: &[PathBuf],
+    joining: Joining,
+    poll: Duration,
+    mut cancel: impl Future<Output = ()> + Unpin,
 ) -> Result<Taken, LocksError> {
     let mut guards = Vec::with_capacity(2 * stores.len());
     for store in stores {
@@ -209,7 +230,7 @@ pub async fn try_lock_stores(
         }
         let immutable = StoreLock::without_state(&immutable_path)
             .internal_with(|| format!("opening the lock of {}", immutable_path.display()))?;
-        let Some(guard) = poll_lock(&immutable, store, joining, poll).await? else {
+        let Some(guard) = poll_lock(&immutable, store, joining, poll, &mut cancel).await? else {
             return Ok(Taken::Held(store.clone()));
         };
         guards.push(guard);
@@ -219,7 +240,7 @@ pub async fn try_lock_stores(
         }
         let mutable = StoreLock::new_within(&mutable_path, false, &immutable)
             .internal_with(|| format!("opening the lock of {}", mutable_path.display()))?;
-        let Some(guard) = poll_lock(&mutable, store, joining, poll).await? else {
+        let Some(guard) = poll_lock(&mutable, store, joining, poll, &mut cancel).await? else {
             return Ok(Taken::Held(store.clone()));
         };
         guards.push(guard);
@@ -236,15 +257,17 @@ async fn is_directory(path: &Path) -> bool {
 }
 
 /// Polls `lock`, of `store`, as [`LockWait`] paces it for up to `poll`, for a read, which advances
-/// no epoch. `None` where it stays held for the whole poll. The lock belongs to no store, so a
-/// guard that reports stale adopts the store's epoch at once, which leaves the stores this process
-/// opens under it to load their own. With [`Joining::Never`], a hold of this process refuses with
+/// no epoch. `None` where it stays held for the whole poll, and `Cancelled` where `cancel`
+/// completes in the delay between two attempts. The lock belongs to no store, so a guard that
+/// reports stale adopts the store's epoch at once, which leaves the stores this process opens
+/// under it to load their own. With [`Joining::Never`], a hold of this process refuses with
 /// `MountsBusy` naming `store`.
 async fn poll_lock(
     lock: &Arc<StoreLock>,
     store: &Path,
     joining: Joining,
     poll: Duration,
+    cancel: &mut (impl Future<Output = ()> + Unpin),
 ) -> Result<Option<StoreGuard>, LocksError> {
     let deadline = tokio::time::Instant::now() + poll;
     let mut wait = LockWait::new();
@@ -259,6 +282,8 @@ async fn poll_lock(
         .internal_with(|| format!("taking the lock of {}", store.display()))?;
         match attempt {
             Attempt::Acquired(mut guard) => {
+                #[cfg(feature = "test-util")]
+                crate::test_util::move_step(crate::test_util::MoveStep::LockTaken).await;
                 guard.note_refreshed();
                 return Ok(Some(guard));
             }
@@ -268,7 +293,10 @@ async fn poll_lock(
                 }));
             }
             Attempt::HeldElsewhere if tokio::time::Instant::now() >= deadline => return Ok(None),
-            Attempt::HeldElsewhere => wait.next(store).await,
+            Attempt::HeldElsewhere => tokio::select! {
+                () = wait.next(store) => {}
+                () = &mut *cancel => return Err(LocksError::from(Cancelled)),
+            },
         }
     }
 }

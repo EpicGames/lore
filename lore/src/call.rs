@@ -422,9 +422,10 @@ where
 ///   this process that hold the instance's repository lock to finish and keeps them out until
 ///   it is done, as the lock keeps out other processes. Otherwise as [`repository_call_write`].
 /// - `finish` runs with the plan after `command`, whatever it returned, and where the instance
-///   could not be opened for it, without the call's hold of the lock. The flush that ends
-///   `command` may still hold it. Where the call's future is dropped first, `finish` does not
-///   run, so what it cleans up needs another way to be cleaned up too.
+///   could not be opened for it, or the call was cancelled while it waited for the lock, without
+///   the call's hold of the lock. The flush that ends `command` may still hold it. Where the
+///   call's future is dropped first, `finish` does not run, so what it cleans up needs another way
+///   to be cleaned up too.
 ///
 /// The locked steps repeat [`repository_call_write`]'s body rather than sharing a helper with it:
 /// a helper holds the call's arguments a second time, which grew the future of every write
@@ -483,7 +484,14 @@ where
                     Err(err) => break 'call LoreErrorDetail::from_error(&err),
                 };
 
-                let token = RepositoryWriteToken::acquire(&repository_path).await;
+                let token =
+                    match unless_cancelled(RepositoryWriteToken::acquire(&repository_path)).await {
+                        Ok(token) => token,
+                        Err(cancelled) => {
+                            finish(plan).await;
+                            break 'call cancelled_before_open(cancelled);
+                        }
+                    };
                 let (detail, weak_repository) = 'locked: {
                     let context_token = token.share();
                     let repository = match repository::load_and_connect_exclusive(

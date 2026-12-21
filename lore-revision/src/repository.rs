@@ -3624,11 +3624,13 @@ pub fn load_and_connect_with_token(
 /// Opens the instance at `path` for writing where its Lore directory holds no instance file, which
 /// recovers its instance ID from the store, or gives it a new one, as a write command's open does,
 /// so that it can then be opened without its stores. Does nothing where the file is there, and in a
-/// dry run, which writes no file.
+/// dry run, which writes no file. The wait for another call of the process that writes to the
+/// instance ends at a cancel of the call; the open and its flush run as a write command's do.
 ///
 /// # Errors
 ///
-/// [`RepositoryError`] where the instance cannot be opened.
+/// [`RepositoryError`] where the instance cannot be opened, and `Cancelled` where the call is
+/// cancelled while it waits for another call of the process that writes to the instance.
 pub async fn recover_missing_instance_file(path: &Path) -> Result<(), RepositoryError> {
     let instance_file = get_dot_lore_path(path)
         .forward::<RepositoryError>("finding the Lore directory")?
@@ -3644,7 +3646,7 @@ pub async fn recover_missing_instance_file(path: &Path) -> Result<(), Repository
         // Any other failure is the plan's own open to report.
         _ => return Ok(()),
     }
-    let token = RepositoryWriteToken::acquire(path).await;
+    let token = unless_cancelled(RepositoryWriteToken::acquire(path)).await?;
     let repository = Box::pin(load_and_connect_with_token(
         path,
         RepositoryAccess::ReadWrite,

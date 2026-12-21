@@ -16,7 +16,8 @@ use lore_error_set::prelude::*;
 use super::EXTERNAL;
 use super::check::check_target;
 use super::locks::Joining;
-use super::locks::lock_stores;
+use super::locks::cancelled_or_ended;
+use super::locks::lock_stores_until;
 use super::locks::store_set;
 use super::mounts::live_mounts_in;
 use super::record::MoveKind;
@@ -33,6 +34,7 @@ use super::resolve::resolve_in;
 use super::setting::Setting;
 use crate::errors::InvalidArguments;
 use crate::instance::list_instances;
+use crate::runtime::no_cancel;
 use crate::shared_store::SHARED_STORE_DIR;
 use crate::shared_store::registry::SharedStoreRegistryEntry;
 
@@ -68,15 +70,19 @@ pub struct Moved {
 ///    telling `on_copying` the name of each external directory as the copy reaches it;
 /// 4. checks the mount table again, and takes the store locks, naming each held store to
 ///    `on_held`;
-/// 5. runs the final switch.
+/// 5. runs the final switch under [`no_cancel`], so that no check it reaches stops it.
 ///
 /// A failure after the record is written, a live mount found in step 4, and `termination`
-/// completing during step 3, which stops the copy, or while the locks are taken, take the move as
-/// recovery would, undoing it before the final switch. `termination` completing while the
-/// registrations are read cancels the move before it changes anything, and completing after the
-/// locks are taken takes effect once the move has finished. `termination` completing while the
-/// recovery in step 1, or the recovery of a failed final switch, waits for a store fails the
-/// command, keeping the move's record.
+/// completing during step 3, which stops the copy, or by the end of step 4, take the move as
+/// recovery would, undoing it before the final switch. `termination` completing while the move
+/// waits for the stores to read the registrations, or by the time it has read them, cancels the
+/// move before it changes anything: registrations being read are read to their end. Completing
+/// once step 5 has begun, it takes effect once the move has finished. `termination` completing
+/// while the recovery in step 1, or the recovery of a failed final switch, waits for a store fails
+/// the command, keeping the move's record. Every wait for the store locks takes `termination` only
+/// between two attempts at a lock, as [`lock_stores_until`] does, so an attempt that has begun
+/// ends first. Where the move looks at `termination` once, without waiting for it, it takes a
+/// cancel of the call as it takes `termination`.
 pub async fn move_root(
     global: &Path,
     target: &Path,
@@ -126,13 +132,21 @@ pub async fn move_root(
             .forward::<MoveError>("reading the stores of the external root")?,
         _ => Vec::new(),
     };
-    tokio::select! {
-        refused = refuse_registered_target(&root, &stores, target, &mut on_held) => refused?,
-        () = &mut termination => {
-            return Err(MoveError::from(Cancelled)).forward::<MoveError>(
-                "reading the registrations before a move of the external root",
-            );
+    let registry_locks = if stores.is_empty() {
+        None
+    } else {
+        match lock_stores_until(&stores, Joining::Never, &mut on_held, termination.as_mut())
+            .await
+            .forward::<MoveError>("taking the stores of the external root")?
+        {
+            Some(locks) if !cancelled_or_ended(termination.as_mut()) => Some(locks),
+            _ => return cancelled_before_change(),
         }
+    };
+    refuse_registered_target(&root, &stores, target).await?;
+    drop(registry_locks);
+    if cancelled_or_ended(termination.as_mut()) {
+        return cancelled_before_change();
     }
     refuse_live_mounts(&root).await?;
 
@@ -175,12 +189,19 @@ pub async fn move_root(
         };
         ran.forward::<MoveError>("running the first phases of a move of the external root")?;
         refuse_live_mounts(&root).await?;
-        tokio::select! {
-            locks = lock_stores(&stores, Joining::Never, &mut on_held) => Ok(Some(
-                locks.forward::<MoveError>("taking the stores of the external root")?,
-            )),
-            () = &mut termination => Ok(None),
+        let Some(locks) =
+            lock_stores_until(&stores, Joining::Never, &mut on_held, termination.as_mut())
+                .await
+                .forward::<MoveError>("taking the stores of the external root")?
+        else {
+            return Ok(None);
+        };
+        #[cfg(feature = "test-util")]
+        crate::test_util::move_step(crate::test_util::MoveStep::SwitchLocked).await;
+        if cancelled_or_ended(termination.as_mut()) {
+            return Ok(None);
         }
+        Ok(Some(locks))
     };
     let locks = match before_switch.await {
         Ok(Some(locks)) => locks,
@@ -194,7 +215,10 @@ pub async fn move_root(
             return Err(err);
         }
     };
-    let finished = recovery::finish(global, &mut record).await;
+    let finished = {
+        let _switching = no_cancel();
+        recovery::finish(global, &mut record).await
+    };
     drop(locks);
     match finished {
         Ok(redirect) => Ok(Moved {
@@ -269,20 +293,21 @@ pub(super) fn path_text(global: &Path, target: &Path) -> Result<String, MoveErro
         .ok_or_else(|| refused(format!("the target {} isn't valid UTF-8", target.display())))
 }
 
+/// The failure of a move that its termination cancelled before it changed anything.
+fn cancelled_before_change() -> Result<Moved, MoveError> {
+    Err(MoveError::from(Cancelled)).forward::<MoveError>(
+        "reading the registrations before a move of the external root, with nothing changed",
+    )
+}
+
 /// Refuses `target` where it lies inside the path of a virtual instance of `root` registered in
-/// one of `stores`, read under the stores' locks, taken as [`lock_stores`] takes them.
+/// one of `stores`, read under the stores' locks, which the caller holds, as
+/// [`lock_stores_until`] takes them.
 async fn refuse_registered_target(
     root: &Path,
     stores: &[PathBuf],
     target: &Path,
-    on_held: &mut (impl FnMut(&Path) + Send),
 ) -> Result<(), MoveError> {
-    if stores.is_empty() {
-        return Ok(());
-    }
-    let _locks = lock_stores(stores, Joining::Never, on_held)
-        .await
-        .forward::<MoveError>("taking the stores of the external root")?;
     for store in stores {
         let repository = registry_entry(store)?
             .create_null_repository_context()

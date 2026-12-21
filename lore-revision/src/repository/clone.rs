@@ -1883,7 +1883,8 @@ fn resolve_cloned_revision<'a>(
 }
 
 /// Waits for `pruning`, the removal of lost registrations that cloning started, where it started
-/// one. The removal is best effort: cloning does not report its outcome.
+/// one. The removal is best effort: cloning does not report its outcome, a stop at a cancel
+/// included.
 async fn join_pruning(
     pruning: Option<tokio::task::JoinHandle<Result<u32, crate::instance::InstanceError>>>,
 ) {

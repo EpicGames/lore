@@ -9,7 +9,10 @@
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
+use std::task::Context;
+use std::task::Poll;
 
+use futures::FutureExt;
 use lore_base::fs::lock::FSLock;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
@@ -24,11 +27,14 @@ use lore_revision::global::external_dir::resolve::resolve_in;
 use lore_revision::global::external_dir::setting::RootId;
 use lore_revision::global::external_dir::setting::Setting;
 use lore_revision::instance::InstanceId;
+use lore_revision::runtime::Cancellation;
+use lore_revision::runtime::unless_cancelled;
 use lore_revision::shared_store::SHARED_STORE_DIR;
 use lore_revision::shared_store::shared_store_subdir_for_remote;
 use lore_revision::test_util::MoveStep;
 use lore_revision::test_util::step_moves;
 
+use crate::helper::cancellable_execution_in;
 use crate::helper::execution_in;
 use crate::helper::verified_temp_dir;
 
@@ -121,6 +127,33 @@ impl Fixture {
         (store, instance)
     }
 
+    /// Registers `instance` at `path` in the shared store `store`, as cloning it there does.
+    pub(crate) async fn register(&self, store: &Path, instance: InstanceId, path: &Path) {
+        LORE_CONTEXT
+            .scope(execution_in(self.stores.path()), async {
+                let directory = store.parent().expect("the store's directory");
+                let repository =
+                    lore_revision::shared_store::registry::SharedStoreRegistryEntry::in_directory(
+                        directory.display().to_string(),
+                    )
+                    .create_null_repository_context()
+                    .await
+                    .expect("open the store");
+                lore_revision::instance::store_instance_registration(
+                    &repository,
+                    instance,
+                    path.to_str().expect("UTF-8"),
+                )
+                .await
+                .expect("register");
+                repository
+                    .flush(lore_storage::FlushOptions::default())
+                    .await
+                    .expect("flush the registration");
+            })
+            .await;
+    }
+
     /// Moves the root to `target`, in a call of the test's own, with no termination.
     pub(crate) async fn move_to(&self, target: &Path) -> Result<Moved, MoveError> {
         self.move_with(target, std::future::pending()).await
@@ -148,7 +181,6 @@ impl Fixture {
 }
 
 /// Answers every step `steps` reports with `true`, calling `at` with each first.
-#[cfg(target_os = "linux")]
 fn answer_steps(
     mut steps: tokio::sync::mpsc::UnboundedReceiver<Reached>,
     mut at: impl FnMut(MoveStep) + Send + 'static,
@@ -159,6 +191,51 @@ fn answer_steps(
             let _ = answer.send(true);
         }
     })
+}
+
+/// The termination a call of the C API gives a move: the termination the call passes, which never
+/// completes, raced against the wait for the call's cancellation, as the command races them. Once
+/// `call` is cancelled, each poll of it within the task's budget of the runtime is made with that
+/// budget spent, as after work that spent it.
+pub(crate) fn call_termination_with_budget_spent(call: Cancellation) -> impl Future<Output = ()> {
+    let mut termination = Box::pin(async {
+        tokio::select! {
+            () = std::future::pending::<()>() => {}
+            _ = unless_cancelled(std::future::pending::<()>()) => {}
+        }
+    });
+    std::future::poll_fn(move |cx| {
+        if call.is_cancelled() {
+            spend_budget(cx);
+        }
+        termination.as_mut().poll(cx)
+    })
+}
+
+/// The termination the command line gives a move once its signal has arrived: a receiver of a
+/// value already sent, which, as the wait for the signal does, answers pending while the task's
+/// budget of the runtime is spent. Each poll of it within that budget is made with the budget
+/// spent, as after work that spent it.
+pub(crate) fn signal_termination_with_budget_spent() -> impl Future<Output = ()> {
+    let (signal, mut received) = tokio::sync::oneshot::channel();
+    signal.send(()).expect("the signal arrives");
+    std::future::poll_fn(move |cx| {
+        spend_budget(cx);
+        received.poll_unpin(cx).map(drop)
+    })
+}
+
+/// Spends what is left of the current task's budget of the runtime, which is at most
+/// [`u8::MAX`]. It spends nothing in a poll that no budget limits.
+fn spend_budget(cx: &mut Context<'_>) {
+    for _ in 0..u8::MAX {
+        if !tokio::task::coop::has_budget_remaining() {
+            return;
+        }
+        if let Poll::Ready(progress) = tokio::task::coop::poll_proceed(cx) {
+            progress.made_progress();
+        }
+    }
 }
 
 /// A move by rename from the default location, between two configured roots, and back: the
@@ -432,29 +509,7 @@ async fn a_target_inside_a_registered_virtual_instance_is_refused() {
     std::fs::create_dir(fixture.default_location()).expect("the default root");
     let (store, instance) = fixture.plant_virtual_instance(&fixture.default_location());
     let mounted_at = fixture.root("instance");
-    LORE_CONTEXT
-        .scope(execution_in(fixture.stores.path()), async {
-            let directory = store.parent().expect("the store's directory");
-            let repository =
-                lore_revision::shared_store::registry::SharedStoreRegistryEntry::in_directory(
-                    directory.display().to_string(),
-                )
-                .create_null_repository_context()
-                .await
-                .expect("open the store");
-            lore_revision::instance::store_instance_registration(
-                &repository,
-                instance,
-                mounted_at.to_str().expect("UTF-8"),
-            )
-            .await
-            .expect("register");
-            repository
-                .flush(lore_storage::FlushOptions::default())
-                .await
-                .expect("flush the registration");
-        })
-        .await;
+    fixture.register(&store, instance, &mounted_at).await;
 
     let refused = fixture.move_to(&mounted_at.join("root")).await;
 
@@ -464,6 +519,60 @@ async fn a_target_inside_a_registered_virtual_instance_is_refused() {
     );
     assert!(fixture.record().is_none());
     assert!(fixture.setting().is_none());
+}
+
+/// A move whose call is cancelled once it holds the locks to read the registrations, with each
+/// poll of its termination after the cancel, within the task's budget of the runtime, made with
+/// that budget spent, fails as cancelled before it reads them, though its target lies inside a
+/// registered virtual instance, changing nothing.
+#[tokio::test]
+async fn a_move_cancelled_once_it_locks_the_registrations_with_its_budget_spent_reads_none() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.default_location()).expect("the default root");
+    let (store, instance) = fixture.plant_virtual_instance(&fixture.default_location());
+    let mounted_at = fixture.root("instance");
+    fixture.register(&store, instance, &mounted_at).await;
+    let target = mounted_at.join("root");
+    let call = Cancellation::new();
+    let (reached, steps) = tokio::sync::mpsc::unbounded_channel::<Reached>();
+    let (cancelling, mut locks_taken) = (call.clone(), 0);
+    let answering = answer_steps(steps, move |step| {
+        if step == MoveStep::LockTaken {
+            locks_taken += 1;
+            if locks_taken == 2 {
+                cancelling.cancel();
+            }
+        }
+    });
+    let exclusive = fixture.exclusive();
+
+    let moved = step_moves(
+        reached,
+        LORE_CONTEXT.scope(
+            cancellable_execution_in(fixture.stores.path(), call.clone()),
+            move_root(
+                fixture.global(),
+                &target,
+                &exclusive,
+                call_termination_with_budget_spent(call),
+                |_store| {},
+                |_name| {},
+            ),
+        ),
+    )
+    .await;
+    answering.abort();
+
+    assert!(
+        matches!(&moved, Err(err) if err.is_cancelled()),
+        "{moved:?}"
+    );
+    assert!(fixture.record().is_none(), "no move is recorded");
+    assert!(fixture.setting().is_none(), "no setting is written");
+    assert_eq!(
+        fixture.availability(),
+        Availability::Available(fixture.default_location())
+    );
 }
 
 /// A termination that completes while the move is parked inside the final switch takes effect
@@ -502,6 +611,55 @@ async fn a_termination_inside_the_final_switch_lets_the_move_finish() {
         Some(MoveKind::Rename)
     );
     assert_eq!(fixture.availability(), Availability::Available(target));
+}
+
+/// A move whose call is cancelled once it holds the locks of its final switch, with each poll of
+/// its termination after the cancel, within the task's budget of the runtime, made with that
+/// budget spent, is undone: the root stays where it was, with nothing at the target and no move
+/// recorded.
+#[tokio::test]
+async fn a_move_cancelled_once_its_switch_is_locked_with_its_budget_spent_is_undone() {
+    let fixture = Fixture::new();
+    let name = fixture.default_root_with_an_instance();
+    let target = fixture.root("target");
+    let call = Cancellation::new();
+    let (reached, steps) = tokio::sync::mpsc::unbounded_channel::<Reached>();
+    let cancelling = call.clone();
+    let answering = answer_steps(steps, move |step| {
+        if step == MoveStep::SwitchLocked {
+            cancelling.cancel();
+        }
+    });
+    let exclusive = fixture.exclusive();
+
+    let moved = step_moves(
+        reached,
+        LORE_CONTEXT.scope(
+            cancellable_execution_in(fixture.stores.path(), call.clone()),
+            move_root(
+                fixture.global(),
+                &target,
+                &exclusive,
+                call_termination_with_budget_spent(call),
+                |_store| {},
+                |_name| {},
+            ),
+        ),
+    )
+    .await;
+    answering.abort();
+
+    assert!(moved.expect_err("cancelled").is_cancelled());
+    assert!(fixture.record().is_none(), "no move is recorded");
+    assert!(!target.exists(), "nothing at the target");
+    assert_eq!(
+        fixture.availability(),
+        Availability::Available(fixture.default_location())
+    );
+    assert!(
+        fixture.default_location().join(name).join("file").exists(),
+        "the root keeps its files"
+    );
 }
 
 /// A move interrupted after its root was renamed and before the switch is finished before a new
@@ -750,4 +908,104 @@ async fn a_termination_while_the_registrations_are_read_changes_nothing() {
     assert!(fixture.record().is_none());
     assert!(fixture.setting().is_none());
     assert!(!target.exists());
+}
+
+/// Moves the default root of `fixture`, which holds a virtual instance over a free shared store,
+/// to `target`, and terminates the move while the `attempt`th attempt at a store's lock, counted
+/// from one, holds the lock it has just taken. Asserts that the move waits for that attempt to
+/// end, and that once the move has ended, every lock of the store is free. Answers the move.
+async fn terminated_during_an_attempt_at_a_lock(
+    fixture: &Fixture,
+    target: &Path,
+    attempt: usize,
+) -> Result<Moved, MoveError> {
+    std::fs::create_dir(fixture.default_location()).expect("the default root");
+    let (store, _) = fixture.plant_virtual_instance(&fixture.default_location());
+    let (reached, mut steps) = tokio::sync::mpsc::unbounded_channel::<Reached>();
+    let (terminate, terminated) = tokio::sync::oneshot::channel::<()>();
+    let mut moving = std::pin::pin!(step_moves(
+        reached,
+        fixture.move_with(target, async {
+            let _ = terminated.await;
+        }),
+    ));
+    let mut attempts = 0;
+    let in_flight = loop {
+        let (step, answer) = tokio::select! {
+            moved = &mut moving => panic!("the move ended before the attempt: {moved:?}"),
+            reached = steps.recv() => reached.expect("a step"),
+        };
+        if step == MoveStep::LockTaken {
+            attempts += 1;
+            if attempts == attempt {
+                break answer;
+            }
+        }
+        let _ = answer.send(true);
+    };
+
+    terminate.send(()).expect("terminate the move");
+    assert!(
+        moving.as_mut().now_or_never().is_none(),
+        "the move waits for the attempt"
+    );
+    assert!(!in_flight.is_closed(), "the attempt goes on");
+    let _ = in_flight.send(true);
+    let answering = tokio::spawn(async move {
+        while let Some((_, answer)) = steps.recv().await {
+            let _ = answer.send(true);
+        }
+    });
+    let moved = tokio::time::timeout(std::time::Duration::from_secs(30), moving)
+        .await
+        .expect("the move ends");
+    answering.abort();
+
+    for lock in ["immutable", "mutable"] {
+        assert!(
+            FSLock::try_acquire_exact_path(&store.join(lock).join("lock"))
+                .await
+                .expect("look at the flock")
+                .is_some(),
+            "the {lock} lock is free"
+        );
+    }
+    moved
+}
+
+/// A termination while an attempt at a store's lock, taken to read the registrations, is in
+/// flight lets the attempt end, then cancels the move with nothing changed.
+#[tokio::test]
+async fn a_termination_during_an_attempt_at_a_lock_before_the_registrations_changes_nothing() {
+    let fixture = Fixture::new();
+    let target = fixture.root("target");
+
+    let cancelled = terminated_during_an_attempt_at_a_lock(&fixture, &target, 1).await;
+
+    assert!(cancelled.expect_err("cancelled").is_cancelled());
+    assert!(fixture.record().is_none());
+    assert!(fixture.setting().is_none());
+    assert!(!target.exists());
+    assert_eq!(
+        fixture.availability(),
+        Availability::Available(fixture.default_location())
+    );
+}
+
+/// A termination while an attempt at a store's lock, taken for the final switch, is in flight lets
+/// the attempt end, then undoes the move.
+#[tokio::test]
+async fn a_termination_during_an_attempt_at_a_lock_of_the_final_switch_undoes_the_move() {
+    let fixture = Fixture::new();
+    let target = fixture.root("target");
+
+    let cancelled = terminated_during_an_attempt_at_a_lock(&fixture, &target, 3).await;
+
+    assert!(cancelled.expect_err("cancelled").is_cancelled());
+    assert!(fixture.record().is_none());
+    assert!(!target.exists());
+    assert_eq!(
+        fixture.availability(),
+        Availability::Available(fixture.default_location())
+    );
 }

@@ -559,6 +559,8 @@ pub struct CloneRun {
 /// What a filesystem provider's clone of an instance fails with.
 #[error_set]
 pub enum InstanceCloneError {
+    /// The call cloning the instance was cancelled.
+    Cancelled,
     /// A path the clone needs is gone.
     FileNotFound,
     /// A path the clone writes is taken.

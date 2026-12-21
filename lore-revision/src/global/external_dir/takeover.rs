@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 
 use lore_base::error::Cancelled;
 use lore_base::fs::lock::FSLock;
@@ -14,6 +15,7 @@ use super::check::check_new_root;
 use super::check::refuse_linked_root;
 use super::locks::Joining;
 use super::locks::StoreLocks;
+use super::locks::cancelled_or_ended;
 use super::locks::lock_stores_until;
 use super::locks::store_set;
 use super::moving::MoveError;
@@ -35,6 +37,7 @@ use super::resolve::resolve_in;
 use super::resolve::root_available;
 use super::resolve::root_path;
 use super::setting::Setting;
+use crate::runtime::no_cancel;
 
 /// Points the setting of `global` at the existing directory `target`, which holds the marker of the
 /// setting's root ID and generation and, on Unix, is the user's alone, and makes the redirect
@@ -42,7 +45,10 @@ use super::setting::Setting;
 /// again. The adopted root is taken off the leftover list. A move that waits for a root is taken
 /// over: the move's other roots, and the temporary directory of a move by copy, are listed as
 /// leftovers first. So is an adopt whose root has gone, which made no root and gives up none. Runs
-/// as [`super::moving::move_root`] runs, with no service and exclusive access held.
+/// as [`super::moving::move_root`] runs, with no service and exclusive access held. `termination`
+/// completing while recovery waits for a store fails the adopt with the interrupted move kept, and
+/// completing, or the call being cancelled, by the time the adopt holds its stores fails it before
+/// the takeover writes anything; from there it runs to its end.
 pub async fn adopt(
     global: &Path,
     target: &Path,
@@ -111,6 +117,9 @@ pub async fn adopt(
 /// what the move made at its target, and the temporary directory of a move by copy, is listed as a
 /// leftover first, which for an adopt is nothing.
 /// Runs as [`super::moving::move_root`] runs, with no service and exclusive access held.
+/// `termination` completing while recovery waits for a store fails the abandon with the
+/// interrupted move kept, and completing, or the call being cancelled, by the time the abandon is
+/// ready to write fails it before the takeover writes anything; from there it runs to its end.
 pub async fn abandon(
     global: &Path,
     target: &Path,
@@ -253,35 +262,37 @@ async fn give_up(global: &Path, given_up: &[PathBuf]) -> Result<(), MoveError> {
 
 /// Refuses the live mounts of the root `record` switches to in `global`, then takes the locks of
 /// `stores`, free locks first, before the takeover writes anything: `termination` while a held
-/// lock is waited for fails the takeover with nothing changed.
+/// lock is waited for, or `termination` or a cancel of the call by the time every lock is held,
+/// fails the takeover with nothing changed and every lock released.
 async fn lock_for_takeover(
     global: &Path,
     record: &MoveRecord,
     stores: &[PathBuf],
-    termination: impl Future<Output = ()>,
+    mut termination: Pin<&mut impl Future<Output = ()>>,
     on_held: &mut (impl FnMut(&Path) + Send),
 ) -> Result<StoreLocks, MoveError> {
     if let Some(root) = super::recovery::store_root(global, record, true) {
         refuse_live_mounts(&root).await?;
     }
-    lock_stores_until(stores, Joining::Never, on_held, termination)
+    if let Some(locks) = lock_stores_until(stores, Joining::Never, on_held, termination.as_mut())
         .await
         .forward::<MoveError>("taking the stores of the external root")?
-        .map_or_else(
-            || {
-                Err(MoveError::from(Cancelled)).forward::<MoveError>(
-                    "waiting for a shared store to take over the external root, with nothing \
-                     changed",
-                )
-            },
-            Ok,
-        )
+    {
+        #[cfg(feature = "test-util")]
+        crate::test_util::move_step(crate::test_util::MoveStep::TakeoverLocked).await;
+        if !cancelled_or_ended(termination.as_mut()) {
+            return Ok(locks);
+        }
+    }
+    Err(MoveError::from(Cancelled)).forward::<MoveError>(
+        "taking the stores of the external root for a takeover, with nothing changed",
+    )
 }
 
 /// Writes `record` into `global`, once the takeover has listed what it gives up, and runs its
-/// final switch under `locks`, then deletes the marker of each listed leftover whose path exists.
-/// An adopt or an abandon is finished, never undone: once the record is written, a failure keeps
-/// it for recovery.
+/// final switch under `locks`, then deletes the marker of each listed leftover whose path exists,
+/// both under [`no_cancel`], so that no check they reach stops them. An adopt or an abandon is
+/// finished, never undone: once the record is written, a failure keeps it for recovery.
 async fn finish_switch(
     global: &Path,
     record: &mut MoveRecord,
@@ -291,6 +302,7 @@ async fn finish_switch(
         .save(global)
         .await
         .forward::<MoveError>("writing the external root move record")?;
+    let _switching = no_cancel();
     let redirect = recovery::finish(global, record)
         .await
         .forward::<MoveError>("running the final switch of a takeover of the external root")?;

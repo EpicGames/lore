@@ -803,13 +803,19 @@ fn delete_local(
     args: LoreRepositoryDeleteArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    no_repository_call(globals, callback, args, delete, |args| async move {
-        repository::delete::delete(
-            args.repository_url.as_str(),
-            execution_context().globals().identity().unwrap_or_default(),
-        )
-        .await
-    })
+    armed(no_repository_call(
+        globals,
+        callback,
+        args,
+        delete,
+        |args| async move {
+            repository::delete::delete(
+                args.repository_url.as_str(),
+                execution_context().globals().identity().unwrap_or_default(),
+            )
+            .await
+        },
+    ))
 }
 
 /// Arguments for renaming a remote repository.
@@ -1780,13 +1786,13 @@ fn instance_prune_local(
     args: LoreRepositoryInstancePruneArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
         instance_prune,
         move |repository, _token, _args| lore_revision::instance::instance_prune(repository),
-    )
+    ))
 }
 
 /// Arguments for updating the recorded path of the current repository instance.
@@ -1810,13 +1816,13 @@ fn update_path_local(
     args: LoreRepositoryUpdatePathArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
         repository_update_path,
         move |repository, _token, _args| lore_revision::instance::update_path(repository),
-    )
+    ))
 }
 
 /// Arguments for deleting the current repository instance.
@@ -1840,13 +1846,13 @@ async fn instance_delete_local(
     args: LoreRepositoryInstanceDeleteArgs,
     callback: LoreEventCallback,
 ) -> i32 {
-    repository_call_no_store(
+    armed_on_ordinary_instance(repository_call_no_store(
         globals,
         callback,
         args,
         instance_delete,
         move |repository, _args| lore_revision::instance::instance_delete(repository),
-    )
+    ))
     .await
 }
 
@@ -1882,7 +1888,7 @@ async fn instance_move_local(
     ) {
         args.target_path = target.display().to_string().into();
     }
-    repository_call_no_store(
+    armed_on_ordinary_instance(repository_call_no_store(
         globals,
         callback,
         args,
@@ -1891,7 +1897,7 @@ async fn instance_move_local(
             let target = args.target_path.as_str().to_string();
             async move { lore_revision::instance::instance_move(repository, &target).await }
         },
-    )
+    ))
     .await
 }
 
@@ -1927,7 +1933,7 @@ async fn instance_clone_local(
 ) -> i32 {
     // Cloned holding the source's repository lock alone, so no Lore command that takes the
     // instance's lock changes it while it is copied.
-    repository_call_exclusive_planned(
+    armed_on_ordinary_instance(repository_call_exclusive_planned(
         globals,
         callback,
         args,
@@ -1947,7 +1953,7 @@ async fn instance_clone_local(
             lore_revision::instance::instance_clone(repository, plan).await
         },
         lore_revision::instance::instance_clone_finish,
-    )
+    ))
     .await
 }
 

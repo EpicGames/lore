@@ -15,11 +15,14 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_revision::global::external_dir::locks::*;
 use lore_revision::instance::InstanceId;
+use lore_revision::runtime::Cancellation;
 use lore_revision::shared_store::SHARED_STORE_DIR;
 use lore_revision::shared_store::shared_store_subdir_for_remote;
 use lore_storage::local::store_lock::Intent;
 use lore_storage::local::store_lock::StoreLock;
 
+use super::moving::call_termination_with_budget_spent;
+use crate::helper::cancellable_execution_in;
 use crate::helper::execution_in;
 
 /// The remote every planted config names.
@@ -221,21 +224,60 @@ async fn a_poll_that_runs_out_releases_every_lock_and_starts_over() {
     let first = StoreLock::new(stores[0].join("immutable"), false).expect("the first lock");
     let mut named = Vec::new();
 
-    let locks = lock_stores(&stores, Joining::Never, |store| {
-        assert!(
-            !first.is_held(),
-            "every lock is released before the order starts over"
-        );
-        named.push(store.to_path_buf());
-        holder = None;
-    })
+    let locks = lock_stores_until(
+        &stores,
+        Joining::Never,
+        |store| {
+            assert!(
+                !first.is_held(),
+                "every lock is released before the order starts over"
+            );
+            named.push(store.to_path_buf());
+            holder = None;
+        },
+        std::future::pending(),
+    )
     .await
-    .expect("every lock is taken");
+    .expect("every lock is taken")
+    .expect("nothing ends the wait");
 
     assert_eq!(named, [stores[1].clone()]);
     assert!(first.is_held());
     drop(locks);
     assert!(!first.is_held());
+}
+
+/// A call cancelled once a poll runs out on a store another holds, with each poll of its
+/// termination after the cancel, within the task's budget of the runtime, made with that budget
+/// spent, ends the wait before the order starts over, with every lock released, though the store
+/// is free again.
+#[tokio::test]
+async fn a_call_cancelled_as_a_poll_runs_out_ends_the_wait_with_its_budget_spent() {
+    let fixture = Fixture::new();
+    let stores = [fixture.make_store("a"), fixture.make_store("b")];
+    let mut holder = Some(hold_elsewhere(&stores[1]).await);
+    let first = StoreLock::new(stores[0].join("immutable"), false).expect("the first lock");
+    let call = Cancellation::new();
+    let cancelling = call.clone();
+
+    let locks = LORE_CONTEXT
+        .scope(
+            cancellable_execution_in(fixture.stores.path(), call.clone()),
+            lock_stores_until(
+                &stores,
+                Joining::Never,
+                |_store| {
+                    cancelling.cancel();
+                    holder = None;
+                },
+                call_termination_with_budget_spent(call),
+            ),
+        )
+        .await
+        .expect("no lock fails");
+
+    assert!(locks.is_none(), "the cancel ends the wait");
+    assert!(!first.is_held(), "every lock is released");
 }
 
 /// One attempt at each lock answers the store another holds, holding nothing.

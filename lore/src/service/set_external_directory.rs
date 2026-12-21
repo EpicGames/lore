@@ -38,6 +38,8 @@ use lore_revision::global::get_global_data_dir;
 use lore_revision::instance::InstanceId;
 use lore_revision::lore_info;
 use lore_revision::lore_warn;
+use lore_revision::runtime::check_cancelled;
+use lore_revision::runtime::unless_cancelled;
 
 use crate::remote::service_process::service_runs_in_this_process;
 use crate::service::external_root::FoundService;
@@ -83,6 +85,13 @@ struct Checked {
 /// `lore service stop` does with `force`, runs the move until `termination`, which undoes a move
 /// before its final switch, and starts the service again. `termination` before the stop ends
 /// the command, and while the service starts again ends the wait for it to answer.
+///
+/// A cancel of the call ends the checks, which stop measuring and are awaited, and is taken before
+/// the service's status is asked for and before the service is stopped, with nothing changed. The
+/// move, an adopt or an abandon then takes it as it takes `termination`. The status and the stop of
+/// the service take no cancel of the call: each would leave a request to the service in flight.
+/// Starting the service again, where the stopped service reported a process ID, takes none either:
+/// the call starts it and waits for it to answer whether or not it is cancelled.
 pub(crate) async fn set_external_directory(
     path: &str,
     form: Form,
@@ -98,23 +107,28 @@ pub(crate) async fn set_external_directory(
         .forward_any::<SetExternalDirectoryError>("finding the global data directory")?;
     let target = target_path(&global, path, working_directory.as_deref())?;
     let mut termination = std::pin::pin!(termination.fuse());
+    let mut cancel = std::pin::pin!(unless_cancelled(std::future::pending::<()>()).fuse());
     let progress = Arc::new(Progress::default());
-    let checking = {
+    let mut checking = {
         let (global, target, progress) = (global.clone(), target.clone(), Arc::clone(&progress));
         lore_base::lore_spawn_blocking!(move || {
             check_before_stop(&global, &target, form, dry_run, &progress)
         })
     };
     let checked = tokio::select! {
-        checked = checking => checked.internal("checking the target of the external root")??,
-        () = &mut termination => {
+        checked = &mut checking => checked.internal("checking the target of the external root")??,
+        () = termination_or_cancel(&mut termination, &mut cancel) => {
             progress.stop();
+            let _ = checking.await;
             return cancelled();
         }
     };
     if form == Form::Move && checked.kind.is_none() && checked.interrupted.is_none() {
         lore_info!("{} is the external root already", target.display());
         return Ok(());
+    }
+    if check_cancelled().is_err() {
+        return cancelled();
     }
     let found = tokio::select! {
         found = find_service() => {
@@ -144,6 +158,9 @@ pub(crate) async fn set_external_directory(
         report_dry_run(&global, &target, form, &checked, &found);
         return Ok(());
     }
+    if check_cancelled().is_err() {
+        return cancelled();
+    }
 
     let stopped = stop_for_move(&global, &target, found, force, WAIT_BOUND, &mut termination)
         .await
@@ -155,37 +172,25 @@ pub(crate) async fn set_external_directory(
         );
     };
     let on_copying = |name: &str| lore_info!("Copying the external directory {name}");
-    let moved = match form {
-        Form::Move => {
-            move_root(
-                &global,
-                &target,
-                stopped.access(),
-                &mut termination,
-                on_held,
-                on_copying,
-            )
-            .await
-        }
-        Form::Adopt => {
-            adopt(
-                &global,
-                &target,
-                stopped.access(),
-                &mut termination,
-                on_held,
-            )
-            .await
-        }
-        Form::Abandon => {
-            abandon(
-                &global,
-                &target,
-                stopped.access(),
-                &mut termination,
-                on_held,
-            )
-            .await
+    let moved = {
+        let mut stopping =
+            std::pin::pin!(termination_or_cancel(&mut termination, &mut cancel).fuse());
+        match form {
+            Form::Move => {
+                move_root(
+                    &global,
+                    &target,
+                    stopped.access(),
+                    &mut stopping,
+                    on_held,
+                    on_copying,
+                )
+                .await
+            }
+            Form::Adopt => adopt(&global, &target, stopped.access(), &mut stopping, on_held).await,
+            Form::Abandon => {
+                abandon(&global, &target, stopped.access(), &mut stopping, on_held).await
+            }
         }
     };
     let restart = stopped.end(&mut termination).await;
@@ -197,6 +202,17 @@ pub(crate) async fn set_external_directory(
         Restart::NoneStopped | Restart::Failed => {}
     }
     Ok(())
+}
+
+/// Resolves once `termination` completes or `cancel`, the wait for the call's cancellation, ends.
+async fn termination_or_cancel(
+    termination: &mut (impl Future<Output = ()> + Unpin),
+    cancel: &mut (impl Future + Unpin),
+) {
+    tokio::select! {
+        () = termination => {}
+        _ = cancel => {}
+    }
 }
 
 /// The failure of a command cancelled before it stopped the service, which changed nothing.
@@ -323,21 +339,14 @@ fn check_before_stop(
 }
 
 /// Reports how many external directories the root at `root` holds and what a copy of them
-/// would take: `measured`, where the checks measured it, and otherwise measured until `progress`
-/// is stopped. Blocking.
+/// would take: `measured`, where the checks measured it, and otherwise measured here. Reports
+/// nothing where `progress` is found stopped before an entry of the root's listing or, without
+/// `measured`, before a step of the measurement, which lists up to a batch of a directory's
+/// entries; a stop after the last of these reads still reports the count and the size. Blocking.
 fn report_root(root: &Path, progress: &Progress, measured: Option<TreeSize>) {
-    let count = std::fs::read_dir(root).map_or(0, |entries| {
-        entries
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .and_then(InstanceId::from_hex)
-                    .is_some()
-            })
-            .count()
-    });
+    let Some(count) = external_directory_count(root, progress) else {
+        return;
+    };
     let measured = measured.map_or_else(
         || {
             let block = lore_io::clone::space_of(root).map_or(4096, |space| space.block);
@@ -357,6 +366,33 @@ fn report_root(root: &Path, progress: &Progress, measured: Option<TreeSize>) {
             root.display()
         ),
     }
+}
+
+/// How many external directories the root at `root` holds, zero where it can't be listed. Answers
+/// `None` once `progress` is stopped, checked before each entry. Blocking.
+#[lore_macro::test_pub]
+fn external_directory_count(root: &Path, progress: &Progress) -> Option<usize> {
+    let mut count = 0;
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Some(count);
+    };
+    for entry in entries {
+        if progress.is_stopped() {
+            return None;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(InstanceId::from_hex)
+            .is_some()
+        {
+            count += 1;
+        }
+    }
+    Some(count)
 }
 
 /// Reports what the command would do for `form` with `target` in `global`, as `checked` and

@@ -766,17 +766,36 @@ pub fn execution_in_with(
     global: &std::path::Path,
     globals: lore_revision::interface::LoreGlobalArgs,
 ) -> std::sync::Arc<lore_revision::interface::ExecutionContext> {
+    std::sync::Arc::new(client_execution_in(global, globals))
+}
+
+/// A call as [`execution_in`] makes it, which `cancellation` cancels.
+#[allow(dead_code)]
+pub fn cancellable_execution_in(
+    global: &std::path::Path,
+    cancellation: lore_revision::runtime::Cancellation,
+) -> std::sync::Arc<lore_revision::interface::ExecutionContext> {
+    std::sync::Arc::new(
+        client_execution_in(global, lore_revision::interface::LoreGlobalArgs::default())
+            .with_cancellation(cancellation),
+    )
+}
+
+/// A client execution whose global data directory is `global` and whose global arguments are
+/// `globals`.
+fn client_execution_in(
+    global: &std::path::Path,
+    globals: lore_revision::interface::LoreGlobalArgs,
+) -> lore_revision::interface::ExecutionContext {
     let environment = lore_base::env::CallEnvironment {
         values: [Some(global.display().to_string()), None, None],
     };
-    std::sync::Arc::new(
-        lore_revision::interface::ExecutionContext::new_client_with_user_id(
-            globals,
-            lore_revision::relay::EventDispatcher::no_dispatch(),
-            "test-user".to_string(),
-        )
-        .with_environment(environment),
+    lore_revision::interface::ExecutionContext::new_client_with_user_id(
+        globals,
+        lore_revision::relay::EventDispatcher::no_dispatch(),
+        "test-user".to_string(),
     )
+    .with_environment(environment)
 }
 
 pub fn setup_test_execution() -> std::sync::Arc<lore_revision::interface::ExecutionContext> {

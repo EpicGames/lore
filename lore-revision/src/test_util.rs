@@ -452,6 +452,14 @@ pub enum MoveStep {
     LeftoverUnmarked,
     /// A takeover has listed what it gives up and not yet replaced the move record.
     TakeoverListed,
+    /// A takeover has taken the store locks of its final switch and not yet written anything. It
+    /// goes on however the test answers.
+    TakeoverLocked,
+    /// A move has taken the store locks of its final switch and not yet begun it.
+    SwitchLocked,
+    /// An attempt at a store's lock, as a move, a takeover or recovery takes the store locks, has
+    /// taken the lock and not yet ended.
+    LockTaken,
     /// A move's final switch has failed and let go of the store locks, and its recovery has not
     /// yet begun.
     SwitchFailed,

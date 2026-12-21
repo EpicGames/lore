@@ -6,6 +6,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lore::service::service_main::CloseOnExit;
+use lore::service::set_external_directory::external_directory_count;
+use lore_base::test_util::TempDir;
+use lore_revision::fs::walk::Progress;
+use lore_revision::instance::InstanceId;
 use tokio::sync::oneshot;
 
 use crate::service_unavailable;
@@ -227,4 +231,26 @@ async fn a_start_against_a_status_that_does_not_decode_reports_a_running_service
 
     assert_eq!(started, 0, "a service is running");
     assert_eq!(replier.answered(), 1, "the start asked it for its status");
+}
+
+/// An external root holding `count` external directories and a directory of another name.
+fn external_root_holding(count: usize) -> TempDir {
+    let root = TempDir::new("lore-external-root-count-");
+    for _ in 0..count {
+        std::fs::create_dir(root.path().join(InstanceId::generate().to_string()))
+            .expect("make an external directory");
+    }
+    std::fs::create_dir(root.path().join("other")).expect("make another directory");
+    root
+}
+
+/// The count of an external root's directories counts the external directories, and answers
+/// nothing once its progress is stopped.
+#[test]
+fn an_external_root_count_answers_nothing_once_stopped() {
+    let root = external_root_holding(3);
+    let progress = Progress::default();
+    assert_eq!(external_directory_count(root.path(), &progress), Some(3));
+    progress.stop();
+    assert_eq!(external_directory_count(root.path(), &progress), None);
 }

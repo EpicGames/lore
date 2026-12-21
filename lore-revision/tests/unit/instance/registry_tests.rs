@@ -1710,6 +1710,63 @@ async fn removing_lost_instances_is_refused_without_a_write_token() {
         .expect("Test failed");
 }
 
+/// Removing lost registrations, stopped by a cancel between two removals, fails as cancelled once
+/// the removal it made is stored and reported, leaves the others as they were, and still registers
+/// the current instance, which has no registration.
+#[tokio::test]
+async fn removing_lost_instances_stopped_between_two_removals_fails_as_cancelled() {
+    let (immutable_store, mutable_store, _) =
+        test_store_create().await.expect("Failed to create stores");
+    let lost: [InstanceId; 3] = std::array::from_fn(|_| InstanceId::generate());
+    let call = lore_revision::runtime::Cancellation::new();
+
+    #[allow(clippy::disallowed_methods)]
+    let ((), events) = runtime()
+        .spawn(recorded_in_call(call.clone(), async move {
+            let current = InstanceId::generate();
+            let repository = test_repository(immutable_store, mutable_store.clone(), current).await;
+            let blobs = lost_registration_blobs(&repository).await;
+            for (instance, blob) in lost.into_iter().zip(blobs) {
+                store_registration_key(&mutable_store, repository.id, instance, blob).await;
+            }
+
+            let stopping = lore_base::cancellation::test_util::start_sweep(&call, 2);
+            let removed = instance::remove_lost_instances(repository.clone()).await;
+            lore_base::cancellation::test_util::end_sweep(&stopping);
+            assert!(
+                matches!(removed, Err(instance::InstanceError::Cancelled(_))),
+                "{removed:?}"
+            );
+            let stopped_at = stopping.stopped_at().expect("the sweep stops the removal");
+            assert!(
+                Path::new(stopped_at.file()).ends_with(Path::new("src").join("instance.rs")),
+                "{stopped_at}"
+            );
+            let mut left = 0;
+            for (instance, blob) in lost.into_iter().zip(blobs) {
+                let (key, key_type) = instance_key(SALT_LORE, instance);
+                let held = mutable_store
+                    .clone()
+                    .load(repository.id, key, key_type)
+                    .await
+                    .unwrap_or_default();
+                assert!(held == blob || held.is_zero(), "removed or as it was");
+                left += usize::from(held == blob);
+            }
+            assert_eq!(left, 2, "one removal is made");
+            assert_eq!(
+                instance_ids(&list_instances(&repository).await.expect("list failed")),
+                vec![current],
+                "the current instance is registered"
+            );
+        }))
+        .await
+        .expect("Test failed");
+    let reports = lost_reports(&events);
+    assert_eq!(reports.len(), 1, "the removal made is reported");
+    assert!(reports.iter().all(|report| names_no_instance(report)));
+}
+
 /// Removing lost registrations registers the current instance again where its own
 /// registration is the lost one.
 #[tokio::test]
@@ -2308,13 +2365,22 @@ async fn clone_instance(
     cloned
 }
 
-/// A filesystem provider that answers `answer` for every clone and clones through the OS
-/// provider, or fails partway when `fails` is set, as a backend does when an entry it
-/// promised to share cannot be cloned.
+/// A filesystem provider that answers `answer` for every instance it is asked to clone, and clones
+/// as `cloning` says.
 struct AnsweringProvider {
     answer: CloneAnswer,
-    fails: bool,
+    cloning: Cloning,
     os: OsFilesystem,
+}
+
+/// How an [`AnsweringProvider`] clones.
+enum Cloning {
+    /// Through the OS provider.
+    Through,
+    /// Failing partway, as a backend does when an entry it promised to share cannot be cloned.
+    FailsPartway,
+    /// Notifying `started`, then failing once its run is stopped, as a stopped walk does.
+    UntilStopped { started: Arc<tokio::sync::Notify> },
 }
 
 #[async_trait::async_trait]
@@ -2341,22 +2407,42 @@ impl FilesystemProvider for AnsweringProvider {
         copy_unclonable: bool,
         run: &CloneRun,
     ) -> Result<lore_revision::fs::walk::CloneStats, InstanceCloneError> {
-        if self.fails {
-            return Err(NotSupported {
+        match &self.cloning {
+            Cloning::Through => {
+                self.os
+                    .clone_instance(source, dot_path, destination, answer, copy_unclonable, run)
+                    .await
+            }
+            Cloning::FailsPartway => Err(NotSupported {
                 operation: "cloning an entry".to_string(),
             }
-            .into());
+            .into()),
+            Cloning::UntilStopped { started } => {
+                started.notify_one();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !run.progress.is_stopped() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the copy is stopped");
+                Err(InstanceCloneError::internal(
+                    "copying an entry: interrupted",
+                ))
+            }
         }
-        self.os
-            .clone_instance(source, dot_path, destination, answer, copy_unclonable, run)
-            .await
     }
 }
 
 fn answering(root: &Path, answer: CloneAnswer, fails: bool) -> Arc<dyn FilesystemProvider> {
+    let cloning = if fails {
+        Cloning::FailsPartway
+    } else {
+        Cloning::Through
+    };
     Arc::new(AnsweringProvider {
         answer,
-        fails,
+        cloning,
         os: OsFilesystem::new(root),
     })
 }
@@ -2985,6 +3071,68 @@ async fn an_instance_clone_that_fails_partway_leaves_no_instance_behind() {
                 result.as_ref().is_err_and(|err| err.is_not_supported()),
                 "{:?}",
                 result.err()
+            );
+            assert!(!destination.exists());
+            assert_eq!(entries_besides(&parent, &[]), Vec::<String>::new());
+            assert_eq!(
+                instance_ids(&list_instances(&repository).await.expect("list failed")),
+                vec![repository.instance_id]
+            );
+        }))
+        .await
+        .expect("Test failed");
+}
+
+/// Cloning an instance, cancelled while it copies, stops the copy, which fails as a stopped walk
+/// does, and fails as cancelled, with the copy's failure in its trace, leaving no instance behind.
+#[tokio::test]
+async fn cloning_an_instance_cancelled_while_it_copies_fails_as_cancelled() {
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    let execution = cancellable_test_execution(cancellation.clone());
+
+    #[allow(clippy::disallowed_methods)]
+    runtime()
+        .spawn(LORE_CONTEXT.scope(execution, async move {
+            let shared = TempDir::new("lore-instance-clone-cancelled-shared-");
+            let root = TempDir::new("lore-instance-clone-cancelled-root-");
+            let parent = TempDir::new("lore-instance-clone-cancelled-parent-");
+            let repository = shared_store_checkout(&root, &shared).await;
+            let destination = parent.join("clone");
+            let started = Arc::new(tokio::sync::Notify::new());
+            let provider: Arc<dyn FilesystemProvider> = Arc::new(AnsweringProvider {
+                answer: copies(&root, 7, u64::MAX),
+                cloning: Cloning::UntilStopped {
+                    started: started.clone(),
+                },
+                os: OsFilesystem::new(&root),
+            });
+            let plan = instance::instance_clone_plan_with(
+                provider,
+                repository.clone(),
+                &destination.display().to_string(),
+                true,
+            )
+            .await
+            .expect("plan cloning the instance")
+            .expect("not a dry run");
+
+            let (result, ()) =
+                tokio::join!(instance::instance_clone(repository.clone(), &plan), async {
+                    started.notified().await;
+                    cancellation.cancel();
+                });
+            instance::instance_clone_finish(plan).await;
+
+            let Err(instance::InstanceError::Cancelled(cancelled)) = &result else {
+                panic!("cloning fails as cancelled: {result:?}");
+            };
+            assert!(
+                cancelled
+                    .trace()
+                    .locations()
+                    .iter()
+                    .any(|at| at.file.ends_with("registry_tests.rs")),
+                "the copy's failure is in the trace: {cancelled:?}"
             );
             assert!(!destination.exists());
             assert_eq!(entries_besides(&parent, &[]), Vec::<String>::new());

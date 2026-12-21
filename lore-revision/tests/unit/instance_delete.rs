@@ -13,11 +13,14 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use lore_base::cancellation::NoCancel;
+use lore_base::cancellation::no_cancel;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_revision::instance::InstanceError;
 use lore_revision::instance::InstanceId;
 use lore_revision::instance::deleting_aside_path;
+use lore_revision::instance::deregister_instance;
 use lore_revision::instance::instance_delete;
 use lore_revision::instance::instance_delete_with;
 use lore_revision::interface::ExecutionContext;
@@ -27,11 +30,13 @@ use lore_revision::repository::RepositoryConfig;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryPaths;
 use lore_revision::repository::SharedStoreToUseConfig;
+use lore_revision::runtime::Cancellation;
 use lore_revision::shared_store::SHARED_STORE_CONFIG;
 use lore_revision::shared_store::SHARED_STORE_DIR;
 use lore_revision::shared_store::SharedStoreConfig;
 use lore_revision::shared_store::shared_store_subdir_for_remote;
 
+use crate::helper::cancellable_execution_in;
 use crate::helper::default_repository_creation_args;
 use crate::helper::execution_in;
 use crate::helper::execution_in_with;
@@ -133,7 +138,7 @@ impl Instance {
     /// Runs the delete with `deregister` in place of the real step.
     async fn delete_with(
         &self,
-        deregister: impl AsyncFn(&Path, InstanceId) -> Result<(), InstanceError>,
+        deregister: impl AsyncFn(&Path, InstanceId) -> Result<NoCancel, InstanceError>,
     ) -> Result<(), InstanceError> {
         self.delete_in(execution_in(self._global.path()), deregister)
             .await
@@ -155,7 +160,7 @@ impl Instance {
     async fn delete_in(
         &self,
         execution: Arc<ExecutionContext>,
-        deregister: impl AsyncFn(&Path, InstanceId) -> Result<(), InstanceError>,
+        deregister: impl AsyncFn(&Path, InstanceId) -> Result<NoCancel, InstanceError>,
     ) -> Result<(), InstanceError> {
         LORE_CONTEXT
             .scope(execution, async {
@@ -173,8 +178,8 @@ impl Instance {
     }
 }
 
-async fn deregistered(_path: &Path, _instance_id: InstanceId) -> Result<(), InstanceError> {
-    Ok(())
+async fn deregistered(_path: &Path, _instance_id: InstanceId) -> Result<NoCancel, InstanceError> {
+    Ok(no_cancel())
 }
 
 /// Makes the directory at `path` one whose entries cannot be added or removed, until dropped.
@@ -301,7 +306,7 @@ async fn a_taken_aside_name_fails_the_delete_before_anything_changes() {
 
     let result = instance
         .delete_with(
-            async |_: &Path, _: InstanceId| -> Result<(), InstanceError> {
+            async |_: &Path, _: InstanceId| -> Result<NoCancel, InstanceError> {
                 panic!("an instance whose delete cannot go through is not deregistered")
             },
         )
@@ -338,6 +343,31 @@ async fn a_failed_deregistration_leaves_the_instance_intact() {
         .await;
 
     result.expect_err("the deregistration fails");
+    assert!(instance.path.join("dir/sub/file.txt").exists());
+    assert!(!instance.aside().exists(), "nothing was renamed aside");
+}
+
+/// A delete cancelled once it has opened the instance to deregister it fails as cancelled before it
+/// removes the registration, and leaves the instance where it was, with all its files.
+#[tokio::test]
+async fn a_delete_cancelled_before_it_deregisters_leaves_the_instance_intact() {
+    let instance = Instance::with_shared_store();
+    let cancellation = Cancellation::new();
+
+    let result = instance
+        .delete_in(
+            cancellable_execution_in(instance._global.path(), cancellation.clone()),
+            async |_: &Path, instance_id: InstanceId| {
+                cancellation.cancel();
+                deregister_instance(instance.repository().await, instance_id).await
+            },
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(InstanceError::Cancelled(_))),
+        "the delete fails as cancelled: {result:?}"
+    );
     assert!(instance.path.join("dir/sub/file.txt").exists());
     assert!(!instance.aside().exists(), "nothing was renamed aside");
 }

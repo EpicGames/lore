@@ -38,10 +38,16 @@ use lore_base::error::Cancelled;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_base::types::Hash;
+use lore_base::types::KeyType;
 use lore_error_set::FfiError;
 use lore_revision::event::LoreEvent;
+use lore_revision::instance::InstanceId;
+use lore_revision::instance::instance_key;
 use lore_revision::interface::LoreEventCallbackConfig;
 use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::repository;
+use lore_revision::repository::RepositoryAccess;
+use lore_revision::repository::SALT_LORE;
 use lore_transport::test_util::held_protocol::HeldProtocol;
 use lore_transport::test_util::held_protocol::register_scheme;
 use lore_transport::test_util::revision_server::Reply;
@@ -54,7 +60,9 @@ mod clone;
 mod commit;
 mod create;
 mod flush_and_gc;
+mod instances;
 mod merge;
+mod repository_delete;
 mod reset;
 mod revision_tree;
 mod served_remote;
@@ -198,13 +206,13 @@ fn distinct_sites(
     sites.iter().map(|&site| (site.to_string(), site)).collect()
 }
 
-/// Stops a call once at each of `sites`: in up to [`PASSES`] passes, runs `stop_at` with each site
-/// the call has not stopped at yet, which runs the call with the sweep set to stop it there and
-/// answers the site the sweep stopped it at, if any, and fails for a site no pass stopped it at.
-async fn stop_once_at_each(
+/// Stops a call once at each of `sites` it reaches: in up to [`PASSES`] passes, runs `stop_at` with
+/// each site the call has not stopped at yet, which runs the call with the sweep set to stop it
+/// there and answers the site the sweep stopped it at, if any. Answers the sites it stopped at.
+async fn stop_at_each(
     sites: &BTreeMap<String, &'static std::panic::Location<'static>>,
     mut stop_at: impl AsyncFnMut(&'static std::panic::Location<'static>) -> Option<String>,
-) {
+) -> BTreeSet<String> {
     let mut stopped = BTreeSet::new();
     for _ in 0..PASSES {
         for (site, &location) in sites {
@@ -219,6 +227,15 @@ async fn stop_once_at_each(
             break;
         }
     }
+    stopped
+}
+
+/// [`stop_at_each`], failing for a site no pass stopped the call at.
+async fn stop_once_at_each(
+    sites: &BTreeMap<String, &'static std::panic::Location<'static>>,
+    stop_at: impl AsyncFnMut(&'static std::panic::Location<'static>) -> Option<String>,
+) {
+    let stopped = stop_at_each(sites, stop_at).await;
     let never: Vec<_> = sites
         .keys()
         .filter(|site| !stopped.contains(*site))
@@ -505,6 +522,103 @@ async fn at_rest(root: &Path) {
         .await;
 }
 
+/// Registrations of instances whose data a shared store lacks, which a prune and a call that clones
+/// over that store remove: each registration's key, with the value it holds until removed.
+struct LostRegistrations {
+    keys: Vec<(Hash, Hash)>,
+}
+
+impl LostRegistrations {
+    /// A lost registration for each of `instances`.
+    fn of(instances: impl Iterator<Item = InstanceId>) -> Self {
+        let keys = instances
+            .enumerate()
+            .map(|(index, id)| {
+                let (key, _) = instance_key(SALT_LORE, id);
+                (key, Hash::hash_buffer(format!("lost {index}").as_bytes()))
+            })
+            .collect();
+        Self { keys }
+    }
+
+    /// `count` lost registrations, of instances that don't exist.
+    fn generate(count: usize) -> Self {
+        Self::of((0..count).map(|_| InstanceId::generate()))
+    }
+
+    /// Stores each registration with its value through the instance at `root`, and flushes them.
+    async fn store(&self, root: &Path) {
+        let execution = lore::call::setup_execution(globals_at(root), None);
+        LORE_CONTEXT
+            .scope(execution, async {
+                let instance = repository::load_and_connect(root, RepositoryAccess::ReadWrite)
+                    .await
+                    .expect("open the instance over the store");
+                for &(key, value) in &self.keys {
+                    instance
+                        .mutable_store
+                        .clone()
+                        .store(instance.id, key, value, KeyType::Instance)
+                        .await
+                        .expect("store a registration");
+                }
+                instance
+                    .flush(lore_storage::FlushOptions::default())
+                    .await
+                    .expect("flush the registrations");
+            })
+            .await;
+    }
+
+    /// What the key of each registration holds in the instance at `root`, zero where it holds
+    /// nothing.
+    async fn held(&self, root: &Path) -> Vec<Hash> {
+        let execution = lore::call::setup_execution(globals_at(root), None);
+        LORE_CONTEXT
+            .scope(execution, async {
+                let instance = repository::load_and_connect(root, RepositoryAccess::ReadOnly)
+                    .await
+                    .expect("open the instance over the store");
+                let mut held = Vec::with_capacity(self.keys.len());
+                for &(key, _) in &self.keys {
+                    held.push(
+                        instance
+                            .mutable_store
+                            .clone()
+                            .load(instance.id, key, KeyType::Instance)
+                            .await
+                            .unwrap_or_default(),
+                    );
+                }
+                held
+            })
+            .await
+    }
+
+    /// How many of the registrations are removed in the instance at `root`. Each is removed or
+    /// holds its value.
+    async fn removed(&self, root: &Path) -> usize {
+        let held = self.held(root).await;
+        for (held, &(_, value)) in held.iter().zip(&self.keys) {
+            assert!(
+                *held == value || held.is_zero(),
+                "a registration is removed or holds its value"
+            );
+        }
+        held.iter().filter(|held| held.is_zero()).count()
+    }
+
+    /// How many of the registrations still hold their value in the instance at `root`.
+    async fn left(&self, root: &Path) -> usize {
+        self.held(root)
+            .await
+            .iter()
+            .zip(&self.keys)
+            .filter(|&(held, &(_, value))| *held == value)
+            .count()
+    }
+}
+
 fn revision_info_event(event: &LoreEvent) -> bool {
     matches!(event, LoreEvent::RevisionInfo(_))
 }
@@ -695,8 +809,8 @@ fn a_cancel_after_revision_info_reported_its_changes_leaves_its_own_status() {
     assert_eq!(status, 0);
 }
 
-/// The status `call` completes with, which it does within ten seconds.
-async fn within_ten_seconds(call: tokio::task::JoinHandle<i32>) -> i32 {
+/// What `call` answers, which it does within ten seconds.
+async fn within_ten_seconds<T>(call: tokio::task::JoinHandle<T>) -> T {
     tokio::time::timeout(std::time::Duration::from_secs(10), call)
         .await
         .expect("the call completes")

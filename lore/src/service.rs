@@ -34,6 +34,7 @@ use lore_revision::relay::EventDispatcher;
 use lore_revision::service_state::ServiceStateImpl;
 use lore_revision::util::config::SaveableConfig;
 
+use crate::call::armed;
 use crate::call::no_repository_call;
 use crate::interface::LoreArray;
 use crate::interface::LoreEvent;
@@ -458,7 +459,12 @@ fn set_external_directory_local(
     args: LoreServiceSetExternalDirectoryArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    set_external_directory_until(globals, args, callback, std::future::pending())
+    armed(set_external_directory_until(
+        globals,
+        args,
+        callback,
+        std::future::pending(),
+    ))
 }
 
 /// [`set_external_directory`], with `termination`, which cancels the move: completed before the

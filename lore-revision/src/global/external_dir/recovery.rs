@@ -403,8 +403,8 @@ pub enum Waiting {
 
 /// How [`recover`] takes the store locks.
 pub enum Locking<'a> {
-    /// As [`super::locks::lock_stores`] takes them, naming each held store to the function and starting over,
-    /// with a root's rename reissued while files in it are in use, as a move does.
+    /// As [`lock_stores_until`] takes them, naming each held store to the function and starting
+    /// over, with a root's rename reissued while files in it are in use, as a move does.
     Restarting(&'a mut (dyn FnMut(&Path) + Send)),
     /// Each lock polled for up to this long, a zero one tried once, with a root's rename tried
     /// once: a held store leaves the move waiting, as recovery in the service does.

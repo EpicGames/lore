@@ -16,9 +16,7 @@
 //!
 //! Each test runs in a process of its own (`own_process!`), with its own `LORE_GLOBAL_PATH`,
 //! socket, process-wide decision and, where it sets one, thread limit, which sizes the runtime
-//! once for the process. Every test that changes them is also `#[serial]`, which
-//! keeps them one at a time, and each sets the settings it depends on rather than inheriting
-//! them.
+//! once for the process. Each sets the settings it depends on rather than inheriting them.
 #![allow(clippy::disallowed_methods)]
 
 use crate::test_util;
@@ -95,8 +93,8 @@ mod tests {
             "lore_service-api-test-{}",
             Alphanumeric.sample_string(&mut rand::rng(), 12)
         );
-        // Safety: runs once, before the calling test makes any call. That test holds
-        // the `#[serial]` lock.
+        // Safety: runs once, before the calling test makes any call. That test runs alone in its
+        // process (`own_process!`).
         unsafe { std::env::set_var(lore::remote::LORE_SERVICE_SOCKET_VAR, &name) };
         name
     });
@@ -155,7 +153,7 @@ mod tests {
     fn machine_settings(prefix: &str) -> TempDir {
         let ours = use_a_socket_of_our_own();
         let directory = TempDir::new_in(&SCRATCH, prefix);
-        // Safety: the calling test holds the `#[serial]` lock, and the runtime is
+        // Safety: the calling test runs alone in its process (`own_process!`), and the runtime is
         // not reading the environment concurrently.
         unsafe {
             std::env::set_var("LORE_GLOBAL_PATH", directory.path());
@@ -3586,6 +3584,280 @@ mod tests {
         assert!(!target.exists());
         assert!(!global.join("external.move").exists());
         assert!(global.join("external").join(name).join("file").exists());
+    }
+
+    /// The move of the external root `lore_service_set_external_directory` makes to `target`, or
+    /// with `adopt` or `abandon` its adopt or abandon of `target`, carrying `token`, with its
+    /// status.
+    async fn set_external_directory_with_token(
+        target: &std::path::Path,
+        (adopt, abandon): (bool, bool),
+        token: u32,
+    ) -> i32 {
+        lore::service::set_external_directory(
+            LoreGlobalArgs {
+                cancel_token: token,
+                ..globals()
+            },
+            lore::service::LoreServiceSetExternalDirectoryArgs {
+                path: LoreString::from(target.to_str().expect("UTF-8")),
+                adopt: u8::from(adopt),
+                abandon: u8::from(abandon),
+            },
+            lore_revision::event::convert_event_callback(no_callback()),
+        )
+        .await
+    }
+
+    /// Asserts that the external root of `global` is where it was, at its default location with
+    /// the external directory `name`, and that nothing is at `target` or recorded as a move.
+    fn assert_root_unmoved(global: &std::path::Path, name: &str, target: &std::path::Path) {
+        assert!(!target.exists(), "nothing at the target");
+        assert!(!global.join("external.move").exists(), "no move recorded");
+        assert_eq!(
+            lore_revision::global::external_dir::resolve::resolve_in(global.to_path_buf())
+                .availability,
+            lore_revision::global::external_dir::resolve::Availability::Available(
+                global.join("external")
+            ),
+            "the root is where it was"
+        );
+        assert!(
+            global.join("external").join(name).join("file").exists(),
+            "the root keeps its files"
+        );
+    }
+
+    /// The C API's move of an external root that uses no shared store stops at each place it
+    /// checks, before it stops the service and in the move before its final switch, with nothing
+    /// changed, and the same move made again with no token moves the root.
+    #[test]
+    fn set_external_directory_stops_at_each_check_with_nothing_changed() {
+        lore_base::own_process!();
+        use lore_base::cancellation::test_util::end_sweep;
+        use lore_base::cancellation::test_util::start_sweep;
+        use lore_base::cancellation::test_util::start_sweep_at;
+
+        let token = lore::cancel::create();
+        let within = lore::cancel::find(token).expect("the token exists");
+        let counted = {
+            let settings = machine_settings("service-api-set-external-sweep-");
+            let global = global_data_dir(&settings);
+            let name = default_root_with_an_instance(&global);
+            let target = settings.path().join("target");
+            let counting = start_sweep(&within, 0);
+            let status = lore::runtime().block_on(set_external_directory_with_token(
+                &target,
+                (false, false),
+                token,
+            ));
+            end_sweep(&counting);
+            assert_eq!(status, 0, "the counted move succeeds");
+            assert!(target.join(&name).join("file").exists(), "the root moved");
+            counting.sites()
+        };
+        let mut sites: Vec<_> = counted.clone();
+        sites.sort_by_key(|site| site.to_string());
+        sites.dedup_by_key(|site| site.to_string());
+        assert_eq!(
+            sites
+                .iter()
+                .map(|site| site.file().replace('\\', "/"))
+                .collect::<Vec<_>>(),
+            [
+                vec!["lore-revision/src/global/external_dir/moving.rs"; 2],
+                vec!["lore/src/service/set_external_directory.rs"; 3],
+            ]
+            .concat(),
+            "the move checks where it is documented to: {counted:?}"
+        );
+        for site in sites {
+            let settings = machine_settings("service-api-set-external-sweep-");
+            let global = global_data_dir(&settings);
+            let name = default_root_with_an_instance(&global);
+            let target = settings.path().join("target");
+            let sweep = start_sweep_at(&within, site);
+            let status = lore::runtime().block_on(set_external_directory_with_token(
+                &target,
+                (false, false),
+                token,
+            ));
+            end_sweep(&sweep);
+            assert_eq!(sweep.stopped_at(), Some(site), "stopped at {site}");
+            assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
+            assert_root_unmoved(&global, &name, &target);
+            let again = lore::runtime().block_on(set_external_directory_with_token(
+                &target,
+                (false, false),
+                0,
+            ));
+            assert_eq!(again, 0, "the move made again after a stop at {site}");
+            assert!(target.join(&name).join("file").exists(), "the root moved");
+        }
+        lore::cancel::destroy(token);
+    }
+
+    /// Runs the C API's move of the external root to `target`, or with `adopt` or
+    /// `abandon` its adopt or abandon of `target`, carrying `token`, cancelling the token where it
+    /// reaches `at`.
+    fn set_external_directory_cancelled_at(
+        target: &std::path::Path,
+        (adopt, abandon): (bool, bool),
+        token: u32,
+        at: lore_revision::test_util::MoveStep,
+    ) -> i32 {
+        lore::runtime().block_on(async {
+            let (reached, mut steps) = tokio::sync::mpsc::unbounded_channel::<(
+                lore_revision::test_util::MoveStep,
+                tokio::sync::oneshot::Sender<bool>,
+            )>();
+            let answering = tokio::spawn(async move {
+                while let Some((step, answer)) = steps.recv().await {
+                    if step == at {
+                        lore::cancel::cancel(token);
+                    }
+                    let _ = answer.send(true);
+                }
+            });
+            let status = lore_revision::test_util::step_moves(
+                reached,
+                set_external_directory_with_token(target, (adopt, abandon), token),
+            )
+            .await;
+            answering.abort();
+            status
+        })
+    }
+
+    /// A cancel during the copy of the C API's move of the external root stops the copy and
+    /// undoes the move: the root stays where it was, and the call completes as cancelled.
+    #[test]
+    fn set_external_directory_cancelled_during_the_copy_undoes_the_move() {
+        lore_base::own_process!();
+        use lore_revision::global::external_dir::record::MovePhase;
+        use lore_revision::test_util::MoveOverride;
+        use lore_revision::test_util::MoveStep;
+
+        let settings = machine_settings("service-api-set-external-copy-cancel-");
+        let global = global_data_dir(&settings);
+        let name = default_root_with_an_instance(&global);
+        let target = settings.path().join("target");
+        let _copying = lore_revision::test_util::override_moves(&global, MoveOverride::CopyHeld);
+        let token = lore::cancel::create();
+
+        let status = set_external_directory_cancelled_at(
+            &target,
+            (false, false),
+            token,
+            MoveStep::Phase(MovePhase::Copy),
+        );
+        lore::cancel::destroy(token);
+
+        assert_eq!(status, Cancelled.ffi_code());
+        assert_root_unmoved(&global, &name, &target);
+    }
+
+    /// A cancel made once the C API's move of an external root that uses no shared store has taken
+    /// the locks of its final switch undoes the move: the root stays where it was, and the call
+    /// completes as cancelled.
+    #[test]
+    fn set_external_directory_cancelled_as_its_final_switch_begins_undoes_the_move() {
+        lore_base::own_process!();
+        use lore_revision::test_util::MoveStep;
+
+        let settings = machine_settings("service-api-set-external-switch-locked-cancel-");
+        let global = global_data_dir(&settings);
+        let name = default_root_with_an_instance(&global);
+        let target = settings.path().join("target");
+        let token = lore::cancel::create();
+
+        let status = set_external_directory_cancelled_at(
+            &target,
+            (false, false),
+            token,
+            MoveStep::SwitchLocked,
+        );
+        lore::cancel::destroy(token);
+
+        assert_eq!(status, Cancelled.ffi_code());
+        assert_root_unmoved(&global, &name, &target);
+    }
+
+    /// A cancel once the C API's move of the external root reaches its final switch lets the move
+    /// finish, and the call reports success.
+    #[test]
+    fn set_external_directory_cancelled_in_the_final_switch_finishes() {
+        lore_base::own_process!();
+        use lore_revision::global::external_dir::record::MovePhase;
+        use lore_revision::test_util::MoveStep;
+
+        let settings = machine_settings("service-api-set-external-switch-cancel-");
+        let global = global_data_dir(&settings);
+        let name = default_root_with_an_instance(&global);
+        let target = settings.path().join("target");
+        let token = lore::cancel::create();
+
+        let status = set_external_directory_cancelled_at(
+            &target,
+            (false, false),
+            token,
+            MoveStep::Phase(MovePhase::Switch),
+        );
+        lore::cancel::destroy(token);
+
+        assert_eq!(status, 0, "the move finishes");
+        assert!(target.join(&name).join("file").exists(), "the root moved");
+        assert!(!global.join("external.move").exists(), "no move recorded");
+    }
+
+    /// A cancel made once the C API's abandon of an unavailable external root is ready to write
+    /// fails it: the call completes as cancelled, with no move recorded, the setting as it was and
+    /// nothing at its target, and the abandon made again with no token points the setting at the
+    /// target.
+    #[test]
+    fn set_external_directory_abandon_cancelled_before_it_writes_changes_nothing() {
+        lore_base::own_process!();
+        use lore_revision::global::external_dir::setting::Setting;
+        use lore_revision::test_util::MoveStep;
+
+        let settings = machine_settings("service-api-set-external-abandon-cancel-");
+        let global = global_data_dir(&settings);
+        default_root_with_an_instance(&global);
+        let root = settings.path().join("root");
+        let moved =
+            lore::runtime().block_on(set_external_directory_with_token(&root, (false, false), 0));
+        assert_eq!(moved, 0, "the first move");
+        std::fs::rename(&root, settings.path().join("away")).expect("lose the volume");
+        let setting = Setting::load(&global).expect("read the setting");
+        let target = settings.path().join("new");
+        let token = lore::cancel::create();
+
+        let status = set_external_directory_cancelled_at(
+            &target,
+            (false, true),
+            token,
+            MoveStep::TakeoverLocked,
+        );
+        lore::cancel::destroy(token);
+
+        assert_eq!(status, Cancelled.ffi_code());
+        assert!(!global.join("external.move").exists(), "no move recorded");
+        assert_eq!(
+            Setting::load(&global).expect("read the setting"),
+            setting,
+            "the setting as it was"
+        );
+        assert!(!target.exists(), "nothing at the target");
+        let again =
+            lore::runtime().block_on(set_external_directory_with_token(&target, (false, true), 0));
+        assert_eq!(again, 0, "the abandon made again");
+        assert_eq!(
+            Setting::load(&global)
+                .expect("read the setting")
+                .expect("the setting")
+                .path,
+            target.display().to_string()
+        );
     }
 
     /// On Windows, with no service running, the configured service executable is probed, and one

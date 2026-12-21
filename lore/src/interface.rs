@@ -5755,7 +5755,12 @@ pub type LoreRepositoryDeleteArgs = crate::repository::LoreRepositoryDeleteArgs;
 
 /// Delete a Lore repository on the remote server.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it connects to the remote, while it waits for
+/// the connection to the remote and for the remote's repository service, and before it asks the
+/// remote to delete the repository, which then stays as it was. From there it runs to its end and
+/// reports its own status. A connect a cancelled call waited for runs to its end, and a later call
+/// takes the connection it established.
 ///
 /// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote), and the call
 /// does not contact the remote.
@@ -5784,7 +5789,12 @@ pub extern "C" fn lore_repository_delete(
 
 /// Asynchronous version of `lore_repository_delete`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it connects to the remote, while it waits for
+/// the connection to the remote and for the remote's repository service, and before it asks the
+/// remote to delete the repository, which then stays as it was. From there it runs to its end and
+/// reports its own status. A connect a cancelled call waited for runs to its end, and a later call
+/// takes the connection it established.
 ///
 /// # Events
 ///
@@ -10207,22 +10217,39 @@ pub type LoreServiceSetExternalDirectoryArgs = crate::service::LoreServiceSetExt
 /// Move every virtual instance's external directory to a new external root, `args->path`, and
 /// name it in the setting, for the caller's global data directory.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops during its first checks, before it asks for the
+/// service's status, or before it stops the service, with nothing changed; while it waits for a
+/// shared store to recover an interrupted move, which stays recorded; while it waits for the shared
+/// stores to read the registered instances, or once it has read them, with nothing of its own
+/// changed; and during the steps before its final switch, a copy included, or while it waits for
+/// the shared stores of that switch, after which it undoes the move, as a failed move does, and the
+/// external root stays where it was. An adopt or an abandon stops while it waits for a shared store
+/// and just before it writes anything, having written nothing of its own; from there it runs to its
+/// end and the call reports its own status. The entry being copied, the step in flight, the undo of
+/// what the move copied and starting the service again bound the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its final switch the move runs to its end and the call reports its
+/// own status, except that where the switch fails, a cancel ends the wait for a shared store of the
+/// recovery that follows, and the move stays recorded. Asking for the service's status, stopping
+/// the service and starting it again take no cancel: where the call stopped a service that it can
+/// start again, it starts that service again and waits for it to answer, whether or not a cancel
+/// arrived. It can't start a service of another build again. The service it stopped may not be
+/// running when the call completes.
 ///
 /// Runs in the calling process, and is never relayed to the service. Stops the running service
-/// and holds its socket until the move ends, then starts the service again. A relative `path`
-/// resolves against the caller's working directory, and an empty one names the default location
-/// in the global data directory. With `adopt`, points the setting at `path`, a root that holds
-/// this global data directory's marker, and moves nothing; with `abandon`, gives up the
-/// unavailable current root for a new, empty one at `path`. Both together fail with error code
-/// 3 (invalid arguments). With `globals->dry_run`, runs every check that needs nothing stopped,
-/// reports what it would do in `LORE_EVENT_LOG` events, and changes nothing. With
-/// `globals->force`, the stop detaches busy mounts lazily, and programs with files open through
-/// them get errors; without it, a busy mount fails the call with error code 51 (mounts busy). A
-/// service that runs inside another program or in the calling program, and another move that
-/// holds the service's socket, fail the call with error code 51. The call returns only once the
-/// move holds the lock of every shared store its final switch needs, and a store the calling
-/// program holds fails it with error code 51.
+/// and holds its socket until the move ends, then starts the service again unless it is of
+/// another build. A relative `path` resolves against the caller's working directory, and an
+/// empty one names the default location in the global data directory. With `adopt`, points the
+/// setting at `path`, a root that holds this global data directory's marker, and moves nothing;
+/// with `abandon`, gives up the unavailable current root for a new, empty one at `path`. Both
+/// together fail with error code 3 (invalid arguments). With `globals->dry_run`, runs every
+/// check that needs nothing stopped, reports what it would do in `LORE_EVENT_LOG` events, and
+/// changes nothing. With `globals->force`, the stop detaches busy mounts lazily, and programs
+/// with files open through them get errors; without it, a busy mount fails the call with error
+/// code 51 (mounts busy). A service that runs inside another program or in the calling program,
+/// and another move that holds the service's socket, fail the call with error code 51. The call
+/// returns only once the move holds the lock of every shared store its final switch needs, and
+/// a store the calling program holds fails it with error code 51.
 ///
 /// # Events
 ///
@@ -10248,7 +10275,24 @@ pub extern "C" fn lore_service_set_external_directory(
 
 /// Asynchronous version of `lore_service_set_external_directory`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops during its first checks, before it asks for the
+/// service's status, or before it stops the service, with nothing changed; while it waits for a
+/// shared store to recover an interrupted move, which stays recorded; while it waits for the shared
+/// stores to read the registered instances, or once it has read them, with nothing of its own
+/// changed; and during the steps before its final switch, a copy included, or while it waits for
+/// the shared stores of that switch, after which it undoes the move, as a failed move does, and the
+/// external root stays where it was. An adopt or an abandon stops while it waits for a shared store
+/// and just before it writes anything, having written nothing of its own; from there it runs to its
+/// end and the call reports its own status. The entry being copied, the step in flight, the undo of
+/// what the move copied and starting the service again bound the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its final switch the move runs to its end and the call reports its
+/// own status, except that where the switch fails, a cancel ends the wait for a shared store of the
+/// recovery that follows, and the move stays recorded. Asking for the service's status, stopping
+/// the service and starting it again take no cancel: where the call stopped a service that it can
+/// start again, it starts that service again and waits for it to answer, whether or not a cancel
+/// arrived. It can't start a service of another build again. The service it stopped may not be
+/// running when the call completes.
 ///
 /// # Events
 ///
@@ -10840,7 +10884,16 @@ pub type LoreRepositoryInstancePruneArgs = crate::repository::LoreRepositoryInst
 /// Under `globals.dry_run` the call removes and registers nothing and still
 /// reports each instance and registration it would remove.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, or for another call or process to let go of the instance's stores, before
+/// each removal of a registration whose data is missing or malformed, before it examines each
+/// registration, and before each stale one it removes. Each stale registration is removed with its
+/// current branch, current revision and staged state, or kept with them, and each registration whose
+/// data is missing or malformed is removed or kept; where the call removes the current instance's
+/// own registration, it registers the instance again. The removals made are written, and each is
+/// reported by its `LORE_EVENT_REPOSITORY_INSTANCE` event. On a virtual instance the call does not
+/// take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_prune(
     globals: &LoreGlobalArgs,
@@ -10852,7 +10905,16 @@ pub extern "C" fn lore_repository_instance_prune(
 
 /// Asynchronous version of `lore_repository_instance_prune`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, or for another call or process to let go of the instance's stores, before
+/// each removal of a registration whose data is missing or malformed, before it examines each
+/// registration, and before each stale one it removes. Each stale registration is removed with its
+/// current branch, current revision and staged state, or kept with them, and each registration whose
+/// data is missing or malformed is removed or kept; where the call removes the current instance's
+/// own registration, it registers the instance again. The removals made are written, and each is
+/// reported by its `LORE_EVENT_REPOSITORY_INSTANCE` event. On a virtual instance the call does not
+/// take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_prune_async(
     globals: &LoreGlobalArgs,
@@ -10869,7 +10931,17 @@ pub type LoreRepositoryInstanceDeleteArgs = crate::repository::LoreRepositoryIns
 /// With `dry_run` set in `globals`, emits events describing what would be deleted
 /// without performing any changes.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it changes anything; while it opens the
+/// instance to deregister it, waiting for another call of the process that writes to the instance
+/// or for another call or process to let go of the instance's stores; and once the instance is
+/// open, just before the call removes the instance's registration: the instance is then whole and
+/// keeps any registration it had. A stop before the call removes the registration may follow the
+/// changes that opening an instance for writing makes, such as moving legacy file-based anchors to
+/// the new records. From the removal of its registration, or of its files where the instance holds
+/// its own store, the call runs to its end and reports its own status.
+/// Deleting the files takes longer the more files the instance holds, and bounds the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_delete(
     globals: &LoreGlobalArgs,
@@ -10881,7 +10953,17 @@ pub extern "C" fn lore_repository_instance_delete(
 
 /// Asynchronous version of `lore_repository_instance_delete`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it changes anything; while it opens the
+/// instance to deregister it, waiting for another call of the process that writes to the instance
+/// or for another call or process to let go of the instance's stores; and once the instance is
+/// open, just before the call removes the instance's registration: the instance is then whole and
+/// keeps any registration it had. A stop before the call removes the registration may follow the
+/// changes that opening an instance for writing makes, such as moving legacy file-based anchors to
+/// the new records. From the removal of its registration, or of its files where the instance holds
+/// its own store, the call runs to its end and reports its own status.
+/// Deleting the files takes longer the more files the instance holds, and bounds the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_delete_async(
     globals: &LoreGlobalArgs,
@@ -10898,7 +10980,13 @@ pub type LoreRepositoryInstanceMoveArgs = crate::repository::LoreRepositoryInsta
 /// instances).
 /// With `dry_run` set in `globals`, checks that the move can be made without performing it.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops only before it creates the first directory above the
+/// target path: the instance is then where it was, registered there. From there it runs to its end
+/// and reports its own status: it moves the instance, retrying while its files are in use, opens it
+/// at the target path, waiting for another call or process that holds the instance's stores, and
+/// records the new path, or moves the instance back. On a virtual instance the call does not take a
+/// cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_move(
     globals: &LoreGlobalArgs,
@@ -10910,7 +10998,13 @@ pub extern "C" fn lore_repository_instance_move(
 
 /// Asynchronous version of `lore_repository_instance_move`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops only before it creates the first directory above the
+/// target path: the instance is then where it was, registered there. From there it runs to its end
+/// and reports its own status: it moves the instance, retrying while its files are in use, opens it
+/// at the target path, waiting for another call or process that holds the instance's stores, and
+/// records the new path, or moves the instance back. On a virtual instance the call does not take a
+/// cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_move_async(
     globals: &LoreGlobalArgs,
@@ -10936,7 +11030,18 @@ pub type LoreRepositoryInstanceCloneArgs = crate::repository::LoreRepositoryInst
 /// interval (`globals->event_interval_ms`) while it copies, and
 /// `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_COMPLETE`, which names the new instance.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it examines the instance, before it examines
+/// each batch of up to 256 entries of one directory, before it removes each directory an
+/// interrupted call to the same destination left, while it waits for another call of the process
+/// that changes the instance or for another call or process to let go of the instance's stores,
+/// before it writes the instance's modified-time records back, before it copies, before each entry
+/// it copies, and before it places the copy at `args->target_path`. A stopped call removes what it
+/// copied, as a call that fails does, and leaves nothing at `args->target_path` and no
+/// registration. The batches being examined and the entries being copied when the cancel arrives,
+/// which are finished first, and that removal, which takes minutes for a large tree, bound the time
+/// from the cancel to `LORE_EVENT_COMPLETE`. From the placing of the copy the call runs to its end
+/// and reports its own status. On a virtual instance the call does not take a cancel yet.
 ///
 /// Fails with:
 /// - error code 9 (not supported) for a clone that cannot share blocks while `args->allow_copy`
@@ -10982,7 +11087,18 @@ pub extern "C" fn lore_repository_instance_clone(
 
 /// Asynchronous version of `lore_repository_instance_clone`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it examines the instance, before it examines
+/// each batch of up to 256 entries of one directory, before it removes each directory an
+/// interrupted call to the same destination left, while it waits for another call of the process
+/// that changes the instance or for another call or process to let go of the instance's stores,
+/// before it writes the instance's modified-time records back, before it copies, before each entry
+/// it copies, and before it places the copy at `args->target_path`. A stopped call removes what it
+/// copied, as a call that fails does, and leaves nothing at `args->target_path` and no
+/// registration. The batches being examined and the entries being copied when the cancel arrives,
+/// which are finished first, and that removal, which takes minutes for a large tree, bound the time
+/// from the cancel to `LORE_EVENT_COMPLETE`. From the placing of the copy the call runs to its end
+/// and reports its own status. On a virtual instance the call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_clone_async(
     globals: &LoreGlobalArgs,
@@ -10997,7 +11113,11 @@ pub type LoreRepositoryUpdatePathArgs = crate::repository::LoreRepositoryUpdateP
 /// Update the recorded path of the current repository instance to its present
 /// location.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, or for another call or process to let go of the instance's stores, and
+/// before it writes the registration, which then names the path it named before. The registration is
+/// written whole. On a virtual instance the call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_update_path(
     globals: &LoreGlobalArgs,
@@ -11009,7 +11129,11 @@ pub extern "C" fn lore_repository_update_path(
 
 /// Asynchronous version of `lore_repository_update_path`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, or for another call or process to let go of the instance's stores, and
+/// before it writes the registration, which then names the path it named before. The registration is
+/// written whole. On a virtual instance the call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_update_path_async(
     globals: &LoreGlobalArgs,

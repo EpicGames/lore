@@ -9,6 +9,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
 
+use futures::FutureExt;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::global::external_dir::leftovers::Leftovers;
 use lore_revision::global::external_dir::marker::Marker;
@@ -23,10 +24,14 @@ use lore_revision::global::external_dir::setting::RootId;
 use lore_revision::global::external_dir::setting::Setting;
 use lore_revision::global::external_dir::takeover::abandon;
 use lore_revision::global::external_dir::takeover::adopt;
+use lore_revision::runtime::Cancellation;
 use lore_revision::test_util::MoveStep;
 use lore_revision::test_util::step_moves;
 
 use super::moving::Fixture;
+use super::moving::call_termination_with_budget_spent;
+use super::moving::signal_termination_with_budget_spent;
+use crate::helper::cancellable_execution_in;
 use crate::helper::execution_in;
 
 impl Fixture {
@@ -643,6 +648,206 @@ async fn an_adopt_cancelled_while_it_waits_for_a_store_changes_nothing() {
     assert!(adopted.expect_err("cancelled").is_cancelled());
     assert!(fixture.record().is_none(), "no move is recorded");
     assert_eq!(fixture.setting(), setting);
+    assert_eq!(fixture.leftovers(), Leftovers::default());
+}
+
+/// Runs the takeover `takeover` makes, given a receiver that completes once the takeover reaches
+/// [`MoveStep::TakeoverLocked`], and answers its outcome.
+async fn cancelled_once_locked<F: Future<Output = Result<Moved, MoveError>>>(
+    takeover: impl FnOnce(tokio::sync::oneshot::Receiver<()>) -> F,
+) -> Result<Moved, MoveError> {
+    let (reached, mut steps) =
+        tokio::sync::mpsc::unbounded_channel::<(MoveStep, tokio::sync::oneshot::Sender<bool>)>();
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let cancelling = tokio::spawn(async move {
+        let mut cancel = Some(cancel);
+        while let Some((step, answer)) = steps.recv().await {
+            if step == MoveStep::TakeoverLocked
+                && let Some(cancel) = cancel.take()
+            {
+                let _ = cancel.send(());
+            }
+            let _ = answer.send(true);
+        }
+    });
+    let outcome = step_moves(reached, takeover(cancelled)).await;
+    cancelling.abort();
+    outcome
+}
+
+/// An abandon, which takes no store lock, cancelled just before it writes anything fails with
+/// nothing changed: no move record, the setting as it was, nothing at its target, and no leftover
+/// listed.
+#[tokio::test]
+async fn an_abandon_cancelled_before_it_writes_changes_nothing() {
+    let fixture = Fixture::new();
+    let root = fixture.moved_to("root").await;
+    std::fs::rename(&root, fixture.root("away")).expect("lose the volume");
+    let new = fixture.root("new");
+    let setting = fixture.setting();
+
+    let abandoned =
+        cancelled_once_locked(|cancelled| fixture.abandon_with(&new, cancelled.map(drop))).await;
+
+    assert!(abandoned.expect_err("cancelled").is_cancelled());
+    assert!(fixture.record().is_none(), "no move is recorded");
+    assert_eq!(fixture.setting(), setting);
+    assert!(!new.exists(), "nothing at the target");
+    assert_eq!(fixture.leftovers(), Leftovers::default());
+}
+
+/// An adopt of a root whose shared store is free, cancelled once it holds the store's lock and
+/// before it writes anything, fails with nothing changed and releases the lock.
+#[tokio::test]
+async fn an_adopt_cancelled_once_it_holds_its_locks_changes_nothing() {
+    let fixture = Fixture::new();
+    let root = fixture.moved_to("root").await;
+    let (store, _) = fixture.plant_virtual_instance(&root);
+    let copy = fixture.root("copy");
+    copy_root(&root, &copy);
+    let setting = fixture.setting();
+
+    let adopted =
+        cancelled_once_locked(|cancelled| fixture.adopt_with(&copy, cancelled.map(drop))).await;
+
+    assert!(adopted.expect_err("cancelled").is_cancelled());
+    assert!(fixture.record().is_none(), "no move is recorded");
+    assert_eq!(fixture.setting(), setting);
+    assert_eq!(fixture.availability(), Availability::Available(root));
+    assert_eq!(fixture.leftovers(), Leftovers::default());
+    assert!(
+        lore_base::fs::lock::FSLock::try_acquire_exact_path(&store.join("immutable").join("lock"))
+            .await
+            .expect("look at the flock")
+            .is_some(),
+        "the store's lock is free"
+    );
+}
+
+/// Each takeover of a rename that waits for a root, cancelled once it holds its locks, fails
+/// before it lists what it gives up: the record stays the rename's, and no leftover is listed.
+#[tokio::test]
+async fn each_takeover_of_a_waiting_rename_cancelled_once_it_holds_its_locks_lists_nothing() {
+    for adopting in [true, false] {
+        let fixture = Fixture::new();
+        let root = fixture.moved_to("root").await;
+        let copy = fixture.root("copy");
+        copy_root(&root, &copy);
+        let target = fixture.root("target");
+        fixture.waiting_rename(&root, &target).await;
+        let record = fixture.record();
+        let replacement = if adopting {
+            copy.clone()
+        } else {
+            fixture.root("new")
+        };
+
+        let taken_over = cancelled_once_locked(|cancelled| {
+            let termination = cancelled.map(drop);
+            let (fixture, replacement) = (&fixture, &replacement);
+            async move {
+                if adopting {
+                    fixture.adopt_with(replacement, termination).await
+                } else {
+                    fixture.abandon_with(replacement, termination).await
+                }
+            }
+        })
+        .await;
+
+        assert!(
+            taken_over.expect_err("cancelled").is_cancelled(),
+            "adopting: {adopting}"
+        );
+        assert_eq!(fixture.record(), record, "adopting: {adopting}");
+        assert_eq!(
+            fixture.leftovers(),
+            Leftovers::default(),
+            "adopting: {adopting}"
+        );
+    }
+}
+
+/// Each takeover whose call is cancelled by the time it holds its locks, with each poll of its
+/// termination after the cancel, within the task's budget of the runtime, made with that budget
+/// spent, fails with nothing changed: no move record, the setting as it was, the root where it was
+/// or nothing at an abandon's target, and no leftover listed.
+#[tokio::test]
+async fn each_takeover_of_a_cancelled_call_with_its_budget_spent_changes_nothing() {
+    for adopting in [false, true] {
+        let fixture = Fixture::new();
+        let root = fixture.moved_to("root").await;
+        let target = if adopting {
+            let copy = fixture.root("copy");
+            copy_root(&root, &copy);
+            copy
+        } else {
+            std::fs::rename(&root, fixture.root("away")).expect("lose the volume");
+            fixture.root("new")
+        };
+        let setting = fixture.setting();
+        let availability = fixture.availability();
+        let call = Cancellation::new();
+        call.cancel();
+        let termination = call_termination_with_budget_spent(call.clone());
+        let (fixture, target, exclusive) = (&fixture, &target, &fixture.exclusive());
+
+        let taken_over = LORE_CONTEXT
+            .scope(
+                cancellable_execution_in(fixture.stores.path(), call),
+                async move {
+                    if adopting {
+                        adopt(fixture.global(), target, exclusive, termination, |_| {}).await
+                    } else {
+                        abandon(fixture.global(), target, exclusive, termination, |_| {}).await
+                    }
+                },
+            )
+            .await;
+
+        assert!(
+            taken_over.expect_err("cancelled").is_cancelled(),
+            "adopting: {adopting}"
+        );
+        assert!(fixture.record().is_none(), "adopting: {adopting}");
+        assert_eq!(fixture.setting(), setting, "adopting: {adopting}");
+        assert_eq!(fixture.availability(), availability, "adopting: {adopting}");
+        assert_eq!(
+            target.exists(),
+            adopting,
+            "only the adopted copy is at the target"
+        );
+        assert_eq!(
+            fixture.leftovers(),
+            Leftovers::default(),
+            "adopting: {adopting}"
+        );
+    }
+}
+
+/// An abandon whose termination, the wait for the command line's signal, is ready by the time the
+/// abandon is ready to write, though each poll of it within the task's budget of the runtime is
+/// made with that budget spent and answers pending, fails with nothing changed in a call that is
+/// not cancelled: no move record, the setting as it was, the root where it was, nothing at the
+/// target, and no leftover listed.
+#[tokio::test]
+async fn an_abandon_ended_by_the_signal_with_its_budget_spent_changes_nothing() {
+    let fixture = Fixture::new();
+    let root = fixture.moved_to("root").await;
+    std::fs::rename(&root, fixture.root("away")).expect("lose the volume");
+    let target = fixture.root("new");
+    let setting = fixture.setting();
+    let availability = fixture.availability();
+
+    let abandoned = fixture
+        .abandon_with(&target, signal_termination_with_budget_spent())
+        .await;
+
+    assert!(abandoned.expect_err("ended").is_cancelled());
+    assert!(fixture.record().is_none());
+    assert_eq!(fixture.setting(), setting);
+    assert_eq!(fixture.availability(), availability);
+    assert!(!target.exists(), "nothing is made at the target");
     assert_eq!(fixture.leftovers(), Leftovers::default());
 }
 

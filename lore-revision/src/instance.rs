@@ -67,7 +67,11 @@ use crate::repository::RepositoryConfig;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryContextCreationArgs;
 use crate::repository::VfsType;
+use crate::runtime::CancellationCheck;
+use crate::runtime::NoCancel;
 use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
+use crate::runtime::unless_cancelled;
 use crate::store::ReadConsistency;
 use crate::util::config::LoadError;
 use crate::util::in_use::is_free;
@@ -411,14 +415,25 @@ async fn remove_instance_keys(
     true
 }
 
+/// What [`remove_lost_registrations`] did.
+#[derive(Default)]
+struct LostRemoval {
+    /// How many registrations it removed.
+    removed: usize,
+    /// How many removals the store failed.
+    failed_removals: usize,
+    /// Set where a cancel of the call stopped it before it went through every registration.
+    stopped: Option<Cancelled>,
+}
+
 /// Zero each of the `lost` registrations ([`Registrations::lost`]) that still holds the value it
 /// was listed with, so one written again since the listing stays, then, outside a dry run,
 /// register the instance of `repository` again where it has a non-zero id and a path and its key
 /// holds no registration or fails to load. The anchors of a removed registration stay behind, since
-/// only its blob names the instance id they derive from. Answers how many it removed and how many
-/// removals the store failed, or `None` where the repository can't write, and warns of each failed
-/// removal and of a failed registration. A cancel of the call it serves, checked before each
-/// removal, removes no more registrations; the instance is still registered again.
+/// only its blob names the instance id they derive from. Answers what it did, or `None` where the
+/// repository can't write, and warns of each failed removal and of a failed registration. A cancel
+/// of the call it serves, checked before each removal, removes no more registrations and is
+/// answered with those removed; the instance is still registered again.
 ///
 /// The registration is stored without [`register_instance`], which lists the registrations again.
 /// Any other registration at the path stays until a prune.
@@ -427,12 +442,12 @@ async fn remove_instance_keys(
 async fn remove_lost_registrations(
     repository: &Arc<RepositoryContext>,
     lost: &[(Hash, Hash)],
-) -> Option<(usize, usize)> {
+) -> Option<LostRemoval> {
     let handle = repository.try_write_mutable_store()?;
-    let mut removed = 0usize;
-    let mut failed = 0usize;
+    let mut removal = LostRemoval::default();
     for &(key, value) in lost {
-        if check_cancelled().is_err() {
+        if let Err(cancelled) = check_cancelled() {
+            removal.stopped = Some(cancelled);
             break;
         }
         match handle
@@ -445,10 +460,10 @@ async fn remove_lost_registrations(
             )
             .await
         {
-            Ok(held) if held == value => removed += 1,
+            Ok(held) if held == value => removal.removed += 1,
             Ok(_) => {}
             Err(err) => {
-                failed += 1;
+                removal.failed_removals += 1;
                 lore_warn!(
                     "Failed to remove an instance registration whose data is missing from the \
                      local store or malformed: {err}"
@@ -476,26 +491,31 @@ async fn remove_lost_registrations(
             repository.instance_id
         );
     }
-    Some((removed, failed))
+    Some(removal)
 }
 
 /// Remove the `lost` registrations with [`remove_lost_registrations`], where there are any, and
-/// warn of each kind left in place: the lost ones not removed, and the `failed` ones
-/// ([`Registrations::failed`]). Answers how many it removed, or `None` where it wrote nothing:
-/// there were none, or the repository can't write.
+/// warn of each kind left in place: the lost ones the store failed to remove, or every lost one
+/// where the repository can't write, and the `failed` ones ([`Registrations::failed`]). Answers
+/// what the removal did, or `None` where it wrote nothing: there were none, or the repository can't
+/// write.
 async fn remove_lost_and_warn(
     repository: &Arc<RepositoryContext>,
     lost: &[(Hash, Hash)],
     failed: usize,
-) -> Option<usize> {
+) -> Option<LostRemoval> {
     let removal = if lost.is_empty() {
         None
     } else {
         Box::pin(remove_lost_registrations(repository, lost)).await
     };
-    let (removed, left_out) = removal.unwrap_or((0, lost.len()));
-    warn_left_out(left_out, failed);
-    removal.map(|_| removed)
+    warn_left_out(
+        removal
+            .as_ref()
+            .map_or(lost.len(), |removal| removal.failed_removals),
+        failed,
+    );
+    removal
 }
 
 /// Whether classifying a registration read its instance's VFS, and what the read answered.
@@ -561,6 +581,16 @@ enum StaleReport {
     Return,
 }
 
+/// The registrations [`reconcile_instances`] found, and where a cancel stopped it.
+struct Reconciled {
+    live: Vec<LiveInstance>,
+    stale: Vec<StaleInstance>,
+    /// Set where a cancel of the call stopped the removal of the lost registrations or the retiring
+    /// before it went through every registration: the live and stale ones are then those it went
+    /// through.
+    stopped: Option<Cancelled>,
+}
+
 /// The registrations describing a live checkout, and the stale ones `report`
 /// asks for, retiring those `policy` covers. Classification uses the external
 /// root `state`. Each registration carries its [`VfsRead`].
@@ -577,15 +607,22 @@ enum StaleReport {
 /// it removed as a [`StaleInstance::lost`]; it warns of the others, and of the
 /// lost ones it doesn't remove because it can't write or the store fails the
 /// removal.
+///
+/// Under [`RetirePolicy::Stale`] a cancel of the call is taken before each removal of a lost
+/// registration, before each registration is classified, and before each retirement, once the
+/// registration is classified and its anchor state read: each registration is removed or retired
+/// whole or not at all, the one being read when the cancel arrives is neither retired nor returned,
+/// and the removed and retired ones are flushed and returned as for a run to the end.
 async fn reconcile_instances(
     repository: &Arc<RepositoryContext>,
     state: &RootState,
     policy: RetirePolicy,
     report: StaleReport,
-) -> Result<(Vec<LiveInstance>, Vec<StaleInstance>), InstanceError> {
+) -> Result<Reconciled, InstanceError> {
     let mut stale = Vec::new();
     let retire = matches!(policy, RetirePolicy::Stale);
-    let (instances, mut retired_any) = {
+    let cancellation = CancellationCheck::current();
+    let (instances, mut retired_any, mut stopped) = {
         let Registrations {
             instances,
             lost,
@@ -593,21 +630,27 @@ async fn reconcile_instances(
         } = registrations(repository)
             .await
             .forward::<InstanceError>("listing registered instances")?;
-        let removed = if retire {
+        let removal = if retire {
             remove_lost_and_warn(repository, &lost, failed).await
         } else {
             warn_left_out(lost.len(), failed);
             None
         };
+        let wrote = removal.is_some();
+        let LostRemoval {
+            removed, stopped, ..
+        } = removal.unwrap_or_default();
         if report == StaleReport::Return {
-            stale.extend(
-                std::iter::repeat_with(StaleInstance::lost).take(removed.unwrap_or_default()),
-            );
+            stale.extend(std::iter::repeat_with(StaleInstance::lost).take(removed));
         }
-        (instances, removed.is_some())
+        (instances, wrote, stopped)
     };
     let mut live = Vec::with_capacity(instances.len());
     for instance in instances {
+        if retire && let Err(cancelled) = cancellation.check() {
+            stopped = Some(cancelled);
+            break;
+        }
         if instance.instance_id == repository.instance_id || instance.instance_id.is_zero() {
             live.push(LiveInstance {
                 metadata: instance,
@@ -631,6 +674,10 @@ async fn reconcile_instances(
                 retired_anchors =
                     Some(instance_anchor_state(repository, instance.instance_id).await);
             }
+            if let Err(cancelled) = cancellation.check() {
+                stopped = Some(cancelled);
+                break;
+            }
             lore_debug!(
                 "Retiring {staleness:?} instance {} registered at {}",
                 instance.instance_id,
@@ -650,7 +697,11 @@ async fn reconcile_instances(
     if retired_any && let Err(err) = repository.flush(FlushOptions::default()).await {
         lore_warn!("Failed to flush the retired instance registrations: {err}");
     }
-    Ok((live, stale))
+    Ok(Reconciled {
+        live,
+        stale,
+        stopped,
+    })
 }
 
 /// The registration that the blob `metadata` holds. A missing or corrupt field reads as its
@@ -822,7 +873,7 @@ pub async fn instances_on_branch(
     target_branch: crate::lore::BranchId,
 ) -> Result<Vec<InstanceMetadata>, InstanceError> {
     let state = resolve().forward::<InstanceError>("resolving the external root")?;
-    let (live, _stale) = reconcile_instances(
+    let Reconciled { live, .. } = reconcile_instances(
         repository,
         &state,
         RetirePolicy::Nothing,
@@ -2276,7 +2327,7 @@ async fn send_stale_instance_event(
 /// instances.
 pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), InstanceError> {
     let state = resolve().forward::<InstanceError>("resolving the external root")?;
-    let (live, stale) = reconcile_instances(
+    let Reconciled { live, stale, .. } = reconcile_instances(
         &repository,
         &state,
         RetirePolicy::Nothing,
@@ -2332,28 +2383,35 @@ pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), Ins
 /// registration it removes, [`InstanceStaleness::Lost`] for one whose data is
 /// missing or malformed, and answers their count. For a removed instance whose VFS
 /// can't be read, sends the same warnings as [`instance_list`].
+///
+/// A cancel of the call is taken before each removal of a registration whose data is missing or
+/// malformed, before each registration is classified, and before each removal of a stale one:
+/// each registration is removed or kept, a stale one with its anchors. A cancelled prune still
+/// flushes the removals it made and sends their events, then fails with `Cancelled`.
 pub async fn instance_prune(repository: Arc<RepositoryContext>) -> Result<u32, InstanceError> {
     if repository.try_write_token().is_none() {
         return Err(WriteRequired.into());
     }
     let state = resolve().forward::<InstanceError>("resolving the external root")?;
-    let (_live, stale) = reconcile_instances(
+    let Reconciled { stale, stopped, .. } = reconcile_instances(
         &repository,
         &state,
         RetirePolicy::Stale,
         StaleReport::Return,
     )
     .await?;
-    if stale.is_empty() {
-        return Ok(0);
+    if !stale.is_empty() {
+        let sources = vfs_sources(&state);
+        let mut unreadable = UnreadableInRoot::default();
+        for entry in &stale {
+            send_stale_instance_event(&repository, &sources, &mut unreadable, entry).await;
+        }
+        unreadable.warn();
     }
-    let sources = vfs_sources(&state);
-    let mut unreadable = UnreadableInRoot::default();
-    for entry in &stale {
-        send_stale_instance_event(&repository, &sources, &mut unreadable, entry).await;
+    match stopped {
+        Some(cancelled) => Err(cancelled.into()),
+        None => Ok(u32::try_from(stale.len()).unwrap_or(u32::MAX)),
     }
-    unreadable.warn();
-    Ok(u32::try_from(stale.len()).unwrap_or(u32::MAX))
 }
 
 /// Remove each registration whose data is missing from the local store or malformed, as
@@ -2361,7 +2419,8 @@ pub async fn instance_prune(repository: Arc<RepositoryContext>) -> Result<u32, I
 /// where it has no registration. Emits a `RepositoryInstance` event for each registration it
 /// removes, as [`InstanceStaleness::Lost`], and answers their count. In a dry run, emits the same
 /// events and removes and registers nothing. A cancel of the call it serves stops it before the
-/// next removal; it still flushes and sends the events of those it removed.
+/// next removal; it still flushes and sends the events of those it removed, then fails with
+/// `Cancelled`.
 ///
 /// It classifies no registration by what its path holds, so it removes none that names an
 /// instance: an instance whose path this machine doesn't see, such as one in another
@@ -2377,7 +2436,10 @@ pub(crate) async fn remove_lost_instances(
     let Registrations { lost, failed, .. } = registrations(&repository)
         .await
         .forward::<InstanceError>("listing registered instances")?;
-    let Some(removed) = remove_lost_and_warn(&repository, &lost, failed).await else {
+    let Some(LostRemoval {
+        removed, stopped, ..
+    }) = remove_lost_and_warn(&repository, &lost, failed).await
+    else {
         return Ok(0);
     };
     if let Err(err) = repository.flush(FlushOptions::default()).await {
@@ -2399,12 +2461,20 @@ pub(crate) async fn remove_lost_instances(
             ),
         );
     }
-    Ok(u32::try_from(removed).unwrap_or(u32::MAX))
+    match stopped {
+        Some(cancelled) => Err(cancelled.into()),
+        None => Ok(u32::try_from(removed).unwrap_or(u32::MAX)),
+    }
 }
 
 /// Update the current instance's metadata path to match the working directory.
 /// A registration another instance left at that path stays until a prune.
+///
+/// A cancel of the call is taken before the registration is written, which leaves the
+/// registration as it was; the registration is written whole.
 pub async fn update_path(repository: Arc<RepositoryContext>) -> Result<(), InstanceError> {
+    check_cancelled()?;
+    let _registering = no_cancel();
     let current_path = repository.path_for_display().to_string();
     register_instance(&repository, repository.instance_id, &current_path)
         .await
@@ -2728,15 +2798,20 @@ async fn require_free_aside_path(aside: &Path) -> Result<(), InstanceError> {
 }
 
 /// Remove the registration of the instance at `path`: open it as a repository, as a command run
-/// from there would, and remove its keys from the registry.
-async fn deregister_instance_at(path: &Path, instance_id: InstanceId) -> Result<(), InstanceError> {
+/// from there would, and remove its keys from the registry. Answers the guard
+/// [`deregister_instance`] answers.
+async fn deregister_instance_at(
+    path: &Path,
+    instance_id: InstanceId,
+) -> Result<NoCancel, InstanceError> {
     deregister_instance(open_instance_at(path).await?, instance_id).await
 }
 
 /// Open the instance at `path` as a repository, as a command run from there would, to remove its
-/// registration with [`deregister_instance`].
+/// registration with [`deregister_instance`]. A cancel of the call is taken while it waits for
+/// another call of the process that writes to the instance, or for the instance's stores.
 async fn open_instance_at(path: &Path) -> Result<Arc<RepositoryContext>, InstanceError> {
-    let token = crate::repository::RepositoryWriteToken::acquire(path).await;
+    let token = unless_cancelled(crate::repository::RepositoryWriteToken::acquire(path)).await?;
     crate::repository::load_and_connect_with_token(
         path,
         crate::repository::RepositoryAccess::ReadWrite,
@@ -2747,18 +2822,25 @@ async fn open_instance_at(path: &Path) -> Result<Arc<RepositoryContext>, Instanc
 }
 
 /// Remove the registration of `instance_id` from `repository`, the instance opened by
-/// [`open_instance_at`], and close it again.
+/// [`open_instance_at`], and close it again. A cancel of the call is taken before the removal
+/// starts, and from there on none: the registration and the anchors are removed and flushed
+/// together. Answers the guard that keeps the call from taking a cancel, which the caller holds to
+/// the end of the call.
+#[lore_macro::test_pub]
 async fn deregister_instance(
     repository: Arc<RepositoryContext>,
     instance_id: InstanceId,
-) -> Result<(), InstanceError> {
+) -> Result<NoCancel, InstanceError> {
+    check_cancelled()?;
+    let deregistering = no_cancel();
     if !remove_instance_keys(&repository, instance_id).await {
         return Err(WriteRequired.into());
     }
     repository
         .flush(FlushOptions::default())
         .await
-        .forward_any::<InstanceError>("failed to flush the instance removal")
+        .forward_any::<InstanceError>("failed to flush the instance removal")?;
+    Ok(deregistering)
 }
 
 /// Delete the current instance: remove its registration, unmount it (an SWFS or FUSE instance, in
@@ -2778,6 +2860,14 @@ async fn deregister_instance(
 /// In a dry run (the global `dry_run` flag), checks everything a delete would need and emits
 /// events describing what would be deleted, without performing any changes.
 ///
+/// A cancel of the call is taken before the first change, while the delete waits to open the
+/// instance to deregister it, and once it is open, just before the removal of the registration:
+/// the instance is then whole and keeps any registration it had. A stop before the delete removes
+/// the registration may follow the changes that opening an instance for writing makes, such as
+/// moving legacy file-based anchors to the new records. From the removal of the registration, or
+/// the deletion of the files where the registry is in the instance directory, the delete takes no
+/// cancel. Its length then grows with the instance's files, which the deletion removes.
+///
 /// The caller opens the repository without its stores or directory lock, so that this function
 /// controls when they are held.
 pub async fn instance_delete(repository: Arc<RepositoryContext>) -> Result<(), InstanceError> {
@@ -2787,13 +2877,13 @@ pub async fn instance_delete(repository: Arc<RepositoryContext>) -> Result<(), I
 /// [`instance_delete`] with the step that deregisters the instance supplied by the caller, so a
 /// failed deregistration can be tested.
 ///
-/// `deregister` removes the registration of the instance at a path, as
-/// [`deregister_instance_at`] does. A FUSE instance, opened before it is unmounted, is
-/// deregistered through that opened repository instead.
+/// `deregister` removes the registration of the instance at a path and answers the guard the
+/// delete holds to its end, as [`deregister_instance_at`] does. A FUSE instance, opened before it
+/// is unmounted, is deregistered through that opened repository instead.
 #[lore_macro::test_pub]
 async fn instance_delete_with(
     repository: Arc<RepositoryContext>,
-    deregister: impl AsyncFn(&Path, InstanceId) -> Result<(), InstanceError>,
+    deregister: impl AsyncFn(&Path, InstanceId) -> Result<NoCancel, InstanceError>,
 ) -> Result<(), InstanceError> {
     let dry_run = crate::lore::execution_context().globals().dry_run();
     let instance_id = repository.instance_id;
@@ -2872,6 +2962,8 @@ async fn instance_delete_with(
     } else {
         None
     };
+    check_cancelled()?;
+    let mut taking_no_cancel = None;
     for &phase in phases {
         LoreEvent::RepositoryInstanceDeleteProgress(
             LoreRepositoryInstanceDeleteProgressEventData { phase },
@@ -2885,17 +2977,17 @@ async fn instance_delete_with(
                         Some(repository) => deregister_instance(repository, instance_id).await,
                         None => deregister(Path::new(&path), instance_id).await,
                     };
-                    if vfs == VfsType::Fuse {
+                    taking_no_cancel = Some(if vfs == VfsType::Fuse {
                         // Unmounted by now, and still registered, so a start mounts it again.
                         deregistered.forward_with::<InstanceError, _>(|| {
                             format!(
                                 "deregistering the unmounted instance, which the service mounts \
                                  at {path} again when it restarts"
                             )
-                        })?;
+                        })?
                     } else {
-                        deregistered?;
-                    }
+                        deregistered?
+                    });
                 }
             }
             LoreRepositoryInstanceDeletePhase::Unmounting => {
@@ -2909,6 +3001,7 @@ async fn instance_delete_with(
                 }
             }
             LoreRepositoryInstanceDeletePhase::DeletingFiles => {
+                taking_no_cancel.get_or_insert_with(no_cancel);
                 delete_instance_files(vfs, shared_store, &path, &directory, &aside).await?;
             }
         }
@@ -3188,6 +3281,13 @@ async fn remove_created_parents(created: &[PathBuf]) {
 /// In a dry run (the global `dry_run` flag), checks everything a move would need and reports it
 /// without moving or registering anything.
 ///
+/// A cancel of the call is taken only before the move creates the first directory above its
+/// target: the instance is then where it was. From there the move takes no cancel, so the new
+/// path is recorded, or the move undone, as for a move run to its end. Its length then holds the
+/// rename, retried while the instance's files are in use, the open of the instance at its new
+/// path, which waits for another call or process holding its stores, and the registration, which
+/// lists every registration of the store.
+///
 /// The caller opens the repository without its stores or directory lock. Windows cannot rename a
 /// directory that has files open in it, and the stores and lock are files in the instance
 /// directory.
@@ -3284,6 +3384,8 @@ async fn instance_move_with(
         return Ok(());
     }
 
+    check_cancelled()?;
+    let _moving = no_cancel();
     create_parents(&missing, target_path).await?;
     if let Err(error) = move_instance(vfs, instance_id, &source_path, target_path).await {
         remove_created_parents(&missing).await;
@@ -3672,6 +3774,9 @@ async fn remove_leftover_clones(destination: &Path, own: &Path) {
         }
     };
     for in_progress in leftovers.into_iter().filter(|path| path != own) {
+        if check_cancelled().is_err() {
+            return;
+        }
         let removing = removing_path(&in_progress);
         // Checked before the lock is taken too, so a directory no clone left gets no lock file.
         if !is_present(&removing).await && !is_marked_in_progress(&in_progress).await {
@@ -3742,6 +3847,11 @@ async fn remove_clone_directory(path: &Path, aside: Option<&Path>, left_by: &str
 /// instance on a local store, since the clone's anchors and registration would be written to the
 /// source's own store, with [`InstanceError::NotSupported`].
 ///
+/// A cancel of the call is taken before the checks, before the walk that answers how the instance
+/// can be cloned lists each batch of at most 256 entries of one directory, and before the plan
+/// removes each in-progress directory; a cancel fails the plan before the walk, or ends the walk,
+/// and otherwise [`instance_clone`] stops at its first check.
+///
 /// In a dry run (the global `dry_run` flag), stops there and returns `None`. Otherwise removes
 /// the in-progress directories interrupted clones to the destination left, and returns the plan,
 /// holding the lock of its own in-progress directory: for a virtual clone, its external
@@ -3768,6 +3878,7 @@ async fn instance_clone_plan_with(
     target_path: &str,
     allow_copy: bool,
 ) -> Result<Option<InstanceClonePlan>, InstanceError> {
+    check_cancelled()?;
     let dry_run = crate::lore::execution_context().globals().dry_run();
     let instance_id = repository.instance_id;
     let source = repository.require_path()?.to_path_buf();
@@ -3926,6 +4037,11 @@ async fn instance_clone_plan_with(
 /// less than its kept time vouches for, as after any copy the system has not written out. A failure
 /// names the in-progress directory and leaves it for [`instance_clone_finish`] to remove.
 ///
+/// A cancel of the call is taken before the records are written back, before the copy, between two
+/// entries of the copy, and before the copy is placed: the failure path then leaves the copy for
+/// [`instance_clone_finish`] to remove. Placing the copy, from its anchors to its registration,
+/// takes no cancel.
+///
 /// The caller holds the instance's repository lock alone, and with it the store's locks, for
 /// the whole call (see [`crate::repository::load_and_connect_exclusive`]), so no other command
 /// that opens the instance's store changes the instance while it is cloned.
@@ -3965,6 +4081,7 @@ async fn instance_clone_with(
         .await
         .forward_with::<InstanceError, _>(context)?;
 
+    check_cancelled()?;
     send_clone_progress(
         LoreRepositoryInstanceClonePhase::WritingRecords,
         "",
@@ -3976,6 +4093,7 @@ async fn instance_clone_with(
         .map_err(|err| clone_io_failure(err, "writing the modified-time records back"))
         .forward_with::<InstanceError, _>(context)?;
 
+    check_cancelled()?;
     send_clone_progress(
         LoreRepositoryInstanceClonePhase::Copying,
         "",
@@ -3988,6 +4106,8 @@ async fn instance_clone_with(
         .await
         .forward_with::<InstanceError, _>(context)?;
 
+    check_cancelled()?;
+    let _placing = no_cancel();
     send_clone_progress(LoreRepositoryInstanceClonePhase::Registering, "", stats);
     if plan.vfs == VfsType::Fuse {
         place_virtual_clone(&repository, plan, anchors, register)
@@ -4454,17 +4574,31 @@ async fn copy_instance_directory(
 }
 
 /// Awaits `clone`, sending a `Copying` progress event with the counts of `progress` each event
-/// interval the call's globals set, until it ends.
+/// interval the call's globals set, until it ends. A cancel of the call stops the copy through
+/// `progress`, which each of its threads reads before its next entry, and the copy is awaited to
+/// its end: a copy that fails once stopped answers `Cancelled`, chained from that failure, and one
+/// that ended before it stopped answers as it does.
 async fn report_copy_progress<T>(
-    mut clone: std::pin::Pin<&mut impl Future<Output = T>>,
+    mut clone: std::pin::Pin<&mut impl Future<Output = Result<T, InstanceCloneError>>>,
     progress: &crate::fs::walk::Progress,
-) -> T {
+) -> Result<T, InstanceCloneError> {
     let mut each_interval =
         tokio::time::interval(crate::lore::execution_context().globals().event_interval());
     each_interval.tick().await;
+    let mut cancelled = std::pin::pin!(unless_cancelled(std::future::pending::<()>()));
+    let mut stopped = false;
     loop {
         tokio::select! {
-            done = &mut clone => return done,
+            done = &mut clone => return match done {
+                Err(err) if stopped => Err(InstanceCloneError::Cancelled(
+                    Cancelled.chain_err_from(err, "copying the instance, stopped by a cancel"),
+                )),
+                done => done,
+            },
+            _ = &mut cancelled, if !stopped => {
+                progress.stop();
+                stopped = true;
+            }
             _ = each_interval.tick() => send_clone_progress(
                 LoreRepositoryInstanceClonePhase::Copying,
                 "",
