@@ -114,6 +114,16 @@ LORE_USE_SERVICE = "0"
 # a different build than the one being run.
 LORE_SERVICE_SOCKET = "lore_service-cargo"
 
+# Reproducible MASM objects on Windows: without this, ml64 stamps every object it
+# assembles with the build time. blake3's build script assembles its SIMD code
+# with ml64 through the cc crate, so its rlib differs on every build, and sccache,
+# which hashes each --extern rlib whole, misses every binary, test, example and
+# build script that links blake3. cc passes ml64 no option for this, and ml64
+# reads its default options from ML. Only ml and ml64 read ML, so it does nothing
+# on other platforms. Set without `force`, so a value already in the environment
+# still wins.
+ML = "-Brepro"
+
 [alias]
 # Runs the unit test suite with its test binaries in parallel, within one thread budget:
 # `cargo unit [cargo test options] [TESTNAME] [-- libtest options]`. See lore-test-launcher.
