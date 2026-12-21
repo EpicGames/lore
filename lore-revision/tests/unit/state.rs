@@ -4857,6 +4857,7 @@ async fn a_listed_file_below_a_deleted_directory_that_no_move_pairs_is_deleted()
             dry_run: false,
             merge_current: None,
             stats: Arc::default(),
+            cancellation: lore_revision::runtime::CancellationCheck::current(),
         });
         let deleted = lore_revision::fs::realize::realize_changes_delete(
             &context,

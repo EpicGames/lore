@@ -188,7 +188,7 @@ async fn instance_waiting_for_its_connect() -> (Arc<RepositoryContext>, TempDir)
         .scope(setup_test_execution(), committed_repository("", &[]))
         .await;
     (
-        reopened_over(&repository, &tempdir, never_connecting()),
+        reopened_over(&repository, tempdir.path(), never_connecting()),
         tempdir,
     )
 }

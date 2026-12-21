@@ -887,10 +887,12 @@ async fn the_sweep_stops_a_clone_forced_over_an_instance_at_each_of_its_checks()
 
 /// Where a call that clones [`ROOT_FILE`] and the files it depends on checks: before it resolves
 /// the repository, loads its metadata, creates the instance, resolves the revision, loads the
-/// revision's state, opens a session with the remote and once its files are written; before the
-/// root file and each of its two dependencies it walks, and before each dependency it follows;
-/// before each of the three files it writes; and between the fragments of the large file.
+/// revision's state, opens a session with the remote and once its files are written; before it
+/// reads the root file; before the root file and each of its two dependencies it walks, and before
+/// each dependency it follows; before each of the three files it writes; and between the fragments
+/// of the large file.
 const DEPENDENCY_CLONE_CHECKS: &[(&str, usize)] = &[
+    ("lore-revision/src/dependency/resolve.rs", 1),
     ("lore-revision/src/repository/clone.rs", 15),
     ("lore-storage/src/defragment.rs", 18),
 ];

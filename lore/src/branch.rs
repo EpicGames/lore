@@ -1138,7 +1138,7 @@ fn switch_local(
     args: LoreBranchSwitchArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1158,7 +1158,7 @@ fn switch_local(
 
             repository::branch_switch(repository, &token, branch, options).await
         },
-    )
+    ))
 }
 
 #[repr(C)]

@@ -851,7 +851,7 @@ fn sync_local(
     args: LoreRevisionSyncArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -894,7 +894,7 @@ fn sync_local(
 
             sync::sync_boxed(repository, &token, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for bisecting the revision range between two revisions.

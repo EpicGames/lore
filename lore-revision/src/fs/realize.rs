@@ -23,6 +23,7 @@ use crate::change;
 use crate::change::NodeChange;
 use crate::change::NodeChangeState;
 use crate::dependency;
+use crate::errors::Cancelled;
 use crate::errors::LocalModifications;
 use crate::errors::WriteRequired;
 use crate::event;
@@ -72,6 +73,7 @@ use crate::revision::sync::SyncOptions;
 use crate::revision::sync::SyncRealizeStats;
 use crate::revision::sync::SyncVerifyArgs;
 use crate::revision::sync::SyncVerifyStats;
+use crate::runtime::CancellationCheck;
 use crate::stage;
 use crate::state;
 use crate::state::FoundNode;
@@ -106,6 +108,12 @@ use crate::util::path::sorted_holds_below;
 /// A reset diffs the working tree against the target state instead. That walk asks the target
 /// context's view alone and reads the current state through the context beside it, so the pair
 /// carries one view however many are passed here.
+///
+/// A cancel of the call stops it in the walk of the dependencies of its root files and in the
+/// walks that find the changes, before each change it verifies, between two deletes, before each
+/// change it writes, before each entry of a link's tree it clones, and before each directory it
+/// removes or creates once its writes have ended. The writes in flight end first, but for the
+/// write of a file of several fragments, which stops before its next fragment.
 ///
 /// [`InstanceReadOperation::holds_revisions_of`]: crate::fs::filesystem_provider::InstanceReadOperation::holds_revisions_of
 pub async fn realize_state(
@@ -456,6 +464,9 @@ pub struct VerifiedChanges {
 /// content with the other executable bit the change's bit, once no change has refused; otherwise
 /// sets none, and the realize that follows verifies again and sets them.
 ///
+/// A cancel of the call stops it before the next change it verifies and before the next bit it
+/// carries, and it answers `Cancelled` once the verifications in flight have ended.
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 pub fn verify_filesystem_for_changes(
@@ -486,7 +497,12 @@ pub fn verify_filesystem_for_changes(
                 Err(err) => record_verify_failure(&refuse, failure, err),
             }
         };
+        let cancellation = CancellationCheck::current();
         for (index, change) in args.changes.iter().enumerate() {
+            if let Err(cancelled) = cancellation.check() {
+                failure.get_or_insert(cancelled.into());
+                break;
+            }
             lore_spawn!(tasks, {
                 let forward_changes = args.options.forward_changes;
                 let force_hash_check = args.options.force_hash_check;
@@ -600,7 +616,7 @@ const CONCURRENT_CARRIES: usize = 64;
 /// [`CONCURRENT_CARRIES`] futures run together, each taking every so many changes in turn, so the
 /// bits are set in parallel with an allocation per future rather than per file. Every future runs
 /// to its end, or to its own first error, before the first error is answered, so no carry outlives
-/// the call.
+/// the call. A cancel of the call stops each future before its next carry.
 ///
 /// Boxed by its caller: only a verify that found such a file reaches it, and inline it would grow
 /// every verify's future.
@@ -613,10 +629,12 @@ async fn carry_held_modes(
         .iter()
         .filter(|(verdict, _)| *verdict == Verdict::CarryMode);
     let parallel = carried.count().min(CONCURRENT_CARRIES);
+    let cancellation = &CancellationCheck::current();
     let mut carrying: FuturesUnordered<_> = (0..parallel)
         .map(|first| async move {
             for index in (first..changes.len()).step_by(parallel) {
                 if verdicts[index].0 == Verdict::CarryMode {
+                    cancellation.check()?;
                     let change = &changes[index];
                     let held = change.to.mode ^ NodeFileMode::Executable.bits();
                     carry_file_mode(operation, change.path(), held, change.to.mode).await?;
@@ -1897,6 +1915,9 @@ pub struct IncomingChanges {
     by_source: OnceLock<Vec<usize>>,
     deleted_links: OnceLock<Vec<DeletedLink>>,
     writes: OnceLock<Vec<usize>>,
+    /// The cancellation of the call the change set is realized in, which the walks of its deleted
+    /// directories check before each entry.
+    cancellation: CancellationCheck,
 }
 
 /// A link delete of a change set, and the tree it mounts, opened once for every path below it.
@@ -1906,13 +1927,15 @@ struct DeletedLink {
 }
 
 impl IncomingChanges {
-    /// The changes `changes` holds, indexed on the first lookup of each kind.
+    /// The changes `changes` holds, indexed on the first lookup of each kind, for the call the
+    /// current task serves.
     pub fn new(changes: Arc<Vec<NodeChange>>) -> Self {
         Self {
             changes,
             by_source: OnceLock::new(),
             deleted_links: OnceLock::new(),
             writes: OnceLock::new(),
+            cancellation: CancellationCheck::current(),
         }
     }
 
@@ -3046,8 +3069,9 @@ pub async fn verify_filesystem(
 /// walk `directory_changes` of it against the working tree finds local work the delete would lose
 /// ([`holds_local_work`]), or what cannot be read, and answers the failure of a comparison or of
 /// the walk. `incoming` answers for the moves that carry a file out of the directory. Stops at the
-/// next difference where `stats` says another change refused the sync. The walk has ended when this
-/// answers: it is read to its end, or abandoned and waited for.
+/// next difference where `stats` says another change refused the sync, and stops with `Cancelled`
+/// at a cancel of the call. The walk has ended when this answers: it is read to its end, or
+/// abandoned and waited for.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[lore_macro::test_pub]
@@ -3062,6 +3086,10 @@ fn refuse_local_work_below<'a>(
     async move {
         let mut has_modified_file = false;
         loop {
+            if let Err(cancelled) = incoming.cancellation.check() {
+                directory_changes.abandon().await;
+                return Err(cancelled.into());
+            }
             let Some(subchange) = directory_changes.next().await else {
                 break;
             };
@@ -3160,7 +3188,8 @@ impl MergeCurrent {
 /// on.
 ///
 /// `emptied` says which directories the realize removes once its deletes and moves are done, which
-/// it does last ([`remove_emptied_directories`]); with `None` it leaves them to its caller.
+/// it does last ([`remove_emptied_directories`]); with `None` it leaves them to its caller. A cancel
+/// of the call stops it before each directory it removes or creates once its writes have ended.
 ///
 /// `resets` says whether the realize resets the working tree to the revision, replacing the local
 /// work a move meets as a forced realize does ([`RealizeMoves::replaces_local`]).
@@ -3215,6 +3244,7 @@ pub(crate) fn realize_changes<'a>(
             dry_run: writes_nothing,
             merge_current: merge_current.clone(),
             stats: stats.clone(),
+            cancellation: CancellationCheck::current(),
         });
         let kept_directories =
             realize_changes_delete(&delete_context, &changes, kept, subtrees.as_ref()).await?;
@@ -3281,7 +3311,13 @@ pub(crate) fn realize_changes<'a>(
         modify_add_result(producer_result, consumer_result)?;
         drained?;
 
-        remove_directories_moved_out_of(&operation, &changes, kept_directories).await;
+        remove_directories_moved_out_of(
+            &operation,
+            &changes,
+            kept_directories,
+            &delete_context.cancellation,
+        )
+        .await?;
         if let Some(emptied) = emptied
             && !writes_nothing
             && !repository.is_layer()
@@ -3293,15 +3329,22 @@ pub(crate) fn realize_changes<'a>(
                 &RelativePath::new(),
                 emptied,
                 &stats,
+                &delete_context.cancellation,
             )
-            .await;
+            .await?;
             if !repository.is_link()
                 && matches!(
                     emptied,
                     EmptiedDirectories::Excluded | EmptiedDirectories::Reset
                 )
             {
-                create_emptied_kept_directories(&operation, &repository.filter, &changes).await;
+                create_emptied_kept_directories(
+                    &operation,
+                    &repository.filter,
+                    &changes,
+                    &delete_context.cancellation,
+                )
+                .await?;
             }
         }
 
@@ -3315,14 +3358,15 @@ pub(crate) fn realize_changes<'a>(
 /// carries.
 ///
 /// Deletes run before moves, so a directory holding the source of a move still holds it when its
-/// delete runs.
+/// delete runs. A cancel of the call, read from `cancellation`, stops it before the next directory.
 async fn remove_directories_moved_out_of(
     operation: &InstanceOperationImpl,
     changes: &[NodeChange],
     kept: Vec<NodeChange>,
-) {
+    cancellation: &CancellationCheck,
+) -> Result<(), Cancelled> {
     if kept.is_empty() {
-        return;
+        return Ok(());
     }
     let mut moves: Vec<&NodeChange> = changes
         .iter()
@@ -3336,6 +3380,7 @@ async fn remove_directories_moved_out_of(
             .cmp(b.from.mapping.path.as_str())
     });
     for change in kept {
+        cancellation.check()?;
         if sorted_holds_below(
             &moves,
             |moved| moved.from.mapping.path.as_str(),
@@ -3354,6 +3399,7 @@ async fn remove_directories_moved_out_of(
             .send();
         }
     }
+    Ok(())
 }
 
 /// Stages in `state_stage` the directories above the paths of `conflicts`, so that the node a
@@ -3544,6 +3590,9 @@ struct DeleteContext {
     /// What a merge's realize reads the working tree against ([`realize_changes`]).
     merge_current: Option<MergeCurrent>,
     stats: Arc<SyncRealizeStats>,
+    /// The cancellation of the call the deletes are realized in, checked before each delete and
+    /// each entry of the walk of a directory deleted whole.
+    cancellation: CancellationCheck,
 }
 
 /// Where a directory delete that finds the directory holding entries looks for the changes its
@@ -3562,7 +3611,7 @@ enum CaseVariants<'a> {
 
 /// Realizes the deletes `changes` holds, deepest first, and answers the directory deletes that
 /// found their directory holding entries and kept it. A link delete removes its mount but for the
-/// files `kept` names below it.
+/// files `kept` names below it. A cancel of the call stops it before the next delete.
 #[lore_macro::test_pub]
 async fn realize_changes_delete(
     context: &Arc<DeleteContext>,
@@ -3593,6 +3642,7 @@ async fn realize_changes_delete(
     let kept_lowercase = folded_and_sorted(kept);
     let mut kept = Vec::new();
     for change in delete_changes.iter().rev() {
+        context.cancellation.check()?;
         let variants = match subtrees.filter(|_| change.flags.is_subtree()) {
             Some(subtrees) => {
                 kept.extend(
@@ -3628,7 +3678,10 @@ async fn realize_changes_delete(
 /// waits on another, and are reported as they go, in no fixed order. The first that fails to go
 /// stops the walk at the next file it reaches once its task has ended, and is the answer; the files
 /// already deleted stay deleted, as a delete that fails among listed changes leaves the ones before
-/// it. The directories, named by path and node alone, go once their files have, deepest first.
+/// it. A cancel of the call stops the walk at the next entry it reaches, and is the answer once the
+/// deletes in flight have ended. The directories, named by path and node alone, go once their files
+/// have, deepest first, each after a check of the cancel: a cancel leaves that directory and the
+/// ones after it in place, and is the answer.
 /// A directory the working tree no longer holds is walked as well, so the time recorded for each
 /// file below it is cleared and each file is reported.
 ///
@@ -3636,7 +3689,6 @@ async fn realize_changes_delete(
 /// already spawns: inline, it would make every realize as large as its walk, whether or not it
 /// deletes a whole directory.
 #[lore_macro::test_pub]
-#[allow(clippy::while_let_loop)] // Keep the read directory out of the await state.
 async fn realize_subtree_delete(
     context: &Arc<DeleteContext>,
     change: &NodeChange,
@@ -3650,6 +3702,10 @@ async fn realize_subtree_delete(
     let mut tasks = JoinSet::new();
     let mut failure = None;
     loop {
+        if let Err(cancelled) = context.cancellation.check() {
+            failure.get_or_insert(cancelled.into());
+            break;
+        }
         let Some(below) = expansion.next().await else {
             break;
         };
@@ -3702,6 +3758,7 @@ async fn realize_subtree_delete(
     let mut kept = Vec::new();
     let mut reader = directories.into_rev_reader();
     loop {
+        context.cancellation.check()?;
         let Some((path, node)) = reader.next() else {
             break;
         };
@@ -4027,6 +4084,7 @@ async fn realize_delete(
         dry_run,
         merge_current,
         stats,
+        ..
     } = context;
     let (dry_run, is_merge) = (*dry_run, merge_current.is_some());
     let state_from = change.from.mapping.state.clone();
@@ -4153,7 +4211,8 @@ pub(crate) enum EmptiedDirectories {
 /// [`EmptiedDirectories::Reset`], and the view has no rule re-including below a directory it
 /// excludes, no excluded directory is on disk to remove, and with no view every directory stays.
 /// Ancestors a change shares with the one before it are gathered once, which sorted changes make
-/// the most of.
+/// the most of. A cancel of the call, read from `cancellation`, stops it before the next directory,
+/// once the progress event owed for those removed has been sent.
 ///
 /// [`InstanceReadOperation::lists_revision_directories`]: crate::fs::filesystem_provider::InstanceReadOperation::lists_revision_directories
 #[lore_macro::test_pub]
@@ -4164,7 +4223,8 @@ pub(crate) async fn remove_emptied_directories(
     floor: &RelativePath,
     emptied: &EmptiedDirectories,
     stats: &Arc<SyncRealizeStats>,
-) {
+    cancellation: &CancellationCheck,
+) -> Result<(), Cancelled> {
     let filter = &repository.filter;
     let keeps_kept = matches!(
         emptied,
@@ -4176,19 +4236,22 @@ pub(crate) async fn remove_emptied_directories(
         _ => filter.view.is_empty(),
     };
     if repository.is_link() || nothing_to_remove {
-        return;
+        return Ok(());
     }
     let mut staying = emptied_directory_candidates(changes, floor);
     if staying.directories.is_empty() {
-        return;
+        return Ok(());
     }
     staying.mark_writes(filter, changes, emptied);
     let mut removed = false;
     let mut next = 0;
-    loop {
+    let stopped = loop {
+        if let Err(cancelled) = cancellation.check() {
+            break Err(cancelled);
+        }
         let index = next;
         let Some((directory, stays)) = staying.directories.get(index) else {
-            break;
+            break Ok(());
         };
         next += 1;
         if *stays {
@@ -4224,10 +4287,11 @@ pub(crate) async fn remove_emptied_directories(
         })
         .send();
         removed = true;
-    }
+    };
     if removed {
         stats.send_progress();
     }
+    stopped
 }
 
 /// Creates each directory a delete or a move's source in `changes` leaves holding nothing in the
@@ -4239,16 +4303,19 @@ pub(crate) async fn remove_emptied_directories(
 /// drops the deletes of entries the view leaves out creates nothing here. A file or link the view
 /// keeps leaves its directory on disk, so its directory isn't looked up; a vacated directory's is,
 /// as it may never have been on disk. A directory a lookup or a create fails for is left as it is.
+/// A cancel of the call, read from `cancellation`, stops it before the next change.
 async fn create_emptied_kept_directories(
     operation: &InstanceOperationImpl,
     filter: &Filter,
     changes: &[NodeChange],
-) {
+    cancellation: &CancellationCheck,
+) -> Result<(), Cancelled> {
     if filter.view.is_empty() || operation.lists_revision_directories() {
-        return;
+        return Ok(());
     }
     let mut previous = RelativePath::new();
     for change in changes {
+        cancellation.check()?;
         let vacated = match change.action {
             change::FileAction::Delete => change.path(),
             _ => match change.move_source() {
@@ -4283,6 +4350,7 @@ async fn create_emptied_kept_directories(
             lore_debug!("Left the emptied directory {directory} uncreated");
         }
     }
+    Ok(())
 }
 
 /// The directories [`remove_emptied_directories`] may remove, deepest first, each marked where it
@@ -4486,16 +4554,18 @@ struct SyncWorkItem {
 }
 
 /// Sends each change that deletes nothing to `tx`, with the node its `to` side names given the
-/// mode `to` states.
+/// mode `to` states. A cancel of the call stops it before the next change.
 async fn sync_discover_modify_add(
     changes: Arc<Vec<NodeChange>>,
     stats: Arc<SyncRealizeStats>,
     tx: mpsc::Sender<SyncWorkItem>,
 ) -> Result<(), SyncError> {
+    let cancellation = CancellationCheck::current();
     for change in changes.as_ref().iter() {
         if change.action == change::FileAction::Delete {
             continue;
         }
+        cancellation.check()?;
 
         let (repository, state_to) = (
             change.to.mapping.repository.clone(),
@@ -4535,7 +4605,7 @@ const MODIFY_ADD_JOINING: &str = "Recursion task failed";
 /// Realizes each change `rx` hands over ([`realize_change_modify_add`]), one after another,
 /// against what `moves` holds for the realize, and answers the first failure once every write it
 /// spawned has ended. A change that fails leaves the others to go on, but once a change, or a write
-/// it has joined, answers `Cancelled`, no further change is taken.
+/// it has joined, answers `Cancelled`, or the call is cancelled, no further change is taken.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -4553,8 +4623,13 @@ fn sync_execute_modify_add(
         let mut tasks = JoinSet::new();
         let mut sync_error = None;
         let mut cancelled = false;
+        let cancellation = CancellationCheck::current();
 
         while !cancelled && let Some(item) = rx.recv().await {
+            if let Err(stopped) = cancellation.check() {
+                sync_error = sync_error.or(Some(stopped.into()));
+                break;
+            }
             let result = realize_change_modify_add(
                 &mut tasks,
                 &mut moves,

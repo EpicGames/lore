@@ -61,6 +61,7 @@ mod served_remote;
 mod staged_changes;
 mod storage;
 mod storage_open;
+mod sync;
 
 /// How many times the sweep tries to stop the call at a site it has not stopped it at before it
 /// gives up: a wait counts only where it is pending, so a run can pass a site without waiting

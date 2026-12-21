@@ -2630,9 +2630,8 @@ pub async fn clone_execute(
 }
 
 /// Records the outcome of a write task: its modified-time entry in `modified_times`, or its
-/// failure, kept in `failure` where none came first and logged unless it is `Cancelled`. A task
-/// that panicked or was aborted fails with an internal error. Answers whether the write failed
-/// with `Cancelled`.
+/// failure ([`keep_failure`]). A task that panicked or was aborted fails with an internal error.
+/// Answers whether the write failed with `Cancelled`.
 #[lore_macro::test_pub]
 fn record_write(
     joined: Result<Result<Option<state::ModifiedTimeEntry>, CloneError>, tokio::task::JoinError>,
@@ -2648,25 +2647,48 @@ fn record_write(
             false
         }
         Ok(None) => false,
-        Err(err) => {
-            let cancelled = err.is_cancelled();
-            if !cancelled {
-                lore_warn!(
-                    "Cloning could not materialize content: {err}\n{}",
-                    err.trace()
-                );
-            }
-            failure.get_or_insert(err);
-            cancelled
-        }
+        Err(err) => keep_failure(err, failure),
     }
+}
+
+/// Records the failure of a task of [`clone_node`] ([`keep_failure`]). A task that panicked or was
+/// aborted fails with an internal error.
+fn record_task(
+    joined: Result<Result<(), CloneError>, tokio::task::JoinError>,
+    failure: &mut Option<CloneError>,
+) {
+    if let Err(err) = joined
+        .map_err(|err| CloneError::internal_with_context(err, "Recursion task failed"))
+        .and_then(|done| done)
+    {
+        keep_failure(err, failure);
+    }
+}
+
+/// Keeps `err` in `failure` where none came first, and logs it as a warning unless it is
+/// `Cancelled`, so each failed attempt is named while the first failure is the answer. Answers
+/// whether `err` is `Cancelled`.
+fn keep_failure(err: CloneError, failure: &mut Option<CloneError>) -> bool {
+    let cancelled = err.is_cancelled();
+    if !cancelled {
+        lore_warn!(
+            "Cloning could not materialize content: {err}\n{}",
+            err.trace()
+        );
+    }
+    failure.get_or_insert(err);
+    cancelled
 }
 
 /// Clones what the directory `node` at `repository_path` holds, where the directory stands.
 /// `states` is the view filter's verdict for `repository_path`, which each child steps from rather
 /// than folding its whole path. A child directory is created for itself only where the view keeps
 /// it, and the revision holds it empty or the view names it ([`filter::Filter::creates_directory`]); any
-/// other is created as the parent of what is written below it.
+/// other is created as the parent of what is written below it. An entry of the directory that
+/// cannot be read, or a cancel of the call, ends the walk before the next entry. The answer comes
+/// once every task the walk spawned has ended: the entry that cannot be read where there is one,
+/// and otherwise the first failure.
+#[lore_macro::test_pub]
 pub(crate) async fn clone_node(
     ctx: CloneContext,
     storage: Arc<lore_transport::StorageSession>,
@@ -2687,13 +2709,27 @@ pub(crate) async fn clone_node(
         StateNodeChildrenWithNameIterator::new(state.clone(), repository.clone(), node)
             .await
             .forward::<CloneError>("Failed to deserialize revision state node block")?;
-    while let Some((child_id, child_node, child_name)) = children
-        .next()
-        .await
-        .forward::<CloneError>("Failed to deserialize revision state node block")?
-    {
+    let cancellation = CancellationCheck::current();
+    loop {
+        if let Err(cancelled) = cancellation.check() {
+            failure.get_or_insert(cancelled.into());
+            break;
+        }
+        let (child_id, child_node, child_name) = match children
+            .next()
+            .await
+            .forward::<CloneError>("Failed to deserialize revision state node block")
+        {
+            Ok(Some(child)) => child,
+            Ok(None) => break,
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        };
         if child_name.is_empty() {
-            return Err(CloneError::internal("Failed to deserialize node name"));
+            failure = Some(CloneError::internal("Failed to deserialize node name"));
+            break;
         }
         // Takes the name by value so its block read lock ends here, rather than reaching the
         // clone of the child below (see NodeNameLock docs).
@@ -2770,42 +2806,19 @@ pub(crate) async fn clone_node(
                     )
                     .await
                 };
-                failure = failure.or(result
-                    .inspect_err(|err| {
-                        lore_warn!(
-                            "Cloning could not materialize content: {err}\n{}",
-                            err.trace()
-                        );
-                    })
-                    .err());
+                if let Err(err) = result {
+                    keep_failure(err, &mut failure);
+                }
             }
         }
 
         while let Some(result) = tasks.try_join_next() {
-            failure = failure.or(result
-                .map_err(|e| CloneError::internal_with_context(e, "Recursion task failed"))
-                .and_then(|r| r)
-                .inspect_err(|err| {
-                    lore_warn!(
-                        "Cloning could not materialize content: {err}\n{}",
-                        err.trace()
-                    );
-                })
-                .err());
+            record_task(result, &mut failure);
         }
     }
 
     while let Some(result) = tasks.join_next().await {
-        failure = failure.or(result
-            .map_err(|e| CloneError::internal_with_context(e, "Recursion task failed"))
-            .and_then(|r| r)
-            .inspect_err(|err| {
-                lore_warn!(
-                    "Cloning could not materialize content: {err}\n{}",
-                    err.trace()
-                );
-            })
-            .err());
+        record_task(result, &mut failure);
     }
 
     match failure {

@@ -3429,6 +3429,7 @@ async fn the_deletes_of_a_realize_hold_no_whole_directory_delete() {
             dry_run: true,
             merge_current: None,
             stats: Arc::default(),
+            cancellation: lore_revision::runtime::CancellationCheck::current(),
         });
         let changes = [change];
         let listed = realize_changes_delete(&context, &changes, &[], Some(&subtrees));
@@ -3465,6 +3466,7 @@ async fn a_file_delete_task_holds_its_change_once() {
             dry_run: true,
             merge_current: None,
             stats: Arc::default(),
+            cancellation: lore_revision::runtime::CancellationCheck::current(),
         });
         let removal = size_of_val(&remove_file(&context, &change, &[]));
         let task = delete_below(context.clone(), change.clone());
@@ -3821,8 +3823,10 @@ async fn directories_left(case: &Removal) -> (Vec<String>, Vec<String>) {
         &RelativePath::new(),
         &case.emptied,
         &Arc::default(),
+        &lore_revision::runtime::CancellationCheck::default(),
     )
-    .await;
+    .await
+    .expect("nothing cancels the removal");
     let attempted = provider.empty_directory_removals.lock().clone();
     (directories_below(dir.path()), attempted)
 }
@@ -4282,8 +4286,10 @@ async fn a_sync_under_one_view_keeps_the_directories_above_a_delete_in_a_linked_
             &RelativePath::new(),
             &EmptiedDirectories::Unplaced,
             &Arc::default(),
+            &lore_revision::runtime::CancellationCheck::default(),
         )
-        .await;
+        .await
+        .expect("nothing cancels the removal");
 
         assert_eq!(
             (
@@ -4357,8 +4363,10 @@ async fn a_view_change_removes_directories_below_a_link_mount_but_not_the_mount(
             &RelativePath::new(),
             &EmptiedDirectories::Target,
             &Arc::default(),
+            &lore_revision::runtime::CancellationCheck::default(),
         )
-        .await;
+        .await
+        .expect("nothing cancels the removal");
 
         assert_eq!(directories_below(dir.path()), [PLUGIN, SOURCE]);
     }))
@@ -4386,8 +4394,10 @@ async fn a_view_change_removes_directories_below_a_layer_mount_but_not_the_mount
             &relative("layer"),
             &EmptiedDirectories::Target,
             &Arc::default(),
+            &lore_revision::runtime::CancellationCheck::default(),
         )
-        .await;
+        .await
+        .expect("nothing cancels the removal");
 
         assert_eq!(directories_below(dir.path()), ["layer"]);
     }))
@@ -4719,6 +4729,192 @@ async fn a_realize_takes_no_change_after_a_write_answers_cancelled() {
         }),
     )
     .await;
+}
+
+/// A realize whose call is cancelled while its last write is held, every change handed over,
+/// removes no directory its deletes emptied and answers `Cancelled`: the delete of `a/b/x.txt`
+/// empties `a/b`, which the view leaves out, and the cancel comes once discovery is complete and
+/// the write of `c-00.txt` has answered.
+#[tokio::test]
+async fn a_realize_cancelled_in_its_last_write_removes_no_emptied_directory() {
+    let call = lore_revision::runtime::Cancellation::new();
+    let execution = crate::helper::cancellable_test_execution(call.clone());
+    Box::pin(
+        lore_base::runtime::LORE_CONTEXT.scope(execution, async move {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-cancelled-last-write-");
+            let mut filter = Filter::default();
+            filter.view.add_exclusion("/a/b/").unwrap();
+            let repository = working_tree_repository_filtered(dir.path(), filter).await;
+            let current = tree_holding(&repository, &["a/b/x.txt"], &[]).await;
+            write_working_files(&repository, &[("a/b/x.txt", b"x")]).await;
+            let mut changes = vec![delete_change(&repository, &current, "a/b/x.txt").await];
+            changes.extend(stored_adds(&repository, &State::new(), "c", 1).await);
+            let (release, released) = tokio::sync::watch::channel(false);
+            let held = Arc::new(tokio::sync::Notify::new());
+            let holding = held.clone();
+            let hook: PathHook = Arc::new(move |call, path| {
+                let holds = call == PathCall::Write && path.as_str() == "c-00.txt";
+                if holds {
+                    holding.notify_one();
+                }
+                let mut released = released.clone();
+                Box::pin(async move {
+                    if holds {
+                        released
+                            .wait_for(|released| *released)
+                            .await
+                            .expect("the release is kept");
+                    }
+                })
+            });
+            let provider = TestFilesystemProvider::reading(dir.path()).with_path_hook(hook);
+            let removals = provider.empty_directory_removals.clone();
+            let operation = provider
+                .begin_operation()
+                .await
+                .expect("the operation begins");
+            let stats = Arc::new(SyncRealizeStats::default());
+
+            let cancelling = async {
+                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    held.notified().await;
+                    while !stats.discovery.complete.load(Ordering::Relaxed) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the last write is held once discovery is complete");
+                call.cancel();
+                release.send_replace(true);
+            };
+            let (realized, ()) = tokio::join!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    Box::pin(realize_changes(
+                        repository.clone(),
+                        operation,
+                        Arc::new(changes),
+                        &[],
+                        None,
+                        None,
+                        false,
+                        None,
+                        Some(&EmptiedDirectories::Target),
+                        false,
+                        stats.clone(),
+                    )),
+                ),
+                cancelling,
+            );
+            let realized = realized.expect("the realize ends");
+
+            let removed = removals.lock().clone();
+            assert!(
+                matches!(realized, Err(SyncError::Cancelled(_)))
+                    && removed.is_empty()
+                    && dir.path().join("a/b").is_dir()
+                    && !dir.path().join("a/b/x.txt").exists(),
+                "{realized:?}, removed {removed:?}"
+            );
+        }),
+    )
+    .await;
+}
+
+/// A delete of a directory deleted as a whole, whose call is cancelled once its walk has made its
+/// last check and while its file deletes are held, answers `Cancelled` once they end and deletes
+/// none of its directories: of `gone`, holding `a.txt` and `sub/b.txt`, it removes both files and
+/// leaves `sub`.
+#[tokio::test]
+async fn a_whole_directory_delete_cancelled_while_its_files_drain_keeps_its_directories() {
+    const ENTRIES: usize = 3;
+    let call = lore_revision::runtime::Cancellation::new();
+    let checks = lore_base::cancellation::test_util::start_sweep(&call, 0);
+    let execution = crate::helper::cancellable_test_execution(call.clone());
+    let dir = lore_base::test_util::TempDir::new("lore-subtree-delete-cancelled-drain-");
+    let stats = Arc::new(SyncRealizeStats::default());
+    let deleted = Box::pin(lore_base::runtime::LORE_CONTEXT.scope(execution, async {
+        let repository = working_tree_repository(dir.path()).await;
+        let current = tree_holding(&repository, &["gone/a.txt", "gone/sub/b.txt"], &[]).await;
+        write_working_files(
+            &repository,
+            &[("gone/a.txt", b"a"), ("gone/sub/b.txt", b"b")],
+        )
+        .await;
+        let (changes, subtrees) = state::diff_collect_subtrees(
+            repository.clone(),
+            current,
+            repository.clone(),
+            State::new(),
+            lore_revision::state::diff::DiffFlags::empty(),
+            FilterMode::Full,
+        )
+        .await
+        .expect("the diff listing subtrees");
+        assert!(
+            changes.len() == 1 && changes[0].flags.is_subtree(),
+            "{changes:?}"
+        );
+        let (walked, cancel) = (checks.clone(), call.clone());
+        let hook: PathHook = Arc::new(move |call, path| {
+            let holds = call == PathCall::Remove && path.as_str().ends_with(".txt");
+            let (walked, cancel) = (walked.clone(), cancel.clone());
+            Box::pin(async move {
+                if holds {
+                    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                        while walk_checks(&walked) <= ENTRIES {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("the walk ends while its file deletes are held");
+                    cancel.cancel();
+                }
+            })
+        });
+        let context = Arc::new(DeleteContext {
+            repository: repository.clone(),
+            operation: TestFilesystemProvider::reading(dir.path())
+                .with_path_hook(hook)
+                .begin_operation()
+                .await
+                .expect("the operation begins"),
+            state_stage: None,
+            dry_run: false,
+            merge_current: None,
+            stats: stats.clone(),
+            cancellation: lore_revision::runtime::CancellationCheck::current(),
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            realize_subtree_delete(&context, &changes[0], &subtrees, &changes, &[]),
+        )
+        .await
+        .expect("the delete ends")
+    }))
+    .await;
+    lore_base::cancellation::test_util::end_sweep(&checks);
+
+    let walked = stats.complete.file_delete_total.load(Ordering::Relaxed);
+    assert!(
+        matches!(deleted, Err(SyncError::Cancelled(_)))
+            && walked == ENTRIES
+            && dir.child("gone/sub").is_dir()
+            && !dir.child("gone/a.txt").exists()
+            && !dir.child("gone/sub/b.txt").exists(),
+        "{deleted:?}, {walked} entries walked, left {:?}",
+        files_below(dir.path().to_path_buf())
+    );
+}
+
+/// How many of the checks `sweep` counted were made in `fs/realize.rs`: while a whole-directory
+/// delete walks, those of its walk, one before each entry and one after the last.
+fn walk_checks(sweep: &lore_base::cancellation::test_util::Sweep) -> usize {
+    sweep
+        .sites()
+        .iter()
+        .filter(|site| site.file().replace('\\', "/").ends_with("fs/realize.rs"))
+        .count()
 }
 
 /// The changes adding `count` files named `{prefix}-{index:02}.txt` below the root of `target`,

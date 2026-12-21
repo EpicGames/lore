@@ -1859,7 +1859,19 @@ pub type LoreBranchSwitchArgs = crate::branch::LoreBranchSwitchArgs;
 
 /// Switch to a different branch and update the working directory.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops where `lore_revision_sync` stops, while it reads the
+/// remote and walks the history to choose the revision it lands on, before it creates locally a
+/// branch only the remote holds, and in a bare switch once it has chosen the revision. A stopped
+/// call leaves what a stopped `lore_revision_sync` leaves, with each branch it created locally
+/// where only the remote held it, a parent before its child, and the name of a branch named by its
+/// ID recorded.
+///
+/// Once past the stop of its sync after the last change, or the stop of a bare switch once it has
+/// chosen its revision, the call runs to its end and completes with its own status: the records of
+/// the sync, then the branch's latest, the anchor, the staged changes, and each layer's branch and
+/// files. That stretch grows as the one of `lore_revision_sync` does, and with the files of the
+/// layers. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1898,7 +1910,19 @@ pub extern "C" fn lore_branch_switch(
 
 /// Asynchronous version of `lore_branch_switch`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops where `lore_revision_sync` stops, while it reads the
+/// remote and walks the history to choose the revision it lands on, before it creates locally a
+/// branch only the remote holds, and in a bare switch once it has chosen the revision. A stopped
+/// call leaves what a stopped `lore_revision_sync` leaves, with each branch it created locally
+/// where only the remote held it, a parent before its child, and the name of a branch named by its
+/// ID recorded.
+///
+/// Once past the stop of its sync after the last change, or the stop of a bare switch once it has
+/// chosen its revision, the call runs to its end and completes with its own status: the records of
+/// the sync, then the branch's latest, the anchor, the staged changes, and each layer's branch and
+/// files. That stretch grows as the one of `lore_revision_sync` does, and with the files of the
+/// layers. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5339,10 +5363,10 @@ pub type LoreRepositoryCloneArgs = crate::repository::LoreRepositoryCloneArgs;
 /// or process to let go of one of its stores, before it resolves the revision to clone and loads
 /// that revision's state, before it opens its session with the remote, while a request to the
 /// remote waits to be sent again after the remote asked it to slow down or while its connection
-/// reconnects, before each directory it walks, each linked tree it enters and each file it starts
-/// to write, between the fragments of a file stored as several fragments, and once its files are
-/// written. A connect the call waited for runs to its end without it, and a later call takes the
-/// connection it established.
+/// reconnects, before each root file it reads, each directory it walks, each linked tree it enters
+/// and each file it starts to write, between the fragments of a file stored as several fragments,
+/// and once its files are written. A connect the call waited for runs to its end without it, and a
+/// later call takes the connection it established.
 ///
 /// Stopped before it creates the instance, the call leaves nothing at the path, apart from
 /// removing the Lore directory `force` replaces. Stopped before its files, it leaves a registered
@@ -5425,10 +5449,10 @@ pub extern "C" fn lore_repository_clone(
 /// or process to let go of one of its stores, before it resolves the revision to clone and loads
 /// that revision's state, before it opens its session with the remote, while a request to the
 /// remote waits to be sent again after the remote asked it to slow down or while its connection
-/// reconnects, before each directory it walks, each linked tree it enters and each file it starts
-/// to write, between the fragments of a file stored as several fragments, and once its files are
-/// written. A connect the call waited for runs to its end without it, and a later call takes the
-/// connection it established.
+/// reconnects, before each root file it reads, each directory it walks, each linked tree it enters
+/// and each file it starts to write, between the fragments of a file stored as several fragments,
+/// and once its files are written. A connect the call waited for runs to its end without it, and a
+/// later call takes the connection it established.
 ///
 /// Stopped before it creates the instance, the call leaves nothing at the path, apart from
 /// removing the Lore directory `force` replaces. Stopped before its files, it leaves a registered
@@ -6423,19 +6447,20 @@ pub type LoreRepositoryStatusArgs = crate::repository::LoreRepositoryStatusArgs;
 /// instance or of one of its stores, and for the connection to the remote to be established as it
 /// opens the instance. It also stops before `reset` drops the staged changes of the instance, while
 /// its query of the branch's remote latest waits to be sent again after the remote asked it to slow
-/// down or while the connection reconnects, before each path it scans, each directory it counts and
-/// each step of the comparison of the staged changes, once its scans end, and with `revision_only`
-/// once it has reported the revision. Stopped there, it stores nothing: the staged changes and
-/// dirty marks of the instance, of its layers and of its links stay as they were. Once `reset` has
-/// dropped the staged changes of the instance, a stop leaves nothing staged and no file marked
-/// dirty in the instance, while its layers keep theirs, and files changed on disk stay unmarked
-/// until a status with `scan` finds them again. It can leave modified-time records for files it
-/// found holding the current revision's content. The scans of the paths in flight, the reads of the
-/// stores and the requests to the remote up to that point finish first, which bounds the time from
-/// the cancel to `LORE_EVENT_COMPLETE`. Once its scans end it takes no cancel: it settles the links
-/// whose dirty marks `check_dirty` cleared and stores the staged changes of the instance and of
-/// each layer, which the links settled, the staged changes it changed and the layers bound. Events
-/// sent before the cancel are still delivered.
+/// down or while the connection reconnects, before each path it scans and each directory of the
+/// working tree a scan reads, before each directory it counts and each step of the comparison of
+/// the staged changes, once its scans end, and with `revision_only` once it has reported the
+/// revision. Stopped there, it stores nothing: the staged changes and dirty marks of the instance,
+/// of its layers and of its links stay as they were. Once `reset` has dropped the staged changes of
+/// the instance, a stop leaves nothing staged and no file marked dirty in the instance, while its
+/// layers keep theirs, and files changed on disk stay unmarked until a status with `scan` finds
+/// them again. It can leave modified-time records for files it found holding the current revision's
+/// content. The directories its scans have in flight, the reads of the stores and the requests to
+/// the remote up to that point finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. Once its scans end it takes no cancel: it settles the links whose dirty
+/// marks `check_dirty` cleared and stores the staged changes of the instance and of each layer,
+/// which the links settled, the staged changes it changed and the layers bound. Events sent before
+/// the cancel are still delivered.
 ///
 /// The call does not take a cancel yet without `scan`, `check_dirty` and `reset`, or on a virtual
 /// instance.
@@ -6478,19 +6503,20 @@ pub extern "C" fn lore_repository_status(
 /// instance or of one of its stores, and for the connection to the remote to be established as it
 /// opens the instance. It also stops before `reset` drops the staged changes of the instance, while
 /// its query of the branch's remote latest waits to be sent again after the remote asked it to slow
-/// down or while the connection reconnects, before each path it scans, each directory it counts and
-/// each step of the comparison of the staged changes, once its scans end, and with `revision_only`
-/// once it has reported the revision. Stopped there, it stores nothing: the staged changes and
-/// dirty marks of the instance, of its layers and of its links stay as they were. Once `reset` has
-/// dropped the staged changes of the instance, a stop leaves nothing staged and no file marked
-/// dirty in the instance, while its layers keep theirs, and files changed on disk stay unmarked
-/// until a status with `scan` finds them again. It can leave modified-time records for files it
-/// found holding the current revision's content. The scans of the paths in flight, the reads of the
-/// stores and the requests to the remote up to that point finish first, which bounds the time from
-/// the cancel to `LORE_EVENT_COMPLETE`. Once its scans end it takes no cancel: it settles the links
-/// whose dirty marks `check_dirty` cleared and stores the staged changes of the instance and of
-/// each layer, which the links settled, the staged changes it changed and the layers bound. Events
-/// sent before the cancel are still delivered.
+/// down or while the connection reconnects, before each path it scans and each directory of the
+/// working tree a scan reads, before each directory it counts and each step of the comparison of
+/// the staged changes, once its scans end, and with `revision_only` once it has reported the
+/// revision. Stopped there, it stores nothing: the staged changes and dirty marks of the instance,
+/// of its layers and of its links stay as they were. Once `reset` has dropped the staged changes of
+/// the instance, a stop leaves nothing staged and no file marked dirty in the instance, while its
+/// layers keep theirs, and files changed on disk stay unmarked until a status with `scan` finds
+/// them again. It can leave modified-time records for files it found holding the current revision's
+/// content. The directories its scans have in flight, the reads of the stores and the requests to
+/// the remote up to that point finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. Once its scans end it takes no cancel: it settles the links whose dirty
+/// marks `check_dirty` cleared and stores the staged changes of the instance and of each layer,
+/// which the links settled, the staged changes it changed and the layers bound. Events sent before
+/// the cancel are still delivered.
 ///
 /// The call does not take a cancel yet without `scan`, `check_dirty` and `reset`, or on a virtual
 /// instance.
@@ -7537,7 +7563,38 @@ pub type LoreRevisionSyncArgs = crate::revision::LoreRevisionSyncArgs;
 
 /// Synchronize the working directory to a target revision, optionally merging divergent branches.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call or process to let go
+/// of the instance or of one of its stores, for the connection to the remote as it opens the
+/// instance and as it reads from the remote a branch the local store holds no record of, and for a
+/// request to the remote to be sent again. It also stops in the walks of the history, of the two
+/// revisions and of the dependencies of its root files, before it sends
+/// `LORE_EVENT_REVISION_SYNC_TARGET`, before each change it checks against the working tree and
+/// each directory of the working tree it reads, between two deletes, before each change it writes
+/// and each entry of a link's tree it clones, between two fragments of a file it writes, and once
+/// more after its last change. Where the local and the remote latest have diverged, it stops before
+/// the merge and not in it.
+///
+/// A stopped call leaves the anchor's branch and revision, the staged changes, the view file, the
+/// latest of each branch with its status, and each layer's revision as they were. It removes the
+/// modified-time record of each file it deleted and records none, so a status with scan measures
+/// each file it wrote by its content. The working tree lies between the two revisions: deletes come
+/// first, so a path both revisions hold can be missing, a moved file can hold its earlier content at
+/// its new path, a directory can be left emptied, a link's mount can stand between its two pins,
+/// and with a view change the tree can be partly under the new view. Each file the call wrote is
+/// whole, except a file of several fragments whose write the cancel stopped: it keeps its earlier
+/// content and modified-time record and its temporary file is removed, and with direct write it can
+/// be left part written.
+/// `LORE_EVENT_REVISION_SYNC_TARGET`, where sent, names the revision the call was carrying the
+/// working tree to.
+///
+/// Once past its stop after its last change, and where it has no change to make, the call runs to
+/// its end and completes with its own status: it records each layer, carried in full, the anchor,
+/// the modified times, the staged changes, the view file, and the latest of the branch and of each
+/// link it moves. That stretch grows with the layers, the files written, the paths marked dirty and
+/// the links, 8 levels deep at most. It and the writes in flight, up to 10,000 files and 100 more
+/// of a link it clones, and the fragments of each, bound the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7584,7 +7641,38 @@ pub extern "C" fn lore_revision_sync(
 
 /// Asynchronous version of `lore_revision_sync`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call or process to let go
+/// of the instance or of one of its stores, for the connection to the remote as it opens the
+/// instance and as it reads from the remote a branch the local store holds no record of, and for a
+/// request to the remote to be sent again. It also stops in the walks of the history, of the two
+/// revisions and of the dependencies of its root files, before it sends
+/// `LORE_EVENT_REVISION_SYNC_TARGET`, before each change it checks against the working tree and
+/// each directory of the working tree it reads, between two deletes, before each change it writes
+/// and each entry of a link's tree it clones, between two fragments of a file it writes, and once
+/// more after its last change. Where the local and the remote latest have diverged, it stops before
+/// the merge and not in it.
+///
+/// A stopped call leaves the anchor's branch and revision, the staged changes, the view file, the
+/// latest of each branch with its status, and each layer's revision as they were. It removes the
+/// modified-time record of each file it deleted and records none, so a status with scan measures
+/// each file it wrote by its content. The working tree lies between the two revisions: deletes come
+/// first, so a path both revisions hold can be missing, a moved file can hold its earlier content at
+/// its new path, a directory can be left emptied, a link's mount can stand between its two pins,
+/// and with a view change the tree can be partly under the new view. Each file the call wrote is
+/// whole, except a file of several fragments whose write the cancel stopped: it keeps its earlier
+/// content and modified-time record and its temporary file is removed, and with direct write it can
+/// be left part written.
+/// `LORE_EVENT_REVISION_SYNC_TARGET`, where sent, names the revision the call was carrying the
+/// working tree to.
+///
+/// Once past its stop after its last change, and where it has no change to make, the call runs to
+/// its end and completes with its own status: it records each layer, carried in full, the anchor,
+/// the modified times, the staged changes, the view file, and the latest of the branch and of each
+/// link it moves. That stretch grows with the layers, the files written, the paths marked dirty and
+/// the links, 8 levels deep at most. It and the writes in flight, up to 10,000 files and 100 more
+/// of a link it clones, and the fragments of each, bound the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///

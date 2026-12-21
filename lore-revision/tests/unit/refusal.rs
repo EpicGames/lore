@@ -63,7 +63,6 @@ use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::repository::MountKind;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::revision::ResolveSearchLocation;
 use lore_revision::revision::history::require_remote_latest;
 use lore_revision::revision::restore::RestoreOptions;
@@ -437,35 +436,7 @@ pub(crate) fn reopened(
     tempdir: &TempDir,
     remote: Result<Arc<Connection>, ProtocolError>,
 ) -> Arc<RepositoryContext> {
-    reopened_over(repository, tempdir, RemoteState::from_result(remote))
-}
-
-/// `repository`, rooted at `tempdir`, opened again over a remote in the state `remote`.
-pub(crate) fn reopened_over(
-    repository: &RepositoryContext,
-    tempdir: &TempDir,
-    remote: RemoteState,
-) -> Arc<RepositoryContext> {
-    let args = default_repository_creation_args(
-        repository.immutable_store(),
-        repository.mutable_store.clone(),
-    )
-    .with_path(tempdir.path())
-    .with_id(repository.id)
-    .with_instance_id(repository.instance_id);
-    Arc::new(
-        RepositoryContext::new_with_state(
-            args.paths,
-            args.immutable_store,
-            args.mutable_store,
-            args.id,
-            args.instance_id,
-            remote,
-            args.filter,
-            args.filesystem_provider,
-        )
-        .with_write_token(token_of(repository)),
-    )
+    reopened_over(repository, tempdir.path(), RemoteState::from_result(remote))
 }
 
 /// Creates the branch `feature` through `repository`.
@@ -1700,14 +1671,6 @@ async fn refused_staged_instance(dropped: Dropped) -> (Arc<RepositoryContext>, T
     };
     drop_fragment(&refused, hash).await;
     (refused, tempdir)
-}
-
-/// The write token `repository` holds.
-pub(crate) fn token_of(repository: &RepositoryContext) -> RepositoryWriteToken {
-    repository
-        .try_write_token()
-        .expect("The repository was opened for writing")
-        .share()
 }
 
 /// A command naming a revision on a branch the instance does not hold looks the branch up on the

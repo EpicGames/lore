@@ -50,6 +50,8 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::revision;
 use crate::revision::ResolveSearchLocation;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
 use crate::state;
 use crate::state::RecordedModifiedTimes;
 use crate::state::State;
@@ -621,6 +623,16 @@ async fn store_confirmed_latest(
 /// so a sync restricted to a dependency set and one carrying layers are refused there. It resets
 /// its local changes itself
 /// ([`HoldOptions::reset_local`](crate::fs::filesystem_provider::HoldOptions::reset_local)).
+///
+/// A cancel of the call stops the sync before it sends the sync target event, in its realize
+/// ([`realize_state`]), and at a check once the realize has ended. Where the branches have diverged
+/// it stops before the merge and not in it. The task that caches the target state's fragments runs
+/// beside the realize and is joined before the realize's result is returned, on every path, a
+/// failed or cancelled realize included ([`realize_joining`]). Past the check after the realize,
+/// the records that make the sync official run with no cancel ([`no_cancel`]) to their end: each
+/// layer, carried in full, the anchor's branch and revision, the modified times, the staged anchor,
+/// the view file, and the latest of the branch and of each link it moves. A sync with no change to
+/// make records its latest with no cancel too.
 pub(crate) async fn sync(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -724,9 +736,12 @@ pub(crate) async fn sync(
         .filter(|branch| !branch.is_zero())
         .unwrap_or(anchor_branch);
 
-    let local_latest = branch::load_latest(repository.clone(), anchor_branch)
-        .await
-        .unwrap_or_default();
+    let local_latest = absent_unless::<_, _, SyncError>(
+        branch::load_latest(repository.clone(), anchor_branch).await,
+        branch::BranchError::is_cancelled,
+        "reading the local latest revision",
+    )?
+    .unwrap_or_default();
     // Unreadable answers for divergent: what is not known to stand in the remote's
     // history is what the divergence handling below exists for.
     let mut local_latest_diverged =
@@ -921,6 +936,7 @@ pub(crate) async fn sync(
         location,
     );
 
+    check_cancelled()?;
     LoreEvent::RevisionSyncTarget(LoreRevisionSyncTargetEventData {
         remote: remote_url.into(),
         repository: repository.id,
@@ -947,6 +963,7 @@ pub(crate) async fn sync(
     if revision == current_revision && !force && !options.reset && !moves_branch && !view_change {
         // A working tree already at the revision is not the latest recording it.
         if !execution_context().globals().dry_run() {
+            let _records = no_cancel();
             if options.revision.is_some() && location == LoreBranchLocation::Remote {
                 sync_store_branch_latest(repository.clone(), target_branch, revision).await?;
             } else {
@@ -994,6 +1011,8 @@ pub(crate) async fn sync(
                 .into());
             }
 
+            check_cancelled()?;
+            let _merge = no_cancel();
             lore_info!("Remote and local branch have diverged, performing merge",);
             let merge_options = merge::MergeStartOptions {
                 message: String::new(),
@@ -1042,7 +1061,8 @@ pub(crate) async fn sync(
     let cache_state = state_target.clone();
     let state_synced = state_target.clone();
     let state_synced_from = state_current.clone();
-    with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
+    let file_system = repository_current.file_system();
+    let _tail = with_operation::<_, SyncError, _>(file_system, async |operation| {
         let cache_task = lore_spawn!(async move {
             // Ignore errors during caching
             let _ = cache_state.cache_fragments(cache_repository, false).await;
@@ -1059,6 +1079,8 @@ pub(crate) async fn sync(
             )),
         )
         .await?;
+        check_cancelled()?;
+        let tail = no_cancel();
 
         // Safe to handle error when cache task has finished
         let modified_times = operation.take_modified_times();
@@ -1143,7 +1165,7 @@ pub(crate) async fn sync(
             }
         }
 
-        Ok(())
+        Ok(tail)
     })
     .await?;
 

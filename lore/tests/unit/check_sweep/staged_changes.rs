@@ -725,7 +725,10 @@ async fn the_sweep_stops_a_status_with_scan_at_each_of_its_checks() {
             reset: false,
         },
         stopped: Stopped::AsBefore,
-        checks: &[("lore-revision/src/repository/status.rs", 2)],
+        checks: &[
+            ("lore-revision/src/repository/status.rs", 2),
+            ("lore-revision/src/state/os_diff.rs", 6),
+        ],
     };
     sweep_staging(root.path(), swept).await;
 }
@@ -760,7 +763,10 @@ async fn the_sweep_stops_a_status_resetting_the_staged_changes_at_each_of_its_ch
             reset: true,
         },
         stopped: Stopped::AsBeforeOrNothing,
-        checks: &[("lore-revision/src/repository/status.rs", 3)],
+        checks: &[
+            ("lore-revision/src/repository/status.rs", 3),
+            ("lore-revision/src/state/os_diff.rs", 6),
+        ],
     };
     sweep_staging(root.path(), swept).await;
 }

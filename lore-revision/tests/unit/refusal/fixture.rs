@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -18,6 +19,7 @@ use lore_revision::instance::InstanceId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::RepositoryWriteToken;
 use lore_transport::BranchListResponse;
 use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
@@ -29,6 +31,8 @@ use lore_transport::Revision;
 use lore_transport::RevisionListResponse;
 use lore_transport::RevisionListStart;
 
+use crate::helper::RepositoryContextCreationArgsExt;
+use crate::helper::default_repository_creation_args;
 use crate::helper::in_memory;
 
 /// A writable context for `repository` on in-memory stores, holding nothing, whose remote is
@@ -271,4 +275,40 @@ impl Revision for RefusingRevision {
     ) -> Result<MetadataSetResult, ProtocolError> {
         Err(refusal())
     }
+}
+
+/// `repository`, rooted at `path`, opened again over a remote in the state `remote`.
+pub(crate) fn reopened_over(
+    repository: &RepositoryContext,
+    path: &Path,
+    remote: RemoteState,
+) -> Arc<RepositoryContext> {
+    let args = default_repository_creation_args(
+        repository.immutable_store(),
+        repository.mutable_store.clone(),
+    )
+    .with_path(path)
+    .with_id(repository.id)
+    .with_instance_id(repository.instance_id);
+    Arc::new(
+        RepositoryContext::new_with_state(
+            args.paths,
+            args.immutable_store,
+            args.mutable_store,
+            args.id,
+            args.instance_id,
+            remote,
+            args.filter,
+            args.filesystem_provider,
+        )
+        .with_write_token(token_of(repository)),
+    )
+}
+
+/// The write token `repository` holds.
+pub(crate) fn token_of(repository: &RepositoryContext) -> RepositoryWriteToken {
+    repository
+        .try_write_token()
+        .expect("The repository was opened for writing")
+        .share()
 }

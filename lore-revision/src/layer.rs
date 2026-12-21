@@ -1117,8 +1117,9 @@ pub(crate) async fn sync_in_operation(
                 &crate::fs::realize::EmptiedDirectories::Unplaced
             },
             &stats,
+            &crate::runtime::CancellationCheck::current(),
         )
-        .await;
+        .await?;
     }
 
     Ok(())

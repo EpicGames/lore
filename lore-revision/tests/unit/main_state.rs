@@ -102,6 +102,7 @@ mod stage {
 mod state;
 mod sync;
 mod sync_layer_views;
+mod sync_sweep;
 mod sync_views;
 mod unmergeable;
 #[allow(dead_code, unused_imports)]

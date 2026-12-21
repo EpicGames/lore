@@ -22,6 +22,8 @@ use crate::interface::LoreString;
 use crate::lore_warn;
 use crate::node::NodeID;
 use crate::repository::RepositoryContext;
+use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
 use crate::state::State;
 use crate::util::path::RelativePath;
 
@@ -32,7 +34,11 @@ use crate::util::path::RelativePath;
 ///
 /// Uses concurrent BFS with spawned producer tasks that load dependency
 /// data in parallel. A consumer loop collects discovered nodes, deduplicates
-/// via a visited set, and spawns new producers for unvisited nodes.
+/// via a visited set, and spawns new producers for unvisited nodes. A cancel
+/// of the call stops it before the producer of each root and each node found,
+/// and stops each producer before its load and before each edge. Once the
+/// producers in flight have ended, it answers the first failure it met: that of
+/// a producer as it joins it, or `Cancelled` where it stopped.
 ///
 /// If `tags` is non-empty, only edges whose entries contain at least one
 /// of the specified tags are followed. A `depth_limit` of `0` means
@@ -60,8 +66,14 @@ pub async fn transitive_closure(
 
     let mut visited = HashSet::new();
     let mut tasks: JoinSet<Result<Vec<(NodeID, u32)>, DependencyError>> = JoinSet::new();
+    let mut failure: Option<DependencyError> = None;
+    let cancellation = CancellationCheck::current();
 
     for &node in root_nodes {
+        if let Err(cancelled) = cancellation.check() {
+            failure = Some(cancelled.into());
+            break;
+        }
         let repo = repository.clone();
         let st = state.clone();
         let k = key.clone();
@@ -71,11 +83,14 @@ pub async fn transitive_closure(
         });
     }
 
-    let mut failure: Option<DependencyError> = None;
     while let Some(result) = tasks.join_next().await {
         match result.internal("dependency traversal task join") {
             Ok(Ok(children)) if failure.is_none() => {
                 for (child_node, child_depth) in children {
+                    if let Err(cancelled) = cancellation.check() {
+                        failure = Some(cancelled.into());
+                        break;
+                    }
                     if visited.insert(child_node) && (depth_limit == 0 || child_depth < depth_limit)
                     {
                         let repo = repository.clone();
@@ -104,6 +119,10 @@ pub async fn transitive_closure(
     }
 }
 
+/// The nodes the edges of `current` under `key` that match `tags` lead to, each at the depth below
+/// `depth`, with an event for each edge where `emit_events` asks for one. A cancel of the call
+/// stops it before it loads the edges and before each edge.
+#[lore_macro::test_pub]
 async fn produce(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -113,6 +132,7 @@ async fn produce(
     tags: &[Box<str>],
     emit_events: bool,
 ) -> Result<Vec<(NodeID, u32)>, DependencyError> {
+    check_cancelled()?;
     let data = load_dependency_data(repository.clone(), &state, current, key).await?;
     let source_path = if emit_events {
         state.node_path(repository.clone(), current).await.ok()
@@ -122,6 +142,7 @@ async fn produce(
     let mut children = Vec::new();
 
     for entry in data.iter() {
+        check_cancelled()?;
         if !entry.matches_tags(tags) {
             continue;
         }
@@ -198,7 +219,8 @@ pub async fn check_cycle(
 /// The nodes of the root files `root_paths` in `state`, each with its repository path. A root
 /// file inside a link is skipped with a warning, and `NotSupported` is returned when every root
 /// file is, since file dependencies inside a link are not supported. Emits
-/// `DependencyResolveBegin` with the number of root files kept.
+/// `DependencyResolveBegin` with the number of root files kept. A cancel of the call stops it
+/// before each root file it reads.
 pub(crate) async fn resolve_root_nodes(
     repository: &Arc<RepositoryContext>,
     state: &State,
@@ -207,6 +229,7 @@ pub(crate) async fn resolve_root_nodes(
     let mut roots = Vec::with_capacity(root_paths.len());
     let mut skipped = false;
     for root_path in root_paths {
+        check_cancelled()?;
         let path = RelativePath::new_from_initial_path(root_path)
             .forward_with::<DependencyError, _>(|| format!("Invalid path: {root_path}"))?;
         if let Some(node) = find_own_node(repository, state, path.as_str()).await? {
@@ -242,6 +265,10 @@ pub(crate) async fn resolve_root_nodes(
 /// Returns the union of all root `NodeID`s and their resolved dependency `NodeID`s.
 /// Emits `DependencyResolveBegin`, `DependencyResolveItem`, and `DependencyResolveEnd`
 /// events during resolution.
+///
+/// A cancel of the call stops it as [`resolve_root_nodes`] and [`transitive_closure`] describe,
+/// and, where it follows direct dependencies only, before the load of each root file's edges and
+/// before each edge.
 pub async fn resolve_dependency_file_set(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -274,10 +301,12 @@ pub async fn resolve_dependency_file_set(
     } else {
         // Direct dependencies only — load deps for each root
         for &root_node in &root_nodes {
+            check_cancelled()?;
             let data =
                 load_dependency_data(repository.clone(), &state, root_node, DEPENDENCIES_KEY)
                     .await?;
             for entry in data.iter() {
+                check_cancelled()?;
                 if !entry.matches_tags(tags) {
                     continue;
                 }

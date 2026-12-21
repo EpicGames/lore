@@ -51,6 +51,7 @@ use crate::repository::RepositoryContext;
 use crate::repository::TEMP_FILE_EXTENSION;
 use crate::repository::is_reserved_node_name;
 use crate::repository::merge_copy_owner;
+use crate::runtime::check_cancelled;
 use crate::stage::Absence;
 use crate::stage::AbsentChildren;
 use crate::stage::holds_pending_merge_change;
@@ -393,10 +394,13 @@ async fn nested_repository_root(
     is_nested_repository_root(probe, name).await
 }
 
+/// Walks the directory `ctx` names, or the file or path it names, against the trees it holds, and
+/// emits each change to `changes`. A cancel of the call stops the walk before it lists a directory.
 async fn diff_filesystem_subtree_impl(
     mut ctx: FilesystemDiffContext,
     changes: &ChangeSender,
 ) -> Result<FilesystemDiffStats, StateError> {
+    check_cancelled()?;
     if ctx.named_path.is_some()
         && ctx.intent.stage().is_none()
         && ctx.from.node.is_valid_node_id()

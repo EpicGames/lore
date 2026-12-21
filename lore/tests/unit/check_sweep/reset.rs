@@ -1020,15 +1020,16 @@ async fn with_a_staged_pin_change(root: &Path, latest: Hash) {
 }
 
 /// Where a reset of local work that puts back a staged change of a link's pin checks: as it reads
-/// the staged content below the path, inside the link too, and lists the rows of the link
-/// registries of the staged and current trees, once before it puts the change back, in the unstage
-/// that puts the change back and in the diff of the link it makes there, where it takes no cancel,
-/// in the diff of the staged tree it finds the moves in, at the checks of the walk and its
-/// consumer, the files of the mount included, between the fragments of the file of several
-/// fragments it writes, and once the walk has drained.
+/// the staged content below the path, inside the link too, as it lists the rows of the link
+/// registries of the staged and current trees, and once before it puts the change back; where it
+/// takes no cancel, in the unstage that puts the change back, in the diff of the link it makes
+/// there and in the realize at the mount; in the diff of the staged tree it finds the moves in, at
+/// the checks of the walk and its consumer, the files of the mount included, between the fragments
+/// of the file of several fragments it writes, and once the walk has drained.
 const RESET_PUTTING_BACK_A_PIN_CHANGE_CHECKS: &[(&str, usize)] = &[
     ("lore-revision/src/file/reset.rs", 50),
     ("lore-revision/src/file/unstage.rs", 4),
+    ("lore-revision/src/fs/realize.rs", 2),
     ("lore-revision/src/link.rs", 3),
     ("lore-revision/src/state.rs", 2),
     ("lore-revision/src/state/diff.rs", 8),

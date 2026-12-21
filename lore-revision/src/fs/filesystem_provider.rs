@@ -2752,6 +2752,8 @@ pub mod test_util {
         DirectoryCreate,
         /// The write of a node's content to the path.
         Write,
+        /// The removal of the single entry at the path.
+        Remove,
     }
 
     /// What a [`TestOperation`] awaits once it has answered a call for a path and before it hands
@@ -2769,8 +2771,8 @@ pub mod test_util {
     pub struct TestOperation {
         pub file_info_count: Arc<AtomicUsize>,
         /// Awaited once each file information, content source, spellings of a name, listing of a
-        /// directory, directory create and node write is answered, where given. A file
-        /// information, content source or spellings of a name the provider was told to fail
+        /// directory, directory create, node write and single removal is answered, where given. A
+        /// file information, content source or spellings of a name the provider was told to fail
         /// returns at once.
         pub path_hook: Option<PathHook>,
         /// Whether `holds_name_exactly` and `names_folding_to` read the directory the provider
@@ -3145,12 +3147,16 @@ pub mod test_util {
         }
 
         /// Removes under the directory the provider reads from, and panics where it reads from
-        /// none.
+        /// none. Awaits `path_hook` once the removal has answered, where given.
         async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
-            match &self.reads {
+            let removed = match &self.reads {
                 Some(reads) => reads.remove(path).await,
                 None => panic!("Test operation unimplemented except finalize"),
+            };
+            if let Some(hook) = &self.path_hook {
+                hook(PathCall::Remove, path).await;
             }
+            removed
         }
 
         /// Records the path and removes under the directory the provider reads from, and panics

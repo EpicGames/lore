@@ -76,10 +76,11 @@ struct Page {
 /// once [`Self::release_stalls`] is called, or once a list for an anchor registered with
 /// [`Self::releasing_stalls_at`] is asked for. A page item carries the state of a revision the
 /// remote holds, and no state otherwise. A remote with a `refusal` answers every branch query with
-/// it, one with a `first_refusal` answers its first branch query with it, and one built `deleted`
-/// answers that its branch is deleted. It records each name a branch query asks for, and each
-/// anchor a revision list asks for. It answers a branch create with its branch, at `latest` with
-/// its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
+/// it, one with a `first_refusal` answers its first branch query with it, one with a
+/// `cancelled_query` cancels the call at that branch query and fails it as cancelled, and one built
+/// `deleted` answers that its branch is deleted. It records each name a branch query asks for, and
+/// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
+/// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
 /// create names. A remote [`Self::recording`] records each list asked of it.
 pub(crate) struct PagedRemote {
     branch: BranchId,
@@ -109,6 +110,10 @@ pub(crate) struct PagedRemote {
     listed_metadata: Vec<(Hash, Hash)>,
     lists: AtomicUsize,
     refusal: Option<ProtocolError>,
+    /// The branch query, counted from one, that cancels the call and fails as cancelled, with the
+    /// call.
+    cancelled_query: Option<(usize, lore_revision::runtime::Cancellation)>,
+    queries: AtomicUsize,
     first_refusal: std::sync::Mutex<Option<ProtocolError>>,
     queried_names: std::sync::Mutex<Vec<String>>,
     listed_anchors: std::sync::Mutex<Vec<Anchor>>,
@@ -683,6 +688,8 @@ impl PagedRemote {
             listed_metadata: Vec::new(),
             lists: AtomicUsize::new(0),
             refusal: None,
+            cancelled_query: None,
+            queries: AtomicUsize::new(0),
             first_refusal: std::sync::Mutex::default(),
             queried_names: std::sync::Mutex::default(),
             listed_anchors: std::sync::Mutex::default(),
@@ -720,6 +727,17 @@ impl PagedRemote {
     /// Answer every branch query with `refusal`.
     pub(crate) fn refusing(mut self, refusal: ProtocolError) -> Self {
         self.refusal = Some(refusal);
+        self
+    }
+
+    /// Cancel `call` at the `nth` branch query, counted from one, and fail that query as cancelled,
+    /// as a query that a cancel of its call ends. Every other query is answered.
+    pub(crate) fn cancelling_query(
+        mut self,
+        nth: usize,
+        call: lore_revision::runtime::Cancellation,
+    ) -> Self {
+        self.cancelled_query = Some((nth, call));
         self
     }
 
@@ -1702,6 +1720,13 @@ impl Revision for PagedRemote {
         }
         if let Some(refusal) = &self.refusal {
             return Err(refusal.clone());
+        }
+        let asked = self.queries.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((nth, call)) = &self.cancelled_query
+            && asked == *nth
+        {
+            call.cancel();
+            return Err(ProtocolError::from(lore_base::error::Cancelled));
         }
         assert!(
             branch.is_none_or(|branch| branch == self.branch),

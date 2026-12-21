@@ -1174,13 +1174,14 @@ async fn sweep_merge_at_each_check(
 
 /// Where a merge of every link checks: the merged branch's history and the common ancestor, the
 /// three-way diff, the check before the links' skip events and the one before the apply, and, where
-/// it takes no cancel, between the fragments of the file it writes, and in the commit it makes, the
-/// fragments of the file it commits included.
+/// it takes no cancel, in the realize of the apply, between the fragments of the file it writes,
+/// and in the commit it makes, the fragments of the file it commits included.
 const MERGE_START_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 2),
         ("lore-revision/src/commit.rs", 18),
+        ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
         ("lore-storage/src/defragment.rs", 16),
@@ -1201,6 +1202,7 @@ const MERGE_ALONE_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
         ("lore-storage/src/defragment.rs", 16),
@@ -1215,11 +1217,12 @@ const MERGE_ALONE_CHECKS: Checks = Checks {
 };
 
 /// Where a cherry-pick checks: the resolve of the revision, the three-way diff and the check before
-/// the apply, and, where it takes no cancel, between the fragments of the file it writes, and in the
-/// commit it makes, the fragments of the file it commits included.
+/// the apply, and, where it takes no cancel, in the realize of the apply, between the fragments of
+/// the file it writes, and in the commit it makes, the fragments of the file it commits included.
 const CHERRY_PICK_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/commit.rs", 18),
+        ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/cherry_pick.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
@@ -1235,10 +1238,11 @@ const CHERRY_PICK_CHECKS: Checks = Checks {
 };
 
 /// Where a revert checks: the resolve of the revision, the three-way diff and the check before the
-/// apply, and, where it takes no cancel, in the commit it makes.
+/// apply, and, where it takes no cancel, in the realize of the apply and in the commit it makes.
 const REVERT_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/commit.rs", 13),
+        ("lore-revision/src/fs/realize.rs", 2),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/revert.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
@@ -1252,11 +1256,12 @@ const REVERT_CHECKS: Checks = Checks {
 };
 
 /// Where a restart checks: the merged branch's history and the common ancestor, the three-way diff,
-/// and the check before the apply.
+/// the check before the apply, and, where it takes no cancel, the realize of the apply.
 const RESTART_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/fs/realize.rs", 2),
         ("lore-revision/src/revision.rs", 2),
         ("lore-revision/src/state/diff.rs", 10),
     ],
@@ -1288,10 +1293,12 @@ const STAGE_MERGE_CHECKS: Checks = Checks {
 };
 
 /// Where an abort checks: the diff it reverts and the check before its first write, and, where it takes
-/// no cancel, between the fragments of the file it writes back.
+/// no cancel, in the realize of what it writes back and between the fragments of the file it writes
+/// back.
 const ABORT_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/state/diff.rs", 6),
         ("lore-storage/src/defragment.rs", 20),
     ],
@@ -1374,6 +1381,7 @@ const MERGE_CARRYING_CHECKS: Checks = Checks {
         ("lore-revision/src/branch/merge.rs", 3),
         ("lore-revision/src/commit.rs", 18),
         ("lore-revision/src/file/dirty.rs", 2),
+        ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
         ("lore-storage/src/defragment.rs", 16),
@@ -1462,6 +1470,7 @@ const CHERRY_PICK_CARRYING_CHECKS: Checks = Checks {
         ("lore-revision/src/branch/merge.rs", 1),
         ("lore-revision/src/commit.rs", 18),
         ("lore-revision/src/file/dirty.rs", 2),
+        ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/cherry_pick.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
@@ -1506,6 +1515,7 @@ const REVERT_CARRYING_CHECKS: Checks = Checks {
         ("lore-revision/src/branch/merge.rs", 1),
         ("lore-revision/src/commit.rs", 13),
         ("lore-revision/src/file/dirty.rs", 2),
+        ("lore-revision/src/fs/realize.rs", 2),
         ("lore-revision/src/revision.rs", 1),
         ("lore-revision/src/revision/revert.rs", 1),
         ("lore-revision/src/state/diff.rs", 6),
@@ -1599,10 +1609,12 @@ async fn the_sweep_stops_a_merge_unresolve_before_it_stores() {
     sweep_merge(template.path(), SweptCall::MergeUnresolve, UNRESOLVE_CHECKS).await;
 }
 
-/// Where a revert's restart checks: the diff and the check before the apply.
+/// Where a revert's restart checks: the diff, the check before the apply, and, where it takes no
+/// cancel, the realize of the apply.
 const REVERT_RESTART_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/fs/realize.rs", 2),
         ("lore-revision/src/revision.rs", 3),
         ("lore-revision/src/state/diff.rs", 10),
     ],
@@ -1614,10 +1626,12 @@ const REVERT_RESTART_CHECKS: Checks = Checks {
     carried: &[],
 };
 
-/// Where a revert's abort checks: the diff it reverts and the check before its first write.
+/// Where a revert's abort checks: the diff it reverts, the check before its first write, and, where
+/// it takes no cancel, the realize of what it writes back.
 const REVERT_ABORT_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch/merge.rs", 1),
+        ("lore-revision/src/fs/realize.rs", 4),
         ("lore-revision/src/state/diff.rs", 6),
     ],
     cancelled: &[

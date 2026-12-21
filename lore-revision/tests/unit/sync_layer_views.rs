@@ -2320,6 +2320,66 @@ async fn assert_a_failed_latest_read_stops_the_layer_commit(
         .expect("Test task failed");
 }
 
+/// A sweep of a sync carrying a mount into view stops it at each check before the records that
+/// make it official, leaving the view the instance holds and the mount unwritten. A cancel at a
+/// check reached while those records are written, the realize of the layer among them, lets the
+/// sync finish: the mount is written and the view stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_carrying_a_mount_into_view_stops_before_its_records_and_finishes_once_in_them() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let fixture = Fixture::create(immutable_store, mutable_store).await;
+            let wide = fixture.view_file(WIDE_VIEW, &[]);
+            let excluding = format!("{EXCLUDE_MOUNT}\n");
+
+            let took = crate::sync_sweep::sweep_sync(
+                async || {
+                    fixture.set_view(&[EXCLUDE_MOUNT]);
+                    let _ = std::fs::remove_dir_all(fixture.working(MOUNT));
+                },
+                async || {
+                    fixture
+                        .sync(SyncOptions {
+                            view: Some(wide.clone()),
+                            ..Default::default()
+                        })
+                        .await
+                },
+                async |site| {
+                    assert_eq!(
+                        (
+                            fixture.stored_view().as_deref(),
+                            fixture.working_file(MOUNTED_KEPT)
+                        ),
+                        (Some(excluding.as_str()), None),
+                        "a sync stopped at {site} leaves the view and the mount as they were"
+                    );
+                },
+                async |site| {
+                    assert_eq!(
+                        (
+                            fixture.stored_view().as_deref(),
+                            fixture.working_file(MOUNTED_KEPT).as_deref(),
+                            fixture.layer().await.current,
+                        ),
+                        (Some(""), Some(KEPT_CONTENT), fixture.layer_revision),
+                        "a sync a cancel at {site} reached in its records finishes"
+                    );
+                },
+            )
+            .await;
+
+            assert!(
+                took.values().any(|stopped| *stopped) && took.values().any(|stopped| !stopped),
+                "the sync stops before its records and finishes once in them: {took:#?}"
+            );
+        })
+        .await;
+}
+
 /// A commit of the layer alone whose read of the branch the layer's revision records fails with
 /// `Cancelled` returns that failure with the layer's latest and pin as they were.
 #[tokio::test(flavor = "multi_thread")]

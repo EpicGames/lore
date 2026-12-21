@@ -1137,3 +1137,442 @@ async fn transitive_closure_with_tag_filter() {
         .await
         .expect("test task");
 }
+
+/// The closure from the roots `before` and then `A`, which depends on `B`, run with dependency
+/// events in a call `call` cancels, swept by the sweep `sweep` starts: what it answers, each event
+/// it sends, and the sweep.
+async fn closure_from_a_in_call(
+    call: lore_revision::runtime::Cancellation,
+    before: &[lore_revision::node::NodeID],
+    sweep: impl FnOnce(
+        &lore_revision::runtime::Cancellation,
+    ) -> Arc<lore_base::cancellation::test_util::Sweep>,
+) -> (
+    Result<
+        std::collections::HashSet<lore_revision::node::NodeID>,
+        lore_revision::dependency::DependencyError,
+    >,
+    Vec<lore_revision::interface::LoreEvent>,
+    Arc<lore_base::cancellation::test_util::Sweep>,
+) {
+    let (repository, state, node_a, node_b, _) = LORE_CONTEXT
+        .scope(setup_test_execution(), setup_test_state())
+        .await;
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let mut data_a = DependencyData::new();
+            data_a.add(node_b, &[]);
+            store_dependency_data(
+                repository.clone(),
+                &state,
+                node_a,
+                DEPENDENCIES_KEY,
+                &data_a,
+            )
+            .await
+            .expect("store A->B");
+        })
+        .await;
+    let roots: Vec<lore_revision::node::NodeID> = before.iter().copied().chain([node_a]).collect();
+    let sweeping = sweep(&call);
+    let (reachable, events) = recorded_in_call(
+        call,
+        transitive_closure(
+            repository.clone(),
+            state.clone(),
+            &roots,
+            DEPENDENCIES_KEY,
+            &[],
+            0,
+            true,
+        ),
+    )
+    .await;
+    lore_base::cancellation::test_util::end_sweep(&sweeping);
+    (reachable, events, sweeping)
+}
+
+/// A closure whose call is cancelled at its check once its first producer has ended answers
+/// `Cancelled` and spawns none for what that producer found: from `A`, which depends on `B`, it
+/// reports the edge from `A` to `B` and answers `Cancelled` where it would answer `B`.
+#[tokio::test]
+async fn transitive_closure_of_a_cancelled_call_answers_cancelled() {
+    #[allow(clippy::disallowed_methods)]
+    let (_, _, counted) = runtime()
+        .spawn(closure_from_a_in_call(
+            lore_revision::runtime::Cancellation::new(),
+            &[],
+            |call| lore_base::cancellation::test_util::start_sweep(call, 0),
+        ))
+        .await
+        .expect("test task");
+    let mut sites = Vec::new();
+    for site in counted.sites() {
+        if site
+            .file()
+            .replace('\\', "/")
+            .ends_with("dependency/resolve.rs")
+            && !sites.contains(&site)
+        {
+            sites.push(site);
+        }
+    }
+    let joined = *sites
+        .last()
+        .expect("the closure checks once its producer has ended");
+
+    #[allow(clippy::disallowed_methods)]
+    let (reachable, events, swept) = runtime()
+        .spawn(closure_from_a_in_call(
+            lore_revision::runtime::Cancellation::new(),
+            &[],
+            move |call| lore_base::cancellation::test_util::start_sweep_at(call, joined),
+        ))
+        .await
+        .expect("test task");
+    let last = swept.sites().last().copied();
+
+    let edges = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                lore_revision::interface::LoreEvent::DependencyResolveItem(_)
+            )
+        })
+        .count();
+
+    assert!(
+        reachable.as_ref().is_err_and(|error| error.is_cancelled())
+            && edges == 1
+            && last == Some(joined),
+        "{reachable:?}, {edges} edges reported, last check at {last:?}"
+    );
+}
+
+/// A node no tree of [`setup_test_state`] holds, so that the load of its edges fails.
+const UNHELD: lore_revision::node::NodeID = 1 << 20;
+
+/// A closure that joins a failed producer before it next checks keeps that failure over a cancel
+/// that came once the producer had ended: from a node whose edges fail to load and then from `A`,
+/// cancelled as the producer of `A` checks before its load, it answers the failed load.
+#[tokio::test]
+async fn transitive_closure_keeps_a_failed_load_over_a_cancel_after_it() {
+    #[allow(clippy::disallowed_methods)]
+    let (_, _, counted) = runtime()
+        .spawn(closure_from_a_in_call(
+            lore_revision::runtime::Cancellation::new(),
+            &[UNHELD],
+            |call| lore_base::cancellation::test_util::start_sweep(call, 0),
+        ))
+        .await
+        .expect("test task");
+    let sites = counted.sites();
+    let producing = *sites
+        .iter()
+        .find(|site| ***site != *sites[0])
+        .expect("a producer checks");
+    let before_load_of_a = sites
+        .iter()
+        .enumerate()
+        .filter(|(_, site)| ***site == *producing)
+        .nth(1)
+        .map(|(index, _)| index + 1)
+        .expect("the producer of A checks before its load");
+
+    #[allow(clippy::disallowed_methods)]
+    let (reachable, _, swept) = runtime()
+        .spawn(closure_from_a_in_call(
+            lore_revision::runtime::Cancellation::new(),
+            &[UNHELD],
+            move |call| lore_base::cancellation::test_util::start_sweep(call, before_load_of_a),
+        ))
+        .await
+        .expect("test task");
+
+    assert!(
+        reachable.as_ref().is_err_and(|error| error.is_internal())
+            && swept.stopped_at() == Some(producing),
+        "{reachable:?}, stopped at {:?}",
+        swept.stopped_at()
+    );
+}
+
+/// A state of three files ([`setup_test_state`]) where `A` depends on `B` and `C`, with its
+/// repository and the nodes of `A`, `B` and `C`.
+async fn state_where_a_depends_on_b_and_c() -> (Arc<RepositoryContext>, Arc<State>, u32, u32, u32) {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
+            let mut data_a = DependencyData::new();
+            data_a.add(node_b, &[]);
+            data_a.add(node_c, &[]);
+            store_dependency_data(
+                repository.clone(),
+                &state,
+                node_a,
+                DEPENDENCIES_KEY,
+                &data_a,
+            )
+            .await
+            .expect("store A->B, A->C");
+            (repository, state, node_a, node_b, node_c)
+        })
+        .await
+}
+
+/// Runs `body` in a call that `cancel` cancels from the events the call sends, answering what
+/// `body` answers and how many edges the call reported.
+async fn in_call_cancelled_from_its_events<F: std::future::Future>(
+    cancel: fn(&lore_revision::interface::LoreEvent) -> bool,
+    body: F,
+) -> (F::Output, usize) {
+    let edges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = edges.clone();
+    let execution = Arc::new(
+        lore_revision::interface::ExecutionContext::new_client_with_user_id(
+            lore_revision::interface::LoreGlobalArgs::default(),
+            lore_revision::relay::EventDispatcher::new(Some(Box::new(
+                move |event: &lore_revision::interface::LoreEvent| {
+                    if matches!(
+                        event,
+                        lore_revision::interface::LoreEvent::DependencyResolveItem(_)
+                    ) {
+                        counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            )))
+            .with_event_filter(cancel),
+            "test-user".to_string(),
+        )
+        .with_cancellation(lore_revision::runtime::Cancellation::new()),
+    );
+    let output = LORE_CONTEXT.scope(execution.clone(), body).await;
+    execution.dispatcher.drain().await;
+    (output, edges.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Cancels the call that reports an edge, sending every event on.
+fn cancel_at_each_edge(event: &lore_revision::interface::LoreEvent) -> bool {
+    if matches!(
+        event,
+        lore_revision::interface::LoreEvent::DependencyResolveItem(_)
+    ) && let Some(call) = lore_base::cancellation::current_cancellation()
+    {
+        call.cancel();
+    }
+    true
+}
+
+/// A closure whose call is cancelled as its producer reports an edge resolves no further edge:
+/// from `A`, which depends on `B` and `C`, the cancel at the report of the edge to `B` leaves the
+/// edge to `C` unresolved, and the closure answers `Cancelled`.
+#[tokio::test]
+async fn transitive_closure_cancelled_as_it_reports_an_edge_resolves_no_further_edge() {
+    #[allow(clippy::disallowed_methods)]
+    runtime()
+        .spawn(async {
+            let (repository, state, node_a, _, _) = state_where_a_depends_on_b_and_c().await;
+
+            let (reachable, edges) = in_call_cancelled_from_its_events(
+                cancel_at_each_edge,
+                transitive_closure(
+                    repository.clone(),
+                    state.clone(),
+                    &[node_a],
+                    DEPENDENCIES_KEY,
+                    &[],
+                    0,
+                    true,
+                ),
+            )
+            .await;
+
+            assert!(
+                reachable.as_ref().is_err_and(|error| error.is_cancelled()) && edges == 1,
+                "{reachable:?}, {edges} edges reported"
+            );
+        })
+        .await
+        .expect("test task");
+}
+
+/// A producer whose call is cancelled answers `Cancelled` before it loads the edges of its node: for
+/// `C`, which has none, it answers neither them nor a failure to load them.
+#[tokio::test]
+async fn a_producer_of_a_cancelled_call_answers_cancelled_before_it_loads() {
+    #[allow(clippy::disallowed_methods)]
+    runtime()
+        .spawn(async {
+            let (repository, state, _, _, node_c) = LORE_CONTEXT
+                .scope(setup_test_execution(), setup_test_state())
+                .await;
+            let call = lore_revision::runtime::Cancellation::new();
+            call.cancel();
+
+            let produced = LORE_CONTEXT
+                .scope(
+                    cancellable_test_execution(call),
+                    lore_revision::dependency::resolve::produce(
+                        repository,
+                        state,
+                        node_c,
+                        0,
+                        DEPENDENCIES_KEY,
+                        &[],
+                        false,
+                    ),
+                )
+                .await;
+
+            assert!(
+                produced.as_ref().is_err_and(|error| error.is_cancelled()),
+                "{produced:?}"
+            );
+        })
+        .await
+        .expect("test task");
+}
+
+/// A closure whose call is cancelled before it starts answers `Cancelled` at its first check and
+/// starts no producer: from `A`, which depends on `B`, it makes that one check of the walk and sends
+/// no dependency event.
+#[tokio::test]
+async fn transitive_closure_of_a_call_cancelled_before_it_starts_loads_nothing() {
+    let call = lore_revision::runtime::Cancellation::new();
+    call.cancel();
+
+    #[allow(clippy::disallowed_methods)]
+    let (reachable, events, counted) = runtime()
+        .spawn(closure_from_a_in_call(call, &[], |call| {
+            lore_base::cancellation::test_util::start_sweep(call, 0)
+        }))
+        .await
+        .expect("test task");
+    let checks = counted
+        .sites()
+        .into_iter()
+        .filter(|site| {
+            site.file()
+                .replace('\\', "/")
+                .ends_with("dependency/resolve.rs")
+        })
+        .count();
+
+    assert!(
+        reachable.as_ref().is_err_and(|error| error.is_cancelled())
+            && checks == 1
+            && !events.iter().any(|event| matches!(
+                event,
+                lore_revision::interface::LoreEvent::DependencyResolveItem(_)
+            )),
+        "{reachable:?}, {checks} checks of the walk, {} events",
+        events.len()
+    );
+}
+
+/// A dependency set whose call is cancelled before it starts answers `Cancelled` before it reads a
+/// root file: for a path absent from the state it answers neither that path's node nor the failure
+/// to find it.
+#[tokio::test]
+async fn a_dependency_set_of_a_cancelled_call_reads_no_root_file() {
+    #[allow(clippy::disallowed_methods)]
+    runtime()
+        .spawn(async {
+            let (repository, state, _, _, _) = LORE_CONTEXT
+                .scope(setup_test_execution(), setup_test_state())
+                .await;
+            let call = lore_revision::runtime::Cancellation::new();
+            call.cancel();
+
+            let resolved = LORE_CONTEXT
+                .scope(
+                    cancellable_test_execution(call),
+                    resolve_dependency_file_set(
+                        repository,
+                        state,
+                        &["nonexistent/path".to_string()],
+                        &[],
+                        false,
+                        0,
+                    ),
+                )
+                .await;
+
+            assert!(
+                resolved.as_ref().is_err_and(|error| error.is_cancelled()),
+                "{resolved:?}"
+            );
+        })
+        .await
+        .expect("test task");
+}
+
+/// Cancels the call that sends `DependencyResolveBegin`, once its root files are read, sending
+/// every event on.
+fn cancel_once_the_root_files_are_read(event: &lore_revision::interface::LoreEvent) -> bool {
+    if matches!(
+        event,
+        lore_revision::interface::LoreEvent::DependencyResolveBegin(_)
+    ) && let Some(call) = lore_base::cancellation::current_cancellation()
+    {
+        call.cancel();
+    }
+    true
+}
+
+/// The direct dependencies of the root file `root`, where `A` depends on `B` and `C`, resolved in
+/// a call that `cancel` cancels from the events the call sends, with how many edges it reported.
+async fn direct_dependencies_in_call(
+    root: &str,
+    cancel: fn(&lore_revision::interface::LoreEvent) -> bool,
+) -> (
+    Result<
+        std::collections::HashSet<lore_revision::node::NodeID>,
+        lore_revision::dependency::DependencyError,
+    >,
+    usize,
+) {
+    let (repository, state, _, _, _) = state_where_a_depends_on_b_and_c().await;
+    in_call_cancelled_from_its_events(
+        cancel,
+        resolve_dependency_file_set(repository, state, &[root.to_string()], &[], false, 0),
+    )
+    .await
+}
+
+/// The direct dependencies of a call cancelled once its root files are read answer `Cancelled`: for
+/// `C`, which has no edges, where they would answer `C`.
+#[tokio::test]
+async fn direct_dependencies_of_a_call_cancelled_once_its_root_files_are_read_answer_cancelled() {
+    #[allow(clippy::disallowed_methods)]
+    let (resolved, _) = runtime()
+        .spawn(direct_dependencies_in_call(
+            "file_c",
+            cancel_once_the_root_files_are_read,
+        ))
+        .await
+        .expect("test task");
+
+    assert!(
+        resolved.as_ref().is_err_and(|error| error.is_cancelled()),
+        "{resolved:?}"
+    );
+}
+
+/// The direct dependencies of a call cancelled as an edge is reported answer `Cancelled` before the
+/// next edge: from `A`, which depends on `B` and `C`, a cancel at the report of the first edge
+/// answers `Cancelled` with no other edge reported, where they would answer and report both.
+#[tokio::test]
+async fn direct_dependencies_cancelled_as_an_edge_is_reported_stop_before_the_next_edge() {
+    #[allow(clippy::disallowed_methods)]
+    let (resolved, edges) = runtime()
+        .spawn(direct_dependencies_in_call("file_a", cancel_at_each_edge))
+        .await
+        .expect("test task");
+
+    assert!(
+        resolved.as_ref().is_err_and(|error| error.is_cancelled()) && edges == 1,
+        "{resolved:?}, {edges} edges reported"
+    );
+}

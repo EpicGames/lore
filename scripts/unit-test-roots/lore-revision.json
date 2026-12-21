@@ -127,6 +127,7 @@
         "state",
         "sync",
         "sync_layer_views",
+        "sync_sweep",
         "sync_views",
         "unmergeable",
         "view_difference"

@@ -831,7 +831,7 @@ pub fn recorded<F: std::future::Future>(
     globals: lore_revision::interface::LoreGlobalArgs,
     body: F,
 ) -> impl std::future::Future<Output = (F::Output, Vec<lore_revision::interface::LoreEvent>)> {
-    recorded_as(globals, None, body)
+    recorded_as(globals, None, None, body)
 }
 
 /// [`recorded`] with the default global arguments, in a call whose global data directory is
@@ -848,15 +848,18 @@ pub fn recorded_in<F: std::future::Future>(
     recorded_as(
         lore_revision::interface::LoreGlobalArgs::default(),
         Some(environment),
+        None,
         body,
     )
 }
 
-/// [`recorded`], in a call with `environment` where one is given.
+/// [`recorded`], in a call with `environment` where one is given, which `cancellation` cancels
+/// where one is given.
 #[allow(dead_code)]
 async fn recorded_as<F: std::future::Future>(
     globals: lore_revision::interface::LoreGlobalArgs,
     environment: Option<lore_base::env::CallEnvironment>,
+    cancellation: Option<lore_revision::runtime::Cancellation>,
     body: F,
 ) -> (F::Output, Vec<lore_revision::interface::LoreEvent>) {
     fn log_to_context(level: lore_base::log::LoreLogLevel, _: &str, message: &str) {
@@ -884,8 +887,12 @@ async fn recorded_as<F: std::future::Future>(
         ))),
         "test-user".to_string(),
     );
-    let execution = std::sync::Arc::new(match environment {
+    let execution = match environment {
         Some(environment) => execution.with_environment(environment),
+        None => execution,
+    };
+    let execution = std::sync::Arc::new(match cancellation {
+        Some(cancellation) => execution.with_cancellation(cancellation),
         None => execution,
     });
     let output = lore_base::runtime::LORE_CONTEXT
@@ -909,6 +916,31 @@ pub fn warned<F: std::future::Future>(
         recorded(lore_revision::interface::LoreGlobalArgs::default(), body),
         |(output, events)| (output, warning_messages(&events)),
     )
+}
+
+/// [`recorded`] with the default global arguments, in a call that `cancellation` cancels.
+#[allow(dead_code)]
+pub fn recorded_in_call<F: std::future::Future>(
+    cancellation: lore_revision::runtime::Cancellation,
+    body: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<lore_revision::interface::LoreEvent>)> {
+    recorded_as(
+        lore_revision::interface::LoreGlobalArgs::default(),
+        None,
+        Some(cancellation),
+        body,
+    )
+}
+
+/// [`warned`], in a call that `cancellation` cancels.
+#[allow(dead_code)]
+pub fn warned_in_call<F: std::future::Future>(
+    cancellation: lore_revision::runtime::Cancellation,
+    body: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<String>)> {
+    futures::FutureExt::map(recorded_in_call(cancellation, body), |(output, events)| {
+        (output, warning_messages(&events))
+    })
 }
 
 /// The message of each warning among `events`, in the order they were sent.

@@ -83,6 +83,7 @@ use crate::protocol::RemoteFuture;
 use crate::revision;
 use crate::revision::sync;
 use crate::revision::sync::SyncOptions;
+use crate::runtime::check_cancelled;
 use crate::runtime::no_cancel;
 use crate::runtime::unless_cancelled;
 use crate::shared_store::get_shared_store_for_repo;
@@ -4835,6 +4836,10 @@ fn branch_switch_create_recurse(
     })
 }
 
+/// Creates `branch` locally at `latest`, as the remote's metadata `remote_metadata` describes it,
+/// its parent first where only the remote holds that too. A cancel stops it before the records of
+/// the branch, which run with no cancel ([`no_cancel`]) to their end, and after those of a parent
+/// it created.
 async fn branch_switch_create(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -4873,6 +4878,8 @@ async fn branch_switch_create(
 
     let user_id = execution_context().user_id().await;
 
+    check_cancelled()?;
+    let _records = no_cancel();
     branch::create(
         repository.clone(),
         token,
@@ -4922,6 +4929,15 @@ pub struct BranchSwitchOptions {
     pub bare: bool,
 }
 
+/// Switches the instance to `branch`, carrying the working tree to the revision
+/// [`branch_switch_target`] chooses unless the switch is bare, and records the branch's latest, the
+/// anchor and the staged anchor, then switches each layer to the branch.
+///
+/// A cancel of the call stops it where the choice of the revision and the sync stop, before it
+/// creates locally a branch only the remote holds, and a bare switch at a check once it has chosen
+/// the revision. Past the sync's check after its realize, or the bare switch's check, the records
+/// run with no cancel ([`no_cancel`]) to their end, each layer's switch included. The records of a
+/// branch the switch creates locally run with no cancel as well.
 pub async fn branch_switch(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -5001,7 +5017,10 @@ pub async fn branch_switch(
         sync::sync(repository.clone(), token, sync_options)
             .await
             .forward::<RepositoryError>("Failed to synchronize state during branch switch")?;
+    } else {
+        check_cancelled()?;
     }
+    let _records = no_cancel();
 
     if !global.dry_run() {
         // A switch republishes the branch's own local tip; the sync above may have
@@ -5096,7 +5115,7 @@ pub async fn branch_switch(
 /// [`branch_switch`] they would take space in its future while the layers switch as well.
 ///
 /// A read of the remote, or a walk of the history between the two latests, that ends `Cancelled`
-/// fails it with `Cancelled`.
+/// fails it with `Cancelled`, as does a cancel before it creates the local branch.
 #[lore_macro::test_pub]
 async fn branch_switch_target(
     repository: &Arc<RepositoryContext>,
