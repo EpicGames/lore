@@ -24,6 +24,9 @@ use lore::revision_tree::link_add::LoreRevisionTreeLinkAddEntry;
 use lore::revision_tree::link_add::link_add;
 use lore::revision_tree::link_list::LoreRevisionTreeLinkListArgs;
 use lore::revision_tree::link_list::link_list;
+use lore::revision_tree::link_update::LoreRevisionTreeLinkUpdateArgs;
+use lore::revision_tree::link_update::LoreRevisionTreeLinkUpdateEntry;
+use lore::revision_tree::link_update::link_update;
 use lore::revision_tree::list_children::LoreRevisionTreeListChildrenArgs;
 use lore::revision_tree::list_children::list_children;
 use lore::revision_tree::load::LoreRevisionTreeLoadArgs;
@@ -31,6 +34,9 @@ use lore::revision_tree::load::load;
 use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetArgs;
 use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetEntry;
 use lore::revision_tree::metadata_set::metadata_set;
+use lore::revision_tree::modify::LoreRevisionTreeModifyArgs;
+use lore::revision_tree::modify::LoreRevisionTreeModifyEntry;
+use lore::revision_tree::modify::modify;
 use lore::revision_tree::node_info::LoreRevisionTreeNodeInfoArgs;
 use lore::revision_tree::node_info::node_info;
 use lore::storage::handle as storage_handle;
@@ -534,6 +540,46 @@ pub(crate) async fn commit_linked_repository(
     }
 }
 
+/// Commits, on `store`, a revision of `repository` holding, under its root, a folder of each of
+/// `folders` with the file `f` in it, through a revision tree of its own loaded at the zero
+/// revision, and answers it with the node id each folder has in it.
+pub(crate) async fn commit_linked_folders(
+    store: LoreStore,
+    repository: RepositoryId,
+    folders: &[&str],
+) -> (Hash, Vec<NodeID>) {
+    let handle = load_tree(store, repository).await;
+    let mut nodes = Vec::with_capacity(folders.len());
+    for folder in folders {
+        let node = seed(handle, ROOT_NODE, folder, LoreNodeType::Directory).await;
+        seed(handle, node, "f", LoreNodeType::File).await;
+        nodes.push(node);
+    }
+    let revision = commit_on_new_branch(handle).await;
+    rt_handle::unregister(handle);
+    (revision, nodes)
+}
+
+/// The repository [`tree_with_linked`] loads its tree in.
+pub(crate) const LINKED_TREE: [u8; 16] = [0x3c; 16];
+
+/// A tree of [`LINKED_TREE`] loaded on a new store named `label`, with the store, and a committed
+/// revision of each of `repositories` on that store ([`commit_linked_repository`]).
+pub(crate) async fn tree_with_linked(
+    label: &str,
+    repositories: &[[u8; 16]],
+) -> (LoreRevisionTree, LoreStore, Vec<LinkedRepository>) {
+    let (handle, store_handle_id) = load_handle(label, Partition::from(LINKED_TREE)).await;
+    let store = LoreStore {
+        handle_id: store_handle_id,
+    };
+    let mut linked = Vec::new();
+    for repository in repositories {
+        linked.push(commit_linked_repository(store, RepositoryId::from(*repository)).await);
+    }
+    (handle, store, linked)
+}
+
 /// A link entry of the add verb, `entry_id`, adding the link `name` under `parent` that pins
 /// `revision` of `repository`.
 pub(crate) fn link_entry(
@@ -634,6 +680,63 @@ pub(crate) async fn link_add_one(
         add_outcome(&events, entry_id).expect("the link add must report the node");
     assert_eq!(error_code, LoreErrorCode::None, "got {events:?}");
     node_id
+}
+
+/// The batch id [`run_modify`] and [`run_link_update`] submit under.
+pub(crate) const MODIFY_BATCH_ID: u64 = 900;
+
+/// Modifies `entries` in the tree behind `handle` as the batch [`MODIFY_BATCH_ID`], and returns the
+/// status and the events.
+pub(crate) async fn run_modify(
+    handle: LoreRevisionTree,
+    entries: Vec<LoreRevisionTreeModifyEntry>,
+) -> (i32, Recorded) {
+    let (sink, callback) = recording_callback();
+    let status = modify(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeModifyArgs {
+            batch_id: MODIFY_BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(entries),
+        },
+        callback,
+    )
+    .await;
+    (status, take_recorded(&sink))
+}
+
+/// Updates the links of `entries` in the tree behind `handle` through `link_update`, as the batch
+/// [`MODIFY_BATCH_ID`], and returns the status and the events.
+pub(crate) async fn run_link_update(
+    handle: LoreRevisionTree,
+    entries: Vec<LoreRevisionTreeLinkUpdateEntry>,
+) -> (i32, Recorded) {
+    let (sink, callback) = recording_callback();
+    let status = link_update(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeLinkUpdateArgs {
+            batch_id: MODIFY_BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(entries),
+        },
+        callback,
+    )
+    .await;
+    (status, take_recorded(&sink))
+}
+
+/// The entry id, node id and code of every `RevisionTreeModifyComplete` event in `events`, in
+/// order.
+pub(crate) fn modify_outcomes(events: &[LoreEvent]) -> Vec<(u64, NodeID, LoreErrorCode)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::RevisionTreeModifyComplete(data) => {
+                Some((data.entry_id, data.node_id, data.error_code))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The batch id [`run_delete`] submits under.

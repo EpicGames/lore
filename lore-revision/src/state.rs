@@ -1676,7 +1676,7 @@ impl LinkReference {
     }
 
     /// Whether both store the same pin, branch and flags, as rows of one parent do.
-    pub(crate) fn stores_same(&self, other: &Self) -> bool {
+    pub fn stores_same(&self, other: &Self) -> bool {
         self.signature == other.signature
             && self.branch == other.branch
             && self.flags == other.flags
@@ -7459,6 +7459,18 @@ impl State {
             Some(read) => read.await?,
             None => Vec::new(),
         };
+        self.link_register_into(loaded, rows)
+    }
+
+    /// [`Self::link_register`] into `listed`, which becomes the runtime copy where none is loaded:
+    /// the caller ensures it then holds the link list the State was serialized with, as
+    /// [`Self::link_list`] answers it. A loaded runtime copy, which carries every edit, is kept and
+    /// `listed` dropped.
+    pub fn link_register_into(
+        &self,
+        listed: Vec<LinkReference>,
+        rows: &[LinkReference],
+    ) -> Result<(), StateError> {
         let mut keys: Vec<(RepositoryId, NodeID, usize)> = rows
             .iter()
             .enumerate()
@@ -7469,7 +7481,7 @@ impl State {
 
         let mut runtime = self.runtime_write();
         let runtime = &mut *runtime;
-        let link_list = runtime.link_list.get_or_insert(loaded);
+        let link_list = runtime.link_list.get_or_insert(listed);
         let mut replacements = Vec::new();
         for (at, link) in link_list.iter().enumerate() {
             if let Ok(found) = keys.binary_search_by(|&(repository, local_node, _)| {

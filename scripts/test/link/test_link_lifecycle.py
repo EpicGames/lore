@@ -10,6 +10,7 @@ import sys
 import pytest
 from error_types import (
     INVALID_ARGUMENTS,
+    INVALID_PATH,
     LOCAL_MODIFICATIONS,
     NO_REMOTE,
     FileNotFound,
@@ -1414,6 +1415,24 @@ def test_link_update_refused_at_one_mount_leaves_the_bits_another_mount_gave(
     mode = os.stat(os.path.join(parent.path, MAPPED_FOO, "f1.txt")).st_mode
     assert mode & stat.S_IXUSR, f"{mode:o}"
     assert read_text(parent, edited) == "locally edited\n"
+    assert link_pins(parent, linked.get_id()) == [pin_one, pin_one]
+
+
+@pytest.mark.smoke
+def test_link_update_refuses_a_revision_holding_a_file_where_a_mounted_folder_was(
+    new_lore_repo,
+):
+    """An update to a revision holding a file at the path of the folder one mount exposes is
+    refused, and every mount keeps its pin."""
+    parent, linked = make_mapped_parent(new_lore_repo)
+    pin_one = link_pin(parent, linked.get_id())
+    delete_commit_push(linked, "bar")
+    pin_two = push_revision(linked, "A file where bar was", {"bar": "file\n"})
+
+    with pytest.raises(LoreException) as refused:
+        parent.link_update(MAPPED_FOO, pin=pin_two)
+
+    assert refused.value.returncode == INVALID_PATH, refused.value
     assert link_pins(parent, linked.get_id()) == [pin_one, pin_one]
 
 

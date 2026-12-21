@@ -4,28 +4,43 @@
 //! adds its link node and its row of the link list together, checked against the tree's mounts of
 //! its repository, the revision it pins and the other entries of its batch.
 
+use std::sync::Arc;
+
 use lore::call::setup_execution;
 use lore::interface::LoreGlobalArgs;
 use lore::revision_tree::add::AddError;
+use lore::revision_tree::add::LoreRevisionTreeAddArgs;
+use lore::revision_tree::add::NodeAdds;
+use lore::revision_tree::add::add;
+use lore::revision_tree::add::apply_plan;
+use lore::revision_tree::add::plan_entries;
 use lore::revision_tree::add::reject_link;
 use lore::revision_tree::add::reject_unreadable;
+use lore::revision_tree::call::emit_batch_complete;
+use lore::revision_tree::call::revision_tree_call;
 use lore::revision_tree::delete::LoreRevisionTreeDeleteEntry;
 use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
+use lore::revision_tree::handle::RevisionTreeInternal;
+use lore::revision_tree::link_add::LoreRevisionTreeLinkAddArgs;
 use lore::revision_tree::link_add::LoreRevisionTreeLinkAddEntry;
-use lore::storage::handle::LoreStore;
+use lore::revision_tree::modify::LoreRevisionTreeModifyEntry;
+use lore_base::cancellation::CancellationCheck;
 use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::NotAuthorized;
 use lore_base::error::NotFound;
 use lore_base::error::SlowDown;
 use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::Address;
 use lore_base::types::BranchId;
+use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_base::types::RepositoryId;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
+use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
@@ -42,7 +57,6 @@ use crate::call::test_support::completes;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
 use crate::revision_tree::support::ADD_BATCH_ID;
-use crate::revision_tree::support::LinkedRepository;
 use crate::revision_tree::support::add_one;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::batch_outcomes;
@@ -54,7 +68,6 @@ use crate::revision_tree::support::link_add_one;
 use crate::revision_tree::support::link_entry;
 use crate::revision_tree::support::link_events;
 use crate::revision_tree::support::link_rows;
-use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::load_tree_at;
 use crate::revision_tree::support::register_link_row;
 use crate::revision_tree::support::release;
@@ -63,29 +76,14 @@ use crate::revision_tree::support::run_commit;
 use crate::revision_tree::support::run_delete;
 use crate::revision_tree::support::run_link_add;
 use crate::revision_tree::support::run_link_list;
+use crate::revision_tree::support::run_modify;
 use crate::revision_tree::support::seed;
 use crate::revision_tree::support::set_branch;
 use crate::revision_tree::support::stored_node;
+use crate::revision_tree::support::tree_with_linked;
 
 /// The branch the tests give a link of `link_add`.
 const BRANCH: [u8; 16] = [0xb7; 16];
-
-/// A tree loaded on a new store named `label`, with the store, and a committed revision of each of
-/// `repositories` on that store.
-async fn tree_with_linked(
-    label: &str,
-    repositories: &[[u8; 16]],
-) -> (LoreRevisionTree, LoreStore, Vec<LinkedRepository>) {
-    let (handle, store_handle_id) = load_handle(label, Partition::from([0x3cu8; 16])).await;
-    let store = LoreStore {
-        handle_id: store_handle_id,
-    };
-    let mut linked = Vec::new();
-    for repository in repositories {
-        linked.push(commit_linked_repository(store, RepositoryId::from(*repository)).await);
-    }
-    (handle, store, linked)
-}
 
 /// The entry id and code of every `RevisionTreeAddComplete` event in `events`, in order.
 fn entry_codes(events: &[LoreEvent]) -> Vec<(u64, LoreErrorCode)> {
@@ -188,7 +186,7 @@ async fn an_added_link_registers_its_row_and_the_commit_records_it() {
 }
 
 /// A link entry of `add` for a repository the tree already mounts takes the branch and link flags
-/// of those mounts.
+/// of those mounts, where the tree mounts it once and where it mounts it twice.
 #[tokio::test]
 async fn an_added_link_takes_the_branch_and_flags_of_the_repositorys_mounts() {
     let (handle, store, linked) = tree_with_linked("link-add-mounted", &[[0x42; 16]]).await;
@@ -222,15 +220,29 @@ async fn an_added_link_takes_the_branch_and_flags_of_the_repositorys_mounts() {
 
     assert_eq!(status, 0, "adding the link must succeed, got {events:?}");
     let (second, _) = add_outcome(&events, 2).expect("the entry reports");
+    let (status, events) = run_add(
+        handle,
+        vec![link_entry(
+            3,
+            ROOT_NODE,
+            "third",
+            (lib.repository, lib.revision),
+        )],
+    )
+    .await;
+    assert_eq!(status, 0, "adding the link must succeed, got {events:?}");
+    let (third, _) = add_outcome(&events, 3).expect("the entry reports");
     let stored = (BranchId::from(BRANCH), LinkFlags::DisableAutoFollow.bits());
     assert_eq!(
         link_rows(handle).await,
         vec![
             (lib.repository, first, lib.revision, stored.0, stored.1),
             (lib.repository, second, lib.revision, stored.0, stored.1),
+            (lib.repository, third, lib.revision, stored.0, stored.1),
         ]
     );
     assert_eq!(stored_node(handle, second).await.child, ROOT_NODE);
+    assert_eq!(stored_node(handle, third).await.child, ROOT_NODE);
     release(handle, store.handle_id);
 }
 
@@ -867,4 +879,168 @@ async fn an_empty_link_add_succeeds() {
         vec![(ADD_BATCH_ID, LoreErrorCode::None)]
     );
     release(handle, store.handle_id);
+}
+
+/// Runs `args`, a batch of `add` or `link_add`, on the tree behind `handle`, with `step` run on the
+/// tree after the checks and before the apply, and answers the call's status and events.
+async fn add_with_step_after_the_checks<A: NodeAdds + std::fmt::Debug>(
+    handle: LoreRevisionTree,
+    args: A,
+    step: impl AsyncFnOnce(Arc<RevisionTreeInternal>) + 'static,
+) -> (i32, Recorded) {
+    let (sink, callback) = recording_callback();
+    let status = revision_tree_call(
+        LoreGlobalArgs::default(),
+        callback,
+        handle,
+        ADD_BATCH_ID,
+        add,
+        |_: &u64| {},
+        async move |internal: Arc<RevisionTreeInternal>, batch_id: u64| {
+            let args = Arc::new(args);
+            let plan = plan_entries(
+                &internal.state_for_tests(),
+                &internal.repository_context,
+                &*args,
+                &CancellationCheck::current(),
+            )
+            .await?;
+            step(internal.clone()).await;
+            let result = apply_plan(
+                args,
+                &internal,
+                internal.claim_shared().await,
+                internal.repository_context.clone(),
+                &CancellationCheck::current(),
+                plan,
+            )
+            .await;
+            emit_batch_complete(batch_id, LoreErrorCode::of(&result));
+            result
+        },
+    )
+    .await;
+    (status, take_recorded(&sink))
+}
+
+/// A link entry of `add` whose repository's pin a modify moves after the add's checks fails with
+/// `SLOW_DOWN`, on the entry, the batch and the call, and adds no link, so the repository's mounts
+/// keep one pin.
+#[tokio::test]
+async fn a_link_whose_repository_moved_after_the_checks_is_not_added() {
+    let (handle, store, linked) =
+        tree_with_linked("link-add-moved-after", &[[0x50; 16], [0x50; 16]]).await;
+    let (lib, second) = (linked[0], linked[1]);
+    let mounted = add_one(
+        handle,
+        link_entry(1, ROOT_NODE, "a", (lib.repository, lib.revision)),
+    )
+    .await;
+    let args = LoreRevisionTreeAddArgs {
+        entries: LoreArray::from_vec(vec![link_entry(
+            2,
+            ROOT_NODE,
+            "b",
+            (lib.repository, lib.revision),
+        )]),
+        ..Default::default()
+    };
+
+    let (status, events) = add_with_step_after_the_checks(handle, args, async move |_| {
+        let moved = LoreRevisionTreeModifyEntry {
+            entry_id: 3,
+            node_id: mounted,
+            mode: 0,
+            size: 0,
+            address: Address {
+                hash: second.revision,
+                context: Context::default(),
+            },
+        };
+        let (status, events) = run_modify(handle, vec![moved]).await;
+        assert_eq!(status, 0, "the pin moves, got {events:?}");
+    })
+    .await;
+
+    assert_eq!(status, LoreErrorCode::SlowDown as i32, "got {events:?}");
+    assert_eq!(entry_codes(&events), vec![(2, LoreErrorCode::SlowDown)]);
+    assert_eq!(
+        batch_outcomes(&events),
+        vec![(ADD_BATCH_ID, LoreErrorCode::SlowDown)]
+    );
+    assert_eq!(
+        link_rows(handle).await,
+        vec![(
+            lib.repository,
+            mounted,
+            second.revision,
+            BranchId::default(),
+            0
+        )]
+    );
+    assert_eq!(
+        children_of(handle, ROOT_NODE).await.len(),
+        1,
+        "no link is added"
+    );
+    release(handle, store.handle_id);
+}
+
+/// Of two link adds of one repository, at two revisions or at one, each checked while the tree
+/// mounts it nowhere, the one adding its links second fails its entry of that repository with
+/// `SLOW_DOWN` and adds no link of it, so the repository's mounts keep one pin; its entry of another
+/// repository adds its link.
+#[tokio::test]
+async fn a_link_whose_repository_another_call_linked_after_the_checks_is_not_added() {
+    for (label, at_one_revision) in [
+        ("link-add-linked-after", false),
+        ("link-add-linked-after-at-one-revision", true),
+    ] {
+        let (handle, store, linked) =
+            tree_with_linked(label, &[[0x51; 16], [0x51; 16], [0x52; 16]]).await;
+        let (lib, other) = (linked[0], linked[2]);
+        let linked_after = if at_one_revision { lib } else { linked[1] };
+        let stored = (BranchId::from(BRANCH), 0, ROOT_NODE);
+        let args = LoreRevisionTreeLinkAddArgs {
+            entries: LoreArray::from_vec(vec![
+                link_add_entry(1, ROOT_NODE, "a", &lib, stored),
+                link_add_entry(2, ROOT_NODE, "o", &other, stored),
+            ]),
+            ..Default::default()
+        };
+
+        let (status, events) = add_with_step_after_the_checks(handle, args, async move |_| {
+            link_add_one(
+                handle,
+                link_add_entry(3, ROOT_NODE, "b", &linked_after, stored),
+            )
+            .await;
+        })
+        .await;
+
+        assert_eq!(status, LoreErrorCode::SlowDown as i32, "got {events:?}");
+        assert_eq!(
+            entry_codes(&events),
+            vec![(1, LoreErrorCode::SlowDown), (2, LoreErrorCode::None)]
+        );
+        assert_eq!(
+            batch_outcomes(&events),
+            vec![(ADD_BATCH_ID, LoreErrorCode::SlowDown)]
+        );
+        let (o, _) = add_outcome(&events, 2).expect("the other entry reports");
+        let rows = link_rows(handle).await;
+        assert_eq!(rows.len(), 2, "got {rows:?}");
+        assert_eq!(
+            (rows[0].0, rows[0].2, rows[0].3),
+            (lib.repository, linked_after.revision, stored.0),
+            "the link the other call added keeps its pin"
+        );
+        assert_eq!(rows[1], (other.repository, o, other.revision, stored.0, 0));
+        assert_eq!(
+            children_of(handle, ROOT_NODE).await.len(),
+            2,
+            "a is not added"
+        );
+        release(handle, store.handle_id);
+    }
 }

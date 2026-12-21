@@ -102,7 +102,9 @@ async fn emit_links(
 /// the list or a link node completes with `INTERNAL` after the events before it, or with
 /// `SLOW_DOWN` where the store asked the read to slow down, which a caller can retry. The call
 /// holds the list it reads in memory, every row of it, and runs under the handle's shared claim,
-/// beside its writes: a link added or deleted meanwhile may be reported or not.
+/// beside its writes: a link added or deleted meanwhile may be reported or not, and a link whose
+/// pin moves meanwhile may be reported with its row from before the move and the folder its node
+/// exposes after it.
 pub fn link_list(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeLinkListArgs,

@@ -128,6 +128,7 @@ include = [
     "LoreRevisionTreeListChildrenArgs",
     "LoreRevisionTreeLinkListArgs",
     "LoreRevisionTreeLinkAddArgs",
+    "LoreRevisionTreeLinkUpdateArgs",
     "LoreRevisionTreeNodeInfoArgs",
     "LoreRevisionTreeInfoArgs",
     "LoreRevisionTreeNodePathArgs",
@@ -667,6 +668,9 @@ include = [
 "LoreRevisionTreeLinkAddArgs" = "lore_revision_tree_link_add_args_t"
 "LoreRevisionTreeLinkAddEntry" = "lore_revision_tree_link_add_entry_t"
 "LoreArray_lore_revision_tree_link_add_entry" = "lore_revision_tree_link_add_entry_array_t"
+"LoreRevisionTreeLinkUpdateArgs" = "lore_revision_tree_link_update_args_t"
+"LoreRevisionTreeLinkUpdateEntry" = "lore_revision_tree_link_update_entry_t"
+"LoreArray_lore_revision_tree_link_update_entry" = "lore_revision_tree_link_update_entry_array_t"
 "LoreRevisionTreeNodeInfoArgs" = "lore_revision_tree_node_info_args_t"
 "LoreRevisionTreeInfoArgs" = "lore_revision_tree_info_args_t"
 "LoreRevisionTreeNodePathArgs" = "lore_revision_tree_node_path_args_t"

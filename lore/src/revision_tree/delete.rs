@@ -915,8 +915,9 @@ pub async fn apply_plan(
 /// in `move_batch` (`move_node.rs`) before its plan, a restore below an added directory in
 /// `State::restore_ordered` (lore-revision's `state/node/rewrite.rs`), and the restore of a link
 /// in `add_links` (`add.rs`). This call holds the permit from before its plan to after its last
-/// change ([`delete_batch`]), so the links an add adds under it land with their rows before or
-/// after the batch.
+/// change ([`delete_batch`]), so the links an add adds under it, and the pins a modify or a link
+/// update moves under it (`move_pins` in `modify.rs`), land with their rows before or after the
+/// batch.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -1103,9 +1104,9 @@ async fn check_entries(
 /// directory, which stands there only once a move put it there, waits for the
 /// permit instead: landing first, it makes the added subtree mixed, so the
 /// delete's entry fails with `INTERNAL` and changes nothing. An add adds its links
-/// under the permit as well, each link node with its row, so the delete finds each
-/// link with its row or neither. The batch runs in a task the call waits for, so a
-/// call dropped part way still finishes its batch, and reports nothing.
+/// under the permit as well, each link node with its row, and a modify or a link update moves
+/// pins under it, so the delete finds each link with its row or neither. The batch runs in a task
+/// the call waits for, so a call dropped part way still finishes its batch, and reports nothing.
 ///
 /// A cancel stops the call while it waits for a commit on the handle, while it waits for the
 /// moves permit, and while it checks the entries and their subtrees. Stopped there, it removes

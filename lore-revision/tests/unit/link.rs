@@ -49,6 +49,7 @@ use crate::helper::in_memory::Linked;
 use crate::helper::in_memory::add;
 use crate::helper::in_memory::branch_id;
 use crate::helper::in_memory::directory;
+use crate::helper::in_memory::file;
 use crate::helper::in_memory::link_node;
 use crate::helper::in_memory::linked_revision;
 use crate::helper::in_memory::linked_revision_storing;
@@ -1565,6 +1566,14 @@ async fn revision_with_directories(linked: &Arc<RepositoryContext>, names: &[&st
     in_memory::commit(linked, &state, Hash::default(), branch_id()).await
 }
 
+/// A revision of `linked` holding the directory `foo` and the file `bar`.
+async fn revision_with_a_file_at_bar(linked: &Arc<RepositoryContext>) -> Hash {
+    let state = State::new();
+    add(&state, linked.clone(), ROOT_NODE, directory("foo"), "foo").await;
+    add(&state, linked.clone(), ROOT_NODE, file("bar"), "bar").await;
+    in_memory::commit(linked, &state, Hash::default(), branch_id()).await
+}
+
 /// A State linking `linked` at `a`, exposing `foo`, and at `b`, exposing `bar`, both of the
 /// revision `pin`, with the nodes of the two mounts.
 async fn mounting_foo_and_bar(
@@ -1804,8 +1813,8 @@ async fn repinning_a_repository_moves_every_mount_to_the_folder_it_exposed() {
         .await;
 }
 
-/// Repinning a repository at a revision lacking the folder a mount exposes fails as an invalid
-/// path.
+/// Repinning a repository at a revision lacking the folder a mount exposes, or holding a file at
+/// its path, fails as an invalid path.
 #[tokio::test]
 async fn repinning_a_repository_refuses_a_revision_lacking_a_mounted_folder() {
     LORE_CONTEXT
@@ -1817,13 +1826,57 @@ async fn repinning_a_repository_refuses_a_revision_lacking_a_mounted_folder() {
                 .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
                 .await;
             let old = revision_with_directories(&linked, &["foo", "bar"]).await;
-            let new = revision_with_directories(&linked, &["foo"]).await;
-            let (state, _, _) = mounting_foo_and_bar(&repository, &linked, old).await;
+            let lacking = revision_with_directories(&linked, &["foo"]).await;
+            let holding_a_file = revision_with_a_file_at_bar(&linked).await;
 
-            let refused = repin_repository(&state, repository, linked.id, new, branch_id())
+            for new in [lacking, holding_a_file] {
+                let (state, _, _) = mounting_foo_and_bar(&repository, &linked, old).await;
+                let refused =
+                    repin_repository(&state, repository.clone(), linked.id, new, branch_id())
+                        .await
+                        .err()
+                        .expect("bar is no folder of the new revision");
+
+                assert!(refused.is_invalid_path(), "{refused:?}");
+            }
+        })
+        .await;
+}
+
+/// Staging a mount's pin at a revision holding a file at the path of the folder it exposes, as a
+/// merge stages a pin, fails as an invalid path.
+#[tokio::test]
+async fn staging_a_pin_refuses_a_revision_holding_a_file_at_the_mounted_folder() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let old = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let new = revision_with_a_file_at_bar(&linked).await;
+            let (state, _, b) = mounting_foo_and_bar(&repository, &linked, old).await;
+            let node = state
+                .node(repository.clone(), b)
                 .await
-                .err()
-                .expect("bar is gone from the new revision");
+                .expect("reading the mount");
+
+            let refused = stage_link_pin(
+                repository.clone(),
+                &state,
+                &linked,
+                relative_path("b"),
+                node,
+                old,
+                new,
+                BranchId::default(),
+                LinkMountSource::SamePath,
+                LinkPinRealize::StateOnly,
+            )
+            .await
+            .expect_err("bar is no folder of the new revision");
 
             assert!(refused.is_invalid_path(), "{refused:?}");
         })
@@ -2090,15 +2143,15 @@ async fn tracking_mounts_on_unrelated_revisions_keeps_a_state_for_each() {
         .await;
 }
 
-/// A State of `repository` mounting `linked` at `a`, exposing `foo`, staged at a revision lacking
-/// `bar`, and at `b`, exposing `bar`, pinned at the revision before, as mounts that disagree from
-/// before every mount shared one pin can hold.
+/// A State of `repository` mounting `linked` at `a`, exposing `foo`, staged at `new`, a revision
+/// holding `foo` and no folder `bar`, and at `b`, exposing `bar`, pinned at a revision before, as
+/// mounts that disagree from before every mount shared one pin can hold.
 async fn mounting_a_revision_lacking_a_mounted_folder(
     repository: &Arc<RepositoryContext>,
     linked: &Arc<RepositoryContext>,
+    new: Hash,
 ) -> Arc<State> {
     let old = revision_with_directories(linked, &["foo", "bar"]).await;
-    let new = revision_with_directories(linked, &["foo"]).await;
     let state = State::new();
     for (name, source, pin, staged) in [("a", "foo", new, true), ("b", "bar", old, false)] {
         let pinned = in_memory::revision_state(linked, pin).await;
@@ -2129,9 +2182,9 @@ async fn mounting_a_revision_lacking_a_mounted_folder(
     state
 }
 
-/// A commit through a mount staged at a revision lacking the folder another mount exposes is
-/// refused before anything is committed, whether the parent mounts the repository or a repository
-/// the parent links does.
+/// A commit through a mount staged at a revision lacking the folder another mount exposes, or
+/// holding a file at its path, is refused before anything is committed, whether the parent mounts
+/// the repository or a repository the parent links does.
 #[tokio::test]
 async fn a_commit_refuses_a_staged_revision_lacking_a_folder_another_mount_exposes() {
     LORE_CONTEXT
@@ -2142,44 +2195,53 @@ async fn a_commit_refuses_a_staged_revision_lacking_a_folder_another_mount_expos
             let linked = repository
                 .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
                 .await;
-            let top_level =
-                mounting_a_revision_lacking_a_mounted_folder(&repository, &linked).await;
+            let lacking = revision_with_directories(&linked, &["foo"]).await;
+            let holding_a_file = revision_with_a_file_at_bar(&linked).await;
 
-            let holder = repository
-                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
-                .await;
-            let holder_state = mounting_a_revision_lacking_a_mounted_folder(&holder, &linked).await;
-            let staged = holder_state
-                .serialize(holder.clone(), &in_memory::token())
-                .await
-                .expect("storing the holder's staged state");
-            let nested = State::new();
-            let node = add(
-                &nested,
-                repository.clone(),
-                ROOT_NODE,
-                link_node("holder", holder.id, staged),
-                "holder",
-            )
-            .await;
-            nested
-                .link_add(
+            for new in [lacking, holding_a_file] {
+                let top_level =
+                    mounting_a_revision_lacking_a_mounted_folder(&repository, &linked, new).await;
+
+                let holder = repository
+                    .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                    .await;
+                let holder_state =
+                    mounting_a_revision_lacking_a_mounted_folder(&holder, &linked, new).await;
+                let staged = holder_state
+                    .serialize(holder.clone(), &in_memory::token())
+                    .await
+                    .expect("storing the holder's staged state");
+                let nested = State::new();
+                let node = add(
+                    &nested,
                     repository.clone(),
-                    holder.id,
-                    BranchId::default(),
-                    staged,
-                    node,
-                    LinkFlags::NoFlags,
+                    ROOT_NODE,
+                    link_node("holder", holder.id, staged),
+                    "holder",
                 )
-                .await
-                .expect("registering the holder");
+                .await;
+                nested
+                    .link_add(
+                        repository.clone(),
+                        holder.id,
+                        BranchId::default(),
+                        staged,
+                        node,
+                        LinkFlags::NoFlags,
+                    )
+                    .await
+                    .expect("registering the holder");
 
-            for state in [top_level, nested] {
-                let refused =
-                    lore_revision::commit::reject_unmovable_link_mounts(&repository, &state, None)
-                        .await
-                        .expect_err("bar is gone from the staged revision");
-                assert!(refused.is_invalid_arguments(), "{refused:?}");
+                for state in [top_level, nested] {
+                    let refused = lore_revision::commit::reject_unmovable_link_mounts(
+                        &repository,
+                        &state,
+                        None,
+                    )
+                    .await
+                    .expect_err("bar is no folder of the staged revision");
+                    assert!(refused.is_invalid_arguments(), "{refused:?}");
+                }
             }
         })
         .await;

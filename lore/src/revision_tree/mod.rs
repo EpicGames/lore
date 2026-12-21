@@ -20,6 +20,7 @@ pub mod handle;
 pub mod info;
 pub mod link_add;
 pub mod link_list;
+pub mod link_update;
 pub mod list_children;
 pub mod load;
 pub mod metadata_clear;

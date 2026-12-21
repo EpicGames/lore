@@ -153,7 +153,7 @@ Any operation may be dropped at any await, so each orders its steps to leave the
 
 - **Unpublished until complete:** A new node stays `Discarded` until it's published, so dropping the operation leaves a slot for sweeping instead of exposing a partial node.
 - **Condition before flags:** Detaching under a condition tests the condition on its copy of the node before flagging anything, so a node that fails it changes nothing. A node that passes there and fails the test under the locks, having changed meanwhile, leaves its parent flagged dirty without need.
-- **Flags before changes:** The C API's add, modify, move and delete verbs flag the directories above their node before changing it; restoring a node flags them right after, as deleting it flagged them already. A call dropped between the two leaves directories flagged with no change below them, which a guard notes on the State so that committing through the C API counts only nodes carrying an action.
+- **Flags before changes:** The C API's add, link add, modify, link update, move and delete verbs flag the directories above their node before changing it; restoring a node flags them right after, as deleting it flagged them already. A call dropped between the two leaves directories flagged with no change below them, which a guard notes on the State so that committing through the C API counts only nodes carrying an action.
 - **Write before read:** Flagging writes a node before reading its parent, and clearing writes a directory before reading its children again, so concurrent flagging and clearing never lose a dirty flag between them.
 - **Register after release:** A block registers with the State only after its locks are dropped, so no registration happens under a block lock and none lands under a clean State.
 
@@ -161,7 +161,7 @@ Any operation may be dropped at any await, so each orders its steps to leave the
 
 Semaphores order the few changes that a block lock can't:
 
-- **Moves permit:** One per State. Two directories moving into each other's subtrees could each pass the subtree check and together form a cycle cut off from the root, so a directory reattached to another parent, or moved by the C API's move verb, holds the permit from its check until it has moved. The C API's move and delete verbs hold it too, so they never interleave, and so does restoring a node below an added directory, so that deleting the directory can't run beside it.
+- **Moves permit:** One per State. Two directories moving into each other's subtrees could each pass the subtree check and together form a cycle cut off from the root, so a directory reattached to another parent, or moved by the C API's move verb, holds the permit from its check until it has moved. The C API's move and delete verbs hold it too, so they never interleave, and so does restoring a node below an added directory, so that deleting the directory can't run beside it. The C API's add and link add verbs hold it while they add links, and its modify and link update verbs while they move pins, so a delete finds each link with its row in the link list or neither.
 - **Unused-slot permit:** One per State, over the unused-block chain's transitions.
 - **Loading permits:** A fixed set per State (`BLOCK_LOADING_PERMITS`), so tasks loading the same block at once read it from the store only once.
 

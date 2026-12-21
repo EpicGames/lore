@@ -21,6 +21,11 @@
 //! before it adds a link, and dropped while it waits it still adds every link with its row once the
 //! permit is given back.
 //!
+//! The link update is swept on a tree mounting one of its repositories twice, and cancelled while
+//! it waits for the moves permit, moving no pin: stopped at a check, it holds exactly the pins it
+//! reports moved, each on every mount of its repository with its row. Dropped while it waits for
+//! the permit, it still moves every pin once the permit is given back.
+//!
 //! The reads, a path resolution, a node path, a node record, a revision record, a metadata get
 //! falling back to the revision and a listing through a link, are swept and cancelled while they
 //! wait for their handle, each time reporting the cancel and answering as before when made again.
@@ -60,6 +65,9 @@ use lore::revision_tree::info::info;
 use lore::revision_tree::link_add::LoreRevisionTreeLinkAddArgs;
 use lore::revision_tree::link_add::LoreRevisionTreeLinkAddEntry;
 use lore::revision_tree::link_add::link_add;
+use lore::revision_tree::link_update::LoreRevisionTreeLinkUpdateArgs;
+use lore::revision_tree::link_update::LoreRevisionTreeLinkUpdateEntry;
+use lore::revision_tree::link_update::link_update;
 use lore::revision_tree::list_children::LoreRevisionTreeListChildrenArgs;
 use lore::revision_tree::list_children::list_children;
 use lore::revision_tree::load::LoreRevisionTreeLoadArgs;
@@ -133,6 +141,7 @@ use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::assert_entries_then_batch_then_complete;
 use crate::revision_tree::support::batch_outcomes;
 use crate::revision_tree::support::children_of;
+use crate::revision_tree::support::commit_linked_folders;
 use crate::revision_tree::support::commit_linked_repository;
 use crate::revision_tree::support::dirty_move;
 use crate::revision_tree::support::fill_link_list;
@@ -3141,17 +3150,17 @@ async fn a_link_restore_refused_leaves_the_restored_link_as_it_is() {
     release(handle, store_handle_id);
 }
 
-/// Two link adds checked against a link list with room for one more link, both checked before
-/// either adds: one registers its row, and the other, whose row the full list refuses, fails its
-/// entry as `OVERSIZED` and leaves its link node in the tree without its row.
+/// Two link adds of two repositories checked against a link list with room for one more link, both
+/// checked before either adds: one registers its row, and the other, whose row the full list
+/// refuses, fails its entry as `OVERSIZED` and leaves its link node in the tree without its row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_whose_row_the_full_link_list_refuses_stays_without_its_row() {
-    let (handle, store_handle_id, [lib, _], _) = link_tree("check-sweep-link-list-full").await;
+    let (handle, store_handle_id, [lib, tools], _) = link_tree("check-sweep-link-list-full").await;
     fill_link_list(handle, 0..MAX_LINK_COUNT as u32 - 1).await;
     let branch = BranchId::from(LINK_BRANCH);
     let links = vec![
         link_add_entry(1, ROOT_NODE, "x", &lib, (branch, 0, ROOT_NODE)),
-        link_add_entry(1, ROOT_NODE, "y", &lib, (branch, 0, ROOT_NODE)),
+        link_add_entry(1, ROOT_NODE, "y", &tools, (branch, 0, ROOT_NODE)),
     ];
 
     let outcomes = link_adds_queued_on_the_moves_permit(handle, links.clone()).await;
@@ -3173,7 +3182,7 @@ async fn a_link_whose_row_the_full_link_list_refuses_stays_without_its_row() {
     assert_eq!(rows.len(), MAX_LINK_COUNT);
     let row_nodes: Vec<NodeID> = rows
         .iter()
-        .filter(|row| row.0 == lib.repository)
+        .filter(|row| row.0 == lib.repository || row.0 == tools.repository)
         .map(|row| row.1)
         .collect();
     let (won_node, lost_node) = (node_of(&links[won]), node_of(&links[lost]));
@@ -4221,4 +4230,407 @@ async fn a_load_cancelled_while_it_waits_for_its_connection_registers_no_handle(
     assert_eq!(trees_on(store), 1, "the load made again registers");
     lore::cancel::destroy(token);
     release(loaded, store.handle_id);
+}
+
+/// The file the link update checks and waits in.
+const MODIFY_SOURCE: &str = include_str!("../../../src/revision_tree/modify.rs");
+
+/// How many entries the swept link update has: the link `a` of the first repository of
+/// [`pin_tree`], whose mount `b` moves with it, and the link `t` of the second.
+const PIN_ENTRIES: usize = 2;
+
+/// How many linked repositories the entries of the swept link update reach.
+const PIN_REPOSITORIES: usize = 2;
+
+/// The checks of the swept link update run to its end: before each entry it plans, before each link
+/// entry it checks, before it reads the revision each repository moves to, before each mount of
+/// them, three, before it moves the pins, and before each repository whose pin it moves.
+const PIN_CHECKS: usize = PIN_ENTRIES + PIN_ENTRIES + PIN_REPOSITORIES + 3 + 1 + PIN_REPOSITORIES;
+
+/// The check or wait of the swept link update at which it waits for the moves permit: counted after
+/// every check before it.
+const PIN_PERMIT_WAIT: usize = PIN_CHECKS - PIN_REPOSITORIES + 1;
+
+/// The check of the swept link update it makes before it joins its handle to move the pins:
+/// counted after every check before it.
+const PIN_JOIN_CHECK: usize = PIN_CHECKS - PIN_REPOSITORIES;
+
+/// A tree the swept link update moves the pins of, as [`pin_tree`] builds it.
+struct PinTree {
+    handle: LoreRevisionTree,
+    store_handle_id: u64,
+    /// The two repositories the tree links, each at its first revision.
+    linked: [LinkedRepository; 2],
+    /// Each repository's second revision, holding `docs` and `src`, and the node id of `src` there.
+    second: [(Hash, NodeID); 2],
+    /// The mounts: `a` and `b` of the first repository, `a` exposing `src`, and `t` of the second.
+    mounts: [NodeID; 3],
+}
+
+/// A tree loaded on a new store named `label`, committed with the links `a`, exposing the folder
+/// `src` of the first repository, `b`, exposing the whole of it, and `t`, exposing the whole of the
+/// second, and loaded again at that revision, so the links are links of the loaded revision.
+async fn pin_tree(label: &str) -> PinTree {
+    let (handle, store_handle_id) = load_handle(label, Partition::from(REPOSITORY)).await;
+    let store = LoreStore {
+        handle_id: store_handle_id,
+    };
+    let lib = commit_linked_repository(store, Partition::from([0x7du8; 16])).await;
+    let tools = commit_linked_repository(store, Partition::from([0x7eu8; 16])).await;
+    let mut second = [(Hash::default(), ROOT_NODE); 2];
+    for (slot, repository) in second.iter_mut().zip([lib.repository, tools.repository]) {
+        let (revision, folders) = commit_linked_folders(store, repository, &["docs", "src"]).await;
+        *slot = (revision, folders[1]);
+    }
+    let branch = (BranchId::from(LINK_BRANCH), 0);
+    let a = link_add_one(
+        handle,
+        link_add_entry(1, ROOT_NODE, "a", &lib, (branch.0, branch.1, lib.src)),
+    )
+    .await;
+    let b = link_add_one(
+        handle,
+        link_add_entry(2, ROOT_NODE, "b", &lib, (branch.0, branch.1, ROOT_NODE)),
+    )
+    .await;
+    let t = link_add_one(
+        handle,
+        link_add_entry(3, ROOT_NODE, "t", &tools, (branch.0, branch.1, ROOT_NODE)),
+    )
+    .await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+    let revision = run_commit(handle, 1).await;
+    rt_handle::unregister(handle);
+    PinTree {
+        handle: load_tree_at(store, Partition::from(REPOSITORY), revision).await,
+        store_handle_id,
+        linked: [lib, tools],
+        second,
+        mounts: [a, b, t],
+    }
+}
+
+/// The stored branch and flags every swept link update sets: no branch, and the link flag.
+fn pin_stored() -> (Context, u32) {
+    (Context::default(), LinkFlags::DisableAutoFollow.bits())
+}
+
+/// The entries of the swept link update, by entry id from 1, on the tree `tree`, that `keep` keeps:
+/// `a` moving the first repository to its second revision and `t` the second.
+fn pin_batch(tree: &PinTree, keep: &[bool]) -> Vec<LoreRevisionTreeLinkUpdateEntry> {
+    let (branch, flags) = pin_stored();
+    [(1, tree.mounts[0], 0), (2, tree.mounts[2], 1)]
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, keep)| **keep)
+        .map(
+            |((entry_id, node_id, repository), _)| LoreRevisionTreeLinkUpdateEntry {
+                entry_id,
+                node_id,
+                revision: tree.second[repository].0,
+                branch,
+                flags,
+            },
+        )
+        .collect()
+}
+
+/// The link update of `entries` to `handle`, carrying `token`.
+fn link_update_with(
+    handle: LoreRevisionTree,
+    entries: Vec<LoreRevisionTreeLinkUpdateEntry>,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    link_update(
+        LoreGlobalArgs {
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        LoreRevisionTreeLinkUpdateArgs {
+            batch_id: BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(entries),
+        },
+        callback,
+    )
+}
+
+/// The pins the tree of `handle` holds: each row of its link list, as [`link_rows`] reads it, and
+/// the revision and exposed folder of each link node a row names, in list order.
+type Pins = Vec<((Partition, NodeID, Hash, Context, u32), (Hash, NodeID))>;
+
+/// The [`Pins`] of the tree of `handle`.
+async fn pins_of(handle: LoreRevisionTree) -> Pins {
+    let mut pins = Vec::new();
+    for row in link_rows(handle).await {
+        let node = stored_node(handle, row.1).await;
+        pins.push((row, (node.address.hash, node.child)));
+    }
+    pins
+}
+
+/// The [`Pins`] of a tree of [`pin_tree`] once the swept link update moved the pins of the
+/// repositories `moved` says, first and second.
+fn expected_pins(tree: &PinTree, moved: [bool; 2]) -> Pins {
+    let [lib, tools] = &tree.linked;
+    let [a, b, t] = tree.mounts;
+    let mounts = [
+        (lib, a, 0, lib.src, tree.second[0].1),
+        (lib, b, 0, ROOT_NODE, ROOT_NODE),
+        (tools, t, 1, ROOT_NODE, ROOT_NODE),
+    ];
+    mounts
+        .into_iter()
+        .map(|(linked, node, repository, first_child, second_child)| {
+            if moved[repository] {
+                let (branch, flags) = pin_stored();
+                let revision = tree.second[repository].0;
+                (
+                    (linked.repository, node, revision, branch, flags),
+                    (revision, second_child),
+                )
+            } else {
+                (
+                    (
+                        linked.repository,
+                        node,
+                        linked.revision,
+                        Context::from(LINK_BRANCH),
+                        0,
+                    ),
+                    (linked.revision, first_child),
+                )
+            }
+        })
+        .collect()
+}
+
+/// The link update makes the checks it is documented to, and stopped at each of them reports each
+/// entry once, its own result or the cancel, then the batch terminal and `COMPLETE` with the
+/// cancelled status. The tree then holds exactly the pins reported moved, each on every mount of
+/// its repository with its row, and a link update of the entries reported cancelled and a commit on
+/// the handle succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_update_stopped_at_each_check_holds_exactly_the_pins_it_reports_moved() {
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let every = [true; PIN_ENTRIES];
+
+    let tree = pin_tree("check-sweep-link-update-count").await;
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = link_update_with(tree.handle, pin_batch(&tree, &every), token, callback).await;
+    end_sweep(&counting);
+    assert_eq!(status, 0, "the link update run to its end");
+    assert_completed_once(&events, 0);
+    assert_eq!(
+        modify_codes(&events, PIN_ENTRIES, LoreErrorCode::None),
+        [LoreErrorCode::None; PIN_ENTRIES]
+    );
+    assert_eq!(pins_of(tree.handle).await, expected_pins(&tree, [true; 2]));
+    assert_eq!(
+        by_file(&counting.sites()),
+        BTreeMap::from([(MODIFY_FILE.to_string(), PIN_CHECKS)]),
+        "the link update checks where it is documented to"
+    );
+    release(tree.handle, tree.store_handle_id);
+
+    for stop in 1..=PIN_CHECKS {
+        let tree = pin_tree(&format!("check-sweep-link-update-stop-{stop}")).await;
+        let sweep = start_sweep(&within, stop);
+        let (events, callback) = recording_callback();
+        let status = link_update_with(tree.handle, pin_batch(&tree, &every), token, callback).await;
+        end_sweep(&sweep);
+        assert!(sweep.stopped_at().is_some(), "stopped at check {stop}");
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at check {stop}");
+        assert_completed_once(&events, status);
+        let codes = modify_codes(&events, PIN_ENTRIES, LoreErrorCode::Cancelled);
+        assert!(
+            codes
+                .iter()
+                .all(|code| matches!(code, LoreErrorCode::None | LoreErrorCode::Cancelled)),
+            "an entry reports its own result or the cancel, stopped at check {stop}: {codes:?}"
+        );
+        assert!(
+            codes.contains(&LoreErrorCode::Cancelled),
+            "an entry is reported cancelled, stopped at check {stop}"
+        );
+        if stop <= PIN_JOIN_CHECK {
+            assert_eq!(
+                codes,
+                [LoreErrorCode::Cancelled; PIN_ENTRIES],
+                "stopped in its checks, the link update moves nothing, stopped at check {stop}"
+            );
+        }
+        let moved = [
+            codes[0] == LoreErrorCode::None,
+            codes[1] == LoreErrorCode::None,
+        ];
+        assert_eq!(
+            pins_of(tree.handle).await,
+            expected_pins(&tree, moved),
+            "the tree holds exactly the pins reported moved, stopped at check {stop}"
+        );
+
+        let rest: Vec<bool> = moved.iter().map(|moved| !moved).collect();
+        let (events, callback) = recording_callback();
+        assert_eq!(
+            link_update_with(tree.handle, pin_batch(&tree, &rest), 0, callback).await,
+            0,
+            "a link update of the cancelled entries succeeds, stopped at check {stop}: {:?}",
+            take_recorded(&events)
+        );
+        assert_eq!(
+            pins_of(tree.handle).await,
+            expected_pins(&tree, [true; 2]),
+            "stopped at check {stop}"
+        );
+        run_commit(tree.handle, 2).await;
+        release(tree.handle, tree.store_handle_id);
+    }
+    lore::cancel::destroy(token);
+}
+
+/// A link update waiting for the tree's moves permit, which a delete or a move holds for its batch,
+/// stops at a cancel, reports every entry cancelled and moves no pin, and the link update made again
+/// once the permit is given back moves every pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_update_cancelled_while_another_call_holds_the_moves_permit_moves_no_pin() {
+    let tree = pin_tree("check-sweep-link-update-permit").await;
+    let every = [true; PIN_ENTRIES];
+    let (state, _) = handle_state(tree.handle);
+    let permit = state.moves_permit().await.expect("the moves permit");
+    let token = lore::cancel::create();
+    let queued = Queued::sweep_from(token, PIN_PERMIT_WAIT);
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(link_update_with(
+        tree.handle,
+        pin_batch(&tree, &every),
+        token,
+        callback
+    ));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel_at(),
+        wait_site(
+            MODIFY_FILE,
+            MODIFY_SOURCE,
+            "unless_cancelled(state.moves_permit())"
+        ),
+        "the link update waits for the moves permit"
+    );
+    let status = within_ten_seconds(call).await;
+    drop(permit);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(
+        modify_codes(&events, PIN_ENTRIES, LoreErrorCode::Cancelled),
+        [LoreErrorCode::Cancelled; PIN_ENTRIES],
+        "every entry is reported cancelled"
+    );
+    assert_eq!(
+        pins_of(tree.handle).await,
+        expected_pins(&tree, [false; 2]),
+        "the link update moves nothing"
+    );
+
+    let (events, callback) = recording_callback();
+    assert_eq!(
+        link_update_with(tree.handle, pin_batch(&tree, &every), 0, callback).await,
+        0,
+        "got {:?}",
+        take_recorded(&events)
+    );
+    assert_eq!(pins_of(tree.handle).await, expected_pins(&tree, [true; 2]));
+    run_commit(tree.handle, 2).await;
+    lore::cancel::destroy(token);
+    release(tree.handle, tree.store_handle_id);
+}
+
+/// A link update dropped while it waits for the tree's moves permit still moves every pin, each
+/// with its rows, once the permit is given back: its pins move in a task the call waits for, which
+/// a dropped call leaves running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_update_dropped_while_it_waits_for_the_moves_permit_still_moves_its_pins() {
+    let tree = pin_tree("check-sweep-link-update-dropped").await;
+    let every = [true; PIN_ENTRIES];
+    let (state, _) = handle_state(tree.handle);
+    let permit = state.moves_permit().await.expect("the moves permit");
+    let token = lore::cancel::create();
+    let queued = Queued::sweep_from(token, PIN_PERMIT_WAIT);
+    let call = lore_base::lore_spawn!(link_update_with(
+        tree.handle,
+        pin_batch(&tree, &every),
+        token,
+        None
+    ));
+    queued.waiting().await;
+    end_sweep(&queued.sweep);
+
+    call.abort();
+    assert!(
+        call.await.is_err_and(|error| error.is_cancelled()),
+        "the call is dropped"
+    );
+    drop(permit);
+
+    let expected = expected_pins(&tree, [true; 2]);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while pins_of(tree.handle).await != expected {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the dropped call moves every pin, each with its rows");
+    run_commit(tree.handle, 2).await;
+    lore::cancel::destroy(token);
+    release(tree.handle, tree.store_handle_id);
+}
+
+/// A link update whose handle a close marks invalid once the entries are checked, before the pins
+/// move, fails each entry with `INTERNAL` and moves no pin, and the handle made valid again then
+/// moves them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_update_whose_handle_closes_before_it_moves_its_pins_fails_each_entry() {
+    let tree = pin_tree("check-sweep-link-update-closed").await;
+    let every = [true; PIN_ENTRIES];
+    let internal = rt_handle::lookup(tree.handle).expect("the handle resolves");
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let closing = internal.clone();
+    let sweep = start_sweep_with(&within, PIN_JOIN_CHECK, move |_| {
+        closing.invalid.store(true, Ordering::SeqCst);
+    });
+    let (events, callback) = recording_callback();
+    let status = link_update_with(tree.handle, pin_batch(&tree, &every), token, callback).await;
+    end_sweep(&sweep);
+    internal.invalid.store(false, Ordering::SeqCst);
+    assert!(
+        sweep.stopped_at().is_some(),
+        "the link update reaches the check"
+    );
+    assert_eq!(status, Internal::FFI_CODE);
+    assert_completed_once(&events, status);
+    assert_eq!(
+        modify_codes(&events, PIN_ENTRIES, LoreErrorCode::Internal),
+        [LoreErrorCode::Internal; PIN_ENTRIES],
+        "every entry fails"
+    );
+    assert_eq!(
+        pins_of(tree.handle).await,
+        expected_pins(&tree, [false; 2]),
+        "the link update moves nothing"
+    );
+
+    let (events, callback) = recording_callback();
+    assert_eq!(
+        link_update_with(tree.handle, pin_batch(&tree, &every), 0, callback).await,
+        0,
+        "got {:?}",
+        take_recorded(&events)
+    );
+    assert_eq!(pins_of(tree.handle).await, expected_pins(&tree, [true; 2]));
+    lore::cancel::destroy(token);
+    release(tree.handle, tree.store_handle_id);
 }

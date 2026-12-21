@@ -6,6 +6,7 @@ use lore::interface::LoreGlobalArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddEntry;
 use lore::revision_tree::add::add;
+use lore::revision_tree::call::emit_batch_complete;
 use lore::revision_tree::call::revision_tree_call;
 use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
@@ -28,24 +29,24 @@ use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 
-use crate::call::test_support::Recorded;
 use crate::call::test_support::complete_message;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
-use crate::revision_tree::support::add_bare_link_node;
+use crate::revision_tree::support::MODIFY_BATCH_ID;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::assert_entries_then_batch_then_complete;
 use crate::revision_tree::support::batch_outcomes;
 use crate::revision_tree::support::fetch_node_info;
 use crate::revision_tree::support::load_handle;
+use crate::revision_tree::support::modify_outcomes;
 use crate::revision_tree::support::release;
+use crate::revision_tree::support::run_modify;
 use crate::revision_tree::support::set_mode_bits;
 use crate::revision_tree::support::stored_mode;
-use crate::revision_tree::support::unread_link_target;
 
 /// Call-level id every test batch is submitted under, distinct from the
 /// per-entry ids so the two cannot be confused in an assertion.
-const CALL_ID: u64 = 900;
+const CALL_ID: u64 = MODIFY_BATCH_ID;
 
 /// Files seeded and then rewritten in one call, enough that the apply phase
 /// spreads them over more than one task on any ordinary machine.
@@ -58,18 +59,6 @@ fn modify_outcome(events: &[LoreEvent], id: u64) -> Option<(NodeID, LoreErrorCod
         }
         _ => None,
     })
-}
-
-fn modify_outcomes(events: &[LoreEvent]) -> Vec<(u64, NodeID, LoreErrorCode)> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            LoreEvent::RevisionTreeModifyComplete(data) => {
-                Some((data.entry_id, data.node_id, data.error_code))
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 fn address(hash: u64, context: Context) -> Address {
@@ -129,25 +118,6 @@ async fn seed(
         "seeding {name} must report no error"
     );
     node_id
-}
-
-async fn run_modify(
-    handle: LoreRevisionTree,
-    entries: Vec<LoreRevisionTreeModifyEntry>,
-) -> (i32, Recorded) {
-    let (sink, callback) = recording_callback();
-    let status = modify(
-        LoreGlobalArgs::default(),
-        LoreRevisionTreeModifyArgs {
-            batch_id: CALL_ID,
-            handle,
-            entries: LoreArray::from_vec(entries),
-        },
-        callback,
-    )
-    .await;
-    let events = take_recorded(&sink);
-    (status, events)
 }
 
 /// The common edit: new content at an existing path. Mode, size and content
@@ -224,37 +194,28 @@ async fn modify_takes_a_supplied_file_id() {
     release(handle, store_handle_id);
 }
 
-/// A directory's size and address are derived at commit and a link's address
-/// is its target, so neither holds content a caller can rewrite.
+/// A directory's size and address are derived at commit, so it holds no content a caller can
+/// rewrite.
 #[tokio::test]
-async fn modify_rejects_a_directory_and_a_link() {
+async fn modify_rejects_a_directory() {
     let partition = Partition::from([0x23u8; 16]);
     let (handle, store_handle_id) = load_handle("modify-kinds", partition).await;
 
     let directory = seed(handle, "dir", LoreNodeType::Directory, Address::default()).await;
-    let link = add_bare_link_node(handle, ROOT_NODE, "link", unread_link_target()).await;
-
-    for (node_id, kind) in [(directory, "directory"), (link, "link")] {
-        let before = fetch_node_info(handle, node_id).await;
-        let (status, events) = run_modify(handle, vec![entry(10, node_id)]).await;
-        assert_ne!(status, 0, "a {kind} must not be modifiable");
-        assert_eq!(
-            modify_outcome(&events, 10),
-            Some((INVALID_NODE, LoreErrorCode::InvalidArguments)),
-            "a {kind} must be rejected as a bad argument"
-        );
-        let reason = complete_message(&events);
-        assert!(
-            reason.contains("only a file carries content"),
-            "a {kind} must be refused for its kind, got {reason:?}"
-        );
-        let after = fetch_node_info(handle, node_id).await;
-        assert_eq!(
-            (after.mode, after.size, after.address),
-            (before.mode, before.size, before.address),
-            "a refused modify must leave the {kind} untouched"
-        );
-    }
+    let before = fetch_node_info(handle, directory).await;
+    let (status, events) = run_modify(handle, vec![entry(10, directory)]).await;
+    assert_eq!(status, LoreErrorCode::InvalidArguments as i32);
+    assert_eq!(
+        modify_outcome(&events, 10),
+        Some((INVALID_NODE, LoreErrorCode::InvalidArguments)),
+        "a directory must be rejected as a bad argument"
+    );
+    let after = fetch_node_info(handle, directory).await;
+    assert_eq!(
+        (after.mode, after.size, after.address),
+        (before.mode, before.size, before.address),
+        "a refused modify must leave the directory untouched"
+    );
     release(handle, store_handle_id);
 }
 
@@ -563,11 +524,14 @@ async fn a_target_deleted_after_validation_fails_the_batch_as_internal() {
         modify,
         |_: &u64| {},
         async move |internal: Arc<RevisionTreeInternal>, call_id: u64| {
-            let entries = vec![entry(10, node_id)];
+            let args = LoreRevisionTreeModifyArgs {
+                entries: LoreArray::from_vec(vec![entry(10, node_id)]),
+                ..Default::default()
+            };
             let planned = plan_entries(
                 &internal.state_for_tests(),
                 &internal.repository_context,
-                &entries,
+                &args,
                 &CancellationCheck::current(),
             )
             .await?;
@@ -583,6 +547,7 @@ async fn a_target_deleted_after_validation_fails_the_batch_as_internal() {
                 .discard_node(block_index, Node::index(node_id));
 
             let result = apply_plan(
+                &internal,
                 internal.claim_shared().await,
                 internal.repository_context.clone(),
                 &CancellationCheck::current(),
@@ -639,11 +604,14 @@ async fn a_target_staged_for_deletion_after_validation_fails_the_batch_as_intern
         modify,
         |_: &u64| {},
         async move |internal: Arc<RevisionTreeInternal>, call_id: u64| {
-            let entries = vec![entry(10, node_id)];
+            let args = LoreRevisionTreeModifyArgs {
+                entries: LoreArray::from_vec(vec![entry(10, node_id)]),
+                ..Default::default()
+            };
             let planned = plan_entries(
                 &internal.state_for_tests(),
                 &internal.repository_context,
-                &entries,
+                &args,
                 &CancellationCheck::current(),
             )
             .await?;
@@ -655,6 +623,7 @@ async fn a_target_staged_for_deletion_after_validation_fails_the_batch_as_intern
                 .expect("the delete stages");
 
             let result = apply_plan(
+                &internal,
                 internal.claim_shared().await,
                 internal.repository_context.clone(),
                 &CancellationCheck::current(),

@@ -477,8 +477,8 @@ impl State {
     /// parent or moves through [`Self::node_move_staged`]. A C API move or delete takes it once for
     /// its whole batch, after its shared claim (Locks), and a C API add once per restore of a node
     /// below an added directory ([`Self::node_restore`]) and once for the links of its batch,
-    /// restoring a link under it through [`Self::node_restore_holding`], its call holding the
-    /// shared claim.
+    /// restoring a link under it through [`Self::node_restore_holding`], and a C API modify or link
+    /// update once for the pins of its batch, each call holding the shared claim.
     pub async fn moves_permit(&self) -> Result<MovesPermit<'_>, StateError> {
         // Taking the permit orders its holders, so the scheduler must not reorder two takes.
         #[cfg(feature = "state-hooks")]

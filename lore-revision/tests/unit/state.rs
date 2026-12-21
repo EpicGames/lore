@@ -2060,6 +2060,81 @@ async fn a_registration_past_the_row_limit_registers_nothing() {
     .await;
 }
 
+/// A registration into a link list its caller read registers the rows into that list where the
+/// State's serialized link list can't be read, which fails a registration that reads it.
+#[tokio::test]
+async fn a_registration_into_a_read_link_list_reads_no_list() {
+    with_state(|repository, state| async move {
+        let other =
+            LinkReference::new(link_id(2), BranchId::default(), Hash::from([3u8; 32]), 3, 0);
+        let held = LinkReference::new(link_id(1), BranchId::default(), Hash::from([1u8; 32]), 2, 0);
+        let moved =
+            LinkReference::new(link_id(1), BranchId::default(), Hash::from([2u8; 32]), 2, 0);
+        state.set_link_list_hash(Hash::from([9u8; 32]));
+        let refused = state
+            .link_register(repository.clone(), &[moved])
+            .await
+            .expect_err("the serialized list can't be read");
+        assert!(refused.is_address_not_found(), "{refused}");
+
+        state
+            .link_register_into(vec![other, held], &[moved])
+            .expect("registering into the list read");
+
+        let rows: Vec<(RepositoryId, NodeID, Hash)> = state
+            .link_list(repository)
+            .await
+            .expect("reading the registry")
+            .iter()
+            .map(|row| (row.repository(), row.local_node(), row.signature()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (link_id(2), 3, Hash::from([3u8; 32])),
+                (link_id(1), 2, Hash::from([2u8; 32]))
+            ]
+        );
+    })
+    .await;
+}
+
+/// A registration into a link list its caller read keeps the runtime copy where one is loaded,
+/// the list passed in left out.
+#[tokio::test]
+async fn a_registration_into_a_read_link_list_keeps_the_runtime_copy() {
+    with_state(|repository, state| async move {
+        state
+            .link_add(
+                repository.clone(),
+                link_id(1),
+                BranchId::default(),
+                Hash::from([1u8; 32]),
+                2,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a link");
+        let stale = LinkReference::new(link_id(3), BranchId::default(), Hash::default(), 4, 0);
+        let moved =
+            LinkReference::new(link_id(1), BranchId::default(), Hash::from([2u8; 32]), 2, 0);
+
+        state
+            .link_register_into(vec![stale], &[moved])
+            .expect("registering into the runtime copy");
+
+        let rows: Vec<(RepositoryId, NodeID, Hash)> = state
+            .link_list(repository)
+            .await
+            .expect("reading the registry")
+            .iter()
+            .map(|row| (row.repository(), row.local_node(), row.signature()))
+            .collect();
+        assert_eq!(rows, vec![(link_id(1), 2, Hash::from([2u8; 32]))]);
+    })
+    .await;
+}
+
 /// Replacing the row of a link the registry doesn't hold fails as not found, and leaves the
 /// registry as it was.
 #[tokio::test]

@@ -76,6 +76,9 @@ DIVERGENT = 42
 #: The exit status of a command refused for its arguments.
 INVALID_ARGUMENTS = 3
 
+#: The exit status of a command naming a path that holds nothing it can use.
+INVALID_PATH = 4
+
 #: The exit status of a command line the argument parser rejects.
 USAGE_ERROR = 2
 

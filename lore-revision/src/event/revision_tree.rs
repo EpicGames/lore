@@ -303,10 +303,10 @@ pub struct LoreRevisionTreeDeleteCompleteEventData {
     pub error_code: LoreErrorCode,
 }
 
-/// Terminal per-entry event for `modify`. On success `node_id` echoes the
-/// rewritten node so the caller can chain operations without re-resolving; on
-/// failure it is the invalid-node sentinel, since nothing was rewritten. The
-/// call as a whole reports separately on `RevisionTreeBatchComplete`.
+/// Terminal per-entry event for `lore_revision_tree_modify` and `lore_revision_tree_link_update`.
+/// On success `node_id` echoes the node the entry names so the caller can chain operations without
+/// re-resolving; on failure it is the invalid-node sentinel. The call as a whole reports separately
+/// on `RevisionTreeBatchComplete`.
 #[repr(C)]
 #[derive(
     Copy,

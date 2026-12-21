@@ -811,6 +811,37 @@ async fn revision_tree_link_add_batch_survives_the_wire() {
     }
 }
 
+/// A link update reaches the service with every field of each entry: the link node, the revision,
+/// the branch and the flags.
+#[tokio::test]
+async fn revision_tree_link_update_batch_survives_the_wire() {
+    use lore::revision_tree::link_update::LoreRevisionTreeLinkUpdateArgs;
+    use lore::revision_tree::link_update::LoreRevisionTreeLinkUpdateEntry;
+
+    let args = LoreRevisionTreeLinkUpdateArgs {
+        batch_id: 902,
+        handle: LoreRevisionTree { handle_id: 8 },
+        entries: LoreArray::from_vec(vec![LoreRevisionTreeLinkUpdateEntry {
+            entry_id: 2,
+            node_id: 3,
+            revision: Hash::from([0x52u8; 32]),
+            branch: Context::from([0x53u8; 16]),
+            flags: 1,
+        }]),
+    };
+
+    match relayed(LoreCommand::RevisionTreeLinkUpdate(args.clone())) {
+        LoreCommand::RevisionTreeLinkUpdate(read_back) => {
+            assert_eq!(
+                (read_back.batch_id, read_back.handle),
+                (args.batch_id, args.handle)
+            );
+            assert_eq!(read_back.entries.as_slice(), args.entries.as_slice());
+        }
+        _ => panic!("Unexpected command"),
+    }
+}
+
 /// A batch verb reaches the service as an array of entries rather than a flat
 /// argument set, so every entry field has to survive the wire — including the
 /// address bytes, which no other command carries in an array element.

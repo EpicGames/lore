@@ -8,7 +8,9 @@
 //! this helper so the in-flight counter protocol and the `Complete` /
 //! `End` event lifecycle apply uniformly. The verbs report a failure of the
 //! State through [`EntryFailure`] and [`state_failure`], so a `SlowDown`, which
-//! a caller can retry, reports `LORE_ERROR_CODE_SLOW_DOWN` on every verb.
+//! a caller can retry, reports `LORE_ERROR_CODE_SLOW_DOWN` on every verb. The verbs that write
+//! links share here the rejections of their checks, and the comparison of a linked repository's
+//! mounts with what their checks read ([`refuse_changed_mounts`]).
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -18,15 +20,27 @@ use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::SlowDown;
 use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::Hash;
+use lore_base::types::RepositoryId;
 use lore_error_set::FfiError;
+use lore_error_set::Has;
 use lore_error_set::HasTrace;
 use lore_error_set::internal::SupportsInternalError;
 use lore_error_set::prelude::*;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreErrorDetail;
+use lore_revision::event::LoreEvent;
+use lore_revision::event::revision_tree::LoreRevisionTreeBatchCompleteEventData;
 use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::link::LinkError;
+use lore_revision::link::is_stale_row;
 use lore_revision::lore::execution_context;
+use lore_revision::node::Node;
+use lore_revision::node::NodeID;
+use lore_revision::repository::RepositoryContext;
 use lore_revision::stage::StageError;
+use lore_revision::state::LinkReference;
+use lore_revision::state::State;
 use lore_revision::state::StateError;
 
 use crate::call::setup_execution;
@@ -255,6 +269,16 @@ impl EntryFailure {
     }
 }
 
+/// Emit the terminal for the call as a whole, carrying its `batch_id`.
+#[lore_macro::test_pub]
+pub(crate) fn emit_batch_complete(batch_id: u64, error_code: LoreErrorCode) {
+    LoreEvent::RevisionTreeBatchComplete(LoreRevisionTreeBatchCompleteEventData {
+        batch_id,
+        error_code,
+    })
+    .send();
+}
+
 /// Reports each of `entries` cancelled through `report`, for a cancel that came before any of them
 /// started, and returns the call's error, `Cancelled`, with the count of `noun` on its trace.
 #[track_caller]
@@ -285,4 +309,129 @@ pub(crate) fn state_failure<E: ErrorSet + SupportsInternalError>(
     }
     let Err(error) = Err::<Infallible, _>(error).forward_any(context);
     error
+}
+
+/// The error of a batch rejected for entry `index`, whose check could not read the tree, `context`
+/// naming the read: `report` gives the entry the code of the failure, and the call fails as
+/// [`state_failure`] says. A read that answers `Cancelled` reports nothing and answers
+/// `Cancelled`, for the caller to report every entry cancelled.
+#[lore_macro::test_pub]
+#[track_caller]
+pub(crate) fn reject_internal<E: ErrorSet + SupportsInternalError + Has<Cancelled>>(
+    report: impl FnOnce(LoreErrorCode),
+    index: usize,
+    error: StateError,
+    context: &str,
+) -> E {
+    if error.is_cancelled() {
+        let Err(error) = Err::<Infallible, _>(error).forward_any::<E>(context);
+        return error;
+    }
+    report(LoreErrorCode::from_ffi_code(error.ffi_code()));
+    state_failure(error, &format!("entry {index}: {context}"))
+}
+
+/// The error of a batch rejected for entry `index`, whose link pins or reaches a revision that
+/// cannot be read: `InvalidArguments` on the entry and the call where the store does not hold it,
+/// and as [`reject_internal`] rejects otherwise.
+#[lore_macro::test_pub]
+#[track_caller]
+pub(crate) fn reject_unreadable<
+    E: ErrorSet + SupportsInternalError + Has<InvalidArguments> + Has<Cancelled>,
+>(
+    report: impl FnOnce(LoreErrorCode),
+    index: usize,
+    error: StateError,
+    context: &str,
+) -> E {
+    if !error.is_not_found() {
+        return reject_internal(report, index, error, context);
+    }
+    report(LoreErrorCode::InvalidArguments);
+    let reason = format!("entry {index}: {context}: the store does not hold it");
+    let refused = InvalidArguments { reason }.chain_err_from(error, context);
+    let Err(error) =
+        Err::<Infallible, _>(StateError::InvalidArguments(refused)).forward_any::<E>(context);
+    error
+}
+
+/// The error of a batch rejected for entry `index`, whose link the link checks refused:
+/// `InvalidArguments` on the entry and the call where the link would link a repository into
+/// itself, and as [`reject_unreadable`] rejects a revision the checks could not read.
+#[lore_macro::test_pub]
+#[track_caller]
+pub(crate) fn reject_link<
+    E: ErrorSet + SupportsInternalError + Has<InvalidArguments> + Has<Cancelled>,
+>(
+    report: impl FnOnce(LoreErrorCode),
+    index: usize,
+    error: LinkError,
+) -> E {
+    let error = match error {
+        LinkError::InvalidArguments(invalid) => {
+            report(LoreErrorCode::InvalidArguments);
+            let reason = format!("entry {index}: {}", invalid.reason);
+            let refused = InvalidArguments { reason }.chain_err(invalid, "check the link");
+            let Err(error) = Err::<Infallible, _>(StateError::InvalidArguments(refused))
+                .forward_any::<E>("check the link");
+            return error;
+        }
+        error => error,
+    };
+    let Err(error) = Err::<Infallible, _>(error).forward_any::<StateError>("check the link");
+    reject_unreadable(report, index, error, "read a revision the link reaches")
+}
+
+/// A mount of a linked repository as the checks of a call read it: its row in the link list, and
+/// the revision its link node pins with the node id of the folder it exposes.
+#[derive(Clone, Copy)]
+pub(crate) struct SettledMount {
+    pub(crate) row: LinkReference,
+    pinned: (Hash, NodeID),
+}
+
+impl SettledMount {
+    /// The mount `row`, a row of the link list, and `node`, its link node, hold.
+    pub(crate) fn new(row: &LinkReference, node: &Node) -> Self {
+        Self {
+            row: *row,
+            pinned: (node.address.hash, node.child),
+        }
+    }
+
+    /// Whether `row`, a row of the link list, and `node`, its link node, hold this mount.
+    fn holds(&self, row: &LinkReference, node: &Node) -> bool {
+        self.row.local_node() == row.local_node()
+            && self.row.stores_same(row)
+            && self.pinned == (node.address.hash, node.child)
+    }
+}
+
+/// Compares the live links of `repository` among `listed`, the link list read under the moves
+/// permit, with `settled`, the mounts a call's checks read, in list order, each with the row and
+/// the pin it had then. Fails with `SlowDown`, as the State answers where it gave up under
+/// concurrent changes, where they differ, as after another call added, deleted or restored a mount
+/// or changed its pin or row, and with the read's error where a link node cannot be read. A row
+/// whose node is not a live link of its repository ([`is_stale_row`]) is no mount. The link list
+/// keeps the order of its rows and appends a row it adds. For a caller holding the permit.
+pub(crate) async fn refuse_changed_mounts<'a>(
+    state: &State,
+    context: &Arc<RepositoryContext>,
+    repository: RepositoryId,
+    mut settled: impl Iterator<Item = &'a SettledMount>,
+    listed: &[LinkReference],
+) -> Result<(), StateError> {
+    for row in listed.iter().filter(|row| row.repository() == repository) {
+        let node = state.node(context.clone(), row.local_node()).await?;
+        if is_stale_row(row, &node) {
+            continue;
+        }
+        if !settled.next().is_some_and(|mount| mount.holds(row, &node)) {
+            return Err(StateError::from(SlowDown));
+        }
+    }
+    if settled.next().is_some() {
+        return Err(StateError::from(SlowDown));
+    }
+    Ok(())
 }

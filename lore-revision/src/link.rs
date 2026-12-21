@@ -1868,21 +1868,32 @@ pub async fn repin_link_node(
     }
 }
 
-/// A mount [`repin_repository`] moved: its link node, and the revision and node of the linked
-/// repository it exposed before and exposes now.
+/// The move of a mount to another revision of its linked repository ([`read_mount_repin`]): its
+/// link node, the address it takes, and the revision and node of the linked repository it exposed
+/// before and exposes once moved.
 #[lore_macro::test_pub]
 #[derive(Clone)]
-pub(crate) struct RepinnedMount {
-    pub link_node: NodeID,
+pub struct RepinnedMount {
+    pub(crate) link_node: NodeID,
     /// The directory holding the link node.
-    pub parent: NodeID,
-    pub old_state: Arc<State>,
-    pub old_child: NodeID,
-    pub new_state: Arc<State>,
-    pub child: NodeID,
+    pub(crate) parent: NodeID,
+    /// The link node's address once moved: the revision it moves to, and the linked repository.
+    pub(crate) address: Address,
+    pub(crate) old_state: Arc<State>,
+    pub(crate) old_child: NodeID,
+    pub(crate) new_state: Arc<State>,
+    pub(crate) child: NodeID,
 }
 
 impl RepinnedMount {
+    /// The pin the link node takes ([`State::node_set_link_target`]).
+    pub fn target(&self) -> LinkPin {
+        LinkPin::Whole {
+            address: self.address,
+            child: self.child,
+        }
+    }
+
     /// The move of this mount, which the working tree holds at `link_path`, to realize.
     pub(crate) fn pin(&self, link_path: RelativePath) -> ResolvedLinkPin {
         ResolvedLinkPin {
@@ -1934,35 +1945,48 @@ pub(crate) async fn repin_repository(
     for row in rows {
         let link_node = row.local_node();
         let node = state.node(repository.clone(), link_node).await?;
-        if node.address.hash == signature {
+        let Some(mount) =
+            read_mount_repin(&link_context, link_node, &node, signature, &mut states).await?
+        else {
             continue;
-        }
-        let source = revision_state(&mut states, &link_context, node.address.hash).await?;
-        let target = revision_state(&mut states, &link_context, signature).await?;
-        let child = carry_mount(&link_context, &source, node.child, &target).await?;
+        };
         state
-            .node_set_link_target(
-                &repository,
-                link_node,
-                LinkPin::Whole {
-                    address: Address {
-                        hash: signature,
-                        ..node.address
-                    },
-                    child,
-                },
-            )
+            .node_set_link_target(&repository, link_node, mount.target())
             .await?;
-        repinned.push(RepinnedMount {
-            link_node,
-            parent: node.parent,
-            old_state: source,
-            old_child: node.child,
-            new_state: target,
-            child,
-        });
+        repinned.push(mount);
     }
     Ok(repinned)
+}
+
+/// The move to `signature` of the mount at `link_node`, whose record is `node`: the node of
+/// `signature` at the path the mount exposes in the revision it pins ([`carry_mount`]), each
+/// revision of `link_context` read once into `states`. `None` where the mount pins `signature`
+/// already. Reads, and writes nothing.
+pub async fn read_mount_repin(
+    link_context: &Arc<RepositoryContext>,
+    link_node: NodeID,
+    node: &Node,
+    signature: Hash,
+    states: &mut Vec<Arc<State>>,
+) -> Result<Option<RepinnedMount>, StateError> {
+    if node.address.hash == signature {
+        return Ok(None);
+    }
+    let source = revision_state(states, link_context, node.address.hash).await?;
+    let target = revision_state(states, link_context, signature).await?;
+    let child = carry_mount(link_context, &source, node.child, &target).await?;
+    Ok(Some(RepinnedMount {
+        link_node,
+        parent: node.parent,
+        address: Address {
+            hash: signature,
+            ..node.address
+        },
+        old_state: source,
+        old_child: node.child,
+        new_state: target,
+        child,
+    }))
 }
 
 /// Pins at `signature` the mounts of `link_repository_id` in `state` that `only` selects, and
@@ -2142,7 +2166,7 @@ pub(crate) async fn mounts_holding_changes(
 }
 
 /// The mount of `link_repository_id` among `rows` of `state` that [`repin_repository`] couldn't
-/// move to `signature`, as the folder it exposes is missing there.
+/// move to `signature`, as the path of the folder it exposes is no folder there.
 pub(crate) async fn mount_missing_at(
     state: &State,
     repository: &Arc<RepositoryContext>,
@@ -2184,10 +2208,10 @@ async fn revision_state(
     Ok(state)
 }
 
-/// The node of `target` at the path `node` has in `source`. A revision numbers its nodes as it
+/// The folder of `target` at the path `node` has in `source`. A revision numbers its nodes as it
 /// pleases, so a mount is carried across revisions by path; fails with [`InvalidPath`] where
-/// `target` holds nothing there to mount, and with [`NodeNotFound`] where `source` holds no folder
-/// at `node`.
+/// `target` holds no folder there to mount, and with [`NodeNotFound`] where `source` holds no
+/// folder at `node`.
 async fn carry_mount(
     link_context: &Arc<RepositoryContext>,
     source: &State,
@@ -2218,9 +2242,18 @@ async fn carry_mount(
                 invalid().chain_err_from(err, "finding the folder a mount exposes"),
             ));
         }
-        found => found?,
+        found => found?.own_node(),
     };
-    found.own_node().ok_or_else(|| invalid().into())
+    let Some(child) = found else {
+        return Err(invalid().into());
+    };
+    if !target
+        .holds_node(link_context, child, LoreNodeType::Directory)
+        .await?
+    {
+        return Err(invalid().into());
+    }
+    Ok(child)
 }
 
 /// A linked repository's state, with the context reaching it.

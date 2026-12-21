@@ -25,7 +25,7 @@ use crate::interface::LoreGlobalArgs;
 use crate::revision_tree::add::EntryView;
 use crate::revision_tree::add::NodeAdds;
 use crate::revision_tree::add::add_batch;
-use crate::revision_tree::add::emit_batch_complete;
+use crate::revision_tree::call::emit_batch_complete;
 use crate::revision_tree::call::revision_tree_call;
 use crate::revision_tree::handle::LoreRevisionTree;
 use crate::revision_tree::handle::RevisionTreeInternal;
@@ -118,11 +118,11 @@ impl NodeAdds for LoreRevisionTreeLinkAddArgs {
 ///
 /// The call is `add` ([`crate::revision_tree::add::add`]) with every entry a link that gives its
 /// row's values rather than taking defaults: each entry reports on `RevisionTreeAddComplete`, the
-/// call on `RevisionTreeBatchComplete`, under the same checks, atomicity and cancel. An entry's
-/// parent is an existing directory. Beyond the checks `add` makes of a link, an entry is rejected
-/// where its link flags hold a bit that is not a link flag, where its source node is not a folder
-/// of the revision it pins, and where the tree already mounts its repository, or another entry
-/// of the batch links it, with another revision, branch or link flags.
+/// call on `RevisionTreeBatchComplete`, under the same checks, atomicity, concurrency and cancel.
+/// An entry's parent is an existing directory. Beyond the checks `add` makes of a link, an entry is
+/// rejected where its link flags hold a bit that is not a link flag, where its source node is not a
+/// folder of the revision it pins, and where the tree already mounts its repository, or another
+/// entry of the batch links it, with another branch or link flags.
 pub fn link_add(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeLinkAddArgs,

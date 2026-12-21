@@ -9,6 +9,7 @@ mod handle;
 mod info;
 mod link_add;
 mod link_list;
+mod link_update;
 mod list_children;
 mod load;
 mod metadata_clear;
