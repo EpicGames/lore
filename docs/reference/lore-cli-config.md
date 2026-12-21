@@ -266,7 +266,7 @@ The Python test suite sets this per run, so running it leaves a service you have
 
 ## Environment variables
 
-`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote, how its gRPC connections close, how many QUIC storage commands it holds queued or in flight, and how much fragment data it holds in memory.
+`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote, how its gRPC connections close, how many QUIC storage commands it holds queued or in flight, how much fragment data it holds in memory, and whether a `lore` command writes its log file.
 
 | Variable | Effect |
 | --- | --- |
@@ -275,6 +275,7 @@ The Python test suite sets this per run, so running it leaves a service you have
 | `LORE_QUIC_CONGESTION_ALGORITHM` | Names the congestion controller a QUIC storage connection runs when the process establishes it, as the CLI or a program using the storage API does: `bbr`, the default, or `cubic`. |
 | `LORE_QUIC_INFLIGHT_COMMAND_LIMIT` | Sets the most commands one QUIC storage connection of the process holds queued or in flight. 10000 by default. |
 | `LORE_FRAGMENT_BUDGET_MIB` | Sets, in MiB, the process's fragment budget: how much fragment data it holds in memory at once across its writes, its streamed reads and its reads into a file. 1024 by default. |
+| `LORE_LOG_FILE` | Turns off the log file a `lore` command writes, with `0`, `false`, `no` or `off`, as the global `--no-log-file` option does. |
 
 `LORE_UDS_SOCKET` holds the absolute path of a socket a machine server listens on, typically one bind-mounted into a container (see [Container sockets](lore-server-config.md#container-sockets)). With it set, every gRPC channel the process opens, the authentication service's included, connects through the socket in plaintext and keeps the host it would have dialed as the request's authority, which the machine server forwards the request by. A `lore-unix` remote also sends its storage requests through the socket, over one storage connection per process. The process sizes its network threads for that one connection. OIDC login requests, which are HTTP, still go to the network.
 
@@ -312,6 +313,13 @@ For a clone that writes past the file cache ([`direct_write` on Windows](#direct
 
 - Unset or blank, the budget is 1024 MiB. A value below 4 is raised to 4, a value above 524287 is lowered to 524287, and a value that isn't a whole number, such as a negative one, leaves the default in place. Each of these three logs a warning.
 - Each process reads the variable once, the first time it needs the budget, and the budget is shared by every command the process runs. A command the Lore service runs uses the service's own budget, set from the environment the service started in.
+
+`LORE_LOG_FILE` decides whether a `lore` command writes its log file: the lines it logs at debug level and above, appended to `lore.log`, which rotates daily, in the directory that `lore logfile info` prints. The global `--no-log-file` option turns the file off for one command, whatever the variable says.
+
+- Unset, blank or any other value, the command writes the file. `0`, `false`, `no` and `off`, in upper or lower case, turn it off.
+- What the command prints, `--log-level` and `--debug` included, stays the same. A command other than `lore service run` that writes no log file also skips formatting the lines below its level.
+- Each `lore` process reads the variable once, when it starts. A command passes neither the variable nor the option to a running Lore service, which writes the lines of the commands it carries out to its log file, if it has one. A service that a command starts takes the variable from that command's environment, but not the option: to start one without the file, set the variable, or run `lore service run --no-log-file`.
+- A program that links the Lore library sets up its log file with `lore_log_configure`. Neither applies to it.
 
 ## Examples
 

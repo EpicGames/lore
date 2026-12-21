@@ -9,6 +9,7 @@
 mod auth_mode;
 mod client_main;
 mod commands;
+mod logging;
 mod secrets;
 mod stats_display;
 mod util;

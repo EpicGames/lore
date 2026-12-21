@@ -645,7 +645,7 @@ which the run then uses in place of starting one:
 ```bash
 service_dir=$(mktemp -d)
 LORE_SERVICE_SOCKET=lore_service-smoke LORE_GLOBAL_PATH=$service_dir \
-    LORE_AUTH_PATH=$service_dir LORE_AUTH_STORE=fallback \
+    LORE_AUTH_PATH=$service_dir LORE_AUTH_STORE=fallback LORE_LOG_FILE=0 \
     target/release/lore service run &
 LORE_TEST_SERVICE_SOCKET=lore_service-smoke uv run pytest scripts/test/ -m smoke -n 4
 ```
@@ -659,8 +659,14 @@ with a temporary directory of its own, so runs side by side share neither. A
 call that leaves `LORE_AUTH_STORE` unset uses the secure store, never the
 service's own, so the harness sets `LORE_AUTH_STORE=fallback` for every test
 process. Outside a call the service reads its own paths, so start it as the
-harness starts its shared service: with a directory of its own for both paths
-and `LORE_AUTH_STORE=fallback`.
+harness starts its shared service: with a directory of its own for both paths,
+`LORE_AUTH_STORE=fallback` and `LORE_LOG_FILE=0`.
+
+The commands and services that inherit the harness's environment write no log
+file: the harness sets `LORE_LOG_FILE=0` where the environment doesn't set the
+variable. Run with `LORE_LOG_FILE=1` to have them append to the user's log file.
+A test that builds an environment of its own, such as the machine server's
+container tests, doesn't inherit the setting.
 
 ### Running every test over virtual instances
 

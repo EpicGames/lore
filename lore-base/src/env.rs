@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The environment variables that locate a caller's configuration and credentials.
+//! The environment variables that locate a caller's configuration and credentials, and how the
+//! value of a variable that turns something on or off is read.
 //!
-//! A call relayed to the Lore service carries its caller's values of these and reads them in
-//! place of the service's own, so that it finds the configuration and credentials it would have
-//! found in the caller's process.
+//! A call relayed to the Lore service carries its caller's values of the variables that locate
+//! its configuration and credentials, and reads them in place of the service's own, so that it
+//! finds the configuration and credentials it would have found in the caller's process.
 
 use std::any::Any;
 use std::sync::OnceLock;
@@ -119,4 +120,13 @@ pub fn var(name: &str) -> Option<String> {
             .flatten()
     });
     carried.unwrap_or_else(|| std::env::var(name).ok())
+}
+
+/// Whether the value of a variable that turns something on or off turns it off: `0`, `false`, `no`
+/// or `off`, in upper or lower case and with surrounding white space.
+pub fn reads_as_off(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
 }

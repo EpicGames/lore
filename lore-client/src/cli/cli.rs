@@ -41,6 +41,10 @@ pub struct LoreCli {
     #[clap(global = true, long, short, action, conflicts_with_all = ["level", "silent"])]
     pub debug: bool,
 
+    /// Write no log file. `LORE_LOG_FILE` set to `0`, `false`, `no` or `off` does the same
+    #[clap(global = true, long, action)]
+    pub no_log_file: bool,
+
     /// Suppress all output
     #[clap(global = true, hide = true, long, short, action, conflicts_with_all = ["level", "debug"])]
     pub silent: bool,

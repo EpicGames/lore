@@ -12,13 +12,9 @@ use crate::commands::service::ServiceCommands;
 use crate::config::setup_config;
 use crate::logging;
 
-/// Whether this command is the service rather than a client of one.
-///
-/// The service does the work its callers relay to it, so its pools are sized for
-/// working even on a machine whose clients relay. Sizing it for relaying would
-/// leave the process that does all the work with the pools of one that does none.
+/// Whether `command` runs the service rather than being a client of one.
 #[lore_macro::test_pub]
-fn runs_the_service(command: &LoreCommands) -> bool {
+pub(crate) fn runs_the_service(command: &LoreCommands) -> bool {
     matches!(
         command,
         LoreCommands::Service(service) if matches!(service.command, ServiceCommands::Run(_))
@@ -101,8 +97,7 @@ pub fn client_main() -> ExitCode {
         cli.non_interactive,
     );
 
-    lore::log::initialize();
-    lore::log::configure(&log_config);
+    logging::configure(&log_config, cli_command);
 
     if let Some(max_threads) = cli.max_threads {
         lore::set_thread_limit(max_threads);

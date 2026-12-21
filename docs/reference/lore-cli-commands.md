@@ -241,6 +241,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `--repository <path>` — Use given path as repository path
 * `--log-level <level>` — Set the logging level
 * `-d`, `--debug` — Enable debug output
+* `--no-log-file` — Write no log file. `LORE_LOG_FILE` set to `0`, `false`, `no` or `off` does the same
 * `-f`, `--force` — Force the operation if possible
 * `--dry-run` — Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
 * `-j`, `--json` — Write the command's events as JSON instead of formatted text: one object per line, with the event's

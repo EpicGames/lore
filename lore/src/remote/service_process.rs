@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use lore_base::env::reads_as_off;
 use lore_base::error::ServiceUnavailable;
 use lore_error_set::prelude::*;
 use lore_revision::global::GlobalConfig;
@@ -218,18 +219,6 @@ const USE_SERVICE_SETTING: &str = "[service] use_automatically";
 /// once rather than on every call. A caller that changes the setting from inside
 /// the process clears it through [`forget_whether_service_is_in_use`].
 static SERVICE_IN_USE: RwLock<Option<bool>> = RwLock::new(None);
-
-/// Whether a value written as a word means off.
-///
-/// `LORE_USE_SERVICE=0` has to turn relaying off. Reading any non-empty value as
-/// on, which is what a bare emptiness check does, makes the obvious way to
-/// disable something enable it instead.
-fn reads_as_off(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "no" | "off"
-    )
-}
 
 /// Whether relaying is asked for, from the environment variable for this command
 /// and the setting in the config.

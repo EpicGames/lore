@@ -1117,7 +1117,8 @@ MACHINE_SETTINGS_PREFIX = "lore_machine_settings_"
 
 
 def _sandbox_machine_settings(config):
-    """Keeps the machine's Lore settings and credentials out of this run.
+    """Keeps the machine's Lore settings and credentials, and the user's log file, out of
+    this run.
 
     A developer who turns the service on for their own use — `[service]
     use_automatically` and an executable, in the user-level config — would
@@ -1142,6 +1143,10 @@ def _sandbox_machine_settings(config):
     nothing locks the store from reading the key to writing a new one.
     """
     os.environ["LORE_USE_SERVICE"] = "0"
+    # Every command, and every service the run starts, would otherwise append its debug lines to
+    # the user's log file, which grows by gigabytes over a run and which nothing in the run reads.
+    # A run that sets the variable keeps its setting.
+    os.environ.setdefault("LORE_LOG_FILE", "0")
     # Not the per-test global directory, which each `Lore` sets for itself. This
     # one stands in for the machine's, so that reading it finds a config no
     # developer wrote rather than theirs.

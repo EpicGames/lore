@@ -88,9 +88,10 @@ Defined in `lore/src/log.rs` via `LoreLogConfig`:
 | `file_max_size` | 0 | Not read by any code |
 | `file_max_count` | 0, which `configure` reads as 8 | Max rotated files |
 
-Every log file rotates at midnight UTC, and the CLI always writes one. The file `{prefix}.log`
-is renamed `{prefix}.log.YYYY-MM-DD`, after the UTC date it was written on, and the oldest
-rotated files beyond `file_max_count` are removed.
+Every log file rotates at midnight UTC. The CLI writes one unless it runs with `--no-log-file` or
+`LORE_LOG_FILE` is `0`, `false`, `no` or `off`. The file `{prefix}.log` is renamed
+`{prefix}.log.YYYY-MM-DD`, after the UTC date it was written on, and the oldest rotated files beyond
+`file_max_count` are removed.
 
 **Default log paths:**
 

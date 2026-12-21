@@ -14,7 +14,10 @@ mod commands;
 #[cfg(feature = "test-util")]
 pub mod commands;
 mod config;
+#[cfg(not(feature = "test-util"))]
 mod logging;
+#[cfg(feature = "test-util")]
+pub mod logging;
 mod pager;
 mod print_macros;
 mod progress_bar;

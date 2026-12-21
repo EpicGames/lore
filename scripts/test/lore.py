@@ -385,6 +385,7 @@ class Lore:
         search_limit: int | None = None,
         search_nearest: bool = False,
         no_gc: bool = False,
+        no_log_file: bool = False,
         non_interactive: bool = False,
         stats: int | None = None,
         event_interval: int | None = None,
@@ -422,6 +423,7 @@ class Lore:
             + (["--search-limit", str(search_limit)] if search_limit else [])
             + (["--search-nearest"] if search_nearest else [])
             + (["--no-gc"] if no_gc else [])
+            + (["--no-log-file"] if no_log_file else [])
             + (["--non-interactive"] if non_interactive else [])
             + ([f"--stats={stats}"] if stats is not None else [])
             + (
@@ -3223,6 +3225,7 @@ class GlobalOptionsParseable(TypedDict, total=False):
     search_limit: int
     search_nearest: bool
     no_gc: bool
+    no_log_file: bool
 
 
 class GlobalOptions(TypedDict, total=False):
@@ -3250,5 +3253,6 @@ class GlobalOptions(TypedDict, total=False):
     search_limit: int
     search_nearest: bool
     no_gc: bool
+    no_log_file: bool
     non_interactive: bool
     event_interval: int
