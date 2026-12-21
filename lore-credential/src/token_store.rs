@@ -13,7 +13,7 @@ use std::sync::RwLock;
 
 use base64::prelude::BASE64_STANDARD;
 use base64::prelude::Engine as _;
-use lore_base::directories::project_directory;
+use lore_base::directories::config_local_dir;
 use lore_base::env::AUTH_PATH_VAR;
 use lore_base::env::AUTH_STORE_VAR;
 use lore_base::env::AuthStore;
@@ -222,15 +222,14 @@ fn base_path(create_dir: bool) -> Result<PathBuf, TokenStoreError> {
     }
 
     let path =
-        project_directory().ok_or_else(|| TokenStoreError::internal("Failed to find base path"))?;
-    let path = path.config_local_dir();
+        config_local_dir().ok_or_else(|| TokenStoreError::internal("Failed to find base path"))?;
     if create_dir {
-        create_store_dir(path).map_err(|e| {
+        create_store_dir(&path).map_err(|e| {
             lore_warn!("Failed to find base path: {e}");
             TokenStoreError::internal_with_context(e, "Failed to find base path")
         })?;
     }
-    Ok(path.to_path_buf())
+    Ok(path)
 }
 
 /// Creates the token store directory `path` and its missing parents, on Unix readable and writable

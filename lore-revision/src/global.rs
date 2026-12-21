@@ -9,7 +9,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lore_base::directories::project_directory;
 use lore_base::env::AUTH_PATH_VAR;
 use lore_base::env::AUTH_STORE_VAR;
 use lore_base::env::AuthStore;
@@ -36,7 +35,7 @@ fn make_path_if_nonexistent(path: &PathBuf) -> Result<(), GlobalConfigError> {
 
 pub fn get_global_config_dir() -> Result<PathBuf, GlobalConfigError> {
     let path = global_config_dir_path()
-        .ok_or_else(|| GlobalConfigError::internal("project directory not found"))?;
+        .ok_or_else(|| GlobalConfigError::internal("per-user directory not found"))?;
     make_path_if_nonexistent(&path)?;
     Ok(path)
 }
@@ -46,13 +45,13 @@ pub fn get_global_config_dir() -> Result<PathBuf, GlobalConfigError> {
 fn global_config_dir_path() -> Option<PathBuf> {
     match lore_base::env::var(GLOBAL_PATH_VAR) {
         Some(override_dir) => Some(PathBuf::from(override_dir).join("config")),
-        None => Some(project_directory()?.config_local_dir().to_path_buf()),
+        None => lore_base::directories::config_local_dir(),
     }
 }
 
 pub fn get_global_data_dir() -> Result<PathBuf, GlobalConfigError> {
     let path = global_data_dir_path()
-        .ok_or_else(|| GlobalConfigError::internal("project directory not found"))?;
+        .ok_or_else(|| GlobalConfigError::internal("per-user directory not found"))?;
     make_path_if_nonexistent(&path)?;
     Ok(path)
 }
@@ -62,7 +61,7 @@ pub fn get_global_data_dir() -> Result<PathBuf, GlobalConfigError> {
 pub fn global_data_dir_path() -> Option<PathBuf> {
     match lore_base::env::var(GLOBAL_PATH_VAR) {
         Some(override_dir) => Some(PathBuf::from(override_dir).join("data")),
-        None => Some(project_directory()?.data_local_dir().to_path_buf()),
+        None => lore_base::directories::data_local_dir(),
     }
 }
 
@@ -449,7 +448,7 @@ pub fn load_auth_settings() -> Result<AuthSettings, GlobalConfigError> {
     settings.path = settings
         .path
         .map(|path| std::path::absolute(&path).unwrap_or(path));
-    let default = project_directory().map(|directory| directory.config_local_dir().to_path_buf());
+    let default = lore_base::directories::config_local_dir();
     check_fallback_has_a_path(
         &settings,
         store.as_deref(),

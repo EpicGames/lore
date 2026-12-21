@@ -14,6 +14,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         let profile_dir = profile_dir();
         println!("cargo:rustc-link-arg-bins=/PDB:{profile_dir}\\lore.exe.pdb");
 
+        // The SWFS library imports from user32, which loads gdi32 and more with it at the start of
+        // every command. Delay-loaded, user32 loads on the first call into it.
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:user32.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+
         // Create WindowsResource with defaults from the crate
         let mut winres = winresource::WindowsResource::new();
 

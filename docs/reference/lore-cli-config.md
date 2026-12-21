@@ -130,13 +130,15 @@ Lore normally writes this table for you when you clone with `--use-shared-store`
 
 ### Location
 
-`cli.toml` lives in the OS user config directory — **not** in any project's `.lore/` folder. Lore resolves the directory with the [`directories`](https://docs.rs/directories) crate's `config_local_dir()`, under an application directory named for Lore. On a typical Linux setup that's `~/.config/lore/cli.toml`. The directory differs by platform:
+`cli.toml` lives in the OS user config directory, under an application directory named for Lore — **not** in any project's `.lore/` folder. On a typical Linux setup that's `~/.config/lore/cli.toml`. The directory differs by platform:
 
 | Platform | `cli.toml` location |
 | --- | --- |
 | Linux | `~/.config/lore/cli.toml` (or `$XDG_CONFIG_HOME/lore/cli.toml`) |
 | macOS | `~/Library/Application Support/com.epicgames.lore/cli.toml` |
 | Windows | `%LOCALAPPDATA%\Epic Games\lore\config\cli.toml` |
+
+On Windows, Lore keeps its configuration and its data, such as logs and shared stores, below the folder `%LOCALAPPDATA%` names. Where the variable is unset, empty or not an absolute path, Lore asks Windows for the Local AppData folder instead. The two are the same folder unless the environment sets the variable to another one. A command carried out by the service uses the service's value.
 
 The file is optional; when it's absent, Lore uses the defaults below.
 

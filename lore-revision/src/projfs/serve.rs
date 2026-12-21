@@ -14,6 +14,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use dashmap::DashMap;
+use lore_base::fs::win_path::wcslen;
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime;
@@ -372,22 +373,6 @@ pub fn serve(
     // Loop
     loop {
         std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
-unsafe fn wcslen(str: *const u16) -> usize {
-    if str.is_null() {
-        return 0;
-    }
-
-    // Safety: The given pointer is guaranteed to be zero terminated
-    unsafe {
-        let mut len = 0;
-        while *str.wrapping_add(len) != 0 {
-            len += 1;
-        }
-
-        len
     }
 }
 

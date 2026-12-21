@@ -22,7 +22,9 @@ class Lore:
     def _env(self, phase):
         x = os.path.join(self.ctx.run_dir, f"xdg-{phase}")
         self.env = dict(os.environ, XDG_CONFIG_HOME=f"{x}/config", XDG_DATA_HOME=f"{x}/data",
-                        XDG_CACHE_HOME=f"{x}/cache", XDG_STATE_HOME=f"{x}/state", **self.s["client_env"])
+                        XDG_CACHE_HOME=f"{x}/cache", XDG_STATE_HOME=f"{x}/state",
+                        LOCALAPPDATA=f"{x}/local-app-data")
+        self.env.update(self.s["client_env"])
 
     def reset_server(self):
         server_config = self.ctx.files.get("lore.server_config", {}).get("text")

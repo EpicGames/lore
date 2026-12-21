@@ -10738,8 +10738,10 @@ pub extern "C" fn lore_version() -> *const std::ffi::c_char {
     lore_base::version::LORE_LIBRARY_VERSION_CSTR.as_ptr()
 }
 
+/// The directory of Lore's configuration for the user on this machine, or `None` where the user
+/// has none.
 pub fn user_directory() -> Option<PathBuf> {
-    lore_base::directories::project_directory().map(|path| path.config_local_dir().to_path_buf())
+    lore_base::directories::config_local_dir()
 }
 
 /// Return the path of the directory where the library keeps its per-user data

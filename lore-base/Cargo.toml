@@ -29,9 +29,6 @@ libc = { workspace = true }
 parking_lot = { workspace = true }
 zerocopy = { workspace = true }
 
-# directories
-directories = { workspace = true }
-
 # error
 hex = { workspace = true }
 thiserror = { workspace = true }
@@ -63,9 +60,13 @@ tokio-util = { workspace = true }
 # tests
 lore-macro = { workspace = true }
 
-# fs
+# directories
+[target.'cfg(target_family = "unix")'.dependencies]
+directories = { workspace = true }
+
+# fs, directories
 [target.'cfg(target_family = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_ProjectedFileSystem", "Win32_Storage_FileSystem", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_Security"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_ProjectedFileSystem", "Win32_Storage_FileSystem", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_Security", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 # The crate's tests, the unit tests and the lore-stamp tests included, are built against the
@@ -77,6 +78,10 @@ bitcode = { workspace = true, features = ["serde"] }
 serde_json = { workspace = true, features = ["std"] }
 # `#[serial]` over an async test, which `own_process!` names through the function it wraps.
 serial_test = { workspace = true }
+
+# The tests of the directories on Windows read which libraries the process has loaded.
+[target.'cfg(target_family = "windows")'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 
 [build-dependencies]
 cc = "1.2.32"

@@ -12,6 +12,8 @@ mod default_runtime;
 mod guarded_flush_cancel;
 mod heap_reap;
 mod limited_runtime;
+#[cfg(target_family = "windows")]
+mod local_app_data;
 mod log_rotate_utc;
 #[path = "../support/observer.rs"]
 mod observer;

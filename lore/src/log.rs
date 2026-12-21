@@ -5,7 +5,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use lore_base::directories::project_directory;
+use lore_base::directories::data_local_dir;
 use lore_base::error::FileNotFound;
 use lore_base::error::InvalidArguments;
 use lore_base::log::LoreLogLevel;
@@ -220,8 +220,8 @@ pub fn get_logs_path() -> String {
 }
 
 fn get_default_logs_path() -> String {
-    if let Some(project_dir) = project_directory()
-        && let Some(path_string) = project_dir.data_local_dir().join("logs").to_str()
+    if let Some(data_dir) = data_local_dir()
+        && let Some(path_string) = data_dir.join("logs").to_str()
     {
         path_string.to_owned()
     } else {
