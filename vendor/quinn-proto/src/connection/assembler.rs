@@ -1,7 +1,8 @@
 use std::{
     cmp::{Ordering, max},
-    collections::{BinaryHeap, binary_heap::PeekMut},
+    collections::{BinaryHeap, VecDeque, binary_heap::PeekMut},
     mem,
+    ops::Range,
 };
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -22,6 +23,19 @@ pub(super) struct Assembler {
     /// aka the stream offset.
     bytes_read: u64,
     end: u64,
+    /// The offsets the peer marked as message starts, ascending, kept apart from `data` so that
+    /// trimming duplicates and defragmenting keep them. Each lies in buffered data not yet read,
+    /// and [`Self::read`] hands it out with the chunk that begins at it. A mark is recorded with
+    /// the buffer the marked frame adds at it: in unordered reads only where the marked byte is
+    /// received for the first time, and in ordered reads wherever it is not yet read.
+    /// Defragmenting keeps only the first mark of each run of contiguous buffered bytes, from
+    /// which the application finds the later message starts. So there are never more marks than
+    /// buffers in `data`, which `COMPACT_THRESHOLD` bounds: past it, `insert` defragments, and
+    /// refuses a frame that leaves more than `MAX_CHUNKS`.
+    ///
+    /// LORE: not upstream. Re-apply this, `insert_marked`, `Chunk::marked`, and the handling of
+    /// marks in `read`, `defragment`, `reinit` and `clear` when re-vendoring.
+    marks: VecDeque<u64>,
 }
 
 impl Assembler {
@@ -32,9 +46,13 @@ impl Assembler {
     /// Reset to the initial state
     pub(super) fn reinit(&mut self) {
         let old_data = mem::take(&mut self.data);
+        // LORE: the marks keep their allocation, as the data does.
+        let old_marks = mem::take(&mut self.marks);
         *self = Self::default();
         self.data = old_data;
         self.data.clear();
+        self.marks = old_marks;
+        self.marks.clear();
     }
 
     pub(super) fn ensure_ordering(&mut self, ordered: bool) -> Result<(), IllegalOrderedRead> {
@@ -82,18 +100,35 @@ impl Assembler {
                 }
             }
 
+            // LORE: not upstream. The chunk carries the mark at its offset, and ends at the next.
+            let marked = take_mark(&mut self.marks, chunk.offset);
+            let max_length = match self.marks.front() {
+                Some(&next) if next < chunk.offset + chunk.bytes.len() as u64 => {
+                    max_length.min((next - chunk.offset) as usize)
+                }
+                _ => max_length,
+            };
+
             return Some(if max_length < chunk.bytes.len() {
                 self.bytes_read += max_length as u64;
                 let offset = chunk.offset;
                 chunk.offset += max_length as u64;
                 self.buffered -= max_length;
-                Chunk::new(offset, chunk.bytes.split_to(max_length))
+                Chunk {
+                    offset,
+                    bytes: chunk.bytes.split_to(max_length),
+                    marked,
+                }
             } else {
                 self.bytes_read += chunk.bytes.len() as u64;
                 self.buffered -= chunk.bytes.len();
                 self.allocated -= chunk.allocation_size;
                 let chunk = PeekMut::pop(chunk);
-                Chunk::new(chunk.offset, chunk.bytes)
+                Chunk {
+                    offset: chunk.offset,
+                    bytes: chunk.bytes,
+                    marked,
+                }
             });
         }
     }
@@ -121,6 +156,14 @@ impl Assembler {
             }
         }
         self.allocated = self.buffered;
+        // LORE: not upstream.
+        keep_first_mark_of_each_run(
+            &mut self.marks,
+            buffers
+                .iter()
+                .rev()
+                .map(|chunk| chunk.offset..chunk.offset + chunk.bytes.len() as u64),
+        );
         let mut buffer = BytesMut::with_capacity(fragmented_buffered);
         let mut offset = 0;
         for chunk in buffers.into_iter().rev() {
@@ -223,6 +266,28 @@ impl Assembler {
         Ok(())
     }
 
+    /// Inserts the data of a marked stream frame, whose first byte begins a message, as
+    /// [`Self::insert`] does, and records the mark unless that byte was received before
+    ///
+    /// LORE: not upstream, see [`Self::marks`].
+    pub(super) fn insert_marked(
+        &mut self,
+        offset: u64,
+        bytes: Bytes,
+        allocation_size: usize,
+    ) -> Result<(), TooManyChunks> {
+        let first_byte_new = match self.state {
+            State::Ordered => offset >= self.bytes_read,
+            State::Unordered { ref recvd } => !recvd.contains(offset),
+        };
+        if !bytes.is_empty() && first_byte_new {
+            if let Err(index) = self.marks.binary_search(&offset) {
+                self.marks.insert(index, offset);
+            }
+        }
+        self.insert(offset, bytes, allocation_size)
+    }
+
     /// Number of bytes consumed by the application
     pub(super) fn bytes_read(&self) -> u64 {
         self.bytes_read
@@ -233,7 +298,61 @@ impl Assembler {
         self.data.clear();
         self.buffered = 0;
         self.allocated = 0;
+        // LORE: not upstream.
+        self.marks.clear();
     }
+}
+
+/// Takes the mark at `offset` out of `marks`, with any mark before it, which lies in data already
+/// read. Returns whether there was a mark at `offset`.
+///
+/// LORE: not upstream, see `Assembler::marks`.
+fn take_mark(marks: &mut VecDeque<u64>, offset: u64) -> bool {
+    while let Some(&mark) = marks.front() {
+        if mark > offset {
+            return false;
+        }
+        marks.pop_front();
+        if mark == offset {
+            return true;
+        }
+    }
+    false
+}
+
+/// Keeps, of `marks`, only the first that lies in each run of contiguous bytes of `buffers`, the
+/// ranges of the buffered data in ascending order, without overlap.
+///
+/// LORE: not upstream, see `Assembler::marks`.
+fn keep_first_mark_of_each_run(
+    marks: &mut VecDeque<u64>,
+    buffers: impl Iterator<Item = Range<u64>>,
+) {
+    let mut buffers = buffers.filter(|range| !range.is_empty());
+    let mut run: Option<Range<u64>> = None;
+    let mut run_marked = false;
+    marks.retain(|&mark| {
+        while run.as_ref().is_none_or(|run| run.end <= mark) {
+            let Some(next) = buffers.next() else {
+                run = None;
+                break;
+            };
+            match run {
+                Some(ref mut run) if run.end == next.start => run.end = next.end,
+                _ => {
+                    run = Some(next);
+                    run_marked = false;
+                }
+            }
+        }
+        match run {
+            Some(ref run) if run.start <= mark && !run_marked => {
+                run_marked = true;
+                true
+            }
+            _ => false,
+        }
+    });
 }
 
 /// A chunk of data from the receive stream
@@ -243,11 +362,26 @@ pub struct Chunk {
     pub offset: u64,
     /// The contents of the chunk
     pub bytes: Bytes,
+    /// Whether the peer marked `offset` as the first byte of a message, by sending it at the start
+    /// of a marked stream frame. A chunk ends before the next mark, so a mark is always the first
+    /// byte of a chunk. Of the marks in a run of contiguous bytes not yet read, the stream keeps
+    /// only the first once it defragments its buffers, and the application finds the later message
+    /// starts from the messages' headers. Always `false` where the connection doesn't accept marked
+    /// stream frames.
+    ///
+    /// LORE: not upstream, see `TransportConfig::accept_marked_stream_frames`.
+    pub marked: bool,
 }
 
 impl Chunk {
+    // LORE: test-only, where upstream used it in `read` as well.
+    #[cfg(test)]
     fn new(offset: u64, bytes: Bytes) -> Self {
-        Self { offset, bytes }
+        Self {
+            offset,
+            bytes,
+            marked: false,
+        }
     }
 }
 
@@ -783,6 +917,137 @@ mod test {
             max_len > MAX_CHUNKS,
             "buffer compacted on every frame (max observed len {max_len})"
         );
+    }
+
+    // LORE: not upstream, the tests of marks down to `next_unordered`.
+
+    /// The offset of each chunk read without ordering until none is left, and whether it is
+    /// marked.
+    fn read_marks(x: &mut Assembler) -> Vec<(u64, bool)> {
+        std::iter::from_fn(|| x.read(usize::MAX, false))
+            .map(|chunk| (chunk.offset, chunk.marked))
+            .collect()
+    }
+
+    #[test]
+    fn a_chunk_carries_the_mark_at_its_offset() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        x.insert_marked(0, Bytes::from_static(b"abc"), 3).unwrap();
+        x.insert(3, Bytes::from_static(b"def"), 3).unwrap();
+        x.insert_marked(6, Bytes::from_static(b"ghi"), 3).unwrap();
+        assert_eq!(read_marks(&mut x), [(0, true), (3, false), (6, true)]);
+        assert!(x.marks.is_empty());
+    }
+
+    #[test]
+    fn a_chunk_merged_by_defragmenting_is_split_at_its_mark() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        x.insert(0, Bytes::from_static(b"abc"), 3).unwrap();
+        x.insert_marked(3, Bytes::from_static(b"def"), 3).unwrap();
+        x.defragment();
+        assert_eq!(x.data.len(), 1);
+        assert_eq!(
+            next_unordered(&mut x),
+            Chunk::new(0, Bytes::from_static(b"abc"))
+        );
+        let chunk = next_unordered(&mut x);
+        assert_eq!(
+            (chunk.offset, &chunk.bytes[..], chunk.marked),
+            (3, &b"def"[..], true)
+        );
+    }
+
+    #[test]
+    fn defragmenting_keeps_the_first_mark_of_each_contiguous_run() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        x.insert(0, Bytes::from_static(b"ab"), 2).unwrap();
+        x.insert_marked(2, Bytes::from_static(b"cd"), 2).unwrap();
+        x.insert_marked(4, Bytes::from_static(b"ef"), 2).unwrap();
+        x.insert_marked(10, Bytes::from_static(b"xy"), 2).unwrap();
+        x.insert_marked(12, Bytes::from_static(b"zz"), 2).unwrap();
+        x.defragment();
+        assert_eq!(x.marks, [2, 10]);
+        assert_eq!(read_marks(&mut x), [(0, false), (2, true), (10, true)]);
+    }
+
+    #[test]
+    fn duplicate_trimming_keeps_the_mark_of_new_data() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        x.insert(4, Bytes::from_static(b"ef"), 2).unwrap();
+        x.insert_marked(0, Bytes::from_static(b"abcdef"), 6)
+            .unwrap();
+        assert_eq!(read_marks(&mut x), [(0, true), (4, false)]);
+    }
+
+    #[test]
+    fn a_mark_on_a_byte_received_before_is_not_recorded() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        x.insert(0, Bytes::from_static(b"abcdef"), 6).unwrap();
+        x.insert_marked(3, Bytes::from_static(b"defg"), 4).unwrap();
+        assert!(x.marks.is_empty());
+        assert_eq!(read_marks(&mut x), [(0, false), (6, false)]);
+
+        x.insert_marked(6, Bytes::from_static(b"g"), 1).unwrap();
+        assert!(x.marks.is_empty());
+    }
+
+    #[test]
+    fn an_ordered_read_carries_marks_and_ends_before_the_next() {
+        let mut x = Assembler::new();
+        x.insert_marked(0, Bytes::from_static(b"abc"), 3).unwrap();
+        x.insert_marked(3, Bytes::from_static(b"def"), 3).unwrap();
+        let first = x.read(2, true).unwrap();
+        assert_eq!((first.offset, first.marked), (0, true));
+        let second = x.read(usize::MAX, true).unwrap();
+        assert_eq!(
+            (second.offset, &second.bytes[..], second.marked),
+            (2, &b"c"[..], false)
+        );
+        let third = x.read(usize::MAX, true).unwrap();
+        assert_eq!((third.offset, third.marked), (3, true));
+        assert!(x.read(usize::MAX, true).is_none());
+        assert!(x.marks.is_empty());
+    }
+
+    #[test]
+    fn clearing_drops_the_marks() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        x.insert_marked(0, Bytes::from_static(b"abc"), 3).unwrap();
+        x.clear();
+        assert!(x.marks.is_empty());
+    }
+
+    #[test]
+    fn marks_never_outnumber_the_buffers_they_lie_in() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        for offset in 0..4 * COMPACT_THRESHOLD as u64 {
+            x.insert_marked(offset, Bytes::from_static(b"a"), 1)
+                .unwrap();
+            assert!(x.marks.len() <= x.data.len());
+        }
+        assert!(x.data.len() <= COMPACT_THRESHOLD);
+
+        let mut gapped = Assembler::new();
+        gapped.ensure_ordering(false).unwrap();
+        let mut refused = false;
+        for index in 0..4 * COMPACT_THRESHOLD as u64 {
+            if gapped
+                .insert_marked(2 * index, Bytes::from_static(b"a"), 1)
+                .is_err()
+            {
+                refused = true;
+                break;
+            }
+            assert!(gapped.marks.len() <= gapped.data.len());
+        }
+        assert!(refused, "gapped marks pass the bound on buffers");
     }
 
     fn next_unordered(x: &mut Assembler) -> Chunk {

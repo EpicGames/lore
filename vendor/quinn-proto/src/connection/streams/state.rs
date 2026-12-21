@@ -134,6 +134,11 @@ pub struct StreamsState {
     initial_max_stream_data_uni: VarInt,
     initial_max_stream_data_bidi_local: VarInt,
     initial_max_stream_data_bidi_remote: VarInt,
+    /// Whether stream frames are marked, which both ends accepting marked stream frames allows, so
+    /// that writes record their message starts
+    ///
+    /// LORE: not upstream, see `TransportConfig::accept_marked_stream_frames`.
+    pub(super) marks_frames: bool,
 
     /// The shrink to be applied to local_max_data when receive_window is shrunk
     receive_window_shrink_debt: u64,
@@ -184,6 +189,7 @@ impl StreamsState {
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
+            marks_frames: false,
             receive_window_shrink_debt: 0,
             data_blocked_limit: None,
         };
@@ -195,6 +201,23 @@ impl StreamsState {
         }
 
         this
+    }
+
+    /// Records the message starts of writes and marks the stream frames that begin at them.
+    ///
+    /// LORE: not upstream, see `TransportConfig::accept_marked_stream_frames`.
+    pub(crate) fn mark_stream_frames(&mut self) {
+        self.marks_frames = true;
+    }
+
+    /// Records no message starts, so that every stream frame is plain. Writes are recorded only
+    /// once the peer's parameters are known, and parameters that replace those remembered for
+    /// 0-RTT keep the acceptance those had (`TransportParameters::validate_resumption_from`), so no
+    /// stream holds a recorded start then.
+    ///
+    /// LORE: not upstream, see `TransportConfig::accept_marked_stream_frames`.
+    pub(crate) fn send_plain_stream_frames(&mut self) {
+        self.marks_frames = false;
     }
 
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
@@ -633,7 +656,10 @@ impl StreamsState {
 
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
-            let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
+            // LORE: a marked frame's type takes a second byte.
+            let marked = stream.pending.next_frame_marked();
+            let max_buf_size =
+                max_buf_size - buf.len() - 1 - usize::from(marked) - VarInt::size(id.into());
             let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
@@ -653,8 +679,13 @@ impl StreamsState {
                 }
             }
 
-            let meta = frame::StreamMeta { id, offsets, fin };
-            trace!(id = %meta.id, off = meta.offsets.start, len = meta.offsets.end - meta.offsets.start, fin = meta.fin, "STREAM");
+            let meta = frame::StreamMeta {
+                id,
+                offsets,
+                fin,
+                marked,
+            };
+            trace!(id = %meta.id, off = meta.offsets.start, len = meta.offsets.end - meta.offsets.start, fin = meta.fin, marked = meta.marked, "STREAM");
             meta.encode(encode_length, buf);
 
             // The range might not be retrievable in a single `get` if it is
@@ -1106,6 +1137,7 @@ mod tests {
             id,
             offsets: 16..23,
             fin: false,
+            marked: false,
         });
         assert_eq!(
             server.write_limit(),
@@ -1116,6 +1148,7 @@ mod tests {
             id,
             offsets: 0..16,
             fin: false,
+            marked: false,
         });
         assert_eq!(
             server.write_limit(),
@@ -1126,6 +1159,7 @@ mod tests {
             id,
             offsets: 23..24,
             fin: false,
+            marked: false,
         });
         assert_eq!(server.write_limit(), 24);
         SendStream {
@@ -1171,6 +1205,7 @@ mod tests {
             id,
             offsets: 16..23,
             fin: false,
+            marked: false,
         });
         SendStream {
             id,
@@ -1196,11 +1231,13 @@ mod tests {
             id,
             offsets: 0..16,
             fin: false,
+            marked: false,
         });
         server.received_ack_of(frame::StreamMeta {
             id,
             offsets: 0..16,
             fin: false,
+            marked: false,
         });
         assert!(!server.send[&id].as_ref().unwrap().is_pending());
         assert_eq!(server.write_limit(), 24);
@@ -1227,6 +1264,7 @@ mod tests {
                         offset: 0,
                         fin: true,
                         data: Bytes::from_static(&[0; MESSAGE_SIZE]),
+                        marked: false,
                     },
                     2048
                 )
@@ -1268,6 +1306,7 @@ mod tests {
                         offset: 0,
                         fin: false,
                         data: Bytes::from_static(&[0; 2048]),
+                        marked: false,
                     },
                     2048
                 )
@@ -1331,6 +1370,7 @@ mod tests {
                         offset: 4096,
                         fin: false,
                         data: Bytes::from_static(&[0; 0]),
+                        marked: false,
                     },
                     0
                 )
@@ -1394,6 +1434,7 @@ mod tests {
                         offset: 0,
                         fin: false,
                         data: Bytes::from_static(&[0; 32]),
+                        marked: false,
                     },
                     32
                 )
@@ -1426,6 +1467,7 @@ mod tests {
                         offset: 32,
                         fin: true,
                         data: Bytes::from_static(&[0; 16]),
+                        marked: false,
                     },
                     16
                 )
@@ -1450,7 +1492,8 @@ mod tests {
                             id,
                             offset: 0,
                             fin: false,
-                            data: Bytes::from_static(&[0; 32])
+                            data: Bytes::from_static(&[0; 32]),
+                            marked: false,
                         },
                         32
                     )
@@ -1847,6 +1890,7 @@ mod tests {
                     offset: 0,
                     fin: true,
                     data: Bytes::from_static(&[0; 32]),
+                    marked: false,
                 },
                 32,
             )
@@ -1902,6 +1946,7 @@ mod tests {
                     offset: 0,
                     fin: true,
                     data: Bytes::from_static(&[]),
+                    marked: false,
                 },
                 0
             ),
@@ -1916,6 +1961,7 @@ mod tests {
                         offset: 0,
                         fin: true,
                         data: Bytes::from_static(&[]),
+                        marked: false,
                     },
                     0
                 )
@@ -1941,6 +1987,7 @@ mod tests {
                     offset: 0,
                     fin: true,
                     data: Bytes::from_static(&[]),
+                    marked: false,
                 },
                 0
             ),
@@ -1959,6 +2006,7 @@ mod tests {
                     offset: 0,
                     fin: true,
                     data: Bytes::from_static(&[]),
+                    marked: false,
                 },
                 0
             ),
@@ -1973,6 +2021,7 @@ mod tests {
                         offset: 0,
                         fin: true,
                         data: Bytes::from_static(&[]),
+                        marked: false,
                     },
                     0
                 )
@@ -1992,6 +2041,7 @@ mod tests {
                     offset: 0,
                     fin: true,
                     data: Bytes::from_static(&[]),
+                    marked: false,
                 },
                 0
             ),
@@ -2010,6 +2060,7 @@ mod tests {
                     offset: 0,
                     fin: true,
                     data: Bytes::from_static(&[]),
+                    marked: false,
                 },
                 0
             ),
@@ -2037,6 +2088,7 @@ mod tests {
                         offset: 0,
                         fin: true,
                         data: Bytes::from_static(&[]),
+                        marked: false,
                     },
                     0
                 )
@@ -2070,6 +2122,7 @@ mod tests {
                     offset: 0,
                     fin: true,
                     data: Bytes::from_static(&[]),
+                    marked: false,
                 },
                 0
             ),
@@ -2217,6 +2270,7 @@ mod tests {
             id: stream_id,
             offsets: 0..larger_send_window,
             fin: false,
+            marked: false,
         });
 
         assert_eq!(
@@ -2289,6 +2343,7 @@ mod tests {
             id: stream_id,
             offsets: 0..smaller_send_window,
             fin: false,
+            marked: false,
         });
 
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
@@ -2298,6 +2353,7 @@ mod tests {
             id: stream_id,
             offsets: smaller_send_window..initial_send_window,
             fin: false,
+            marked: false,
         });
 
         // This should generate a `Writable` event

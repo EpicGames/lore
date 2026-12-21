@@ -4,6 +4,11 @@ use bytes::{Buf, Bytes};
 
 use crate::{VarInt, range_set::RangeSet};
 
+/// The message starts a send buffer keeps room for once its record shrinks after a burst
+///
+/// LORE: not upstream, see `SendBuffer::message_starts`.
+const MESSAGE_STARTS_KEPT: usize = 64;
+
 /// Buffer of outgoing retransmittable stream data
 #[derive(Default, Debug)]
 pub(super) struct SendBuffer {
@@ -25,6 +30,13 @@ pub(super) struct SendBuffer {
     acks: RangeSet,
     /// Previously transmitted ranges deemed lost
     retransmits: RangeSet,
+    /// The offset of each message start not yet acknowledged, ascending, as the application
+    /// recorded them with [`Self::record_message_start`]. A frame that begins at one is marked, and
+    /// a frame that begins between two ends at the next.
+    ///
+    /// LORE: not upstream. Re-apply this, its methods and their callers in `poll_transmit`, `ack`
+    /// and `StreamsState::write_stream_frames` when re-vendoring.
+    message_starts: VecDeque<u64>,
 }
 
 impl SendBuffer {
@@ -75,6 +87,71 @@ impl SendBuffer {
                 }
             }
         }
+
+        // LORE: not upstream.
+        self.forget_acked_message_starts();
+    }
+
+    /// Records that the next byte written begins a message, so that the frame that begins with it
+    /// is marked. Costs no allocation once the record has grown to the messages in flight. The
+    /// caller writes at least one byte before recording again.
+    ///
+    /// LORE: not upstream.
+    pub(super) fn record_message_start(&mut self) {
+        self.message_starts.push_back(self.offset);
+    }
+
+    /// Drops the message starts every byte before which, and the byte itself, is acknowledged.
+    /// Gives back the room of a record that grew past twice [`MESSAGE_STARTS_KEPT`] in a burst
+    /// once it shrinks to a quarter of it, keeping room for at least `MESSAGE_STARTS_KEPT`, so a
+    /// stream that keeps fewer messages in flight records them without allocating.
+    ///
+    /// LORE: not upstream.
+    fn forget_acked_message_starts(&mut self) {
+        let base_offset = self.offset - self.unacked_len as u64;
+        let acked = self
+            .message_starts
+            .partition_point(|&start| start < base_offset);
+        if acked == 0 {
+            return;
+        }
+        self.message_starts.drain(..acked);
+        let capacity = self.message_starts.capacity();
+        if capacity > 2 * MESSAGE_STARTS_KEPT && self.message_starts.len() * 4 < capacity {
+            self.message_starts
+                .shrink_to(MESSAGE_STARTS_KEPT.max(2 * self.message_starts.len()));
+        }
+    }
+
+    /// Whether the frame the next [`Self::poll_transmit`] describes begins a message, and so is
+    /// marked. A marked frame's type takes one byte more, which the caller takes off the room it
+    /// passes to `poll_transmit`.
+    ///
+    /// LORE: not upstream.
+    pub(super) fn next_frame_marked(&self) -> bool {
+        let start = match self.retransmits.min() {
+            Some(start) => start,
+            None if self.unsent != self.offset => self.unsent,
+            None => return false,
+        };
+        self.message_starts.binary_search(&start).is_ok()
+    }
+
+    /// The offset a frame that begins at `start` ends at the latest: the next message start, where
+    /// `start` lies inside a message, so that the next frame can be marked. A frame that begins
+    /// at a message start carries on past the later ones, which the receiver finds from the
+    /// headers.
+    ///
+    /// LORE: not upstream.
+    fn frame_end_limit(&self, start: u64) -> u64 {
+        let next = self
+            .message_starts
+            .partition_point(|&message_start| message_start < start);
+        match self.message_starts.get(next) {
+            Some(&message_start) if message_start == start => u64::MAX,
+            Some(&message_start) => message_start,
+            None => u64::MAX,
+        }
     }
 
     /// Compute the next range to transmit on this stream and update state to account for that
@@ -90,6 +167,9 @@ impl SendBuffer {
     /// - The second return value indicates whether the length needs to be encoded
     ///   in the STREAM frames metadata (`true`), or whether it can be omitted
     ///   since the selected range will fill the whole packet.
+    ///
+    /// LORE: a range that begins inside a message ends at the next message start
+    /// ([`Self::frame_end_limit`]). Without message starts, the range is upstream's.
     pub(super) fn poll_transmit(&mut self, mut max_len: usize) -> (Range<u64>, bool) {
         debug_assert!(max_len >= 8 + 8);
         let mut encode_length = false;
@@ -102,12 +182,14 @@ impl SendBuffer {
             if range.start != 0 {
                 max_len -= VarInt::size(unsafe { VarInt::from_u64_unchecked(range.start) });
             }
-            if range.end - range.start < max_len as u64 {
+            // LORE: `frame_end` where upstream read `range.end`.
+            let frame_end = range.end.min(self.frame_end_limit(range.start));
+            if frame_end - range.start < max_len as u64 {
                 encode_length = true;
                 max_len -= 8;
             }
 
-            let end = range.end.min((max_len as u64).saturating_add(range.start));
+            let end = frame_end.min((max_len as u64).saturating_add(range.start));
             if end != range.end {
                 self.retransmits.insert(end..range.end);
             }
@@ -121,14 +203,14 @@ impl SendBuffer {
         if self.unsent != 0 {
             max_len -= VarInt::size(unsafe { VarInt::from_u64_unchecked(self.unsent) });
         }
-        if self.offset - self.unsent < max_len as u64 {
+        // LORE: `frame_end` where upstream read `self.offset`.
+        let frame_end = self.offset.min(self.frame_end_limit(self.unsent));
+        if frame_end - self.unsent < max_len as u64 {
             encode_length = true;
             max_len -= 8;
         }
 
-        let end = self
-            .offset
-            .min((max_len as u64).saturating_add(self.unsent));
+        let end = frame_end.min((max_len as u64).saturating_add(self.unsent));
         let result = self.unsent..end;
         self.unsent = end;
         (result, encode_length)
@@ -395,6 +477,106 @@ mod tests {
         buf.ack(0..16);
         assert_eq!(aggregate_unacked(&buf), &MSG[23..]);
         assert!(buf.acks.is_empty());
+    }
+
+    /// Writes messages of `sizes` bytes, recording each one's start. LORE: not upstream.
+    fn write_messages(buf: &mut SendBuffer, sizes: &[usize]) {
+        for &size in sizes {
+            buf.record_message_start();
+            buf.write(Bytes::from(vec![0xa5; size]));
+        }
+    }
+
+    // LORE: not upstream, the tests of message starts down to `aggregate_unacked`.
+
+    #[test]
+    fn without_message_starts_no_frame_is_marked_or_cut() {
+        let mut buf = SendBuffer::new();
+        buf.write(Bytes::from_static(&[0; 40]));
+        assert!(!buf.next_frame_marked());
+        assert_eq!(buf.poll_transmit(100), (0..40, true));
+        buf.retransmit(0..40);
+        assert!(!buf.next_frame_marked());
+        assert_eq!(buf.poll_transmit(100), (0..40, true));
+    }
+
+    #[test]
+    fn a_frame_beginning_at_a_message_start_is_marked_and_carries_on_past_later_ones() {
+        let mut buf = SendBuffer::new();
+        write_messages(&mut buf, &[20, 20]);
+        assert!(buf.next_frame_marked());
+        assert_eq!(buf.poll_transmit(100), (0..40, true));
+        assert!(!buf.next_frame_marked());
+    }
+
+    #[test]
+    fn a_frame_beginning_inside_a_message_ends_at_the_next_message_start() {
+        let mut buf = SendBuffer::new();
+        write_messages(&mut buf, &[20, 20]);
+        assert!(buf.next_frame_marked());
+        assert_eq!(buf.poll_transmit(16), (0..16, false));
+        assert!(!buf.next_frame_marked());
+        assert_eq!(buf.poll_transmit(100), (16..20, true));
+        assert!(buf.next_frame_marked());
+        assert_eq!(buf.poll_transmit(100), (20..40, true));
+    }
+
+    #[test]
+    fn a_lost_marked_frame_is_retransmitted_marked() {
+        let mut buf = SendBuffer::new();
+        write_messages(&mut buf, &[20, 20]);
+        assert_eq!(buf.poll_transmit(100), (0..40, true));
+        buf.retransmit(0..40);
+        assert!(buf.next_frame_marked());
+        assert_eq!(buf.poll_transmit(100), (0..40, true));
+    }
+
+    #[test]
+    fn a_retransmitted_range_beginning_inside_a_message_is_cut_at_the_next_message_start() {
+        let mut buf = SendBuffer::new();
+        write_messages(&mut buf, &[20, 20]);
+        assert_eq!(buf.poll_transmit(100), (0..40, true));
+        buf.retransmit(0..40);
+        assert_eq!(buf.poll_transmit(16), (0..16, false));
+        assert!(!buf.next_frame_marked());
+        assert_eq!(buf.poll_transmit(100), (16..20, true));
+        assert!(buf.next_frame_marked());
+        assert_eq!(buf.poll_transmit(100), (20..40, true));
+    }
+
+    #[test]
+    fn an_acknowledged_message_start_is_forgotten() {
+        let mut buf = SendBuffer::new();
+        write_messages(&mut buf, &[20, 20]);
+        assert_eq!(buf.poll_transmit(100), (0..40, true));
+        buf.ack(20..40);
+        assert_eq!(buf.message_starts, [0, 20]);
+        buf.ack(0..20);
+        assert!(buf.message_starts.is_empty());
+    }
+
+    #[test]
+    fn recording_reuses_its_room_once_messages_are_acknowledged() {
+        let mut buf = SendBuffer::new();
+        write_messages(&mut buf, &[10; MESSAGE_STARTS_KEPT]);
+        let capacity = buf.message_starts.capacity();
+        let mut acked = 0;
+        for _ in 0..4 * MESSAGE_STARTS_KEPT {
+            let (range, _) = buf.poll_transmit(100);
+            assert!(!range.is_empty());
+            buf.ack(acked..range.end);
+            acked = range.end;
+            write_messages(&mut buf, &[10]);
+            assert_eq!(buf.message_starts.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn a_burst_of_message_starts_gives_back_its_room() {
+        let mut buf = SendBuffer::new();
+        write_messages(&mut buf, &[1; 16 * MESSAGE_STARTS_KEPT]);
+        buf.ack(0..buf.offset());
+        assert!(buf.message_starts.capacity() <= 2 * MESSAGE_STARTS_KEPT);
     }
 
     fn aggregate_unacked(buf: &SendBuffer) -> Vec<u8> {

@@ -1,10 +1,21 @@
 # Vendored from crates.io quinn 0.11.12 (MIT OR Apache-2.0, the quinn authors).
 #
 # Vendored so that Lore can carry its own changes to quinn, as it does to quinn-proto in
-# `vendor/quinn-proto`. Each change is marked with a `LORE:` comment at the site and listed here.
-# The tree holds none: it is the published crate, with the trailing whitespace of
-# `examples/README.md` removed and a final newline added to `.cargo_vcs_info.json`, as the
-# repository's pre-commit hooks require.
+# `vendor/quinn-proto`. Each change is marked with a `LORE:` comment at the site and listed here:
+#
+#   - `SendStream::write_message_chunks`, which writes chunks as `write_chunks` does and hands
+#     quinn-proto's `SendStream::write_message_chunks` the indices of the chunks that begin a
+#     message, so that the frames beginning there are marked.
+#   - `RecvStream::read_chunks_unordered`, which reads the chunks a stream holds, each whole up to
+#     a maximum length, while under limits on their count and bytes and at least one, without
+#     ordering, under one lock of the connection, where `read_chunk` reads one. With marked stream
+#     frames, a packet that begins inside a message and holds the start of another carries two
+#     chunks of its stream.
+#
+# `write_message_chunks` and `read_chunks_unordered` are used from production code, so dropping
+# the `[patch.crates-io]` override in the workspace root does not compile. The tree is otherwise
+# the published crate, with the trailing whitespace of `examples/README.md` removed and a final
+# newline added to `.cargo_vcs_info.json`, as the repository's pre-commit hooks require.
 #
 # To move to a new upstream release: unpack that version's crates.io tarball over this directory,
 # re-apply each `LORE:` site, and confirm none was silently lost by grepping for `LORE:` and

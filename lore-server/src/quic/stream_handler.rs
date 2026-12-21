@@ -14,15 +14,20 @@ use lore_base::lore_spawn_net;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::runtime::execution_context;
 use lore_transport::quic::HELD_OVER_CAP_CLOSE_CODE;
+use lore_transport::quic::MARK_INSIDE_MESSAGE_CLOSE_CODE;
 use lore_transport::quic::QuicServiceError;
+use lore_transport::quic::READ_BATCH_CHUNKS;
+use lore_transport::quic::chunk_batch::ChunkBatch;
 use lore_transport::quic::chunking::ChunkRefusal;
 use lore_transport::quic::chunking::ChunkingMetric;
+use lore_transport::quic::chunking::FramingRefusal;
 use lore_transport::quic::chunking::Held;
 use lore_transport::quic::chunking::ParallelChunking;
 use lore_transport::quic::command_header::CommandHeader;
 use lore_transport::quic::frame_queue::FrameChunks;
 use lore_transport::quic::frame_queue::FrameQueue;
 use lore_transport::quic::slow_response::ReportRateLimit;
+use quinn::Chunk;
 use quinn::ReadError;
 use quinn::RecvStream;
 use quinn::SendStream;
@@ -159,8 +164,12 @@ pub const DEFAULT_AUTHORIZED_STREAM_HELD: Held = Held {
 #[lore_macro::test_pub]
 const MIN_CHUNK_BYTES: u64 = 1024;
 
-/// Caps on the bytes and chunks a stream's assembler holds that are not yet framed into messages.
-/// The server closes the connection of a stream over its cap.
+/// Caps on the bytes and chunks a stream holds that are not yet framed into messages. The server
+/// closes the connection of a stream whose assembler holds more than its cap once a chunk is
+/// framed, and stops reading a batch from the stream once it holds the room left under the cap,
+/// which its last chunk can pass. Framing a batch moves no more bytes into the assembler than the
+/// batch holds, but can add more chunks than it frames, so until the batch is framed the stream
+/// can hold more chunks than its cap, by no more than the chunks of the batch not yet framed.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HeldLimits {
     /// The cap while the connection is not authorized.
@@ -206,6 +215,21 @@ impl HeldLimits {
             Some(error) => Err(error),
             None => Ok(self),
         }
+    }
+
+    /// The limits, in bytes and in chunks, that the next batch is read from a stream with, for a
+    /// connection `authorized` or not, once the stream's assembler holds `held`: the room left
+    /// under the cap, and no more than [`READ_BATCH_CHUNKS`] chunks. The batch takes no more chunks
+    /// once it holds them, but at least one.
+    #[lore_macro::test_pub]
+    fn batch_room(self, authorized: bool, held: Held) -> (usize, usize) {
+        let room = self.cap(authorized).less(held);
+        (
+            usize::try_from(room.bytes).unwrap_or(usize::MAX),
+            usize::try_from(room.chunks)
+                .unwrap_or(usize::MAX)
+                .min(READ_BATCH_CHUNKS),
+        )
     }
 }
 
@@ -292,6 +316,54 @@ where
                 .is_some_and(|connection| connection.0.peer_identity().is_some())
     }
 
+    /// Takes the next chunk to frame from `batch`, reading a new batch from `recv` once `batch` is
+    /// empty, or answers `None` once the stream is finished.
+    ///
+    /// A new batch holds up to [`READ_BATCH_CHUNKS`] chunks, each read whole, as a read of one
+    /// chunk at a time takes it. Under held limits, it is read with the room left under the
+    /// stream's cap, for a connection `authorized` or not, once what `assembler` holds is counted
+    /// ([`HeldLimits::batch_room`]). It takes no more chunks once it holds that room, but at least
+    /// one, so that the stream moves on, and its last chunk can take it past the room in bytes.
+    async fn next_chunk(
+        &self,
+        recv: &mut RecvStream,
+        batch: &mut ChunkBatch,
+        assembler: &ParallelChunking,
+        authorized: bool,
+    ) -> Result<Option<Chunk>, ReadError> {
+        let (max_bytes, max_chunks) = match self.held_limits {
+            None => (usize::MAX, READ_BATCH_CHUNKS),
+            Some(limits) => limits.batch_room(authorized, assembler.held()),
+        };
+        batch
+            .next(recv, self.service.max_chunk_size(), max_bytes, max_chunks)
+            .await
+    }
+
+    /// Whether `held`, what a stream holds that is not yet framed into messages, is over the
+    /// stream's cap once `authorized` is brought up to date with the connection's authorization,
+    /// closing the connection when it is.
+    ///
+    /// Called once [`ParallelChunking::resolve_capped_into`] has found `held` over the cap of the
+    /// authorization known so far. That check comes first because it is a comparison, where this
+    /// one looks up the connection's authorization, which may raise the cap, so the lookup is made
+    /// only for a stream over its lower cap and not for every chunk.
+    fn close_when_held_over_cap(
+        &self,
+        held: Held,
+        limits: HeldLimits,
+        authorized: &mut bool,
+        metrics: &StreamMetricSender,
+    ) -> bool {
+        *authorized = *authorized || self.connection_authorized();
+        let cap = limits.cap(*authorized);
+        if !held.exceeds(cap) {
+            return false;
+        }
+        self.close_over_held_cap(held, cap, metrics);
+        true
+    }
+
     /// Closes the connection of a stream holding `held`, over its cap of `cap`.
     fn close_over_held_cap(&self, held: Held, cap: Held, metrics: &StreamMetricSender) {
         warn!(
@@ -302,10 +374,23 @@ where
             "Stream held more than its cap, closing the connection"
         );
         metrics.held_over_cap();
+        self.close_connection(HELD_OVER_CAP_CLOSE_CODE, b"held over cap");
+    }
+
+    /// Closes the connection of a stream whose client marked a message start at offset `mark`,
+    /// inside a message, because the client's framing can't be trusted.
+    fn close_on_mark_inside_message(&self, mark: u64) {
+        warn!(
+            mark,
+            "Client marked a message start inside a message, closing the connection"
+        );
+        self.close_connection(MARK_INSIDE_MESSAGE_CLOSE_CODE, b"mark inside message");
+    }
+
+    /// Closes the stream's connection with the application close code `code` and `reason`.
+    fn close_connection(&self, code: u32, reason: &[u8]) {
         if let Some(connection) = self.context.get::<QuinnConnection>() {
-            connection
-                .0
-                .close(VarInt::from_u32(HELD_OVER_CAP_CLOSE_CODE), b"held over cap");
+            connection.0.close(VarInt::from_u32(code), reason);
         }
     }
 
@@ -733,7 +818,9 @@ async fn write_responses<ServiceType: QuicService>(
             }
         };
         while !failed && !queue.is_empty() {
-            let written = std::pin::pin!(send.write_chunks(queue.unwritten())).poll(cx);
+            let (chunks, message_starts) = queue.unwritten();
+            let written =
+                std::pin::pin!(send.write_message_chunks(chunks, message_starts)).poll(cx);
             match written {
                 Poll::Ready(Ok(_)) => {
                     let now = tokio::time::Instant::now();
@@ -836,6 +923,7 @@ where
         };
         // Kept across the loop so a chunk carrying several requests costs no allocation.
         let mut messages = Vec::new();
+        let mut batch = ChunkBatch::default();
         let mut authorized = false;
 
         loop {
@@ -844,19 +932,21 @@ where
             // would not return, holding its net worker and keeping the tasks waiting to run there,
             // such as the connection's stream writers, from running.
             tokio::task::consume_budget().await;
-            let mut next_chunk = match recv.read_chunk(self.service.max_chunk_size(), false).await {
-                Ok(chunk) => chunk,
+            let chunk = match self
+                .next_chunk(recv, &mut batch, &chunk_resolver, authorized)
+                .await
+            {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => {
+                    debug!("Terminating request reader in stream handler");
+                    break;
+                }
                 Err(err) => {
                     if is_graceful_close(&err) {
                         return Ok(());
                     }
                     return Err(StreamHandlerError::StreamReadError(err));
                 }
-            };
-
-            let Some(chunk) = next_chunk.take() else {
-                debug!("Terminating request reader in stream handler");
-                break;
             };
 
             let resolved = match self.held_limits {
@@ -868,12 +958,14 @@ where
                         &mut messages,
                     ) {
                         Ok(()) => Ok(()),
-                        Err(ChunkRefusal::BadHeader(command_header)) => Err(command_header),
+                        Err(ChunkRefusal::Framing(refusal)) => Err(refusal),
                         Err(ChunkRefusal::HeldOverCap(held)) => {
-                            authorized = authorized || self.connection_authorized();
-                            let cap = limits.cap(authorized);
-                            if held.exceeds(cap) {
-                                self.close_over_held_cap(held, cap, &stream_metrics);
+                            if self.close_when_held_over_cap(
+                                held,
+                                limits,
+                                &mut authorized,
+                                &stream_metrics,
+                            ) {
                                 return Ok(());
                             }
                             Ok(())
@@ -881,10 +973,17 @@ where
                     }
                 }
             };
-            resolved.map_err(|command_header| {
-                warn!(?command_header, "Bad header");
-                StreamHandlerError::BadHeader(command_header)
-            })?;
+            match resolved {
+                Ok(()) => {}
+                Err(FramingRefusal::BadHeader(command_header)) => {
+                    warn!(?command_header, "Bad header");
+                    return Err(StreamHandlerError::BadHeader(command_header));
+                }
+                Err(FramingRefusal::MarkInsideMessage(mark)) => {
+                    self.close_on_mark_inside_message(mark);
+                    return Ok(());
+                }
+            }
 
             for message in messages.drain(..) {
                 // A request cannot report an error.

@@ -2793,6 +2793,16 @@ impl Connection {
             }
             ack_eliciting |= frame.is_ack_eliciting();
 
+            // LORE: not upstream. A marked stream frame is a frame of unknown type to an endpoint
+            // that doesn't accept it.
+            if matches!(frame, Frame::Stream(ref stream) if stream.marked)
+                && !self.config.marked_stream_frames
+            {
+                let mut err = TransportError::FRAME_ENCODING_ERROR("invalid frame ID");
+                err.frame = Some(frame.ty());
+                return Err(err);
+            }
+
             // Check whether this could be a probing packet
             match frame {
                 Frame::Padding
@@ -3410,6 +3420,12 @@ impl Connection {
                 self.streams
                     .write_stream_frames(buf, max_size, self.config.send_fairness);
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
+            // LORE: not upstream.
+            self.stats.frame_tx.marked_stream += sent
+                .stream_frames
+                .iter()
+                .filter(|frame| frame.marked)
+                .count() as u64;
         }
 
         // Bundle ACK with other frames when there is room for them.
@@ -3516,6 +3532,14 @@ impl Connection {
 
     fn set_peer_params(&mut self, params: TransportParameters) {
         self.streams.set_params(&params);
+        // LORE: not upstream. Stream frames are marked only where both ends accept marked stream
+        // frames, so a connection that doesn't accept them sends none either, as one that predates
+        // them.
+        if params.marked_stream_frames && self.config.marked_stream_frames {
+            self.streams.mark_stream_frames();
+        } else {
+            self.streams.send_plain_stream_frames();
+        }
         self.idle_timeout =
             negotiate_max_idle_timeout(self.config.max_idle_timeout, Some(params.max_idle_timeout));
         trace!("negotiated max idle timeout {:?}", self.idle_timeout);
@@ -3609,6 +3633,13 @@ impl Connection {
     /// the Acknowledgement Frequency extension
     pub(crate) fn immediate_ack(&mut self) {
         self.spaces[self.highest_space].immediate_ack_pending = true;
+    }
+
+    /// Sends marked stream frames whether or not the peer accepts them, so a test can check how a
+    /// peer that doesn't accept them handles one. LORE: not upstream.
+    #[cfg(test)]
+    pub(crate) fn send_marked_stream_frames_to_any_peer(&mut self) {
+        self.streams.mark_stream_frames();
     }
 
     /// Decodes a packet, returning its decrypted payload, so it can be inspected in tests

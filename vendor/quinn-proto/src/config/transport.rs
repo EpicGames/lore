@@ -42,6 +42,8 @@ pub struct TransportConfig {
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
+    /// LORE: not upstream, see [`TransportConfig::accept_marked_stream_frames`].
+    pub(crate) marked_stream_frames: bool,
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
@@ -193,6 +195,26 @@ impl TransportConfig {
     /// Defaults to 2 seconds, which is well above any legitimate internet RTT.
     pub fn max_rtt(&mut self, value: Duration) -> &mut Self {
         self.max_rtt = value;
+        self
+    }
+
+    /// Accepts marked stream frames from the peer, and sends the transport parameter that says so
+    ///
+    /// LORE: not upstream. Re-apply this, the `marked_stream_frames` field, its default and its
+    /// `Debug` entry when re-vendoring.
+    ///
+    /// A marked stream frame is a stream frame whose first data byte is the first byte of a
+    /// message, as the sender recorded it with [`SendStream::write_message_chunks`]. A connection
+    /// sends marked stream frames only where both it and its peer accept them, and plain stream
+    /// frames otherwise, so one that doesn't accept them behaves as one that predates them. A
+    /// connection that does not accept them treats a marked stream frame it receives as a frame of
+    /// unknown type, and closes with `FRAME_ENCODING_ERROR`.
+    ///
+    /// Off by default.
+    ///
+    /// [`SendStream::write_message_chunks`]: crate::SendStream::write_message_chunks
+    pub fn accept_marked_stream_frames(&mut self) -> &mut Self {
+        self.marked_stream_frames = true;
         self
     }
 
@@ -405,6 +427,7 @@ impl Default for TransportConfig {
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
             ack_frequency_config: None,
+            marked_stream_frames: false,
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
@@ -443,6 +466,7 @@ impl fmt::Debug for TransportConfig {
             mtu_discovery_config,
             pad_to_mtu,
             ack_frequency_config,
+            marked_stream_frames,
             persistent_congestion_threshold,
             keep_alive_interval,
             crypto_buffer_size,
@@ -473,6 +497,7 @@ impl fmt::Debug for TransportConfig {
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
             .field("ack_frequency_config", ack_frequency_config)
+            .field("marked_stream_frames", marked_stream_frames)
             .field(
                 "persistent_congestion_threshold",
                 persistent_congestion_threshold,

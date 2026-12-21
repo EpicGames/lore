@@ -37,6 +37,9 @@ use util::*;
 
 mod token;
 
+// LORE: not upstream.
+mod marked_stream_frames;
+
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 

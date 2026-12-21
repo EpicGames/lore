@@ -78,9 +78,14 @@ impl Recv {
         // Don't bother storing data or releasing stream-level flow control credit if the stream's
         // already stopped
         if !self.stopped {
-            self.assembler
-                .insert(frame.offset, frame.data, payload_len)
-                .map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in stream buffer"))?;
+            // LORE: a marked frame's mark is recorded with its data.
+            if frame.marked {
+                self.assembler
+                    .insert_marked(frame.offset, frame.data, payload_len)
+            } else {
+                self.assembler.insert(frame.offset, frame.data, payload_len)
+            }
+            .map_err(|_| TransportError::INTERNAL_ERROR("too many gaps in stream buffer"))?;
         }
 
         Ok((new_bytes, frame.fin && self.stopped))
@@ -465,6 +470,7 @@ mod tests {
                     offset: INITIAL_OFFSET,
                     fin: false,
                     data: Bytes::from_static(&[0; INITIAL_BYTES as usize]),
+                    marked: false,
                 },
                 123,
                 data_recvd,
@@ -498,6 +504,7 @@ mod tests {
                     offset: RECV_WINDOW - 1,
                     fin: false,
                     data: Bytes::from_static(&[0; 1]),
+                    marked: false,
                 },
                 123,
                 data_recvd,
@@ -523,6 +530,7 @@ mod tests {
                     offset: 0,
                     fin: false,
                     data: Bytes::from_static(&[0; INITIAL_OFFSET as usize]),
+                    marked: false,
                 },
                 123,
                 data_recvd,

@@ -89,6 +89,11 @@ macro_rules! make_struct {
             /// Frequency
             pub(crate) min_ack_delay: Option<VarInt>,
 
+            /// The endpoint accepts marked stream frames
+            ///
+            /// LORE: not upstream, see [`TransportParameterId::MarkedStreamFrames`].
+            pub(crate) marked_stream_frames: bool,
+
             // Server-only
             /// The value of the Destination Connection ID field from the first Initial packet sent
             /// by the client
@@ -126,6 +131,7 @@ macro_rules! make_struct {
                     initial_src_cid: None,
                     grease_quic_bit: false,
                     min_ack_delay: None,
+                    marked_stream_frames: false,
 
                     original_dst_cid: None,
                     retry_src_cid: None,
@@ -174,6 +180,8 @@ impl TransportParameters {
             min_ack_delay: Some(
                 VarInt::from_u64(u64::try_from(TIMER_GRANULARITY.as_micros()).unwrap()).unwrap(),
             ),
+            // LORE: not upstream.
+            marked_stream_frames: config.marked_stream_frames,
             grease_transport_parameter: Some(ReservedTransportParameter::random(rng)),
             write_order: Some({
                 let mut order = std::array::from_fn(|i| i as u8);
@@ -196,6 +204,9 @@ impl TransportParameters {
             || cached.initial_max_streams_uni > self.initial_max_streams_uni
             || cached.max_datagram_frame_size > self.max_datagram_frame_size
             || cached.grease_quic_bit && !self.grease_quic_bit
+            // LORE: not upstream. A client that remembered the parameter may send marked stream
+            // frames in 0-RTT.
+            || cached.marked_stream_frames && !self.marked_stream_frames
         {
             return Err(TransportError::PROTOCOL_VIOLATION(
                 "0-RTT accepted with incompatible transport parameters",
@@ -380,6 +391,13 @@ impl TransportParameters {
                         w.write(x);
                     }
                 }
+                // LORE: not upstream.
+                TransportParameterId::MarkedStreamFrames => {
+                    if self.marked_stream_frames {
+                        w.write_var(id as u64);
+                        w.write_var(0);
+                    }
+                }
                 id => {
                     macro_rules! write_params {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -478,6 +496,13 @@ impl TransportParameters {
                     _ => return Err(Error::Malformed),
                 },
                 TransportParameterId::MinAckDelayDraft07 => params.min_ack_delay = Some(r.get()?),
+                // LORE: not upstream.
+                TransportParameterId::MarkedStreamFrames => {
+                    if len != 0 || params.marked_stream_frames {
+                        return Err(Error::Malformed);
+                    }
+                    params.marked_stream_frames = true;
+                }
                 _ => {
                     macro_rules! parse {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -644,11 +669,24 @@ pub(crate) enum TransportParameterId {
 
     // https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency#section-10.1
     MinAckDelayDraft07 = 0xFF04DE1B,
+
+    /// LORE: not upstream. Re-apply this, its entries in `SUPPORTED` and `try_from`, the
+    /// `marked_stream_frames` parameter and its reading, writing and resumption check when
+    /// re-vendoring.
+    ///
+    /// Lore's own parameter, with an empty value: the endpoint accepts marked stream frames (see
+    /// `TransportConfig::accept_marked_stream_frames`). The id was chosen at random from the
+    /// four-byte range, as RFC 9000 section 22.1.2 recommends for a codepoint without a permanent
+    /// registration, so another extension is unlikely to use it. It is none of the ids above, and
+    /// can't be a reserved id a peer sends to test that unknown parameters are skipped: those have
+    /// the form `31 * N + 27`, and this id is `31 * N + 30`. A peer that doesn't know it skips it,
+    /// as RFC 9000 section 7.4.2 requires.
+    MarkedStreamFrames = 0x1C7E_2995,
 }
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 21] = [
+    const SUPPORTED: [Self; 22] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
@@ -670,6 +708,7 @@ impl TransportParameterId {
         Self::RetrySourceConnectionId,
         Self::GreaseQuicBit,
         Self::MinAckDelayDraft07,
+        Self::MarkedStreamFrames,
     ];
 }
 
@@ -709,6 +748,7 @@ impl TryFrom<u64> for TransportParameterId {
             id if Self::RetrySourceConnectionId == id => Self::RetrySourceConnectionId,
             id if Self::GreaseQuicBit == id => Self::GreaseQuicBit,
             id if Self::MinAckDelayDraft07 == id => Self::MinAckDelayDraft07,
+            id if Self::MarkedStreamFrames == id => Self::MarkedStreamFrames,
             _ => return Err(()),
         };
         Ok(param)
@@ -756,6 +796,64 @@ mod test {
         assert_eq!(
             TransportParameters::read(Side::Client, &mut buf.as_slice()).unwrap(),
             params
+        );
+    }
+
+    // LORE: not upstream, the tests of `marked_stream_frames`.
+
+    #[test]
+    fn marked_stream_frames_coding() {
+        let mut buf = Vec::new();
+        let params = TransportParameters {
+            marked_stream_frames: true,
+            ..TransportParameters::default()
+        };
+        params.write(&mut buf);
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()).unwrap(),
+            params
+        );
+    }
+
+    #[test]
+    fn marked_stream_frames_with_a_value_is_malformed() {
+        let mut buf = Vec::new();
+        buf.write_var(TransportParameterId::MarkedStreamFrames as u64);
+        buf.write_var(1);
+        buf.write::<u8>(1);
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()),
+            Err(Error::Malformed)
+        );
+    }
+
+    #[test]
+    fn resumption_keeps_the_acceptance_of_marked_stream_frames() {
+        let accepting = TransportParameters {
+            marked_stream_frames: true,
+            ..TransportParameters::default()
+        };
+        let refusing = TransportParameters::default();
+        assert!(accepting.validate_resumption_from(&accepting).is_ok());
+        assert!(accepting.validate_resumption_from(&refusing).is_ok());
+        assert_eq!(
+            refusing
+                .validate_resumption_from(&accepting)
+                .map_err(|error| error.code),
+            Err(crate::TransportErrorCode::PROTOCOL_VIOLATION)
+        );
+    }
+
+    #[test]
+    fn marked_stream_frames_twice_is_malformed() {
+        let mut buf = Vec::new();
+        for _ in 0..2 {
+            buf.write_var(TransportParameterId::MarkedStreamFrames as u64);
+            buf.write_var(0);
+        }
+        assert_eq!(
+            TransportParameters::read(Side::Client, &mut buf.as_slice()),
+            Err(Error::Malformed)
         );
     }
 

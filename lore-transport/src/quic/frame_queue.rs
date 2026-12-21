@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! The frames a QUIC stream's writer task has taken and not yet written in full, kept so that
-//! every frame queued at once goes out in as few `write_chunks` calls as flow control allows.
+//! every frame queued at once goes out in as few `write_message_chunks` calls as flow control
+//! allows, each frame's header marked as the start of a message.
 
 use std::collections::VecDeque;
 
@@ -67,9 +68,60 @@ pub struct FrameQueue<E> {
 struct QueuedEntry<E> {
     chunk_count: u8,
     /// The length of the frame's header, its first chunk, which keeps that length until a write
-    /// takes some of the frame.
+    /// takes some of the frame, or `0` once [`FrameQueue::take_back`] has copied the rest of a
+    /// frame written in part into its first chunk.
     header_size: u32,
     entry: E,
+}
+
+impl<E> QueuedEntry<E> {
+    /// Whether none of the frame is written, given `first_chunk`, its first chunk in the queue.
+    fn is_unwritten(&self, first_chunk: &Bytes) -> bool {
+        self.header_size != 0 && first_chunk.len() == self.header_size as usize
+    }
+}
+
+/// The message starts of a write: the indices, among the chunks [`FrameQueue::unwritten`] gives,
+/// of the header of each frame none of which is written, ascending. Only the first frame queued
+/// can be written in part, since frames are written in order, so each later frame's header is a
+/// start. The indices are found as they are read, so a write reads no further than it takes.
+pub struct MessageStarts<'a, E> {
+    frames: std::collections::vec_deque::Iter<'a, QueuedEntry<E>>,
+    /// The index in the queue's buffer of the first chunk of the next frame of `frames`.
+    next_start: usize,
+    /// The index in the queue's buffer of the first chunk of the write.
+    first: usize,
+    /// One past the index in the queue's buffer of the last chunk of the write.
+    end: usize,
+}
+
+impl<E> Clone for MessageStarts<'_, E> {
+    fn clone(&self) -> Self {
+        Self {
+            frames: self.frames.clone(),
+            next_start: self.next_start,
+            first: self.first,
+            end: self.end,
+        }
+    }
+}
+
+impl<E> Iterator for MessageStarts<'_, E> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            let frame = self.frames.next()?;
+            let start = self.next_start;
+            if start >= self.end {
+                return None;
+            }
+            self.next_start += frame.chunk_count as usize;
+            if start >= self.first && frame.header_size != 0 {
+                return Some(start - self.first);
+            }
+        }
+    }
 }
 
 /// What [`FrameQueue::take_back`] found of a frame.
@@ -120,13 +172,32 @@ impl<E> FrameQueue<E> {
     /// buffer until all of it is written, then the part after it. A frame the buffer holds in both
     /// parts is written in two writes, which costs less than moving every chunk queued to make the
     /// buffer one part.
-    pub fn unwritten(&mut self) -> &mut [Bytes] {
-        let (front, back) = self.chunks.as_mut_slices();
-        if front.iter().all(Bytes::is_empty) {
-            back
-        } else {
-            front
+    ///
+    /// Comes with the message starts of `write_message_chunks`: the indices, among those chunks,
+    /// of the header of each frame none of which is written, whose first byte begins a message.
+    /// The rest of a frame written in part continues its message, so it is never among them.
+    pub fn unwritten(&mut self) -> (&mut [Bytes], MessageStarts<'_, E>) {
+        let mut frames = self.frames.iter();
+        let mut next_start = 0;
+        if let (Some(front_frame), Some(first_chunk)) = (self.frames.front(), self.chunks.front())
+            && !front_frame.is_unwritten(first_chunk)
+        {
+            frames.next();
+            next_start = front_frame.chunk_count as usize;
         }
+        let (front, back) = self.chunks.as_mut_slices();
+        let (chunks, first) = if front.iter().all(Bytes::is_empty) {
+            (back, front.len())
+        } else {
+            (front, 0)
+        };
+        let message_starts = MessageStarts {
+            frames,
+            next_start,
+            first,
+            end: first + chunks.len(),
+        };
+        (chunks, message_starts)
     }
 
     /// Takes out the frames at the front written in full, in order, handing each one's entry to
@@ -173,7 +244,7 @@ impl<E> FrameQueue<E> {
         };
         let frame = &self.frames[index];
         let end = start + frame.chunk_count as usize;
-        if self.chunks[start].len() == frame.header_size as usize {
+        if frame.is_unwritten(&self.chunks[start]) {
             self.chunks.drain(start..end);
             let Some(frame) = self.frames.remove(index) else {
                 return TakenBack::Absent;
@@ -185,7 +256,9 @@ impl<E> FrameQueue<E> {
             *chunk = Bytes::new();
         }
         self.chunks[start] = rest;
-        TakenBack::Started(&mut self.frames[index].entry)
+        let frame = &mut self.frames[index];
+        frame.header_size = 0;
+        TakenBack::Started(&mut frame.entry)
     }
 
     /// Gives back the room of an empty queue beyond `frames_kept` frames.

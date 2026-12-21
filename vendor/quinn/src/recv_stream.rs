@@ -216,7 +216,61 @@ impl RecvStream {
         ReadChunks { stream: self, bufs }.await
     }
 
-    /// Foundation of [`Self::read_chunks`]
+    /// Read segments of data in any order, appending them to `chunks`, each of at most
+    /// `max_length` bytes: one, then more while the segments appended number fewer than
+    /// `max_chunks` and hold fewer than `max_bytes` bytes, so that the last may take them past
+    /// `max_bytes`
+    ///
+    /// LORE: not upstream. Re-apply this and `poll_read_chunks_unordered` when re-vendoring.
+    ///
+    /// Yields `None` if the stream was finished. Otherwise, waits until at least one segment can
+    /// be read, and yields how many segments it appended, read as
+    /// [`read_chunk`](Self::read_chunk) reads one when `ordered` is `false`, under one lock of the
+    /// connection. The first segment is read whatever `max_bytes` and `max_chunks` say, so that a
+    /// reader always moves on. A segment that begins at a mark the peer sent carries it, as
+    /// `Chunk::marked`.
+    ///
+    /// This operation is cancel-safe.
+    pub async fn read_chunks_unordered(
+        &mut self,
+        max_length: usize,
+        max_bytes: usize,
+        max_chunks: usize,
+        chunks: &mut Vec<Chunk>,
+    ) -> Result<Option<usize>, ReadError> {
+        poll_fn(|cx| self.poll_read_chunks_unordered(cx, max_length, max_bytes, max_chunks, chunks))
+            .await
+    }
+
+    /// Foundation of [`Self::read_chunks_unordered`]. LORE: not upstream.
+    fn poll_read_chunks_unordered(
+        &mut self,
+        cx: &mut Context,
+        max_length: usize,
+        max_bytes: usize,
+        max_chunks: usize,
+        chunks: &mut Vec<Chunk>,
+    ) -> Poll<Result<Option<usize>, ReadError>> {
+        self.poll_read_generic(cx, false, |stream_chunks| {
+            let mut read = 0;
+            let mut bytes = 0;
+            loop {
+                if read > 0 && (read >= max_chunks || bytes >= max_bytes) {
+                    return ReadStatus::Readable(read);
+                }
+
+                match stream_chunks.next(max_length) {
+                    Ok(Some(chunk)) => {
+                        bytes += chunk.bytes.len();
+                        chunks.push(chunk);
+                        read += 1;
+                    }
+                    res => return (if read == 0 { None } else { Some(read) }, res.err()).into(),
+                }
+            }
+        })
+    }
+
     fn poll_read_chunks(
         &mut self,
         cx: &mut Context,
@@ -727,6 +781,7 @@ impl Future for ReadChunks<'_> {
     }
 }
 
+// LORE: the chunks below carry `marked`, which upstream's `Chunk` doesn't have.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,12 +793,14 @@ mod tests {
             .push(Chunk {
                 offset: 4,
                 bytes: Bytes::from_static(b"efgh"),
+                marked: false,
             })
             .unwrap();
         assert_eq!(
             buffer.push(Chunk {
                 offset: 0,
-                bytes: Bytes::from_static(b"abcd")
+                bytes: Bytes::from_static(b"abcd"),
+                marked: false,
             }),
             Err(ReadToEndError::TooLong)
         );
@@ -758,12 +815,14 @@ mod tests {
             .push(Chunk {
                 offset: 104,
                 bytes: Bytes::from_static(b"efgh"),
+                marked: false,
             })
             .unwrap();
         buffer
             .push(Chunk {
                 offset: 100,
                 bytes: Bytes::from_static(b"abcd"),
+                marked: false,
             })
             .unwrap();
         assert_eq!(buffer.finish(), b"abcdefgh");
@@ -777,12 +836,14 @@ mod tests {
             .push(Chunk {
                 offset: 14,
                 bytes: Bytes::from_static(b"e"),
+                marked: false,
             })
             .unwrap();
         buffer
             .push(Chunk {
                 offset: 10,
                 bytes: Bytes::from_static(b"a"),
+                marked: false,
             })
             .unwrap();
         assert_eq!(buffer.finish(), b"a\0\0\0e");
@@ -791,12 +852,14 @@ mod tests {
             .push(Chunk {
                 offset: 10,
                 bytes: Bytes::from_static(b"a"),
+                marked: false,
             })
             .unwrap();
         assert_eq!(
             buffer.push(Chunk {
                 offset: 14,
-                bytes: Bytes::from_static(b"e")
+                bytes: Bytes::from_static(b"e"),
+                marked: false,
             }),
             Err(ReadToEndError::TooLong)
         );

@@ -1,6 +1,6 @@
 # Vendored from crates.io quinn-proto 0.11.19 (MIT OR Apache-2.0, the quinn authors).
 #
-# Vendored to carry four additions the published crate does not have, each marked with a `LORE:`
+# Vendored to carry five additions the published crate does not have, each marked with a `LORE:`
 # comment at the site:
 #
 #   - `TransportConfig::max_rtt`, an upper bound applied to each RTT sample before it reaches the
@@ -19,10 +19,20 @@
 #     `BbrConfig::max_window` caps it, never below BBR's minimum window of four packets, which now
 #     floors the configured initial window too. Upstream grew the window on every ack in STARTUP,
 #     so a sender held back by flow control, which never leaves STARTUP, grew it without limit.
+#   - Marked stream frames: a stream frame type of Lore's own whose first data byte begins a
+#     message, negotiated by a transport parameter of Lore's own.
+#     - `TransportConfig::accept_marked_stream_frames` sends the parameter. A connection that
+#       doesn't send it closes on a marked frame with `FRAME_ENCODING_ERROR`.
+#     - `SendStream::write_message_chunks` records the message starts of a write in the send
+#       buffer. The buffer marks each frame that begins at a message start, and ends each frame
+#       that begins inside a message at the next start, retransmissions included.
+#     - The receive assembler keeps the marks apart from the data and hands each out as
+#       `Chunk::marked`. `FrameStats::marked_stream` counts the marked frames.
 #
-# `max_rtt`, `is_crypto` and `max_window` are used from production code, so dropping the
-# `[patch.crates-io]` override in the workspace root does not compile; it would also lose the BBR
-# changes without a compile error. The tree is otherwise the published crate, plus elided-lifetime
+# `max_rtt`, `is_crypto`, `max_window`, `accept_marked_stream_frames`, `write_message_chunks`
+# and `Chunk::marked` are used from production code, so dropping the `[patch.crates-io]`
+# override in the workspace root does not compile; it would also lose the BBR changes without a
+# compile error. The tree is otherwise the published crate, plus elided-lifetime
 # annotations.
 #
 # To move to a new upstream release: unpack that version's crates.io tarball over this directory,

@@ -3,11 +3,15 @@
 //! Stub peers for tests that drive a [`StorageSession`] without a server behind it, a stub
 //! repository service for tests that send scope requests, a stub auth service in
 //! [`auth_stub`], a test protocol that holds a connect until the test releases it in
-//! [`held_protocol`], and a revision service whose replies the test scripts in
-//! [`revision_server`].
+//! [`held_protocol`], a revision service whose replies the test scripts in
+//! [`revision_server`], a QUIC client's UDP socket that holds back the datagrams it sends in
+//! [`holding_socket`], and a writer of messages marked as Lore's stream writers mark them in
+//! [`marked_messages`].
 
 pub mod auth_stub;
 pub mod held_protocol;
+pub mod holding_socket;
+pub mod marked_messages;
 pub mod revision_server;
 
 use std::collections::BTreeMap;

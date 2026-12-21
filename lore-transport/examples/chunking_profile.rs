@@ -455,6 +455,7 @@ fn replay_chunks(template: &[(u64, Bytes)]) -> Vec<Chunk> {
         .map(|(offset, bytes)| Chunk {
             offset: *offset,
             bytes: bytes.clone(),
+            marked: false,
         })
         .collect()
 }

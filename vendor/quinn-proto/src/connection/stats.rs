@@ -55,6 +55,10 @@ pub struct FrameStats {
     pub streams_blocked_uni: u64,
     pub stop_sending: u64,
     pub stream: u64,
+    /// The marked stream frames among `stream`
+    ///
+    /// LORE: not upstream, see `TransportConfig::accept_marked_stream_frames`.
+    pub marked_stream: u64,
 }
 
 impl FrameStats {
@@ -78,7 +82,11 @@ impl FrameStats {
                 }
             }
             Frame::DataBlocked { .. } => self.data_blocked += 1,
-            Frame::Stream(_) => self.stream += 1,
+            Frame::Stream(frame) => {
+                self.stream += 1;
+                // LORE: not upstream.
+                self.marked_stream += u64::from(frame.marked);
+            }
             Frame::StreamDataBlocked { .. } => self.stream_data_blocked += 1,
             Frame::StreamsBlocked { dir, .. } => {
                 if *dir == Dir::Bi {
@@ -126,6 +134,8 @@ impl std::fmt::Debug for FrameStats {
             .field("STREAMS_BLOCKED_UNI", &self.streams_blocked_uni)
             .field("STOP_SENDING", &self.stop_sending)
             .field("STREAM", &self.stream)
+            // LORE: not upstream.
+            .field("MARKED_STREAM", &self.marked_stream)
             .finish()
     }
 }

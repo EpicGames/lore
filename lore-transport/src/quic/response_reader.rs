@@ -15,16 +15,21 @@ use lore_base::lore_trace;
 use lore_base::lore_warn;
 use quinn::ConnectionError;
 use quinn::ReadError;
+use quinn::VarInt;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use super::MARK_INSIDE_MESSAGE_CLOSE_CODE;
 use super::QuicClientError;
 use super::QuicErrorStatus;
 use super::QuicServiceError;
+use super::READ_BATCH_CHUNKS;
 use super::command_header::COMMAND_HEADER_SIZE;
 use super::command_header::COMMAND_HEADER_SIZE_V4;
 use super::response_observer::ObservedResponse;
 use super::response_observer::ResponseObserverSlot;
+use crate::quic::chunk_batch::ChunkBatch;
+use crate::quic::chunking::FramingRefusal;
 use crate::quic::chunking::ParallelChunking;
 
 pub(crate) type PendingResultSender = oneshot::Sender<Result<Bytes, QuicClientError>>;
@@ -225,49 +230,57 @@ async fn read_response(
         ParallelChunking::new(header_size, max_chunk_size, None /* no metrics */);
     // Kept across the loop so a chunk carrying several responses costs no allocation.
     let mut responses = Vec::new();
+    let mut batch = ChunkBatch::default();
+    let mut arrived = created;
 
     loop {
         // quinn's reads never use tokio's budget, so while the stream keeps data buffered this
         // loop would not return, holding its net worker and keeping the tasks waiting to run
-        // there, such as the connection's stream writers, from running. Taken before the read, so
-        // a chunk's arrival is timed from when it is read.
+        // there, such as the connection's stream writers, from running. Taken for each chunk, and
+        // before the read, so a chunk's arrival is timed from when it is read.
         tokio::task::consume_budget().await;
-        let mut next_chunk = match stream.read_chunk(max_chunk_size, false).await {
-            Ok(chunk) => chunk,
-            Err(err) => {
-                if err != ReadError::ConnectionLost(ConnectionError::LocallyClosed) {
-                    lore_debug!("Error reading chunk: {err}");
+        let chunk = {
+            let read = batch.is_empty();
+            let next = match batch
+                .next(&mut stream, max_chunk_size, usize::MAX, READ_BATCH_CHUNKS)
+                .await
+            {
+                Ok(next) => next,
+                Err(err) => {
+                    if err != ReadError::ConnectionLost(ConnectionError::LocallyClosed) {
+                        lore_debug!("Error reading chunk: {err}");
 
-                    if let ReadError::ConnectionLost(lost_error) = err
-                        && let ConnectionError::ConnectionClosed(closed_error) = lost_error
-                        && closed_error.error_code.is_crypto()
-                    {
-                        return Err(QuicClientError::CrytpoError);
+                        if let ReadError::ConnectionLost(lost_error) = err
+                            && let ConnectionError::ConnectionClosed(closed_error) = lost_error
+                            && closed_error.error_code.is_crypto()
+                        {
+                            return Err(QuicClientError::CrytpoError);
+                        }
+
+                        return Err(QuicClientError::Read);
                     }
-
-                    return Err(QuicClientError::Read);
+                    return Ok(());
                 }
-                return Ok(());
+            };
+
+            if read {
+                arrived = Instant::now();
+                last_recv.store(
+                    arrived.duration_since(created).as_millis() as u64,
+                    Ordering::Relaxed,
+                );
             }
-        };
 
-        let arrived = Instant::now();
-        last_recv.store(
-            arrived.duration_since(created).as_millis() as u64,
-            Ordering::Relaxed,
-        );
-
-        let Some(chunk) = next_chunk.take() else {
-            lore_trace!("Terminating response reader");
-            break;
+            let Some(chunk) = next else {
+                lore_trace!("Terminating response reader");
+                break;
+            };
+            chunk
         };
 
         chunk_resolver
             .resolve_arrived_into(chunk, Some(arrived), &mut responses)
-            .map_err(|invalid_header| {
-                lore_warn!("Bad header: {:?}", invalid_header);
-                QuicClientError::InvalidResponse(invalid_header)
-            })?;
+            .map_err(|refusal| error_closing_on_misplaced_mark(refusal, &identity.connection))?;
 
         for response in responses.drain(..) {
             if response.header.command_id == 0 {
@@ -321,6 +334,29 @@ async fn read_response(
     }
 
     Ok(())
+}
+
+/// The error a stream's reader ends with on a chunk its assembler refused, closing the connection
+/// with [`MARK_INSIDE_MESSAGE_CLOSE_CODE`] where the server marked a message start inside a
+/// message, which shows that its framing can't be trusted.
+fn error_closing_on_misplaced_mark(
+    refusal: FramingRefusal,
+    connection: &quinn::Connection,
+) -> QuicClientError {
+    match refusal {
+        FramingRefusal::MarkInsideMessage(mark) => {
+            lore_warn!("QUIC server marked a message start inside a message, at offset {mark}");
+            connection.close(
+                VarInt::from_u32(MARK_INSIDE_MESSAGE_CLOSE_CODE),
+                b"mark inside message",
+            );
+            QuicClientError::Terminated
+        }
+        FramingRefusal::BadHeader(header) => {
+            lore_warn!("Bad header: {header:?}");
+            QuicClientError::InvalidResponse(header)
+        }
+    }
 }
 
 /// Whether `result` shows its command's frame written in full: the server's answer, which it sends

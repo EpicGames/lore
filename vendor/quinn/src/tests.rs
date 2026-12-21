@@ -872,6 +872,65 @@ async fn multiple_conns_with_zero_length_cids() {
     tokio::join!(client1, client2, server);
 }
 
+// LORE: not upstream.
+#[tokio::test]
+async fn read_chunks_unordered_appends_whole_segments_under_its_limits_and_at_least_one() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+    let addr = endpoint.local_addr().unwrap();
+    let (client, server) = tokio::join!(
+        async { endpoint.connect(addr, "localhost").unwrap().await.unwrap() },
+        async { endpoint.accept().await.unwrap().await.unwrap() },
+    );
+    let mut send = client.open_uni().await.unwrap();
+    let sent: Vec<u8> = (0..40).collect();
+    send.write_all(&sent).await.unwrap();
+    send.finish().unwrap();
+    let mut recv = server.accept_uni().await.unwrap();
+
+    let mut chunks = Vec::new();
+    let read = recv
+        .read_chunks_unordered(4, 0, 0, &mut chunks)
+        .await
+        .unwrap();
+    assert_eq!(read, Some(1));
+    assert_eq!(chunks.len(), 1);
+    assert!(chunks[0].bytes.len() <= 4);
+
+    let read = recv
+        .read_chunks_unordered(4, usize::MAX, 3, &mut chunks)
+        .await
+        .unwrap();
+    assert_eq!(read, Some(3));
+    assert_eq!(chunks.len(), 4);
+
+    // The bytes sent arrive in one segment, which each read cuts at `max_length` alone: two
+    // segments of 4 bytes take a read to the 6 bytes it stops at, until fewer bytes are left.
+    loop {
+        let before = chunks.len();
+        let left = sent.len() - chunks.iter().map(|chunk| chunk.bytes.len()).sum::<usize>();
+        match recv
+            .read_chunks_unordered(4, 6, 3, &mut chunks)
+            .await
+            .unwrap()
+        {
+            Some(read) => {
+                assert_eq!(read, left.div_ceil(4).min(2));
+                assert_eq!(chunks.len(), before + read);
+            }
+            None => break,
+        }
+    }
+
+    assert!(chunks.iter().all(|chunk| chunk.bytes.len() == 4));
+    chunks.sort_by_key(|chunk| chunk.offset);
+    let received: Vec<u8> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.bytes.to_vec())
+        .collect();
+    assert_eq!(received, sent);
+}
+
 #[tokio::test]
 async fn stream_stopped() {
     let _guard = subscribe();

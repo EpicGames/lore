@@ -48,7 +48,7 @@ fn write_all(queue: &mut FrameQueue<u32>, budget: usize, stream: &mut Vec<u8>) -
         if queue.is_empty() {
             return written;
         }
-        write(queue.unwritten(), budget, stream);
+        write(queue.unwritten().0, budget, stream);
         queue.pop_written(|id| written.push(id));
     }
     panic!("the queue was never written in full");
@@ -62,7 +62,7 @@ fn queue_across_the_wrap(queue: &mut FrameQueue<u32>) -> Vec<u8> {
     queue_frame(queue, 1, &[b"first", b"one"]);
     let second = queue_frame(queue, 2, &[b"second", b"two"]);
     let first_len = queue.chunks.range(..3).map(Bytes::len).sum();
-    write(queue.unwritten(), first_len, &mut stream);
+    write(queue.unwritten().0, first_len, &mut stream);
     let mut popped = Vec::new();
     queue.pop_written(|id| popped.push(id));
     assert_eq!(popped, [1], "the first frame was not written whole");
@@ -152,7 +152,7 @@ mod pop_written {
         let mut queue = FrameQueue::new(FRAMES_KEPT);
         queue_frame(&mut queue, 1, &[b"payload"]);
 
-        write(queue.unwritten(), 6, &mut Vec::new());
+        write(queue.unwritten().0, 6, &mut Vec::new());
         let mut written = Vec::new();
         queue.pop_written(|id| written.push(id));
 
@@ -193,7 +193,7 @@ mod fail {
         for id in 1..=3 {
             queue_frame(&mut queue, id, &[b"payload"]);
         }
-        write(queue.unwritten(), 2, &mut Vec::new());
+        write(queue.unwritten().0, 2, &mut Vec::new());
 
         let mut failed = Vec::new();
         queue.fail(|id| failed.push(id));
@@ -236,7 +236,7 @@ mod take_back {
         let second_len = queue.chunks.range(..3).map(Bytes::len).sum::<usize>();
 
         let mut stream = Vec::new();
-        write(queue.unwritten(), second_len + 2, &mut stream);
+        write(queue.unwritten().0, second_len + 2, &mut stream);
         let mut written = Vec::new();
         queue.pop_written(|id| written.push(id));
         let started = queue.take_back(|id| *id == 3);
@@ -255,5 +255,76 @@ mod take_back {
 
         assert!(matches!(queue.take_back(|id| *id == 2), TakenBack::Absent));
         assert_eq!(queue.len(), 1);
+    }
+}
+
+mod message_starts {
+    use super::*;
+
+    /// The header of each frame none of which is written is a message start, at its index among
+    /// the chunks for the write.
+    #[test]
+    fn each_unwritten_frame_header_is_a_message_start() {
+        let mut queue = FrameQueue::new(FRAMES_KEPT);
+        queue_frame(&mut queue, 1, &[b"one", b"payload"]);
+        queue_frame(&mut queue, 2, &[]);
+        queue_frame(&mut queue, 3, &[b"three"]);
+
+        let (chunks, message_starts) = queue.unwritten();
+
+        assert_eq!(chunks.len(), 6);
+        assert_eq!(message_starts.collect::<Vec<_>>(), [0, 3, 4]);
+    }
+
+    /// The rest of a frame written in part continues its message, and is no message start.
+    #[test]
+    fn the_rest_of_a_frame_written_in_part_is_no_message_start() {
+        let mut queue = FrameQueue::new(FRAMES_KEPT);
+        queue_frame(&mut queue, 1, &[b"payload"]);
+        queue_frame(&mut queue, 2, &[b"payload"]);
+
+        write(queue.unwritten().0, 2, &mut Vec::new());
+        assert_eq!(queue.unwritten().1.collect::<Vec<_>>(), [2]);
+
+        write(queue.unwritten().0, 2, &mut Vec::new());
+        assert_eq!(queue.unwritten().1.collect::<Vec<_>>(), [2]);
+    }
+
+    /// The rest of a frame taken back after its write began is copied into its first chunk, which
+    /// is no message start even where the rest is as long as the header.
+    #[test]
+    fn the_copied_rest_of_a_frame_taken_back_is_no_message_start() {
+        let mut queue = FrameQueue::new(FRAMES_KEPT);
+        queue_frame(&mut queue, 1, &[b"rest"]);
+        queue_frame(&mut queue, 2, &[b"payload"]);
+
+        write(queue.unwritten().0, 4, &mut Vec::new());
+        assert!(matches!(
+            queue.take_back(|id| *id == 1),
+            TakenBack::Started(&mut 1)
+        ));
+
+        let (chunks, message_starts) = queue.unwritten();
+        assert_eq!(chunks[0].len(), 4, "the rest is as long as a header");
+        assert_eq!(message_starts.collect::<Vec<_>>(), [2]);
+        assert!(matches!(
+            queue.take_back(|id| *id == 1),
+            TakenBack::Started(&mut 1)
+        ));
+    }
+
+    /// Across the end of the queue's buffer, each write's message starts index its own chunks.
+    #[test]
+    fn message_starts_index_the_chunks_of_each_write_across_the_end_of_the_buffer() {
+        let mut queue = FrameQueue::new(FRAMES_KEPT);
+        queue_across_the_wrap(&mut queue);
+        assert_eq!(queue.unwritten().1.collect::<Vec<_>>(), [0, 3]);
+
+        let front_len = queue.unwritten().0.iter().map(Bytes::len).sum();
+        write(queue.unwritten().0, front_len, &mut Vec::new());
+
+        let (chunks, mut message_starts) = queue.unwritten();
+        assert!(!chunks.is_empty());
+        assert_eq!(message_starts.next(), None);
     }
 }

@@ -130,7 +130,8 @@ impl QuinnServer {
                 .packet_threshold(lore_transport::quic::PACKET_THRESHOLD)
                 .time_threshold(lore_transport::quic::TIME_THRESHOLD)
                 .max_rtt(Duration::from_millis(lore_transport::quic::MAX_RTT_MS))
-                .ack_frequency_config(Some(ack_freq_config));
+                .ack_frequency_config(Some(ack_freq_config))
+                .accept_marked_stream_frames();
         }
 
         let sockets = bind_sockets(&mut settings)?;

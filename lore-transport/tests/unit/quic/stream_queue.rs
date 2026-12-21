@@ -68,7 +68,7 @@ fn write_all(
         if queue.frames.is_empty() {
             return;
         }
-        write(queue.frames.unwritten(), budget, stream);
+        write(queue.frames.unwritten().0, budget, stream);
         queue.pop_written(pending, inflight);
     }
     panic!("the queue was never written in full");
@@ -85,7 +85,7 @@ fn queue_across_the_wrap(
     let (first, _) = queue_frame(queue, pending, 1, &[b"first", b"one"]);
     let (second, second_bytes) = queue_frame(queue, pending, 2, &[b"second", b"two"]);
     let first_len = queue.frames.chunks.range(..3).map(Bytes::len).sum();
-    write(queue.frames.unwritten(), first_len, &mut stream);
+    write(queue.frames.unwritten().0, first_len, &mut stream);
     queue.pop_written(pending, inflight);
     assert_eq!(
         queue.frames.len(),
@@ -140,7 +140,7 @@ fn a_frame_taken_back_across_the_end_of_the_queue_buffer_has_its_rest_written() 
         .sum::<usize>();
 
     let mut stream = Vec::new();
-    write(queue.frames.unwritten(), second_len + 2, &mut stream);
+    write(queue.frames.unwritten().0, second_len + 2, &mut stream);
     queue.pop_written(&pending, &inflight);
     queue.take_back(3, &pending, &inflight);
     assert_eq!(inflight.load(Ordering::Relaxed), 1);

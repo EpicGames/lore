@@ -1,5 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::collections::BinaryHeap;
+use std::collections::btree_map::Entry;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 use std::time::Instant;
@@ -25,7 +29,9 @@ pub struct QuicMessage {
 
 /// Bytes and chunks a [`ParallelChunking`] holds that are not yet framed into messages, or a cap
 /// on them. A held chunk keeps alive the whole buffer it was received in, so the chunks bound the
-/// memory held where the bytes do not.
+/// memory held where the bytes do not. Each message it tracks, past the one open at the end of
+/// what it has framed, counts as a chunk too, so a cap on chunks also bounds the messages a mark
+/// can open.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Held {
     pub bytes: u64,
@@ -37,14 +43,35 @@ impl Held {
     pub fn exceeds(self, cap: Held) -> bool {
         self.bytes > cap.bytes || self.chunks > cap.chunks
     }
+
+    /// The bytes and chunks of `self` beyond those of `other`, or none of either.
+    pub fn less(self, other: Held) -> Held {
+        Held {
+            bytes: self.bytes.saturating_sub(other.bytes),
+            chunks: self.chunks.saturating_sub(other.chunks),
+        }
+    }
+}
+
+/// Why a [`ParallelChunking`] could not frame a chunk.
+#[derive(Debug)]
+pub enum FramingRefusal {
+    /// A header naming a payload larger than the maximum chunk size, or bytes at an offset
+    /// already framed past. Carries the offending header, or the default header for the latter.
+    BadHeader(CommandHeader),
+    /// A mark that can't begin a message: inside a message whose header has been read, inside the
+    /// header of the message whose region holds it, or too close before the next mark for a
+    /// header. Or a message that ends past the next mark, or too close before it for a header.
+    /// Carries the offset of the mark. A conforming peer marks only where a message begins, so the
+    /// peer's framing can't be trusted and the connection has to be closed.
+    MarkInsideMessage(u64),
 }
 
 /// Why [`ParallelChunking::resolve_capped_into`] refused a chunk.
 #[derive(Debug)]
 pub enum ChunkRefusal {
-    /// A header naming a payload larger than the maximum chunk size, or bytes at an offset
-    /// already framed past. Carries the offending header, or the default header for the latter.
-    BadHeader(CommandHeader),
+    /// The chunk could not be framed.
+    Framing(FramingRefusal),
     /// What was held once the chunk was taken, which exceeds the cap.
     HeldOverCap(Held),
 }
@@ -346,6 +373,7 @@ impl SerialBoundary {
                 surplus.push(Chunk {
                     offset: end_exclusive,
                     bytes: remainder,
+                    marked: false,
                 });
             }
             break;
@@ -511,14 +539,17 @@ impl ThresholdSerialChunking {
                     bytes: new_chunk
                         .bytes
                         .split_to((boundary_end - new_chunk.offset) as usize),
+                    marked: new_chunk.marked,
                 };
                 new_chunk.offset = boundary_end;
+                new_chunk.marked = false;
 
                 trimmed_chunk
             } else {
                 Chunk {
                     offset: new_chunk.offset,
                     bytes: std::mem::take(&mut new_chunk.bytes),
+                    marked: new_chunk.marked,
                 }
             };
 
@@ -589,13 +620,27 @@ impl ThresholdSerialChunking {
 /// allocates.
 type AssembledHeader = SmallVec<[u8; COMMAND_HEADER_SIZE_V4]>;
 
+/// The most chunks of room a stream's open message keeps in its chunk queue for the message after
+/// it ([`PendingBoundary::reopen_at`]), so that a payload whose chunks fit the room kept is queued
+/// without allocating, while a stream that once queued a large message keeps no more room than
+/// this for the rest of its life.
+#[lore_macro::test_pub]
+const KEPT_QUEUE_CHUNKS: usize = 4;
+
 /// One message's region of the stream: its header, and the payload that follows.
 ///
-/// A region's extent is unknown until the header naming its length arrives, so the last boundary
-/// is always open and owns every byte past the last framed message.
+/// A region's extent is unknown until the header naming its length arrives. Until then it reaches
+/// the start of the message tracked after it, and the last region, past which no message is
+/// tracked, owns every byte the peer has yet to send.
 struct PendingBoundary {
     header: Option<CommandHeader>,
     start_offset: u64,
+
+    /// Where the message tracked after this one starts, at a mark, which bounds this message's
+    /// region until its header is framed. `None` while no message is tracked after it. It stays
+    /// when the message after it completes, so the bytes of that message, framed past, belong to
+    /// no region.
+    next_start: Option<u64>,
 
     /// This message's header bytes received so far. Bytes continuing the header land here
     /// directly, so they never enter the chunk queue and never have to be drained out of it.
@@ -620,14 +665,20 @@ struct PendingBoundary {
     /// supplied.
     header_at: Option<Instant>,
 
+    /// Whether the boundary waits to be framed, among [`ParallelChunking::dirty`] or as its tail.
     is_dirty: bool,
+
+    /// The chunks held behind a gap, as [`Self::stalled_chunks`] last counted them, and as
+    /// [`ParallelChunking::stalled`] sums them.
+    stalled: usize,
 }
 
 impl PendingBoundary {
-    fn open_at(start_offset: u64) -> Self {
+    fn open_at(start_offset: u64, next_start: Option<u64>) -> Self {
         PendingBoundary {
             header: None,
             start_offset,
+            next_start,
             header_bytes: AssembledHeader::new(),
             pending_chunks: vec![],
             pending_bytes: 0,
@@ -635,13 +686,41 @@ impl PendingBoundary {
             lowest_pending_offset: u64::MAX,
             header_at: None,
             is_dirty: false,
+            stalled: 0,
         }
+    }
+
+    /// Opens this boundary again at `start_offset`, with no message tracked after it, as
+    /// [`Self::open_at`] opens one, once its message has been taken out. Keeps the room of its
+    /// chunk queue, up to [`KEPT_QUEUE_CHUNKS`] chunks, so that the next message queues its first
+    /// chunks without allocating.
+    fn reopen_at(&mut self, start_offset: u64) {
+        let mut pending_chunks = std::mem::take(&mut self.pending_chunks);
+        debug_assert!(
+            pending_chunks.is_empty(),
+            "a message is taken out with all its chunks"
+        );
+        pending_chunks.clear();
+        pending_chunks.shrink_to(KEPT_QUEUE_CHUNKS);
+        *self = PendingBoundary {
+            pending_chunks,
+            ..PendingBoundary::open_at(start_offset, None)
+        };
     }
 
     /// The offset one past this message's last byte, known once its header has been framed.
     fn end_offset_exclusive(&self, header_size: usize) -> Option<u64> {
         let header = self.header.as_ref()?;
         Some(self.start_offset + header_size as u64 + payload_size(header))
+    }
+
+    /// The offset one past the last byte of this message's region: its end once its header is
+    /// framed, and until then the start of the message tracked after it, if any.
+    fn region_end(&self, header_size: usize) -> Option<u64> {
+        match self.header {
+            Some(_) => self.end_offset_exclusive(header_size),
+            None => self.next_start,
+        }
     }
 
     /// The offset the next header byte would occupy. Once the header is whole this is where the
@@ -782,6 +861,51 @@ impl PendingBoundary {
         self.pending_chunks.len() - contiguous
     }
 
+    /// Parses the completed header buffer, dated `arrived`, and checks the message's end against
+    /// the start of the message tracked after it: an end there confirms it, and an end past it,
+    /// or too close before it for the header of a message between, is refused. An end before it
+    /// answers the message to open at the end, reaching the next tracked start, with the bytes
+    /// held past the end.
+    fn frame_header(
+        &mut self,
+        header_size: usize,
+        max_chunk_size: u32,
+        arrived: Option<Instant>,
+    ) -> Result<Option<OpenedMessage>, FramingRefusal> {
+        debug_assert_eq!(self.header_bytes.len(), header_size);
+        let header = if header_size == COMMAND_HEADER_SIZE_V4 {
+            CommandHeader::from_bytes_v4(self.header_bytes.as_slice())
+        } else {
+            CommandHeader::from_bytes(self.header_bytes.as_slice())
+        };
+        // The cap bounds a payload allocation. An error header's size field is a status code, so
+        // there is no payload for it to bound and a large status is not oversized.
+        if !header.error && header.size_or_status > max_chunk_size {
+            return Err(FramingRefusal::BadHeader(header));
+        }
+
+        lore_trace!("QUIC stream framed request header {:?}", header);
+
+        let end = self.start_offset + header_size as u64 + payload_size(&header);
+        // A message starting at `end` would end past the next tracked start as well, if the room
+        // before it can't hold a header.
+        if let Some(next_start) = self.next_start
+            && (end > next_start || (end < next_start && next_start - end < header_size as u64))
+        {
+            return Err(FramingRefusal::MarkInsideMessage(next_start));
+        }
+        self.header = Some(header);
+        self.header_at = arrived;
+        if self.next_start == Some(end) {
+            return Ok(None);
+        }
+        Ok(Some(OpenedMessage {
+            start: end,
+            next_start: self.next_start,
+            chunks: self.split_off_surplus(end),
+        }))
+    }
+
     /// Removes every byte at or past `end_exclusive`, for the boundary that owns them.
     fn split_off_surplus(&mut self, end_exclusive: u64) -> Vec<Chunk> {
         if self.pending_chunks.is_empty() {
@@ -809,6 +933,7 @@ impl PendingBoundary {
                 surplus.push(Chunk {
                     offset: end_exclusive,
                     bytes: remainder,
+                    marked: false,
                 });
             }
             break;
@@ -820,6 +945,29 @@ impl PendingBoundary {
     }
 }
 
+/// A message a framed header opens at its message's end ([`PendingBoundary::frame_header`]).
+struct OpenedMessage {
+    start: u64,
+    /// The start of the message tracked after it, which its region reaches.
+    next_start: Option<u64>,
+    /// The bytes already held past the end of the framed message.
+    chunks: Vec<Chunk>,
+}
+
+/// Frames the messages of a stream read without ordering, handing on each message as soon as all
+/// its bytes have arrived, whatever arrived before it.
+///
+/// Each tracked message is a [`PendingBoundary`]. A message is tracked from where it starts: the
+/// stream's first byte, the end of a message whose header has been framed, or a mark, where the
+/// peer sent the first byte of a message at the start of a marked stream frame
+/// ([`Chunk::marked`]). A mark lets the messages after a lost header be framed before that header
+/// arrives: the bytes past the mark leave the region of the message before it for the message the
+/// mark starts.
+///
+/// A mark is checked against the framing the headers give. A mark that can't begin a message, and
+/// a header naming an end past the next tracked start or too close before it for a header, are
+/// refused with [`FramingRefusal::MarkInsideMessage`], on the chunk that carries the mark or the
+/// header. A mark at the start of a message already tracked changes nothing.
 pub struct ParallelChunking {
     header_size: usize,
     max_chunk_size: u32,
@@ -831,13 +979,39 @@ pub struct ParallelChunking {
     /// When the chunk being resolved arrived, if the caller supplied it.
     arrived: Option<Instant>,
 
-    /// Ordered by start offset. The last boundary is always open, so every byte the peer can
-    /// still send belongs to one of these.
-    pending_boundaries: Vec<PendingBoundary>,
+    /// The messages tracked before `tail`, by start offset, each region ending where the next
+    /// begins, or before it where the message between them has completed. A map, so that a mark
+    /// opening a message at any offset moves none of the others.
+    tracked: BTreeMap<u64, PendingBoundary>,
+
+    /// The last message tracked, whose region reaches every byte the peer has yet to send, or,
+    /// once its header is framed, its end, past which a byte arriving early retires it into
+    /// `tracked` behind a new tail. A stream arriving in order is framed in the tail alone.
+    tail: PendingBoundary,
+
+    /// The starts of the messages in `tracked` that took or gave up bytes since they were last
+    /// framed, to be framed lowest first: framing one header hands the bytes past its message end
+    /// to the message after it, which then needs its own turn. Kept from chunk to chunk, so that
+    /// it costs no allocation, and so that a chunk frames only the messages it touched. The tail
+    /// carries its own [`PendingBoundary::is_dirty`].
+    dirty: BinaryHeap<Reverse<u64>>,
+
+    /// The chunks held behind a gap in every message, the sum of [`PendingBoundary::stalled`],
+    /// kept while metrics are reported.
+    stalled: usize,
 
     /// Bytes taken from chunks and not yet handed on in a message, and the chunks in the queues
-    /// of every boundary.
+    /// of every message, with one more for each message in `tracked`.
     held: Held,
+}
+
+/// Which message tracked by a [`ParallelChunking`] owns an offset.
+#[derive(Clone, Copy)]
+enum Owner {
+    /// The message in [`ParallelChunking::tracked`] starting at this offset.
+    Tracked(u64),
+    /// [`ParallelChunking::tail`].
+    Tail,
 }
 
 impl ParallelChunking {
@@ -855,9 +1029,35 @@ impl ParallelChunking {
             reported_pending_chunks: 0,
             stall_start: Instant::now(),
             arrived: None,
-            pending_boundaries: vec![PendingBoundary::open_at(0)],
+            tracked: BTreeMap::new(),
+            tail: PendingBoundary::open_at(0, None),
+            dirty: BinaryHeap::new(),
+            stalled: 0,
             held: Held::default(),
         }
+    }
+
+    /// What is held, not yet framed into messages.
+    pub fn held(&self) -> Held {
+        self.held
+    }
+
+    /// How many messages are tracked, the tail included.
+    #[cfg(feature = "test-util")]
+    pub fn tracked_messages(&self) -> usize {
+        self.tracked.len() + 1
+    }
+
+    /// Whether the tail waits to be framed.
+    #[cfg(feature = "test-util")]
+    pub fn tail_is_queued(&self) -> bool {
+        self.tail.is_dirty
+    }
+
+    /// How many chunks the tail's queue can hold without allocating.
+    #[cfg(feature = "test-util")]
+    pub fn tail_queue_room(&self) -> usize {
+        self.tail.pending_chunks.capacity()
     }
 
     /// Frames whatever messages the chunk completes, appending them to `messages`.
@@ -867,7 +1067,7 @@ impl ParallelChunking {
         &mut self,
         new_chunk: Chunk,
         messages: &mut Vec<QuicMessage>,
-    ) -> Result<(), CommandHeader> {
+    ) -> Result<(), FramingRefusal> {
         self.resolve_arrived_into(new_chunk, None, messages)
     }
 
@@ -878,39 +1078,20 @@ impl ParallelChunking {
         new_chunk: Chunk,
         arrived: Option<Instant>,
         messages: &mut Vec<QuicMessage>,
-    ) -> Result<(), CommandHeader> {
+    ) -> Result<(), FramingRefusal> {
         self.arrived = arrived;
-        self.distribute_chunk(new_chunk)?;
+        if new_chunk.marked && !new_chunk.bytes.is_empty() {
+            self.track_mark(new_chunk.offset)?;
+        }
+        self.distribute_chunk(new_chunk, messages)?;
 
-        // Oldest boundary first: framing one header hands the bytes past its message end to the
-        // boundary after it, which then needs its own turn.
-        let mut index = 0;
-        while index < self.pending_boundaries.len() {
-            if !self.pending_boundaries[index].is_dirty {
-                index += 1;
-                continue;
-            }
-            self.pending_boundaries[index].is_dirty = false;
-
-            if self.pending_boundaries[index].header.is_none() {
-                let header_size = self.header_size;
-                let boundary = &mut self.pending_boundaries[index];
-                let queued = boundary.pending_chunks.len();
-                boundary.absorb_queued_header_bytes(header_size);
-                self.held.chunks -= (queued - boundary.pending_chunks.len()) as u64;
-
-                if self.pending_boundaries[index].header_bytes.len() < header_size {
-                    index += 1;
-                    continue;
-                }
-                self.frame_header(index)?;
-            }
-
-            match self.take_completed_message(index) {
-                // Removing the boundary shifted the one after it into this index, so leaving the
-                // index alone visits it next.
-                Some(message) => messages.push(message),
-                None => index += 1,
+        loop {
+            if let Some(Reverse(start)) = self.dirty.pop() {
+                self.frame_tracked(start, messages)?;
+            } else if self.tail.is_dirty {
+                self.frame_tail(messages)?;
+            } else {
+                break;
             }
         }
 
@@ -933,166 +1114,317 @@ impl ParallelChunking {
         messages: &mut Vec<QuicMessage>,
     ) -> Result<(), ChunkRefusal> {
         self.resolve_into(new_chunk, messages)
-            .map_err(ChunkRefusal::BadHeader)?;
+            .map_err(ChunkRefusal::Framing)?;
         if self.held.exceeds(held_cap) {
             return Err(ChunkRefusal::HeldOverCap(self.held));
         }
         Ok(())
     }
 
-    /// Hands a chunk's bytes to the boundaries that own them, splitting it where it crosses a
-    /// framed message's end.
-    fn distribute_chunk(&mut self, mut new_chunk: Chunk) -> Result<(), CommandHeader> {
+    /// Starts tracking a message at `mark`, unless one is tracked there already, moving the bytes
+    /// held past the mark from the region that holds them to the new message.
+    ///
+    /// Refuses a mark inside a message whose header has been read, or inside the header of the
+    /// message whose region holds it, which ends past the mark whatever its header says, or too
+    /// close before the next tracked start for the header of the message it would start.
+    fn track_mark(&mut self, mark: u64) -> Result<(), FramingRefusal> {
+        let header_size = self.header_size;
+        let Some(owner) = self.owner_of(mark) else {
+            // Framed past already. The bytes are refused as `distribute_chunk` refuses them.
+            return Ok(());
+        };
+        let Some(boundary) = self.boundary(owner) else {
+            return Ok(());
+        };
+        let start = boundary.start_offset;
+        if start == mark {
+            return Ok(());
+        }
+        if boundary.header.is_some()
+            || mark < start + header_size as u64
+            || boundary
+                .next_start
+                .is_some_and(|next_start| next_start - mark < header_size as u64)
+        {
+            return Err(FramingRefusal::MarkInsideMessage(mark));
+        }
+
+        let next_start = boundary.next_start.replace(mark);
+        let queued = boundary.pending_chunks.len();
+        let surplus = boundary.split_off_surplus(mark);
+        self.held.chunks += (boundary.pending_chunks.len() + surplus.len() - queued) as u64;
+        self.mark_dirty(owner);
+
+        let opened = OpenedMessage {
+            start: mark,
+            next_start,
+            chunks: surplus,
+        };
+        match owner {
+            Owner::Tracked(_) => self.track(opened),
+            Owner::Tail => self.retire_tail(opened),
+        }
+        Ok(())
+    }
+
+    /// Hands a chunk's bytes to the messages that own them, splitting it where it crosses the
+    /// end of a region, and appends to `messages` each message it completes in the tail.
+    #[lore_macro::test_pub]
+    fn distribute_chunk(
+        &mut self,
+        mut new_chunk: Chunk,
+        messages: &mut Vec<QuicMessage>,
+    ) -> Result<(), FramingRefusal> {
         let header_size = self.header_size;
         self.held.bytes += new_chunk.bytes.len() as u64;
 
         while !new_chunk.bytes.is_empty() {
-            let Some(index) = self.boundary_for_offset(new_chunk.offset) else {
-                // Bytes at an offset every boundary has already framed past. A conforming stream
+            let Some(owner) = self.owner_of(new_chunk.offset) else {
+                // Bytes at an offset every message has already framed past. A conforming stream
                 // never re-delivers consumed bytes, so the peer is fabricating offsets and nothing
                 // further can be framed. There is no header to name, but the caller has to tear
                 // the stream down rather than loop.
-                return Err(CommandHeader::default());
+                return Err(FramingRefusal::BadHeader(CommandHeader::default()));
+            };
+            self.mark_dirty(owner);
+            let (max_chunk_size, arrived) = (self.max_chunk_size, self.arrived);
+            let Some(boundary) = self.boundary(owner) else {
+                return Err(FramingRefusal::BadHeader(CommandHeader::default()));
             };
 
-            self.pending_boundaries[index].is_dirty = true;
-
             // Bytes continuing this message's header go straight into its buffer, never entering
-            // the chunk queue. The header is framed the moment it is whole, so the bytes after it
-            // find the boundary they belong to on the next pass rather than having to be moved on.
-            if self.pending_boundaries[index].header.is_none()
-                && self.pending_boundaries[index].header_cursor() == new_chunk.offset
-            {
-                let taken = self.pending_boundaries[index]
-                    .absorb_header_bytes(header_size, &mut new_chunk.bytes);
+            // the chunk queue. A region is never shorter than a header (`track_mark` and
+            // `frame_header` refuse one), so the header taken here never runs into the next
+            // region.
+            let mut opened = None;
+            let mut added_chunks = 0;
+            if boundary.header.is_none() && boundary.header_cursor() == new_chunk.offset {
+                let taken = boundary.absorb_header_bytes(header_size, &mut new_chunk.bytes);
                 new_chunk.offset += taken as u64;
-
-                if self.pending_boundaries[index].header_bytes.len() == header_size {
-                    self.frame_header(index)?;
+                if boundary.header_bytes.len() < header_size {
+                    continue;
                 }
-                continue;
+                let queued = boundary.pending_chunks.len();
+                opened = boundary.frame_header(header_size, max_chunk_size, arrived)?;
+                let surplus = opened.as_ref().map_or(0, |opened| opened.chunks.len());
+                added_chunks += boundary.pending_chunks.len() + surplus;
+                added_chunks -= queued;
             }
 
             let chunk_end = new_chunk.offset + new_chunk.bytes.len() as u64;
-            let boundary = &mut self.pending_boundaries[index];
+            let head_end = boundary
+                .region_end(header_size)
+                .map_or(chunk_end, |end| end.min(chunk_end));
+            // The head is empty where no byte of the chunk is left, or where the header framed
+            // above names no payload and so ends its message at the offset.
+            if head_end > new_chunk.offset {
+                let head = new_chunk
+                    .bytes
+                    .split_to((head_end - new_chunk.offset) as usize);
+                boundary.push_chunk(Chunk {
+                    offset: new_chunk.offset,
+                    bytes: head,
+                    marked: false,
+                });
+                added_chunks += 1;
+                new_chunk.offset = head_end;
+            }
+            self.held.chunks += added_chunks as u64;
 
-            match boundary.end_offset_exclusive(header_size) {
-                Some(end) if end < chunk_end => {
-                    // `boundary_for_offset` only yields a boundary ending past the offset, so this
-                    // takes at least one byte and the remainder starts strictly later.
-                    let head = new_chunk.bytes.split_to((end - new_chunk.offset) as usize);
-                    boundary.push_chunk(Chunk {
-                        offset: new_chunk.offset,
-                        bytes: head,
-                    });
-                    self.held.chunks += 1;
-                    new_chunk.offset = end;
-                }
-                _ => {
-                    boundary.push_chunk(new_chunk);
-                    self.held.chunks += 1;
-                    break;
-                }
+            self.open(owner, opened);
+            if matches!(owner, Owner::Tail) {
+                self.complete_tail(messages);
             }
         }
 
         Ok(())
     }
 
-    /// The boundary owning `offset`: the last one starting at or before it that has not already
-    /// been framed past it.
-    fn boundary_for_offset(&self, offset: u64) -> Option<usize> {
-        let header_size = self.header_size;
-        self.pending_boundaries
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, boundary)| {
-                boundary.start_offset <= offset
-                    && boundary
-                        .end_offset_exclusive(header_size)
-                        .is_none_or(|end| end > offset)
-            })
-            .map(|(index, _)| index)
+    /// The message owning `offset`: the last one starting at or before it, if its region reaches
+    /// past it. `None` for an offset already framed past. An offset past the end of a framed tail
+    /// retires the tail into [`Self::tracked`] first, behind a new tail at its end.
+    fn owner_of(&mut self, offset: u64) -> Option<Owner> {
+        if offset >= self.tail.start_offset {
+            if let Some(end) = self.tail.end_offset_exclusive(self.header_size)
+                && offset >= end
+            {
+                self.retire_tail(OpenedMessage {
+                    start: end,
+                    next_start: None,
+                    chunks: Vec::new(),
+                });
+            }
+            return Some(Owner::Tail);
+        }
+        let (&start, boundary) = self.tracked.range(..=offset).next_back()?;
+        boundary
+            .region_end(self.header_size)
+            .is_none_or(|end| end > offset)
+            .then_some(Owner::Tracked(start))
     }
 
-    /// Parses a boundary's completed header buffer and opens the boundary for the message after
-    /// it, handing on any bytes already held past this message's end.
-    fn frame_header(&mut self, index: usize) -> Result<(), CommandHeader> {
-        let raw_header = &self.pending_boundaries[index].header_bytes;
-        debug_assert_eq!(raw_header.len(), self.header_size);
+    /// The message `owner` names, if it is still tracked.
+    fn boundary(&mut self, owner: Owner) -> Option<&mut PendingBoundary> {
+        match owner {
+            Owner::Tracked(start) => self.tracked.get_mut(&start),
+            Owner::Tail => Some(&mut self.tail),
+        }
+    }
 
-        let header = if self.header_size == COMMAND_HEADER_SIZE_V4 {
-            CommandHeader::from_bytes_v4(raw_header.as_slice())
-        } else {
-            CommandHeader::from_bytes(raw_header.as_slice())
+    /// Queues the message `owner` names to be framed, unless it is queued already.
+    fn mark_dirty(&mut self, owner: Owner) {
+        match owner {
+            Owner::Tracked(start) => {
+                if let Some(boundary) = self.tracked.get_mut(&start)
+                    && !boundary.is_dirty
+                {
+                    boundary.is_dirty = true;
+                    self.dirty.push(Reverse(start));
+                }
+            }
+            Owner::Tail => self.tail.is_dirty = true,
+        }
+    }
+
+    /// Frames the message in [`Self::tracked`] at `start` as far as its queued bytes allow, and
+    /// takes it out once all its bytes have arrived.
+    fn frame_tracked(
+        &mut self,
+        start: u64,
+        messages: &mut Vec<QuicMessage>,
+    ) -> Result<(), FramingRefusal> {
+        if !self.frame_queued_header(Owner::Tracked(start))? {
+            return Ok(());
+        }
+        let Entry::Occupied(mut entry) = self.tracked.entry(start) else {
+            return Ok(());
         };
-        // The cap bounds a payload allocation. An error header's size field is a status code, so
-        // there is no payload for it to bound and a large status is not oversized.
-        if !header.error && header.size_or_status > self.max_chunk_size {
-            return Err(header);
+        let boundary = entry.get_mut();
+        match take_message(boundary, self.header_size, &mut self.held) {
+            Some(message) => {
+                let boundary = entry.remove();
+                self.held.chunks -= 1;
+                self.stalled -= boundary.stalled;
+                messages.push(message);
+            }
+            None => recount_stalled(&mut self.stalled, boundary, self.metrics.is_some()),
         }
-
-        lore_trace!("QUIC stream framed request header {:?}", header);
-
-        self.pending_boundaries[index].header = Some(header);
-        self.pending_boundaries[index].header_at = self.arrived;
-
-        // Only the open boundary has an unframed header, and it is always the last, so the next
-        // message starts where this one ends.
-        debug_assert_eq!(index + 1, self.pending_boundaries.len());
-        let boundary = &mut self.pending_boundaries[index];
-        let end = boundary
-            .end_offset_exclusive(self.header_size)
-            .expect("the header was just framed");
-        let queued = boundary.pending_chunks.len();
-        let surplus = boundary.split_off_surplus(end);
-        self.held.chunks += (boundary.pending_chunks.len() + surplus.len() - queued) as u64;
-
-        self.pending_boundaries
-            .insert(index + 1, PendingBoundary::open_at(end));
-        let next = &mut self.pending_boundaries[index + 1];
-        for chunk in surplus {
-            next.is_dirty = true;
-            next.push_chunk(chunk);
-        }
-
         Ok(())
     }
 
-    /// Takes the message out of a boundary whose bytes have all arrived, or leaves the boundary in
-    /// place while any are still missing.
-    fn take_completed_message(&mut self, index: usize) -> Option<QuicMessage> {
-        let header = self.pending_boundaries[index]
-            .header
-            .expect("the header is framed before a message is taken");
-        let payload_size = payload_size(&header);
-
-        if payload_size == 0 {
-            self.held.bytes -= self.header_size as u64;
-            let boundary = self.pending_boundaries.remove(index);
-            return Some(QuicMessage {
-                header,
-                payload: None,
-                header_at: boundary.header_at,
-            });
+    /// Frames the tail as far as its queued bytes allow, and takes its message out once all its
+    /// bytes have arrived.
+    fn frame_tail(&mut self, messages: &mut Vec<QuicMessage>) -> Result<(), FramingRefusal> {
+        if self.frame_queued_header(Owner::Tail)? {
+            self.complete_tail(messages);
         }
+        Ok(())
+    }
 
-        if !self.pending_boundaries[index].holds_whole_payload(payload_size) {
-            return None;
+    /// Takes the message `owner` names off the queue to be framed, and frames its header once its
+    /// queued header bytes complete it. Returns whether its header is framed: `false` while it is
+    /// short of bytes, and for a message no longer tracked.
+    fn frame_queued_header(&mut self, owner: Owner) -> Result<bool, FramingRefusal> {
+        let header_size = self.header_size;
+        let Some(boundary) = (match owner {
+            Owner::Tracked(start) => self.tracked.get_mut(&start),
+            Owner::Tail => Some(&mut self.tail),
+        }) else {
+            return Ok(false);
+        };
+        boundary.is_dirty = false;
+        if boundary.header.is_some() {
+            return Ok(true);
         }
-        self.held.bytes -= self.header_size as u64 + payload_size;
-        self.held.chunks -= self.pending_boundaries[index].pending_chunks.len() as u64;
-        let payload = self.pending_boundaries[index].take_payload(payload_size as usize);
-        let boundary = self.pending_boundaries.remove(index);
+        let queued = boundary.pending_chunks.len();
+        boundary.absorb_queued_header_bytes(header_size);
+        self.held.chunks -= (queued - boundary.pending_chunks.len()) as u64;
+        if boundary.header_bytes.len() < header_size {
+            recount_stalled(&mut self.stalled, boundary, self.metrics.is_some());
+            return Ok(false);
+        }
+        self.frame_header(owner)?;
+        Ok(true)
+    }
 
-        lore_trace!("QUIC stream framed {} bytes of payload", payload_size);
+    /// Frames the completed header of the message `owner` names, as
+    /// [`PendingBoundary::frame_header`] does, and starts tracking the message it opens.
+    fn frame_header(&mut self, owner: Owner) -> Result<(), FramingRefusal> {
+        let (header_size, max_chunk_size, arrived) =
+            (self.header_size, self.max_chunk_size, self.arrived);
+        let Some(boundary) = self.boundary(owner) else {
+            return Ok(());
+        };
+        let queued = boundary.pending_chunks.len();
+        let opened = boundary.frame_header(header_size, max_chunk_size, arrived)?;
+        let surplus = opened.as_ref().map_or(0, |opened| opened.chunks.len());
+        let added = boundary.pending_chunks.len() + surplus - queued;
+        self.held.chunks += added as u64;
+        self.open(owner, opened);
+        Ok(())
+    }
 
-        Some(QuicMessage {
-            header,
-            payload: Some(payload),
-            header_at: boundary.header_at,
-        })
+    /// Starts tracking `opened`, the message a framed header of the message `owner` names opens
+    /// at its end. A framed tail opens none until a byte past its end arrives, unless it holds
+    /// bytes past its end already.
+    fn open(&mut self, owner: Owner, opened: Option<OpenedMessage>) {
+        let Some(opened) = opened else {
+            return;
+        };
+        match owner {
+            Owner::Tracked(_) => self.track(opened),
+            Owner::Tail if !opened.chunks.is_empty() => self.retire_tail(opened),
+            Owner::Tail => {}
+        }
+    }
+
+    /// Takes the tail's message out once all its bytes have arrived, and reopens the tail at its
+    /// end for the message after it.
+    ///
+    /// A tail whose header is framed is taken off the queue to be framed, since framing it again
+    /// finds nothing more to do. A tail whose header isn't framed stays queued, for
+    /// [`Self::frame_tail`] to frame its header from its queued bytes and recount the chunks it
+    /// holds behind a gap.
+    fn complete_tail(&mut self, messages: &mut Vec<QuicMessage>) {
+        if self.tail.header.is_none() {
+            return;
+        }
+        self.tail.is_dirty = false;
+        let Some(message) = take_message(&mut self.tail, self.header_size, &mut self.held) else {
+            recount_stalled(&mut self.stalled, &mut self.tail, self.metrics.is_some());
+            return;
+        };
+        let end = self
+            .tail
+            .end_offset_exclusive(self.header_size)
+            .unwrap_or(self.tail.start_offset);
+        self.stalled -= self.tail.stalled;
+        self.tail.reopen_at(end);
+        messages.push(message);
+    }
+
+    /// Moves the tail into [`Self::tracked`], counted as a held chunk and queued to be framed,
+    /// since the bytes that framed its header may complete it, and makes `opened` the new tail.
+    fn retire_tail(&mut self, opened: OpenedMessage) {
+        let mut tail = std::mem::replace(&mut self.tail, opened_boundary(opened));
+        let start = tail.start_offset;
+        tail.is_dirty = true;
+        self.tracked.insert(start, tail);
+        self.held.chunks += 1;
+        self.dirty.push(Reverse(start));
+    }
+
+    /// Starts tracking `opened` in [`Self::tracked`], counted as a held chunk, so that the cap on
+    /// held chunks bounds the messages tracked.
+    fn track(&mut self, opened: OpenedMessage) {
+        let start = opened.start;
+        let boundary = opened_boundary(opened);
+        let dirty = boundary.is_dirty;
+        self.tracked.insert(start, boundary);
+        self.held.chunks += 1;
+        if dirty {
+            self.dirty.push(Reverse(start));
+        }
     }
 
     /// Reports the chunks held behind a gap, matching what the serial assembler queues: bytes
@@ -1103,11 +1435,7 @@ impl ParallelChunking {
             return;
         };
 
-        let pending: usize = self
-            .pending_boundaries
-            .iter()
-            .map(PendingBoundary::stalled_chunks)
-            .sum();
+        let pending = self.stalled;
         if pending == self.reported_pending_chunks {
             return;
         }
@@ -1121,6 +1449,57 @@ impl ParallelChunking {
         let _ = metrics.send(ChunkingMetric::PendingChunks(pending));
         self.reported_pending_chunks = pending;
     }
+}
+
+/// The message `opened` describes, holding its chunks, and queued to be framed where it holds any.
+fn opened_boundary(opened: OpenedMessage) -> PendingBoundary {
+    let OpenedMessage {
+        start,
+        next_start,
+        chunks,
+    } = opened;
+    let mut boundary = PendingBoundary::open_at(start, next_start);
+    boundary.is_dirty = !chunks.is_empty();
+    for chunk in chunks {
+        boundary.push_chunk(chunk);
+    }
+    boundary
+}
+
+/// Takes the message out of `boundary`, whose header is framed, once all its bytes have arrived,
+/// taking its bytes and chunks off `held`, or answers `None` while any are still missing.
+fn take_message(
+    boundary: &mut PendingBoundary,
+    header_size: usize,
+    held: &mut Held,
+) -> Option<QuicMessage> {
+    let header = boundary.header?;
+    let payload_size = payload_size(&header);
+    if !boundary.holds_whole_payload(payload_size) {
+        return None;
+    }
+    held.bytes -= header_size as u64 + payload_size;
+    held.chunks -= boundary.pending_chunks.len() as u64;
+    let payload = (payload_size > 0).then(|| boundary.take_payload(payload_size as usize));
+
+    lore_trace!("QUIC stream framed {} bytes of payload", payload_size);
+
+    Some(QuicMessage {
+        header,
+        payload,
+        header_at: boundary.header_at,
+    })
+}
+
+/// Recounts the chunks `boundary` holds behind a gap into `stalled`, the sum over every boundary,
+/// where metrics are reported.
+fn recount_stalled(stalled: &mut usize, boundary: &mut PendingBoundary, reported: bool) {
+    if !reported {
+        return;
+    }
+    let count = boundary.stalled_chunks();
+    *stalled = *stalled - boundary.stalled + count;
+    boundary.stalled = count;
 }
 
 /// An error header's size field carries a status code rather than a length, so no payload

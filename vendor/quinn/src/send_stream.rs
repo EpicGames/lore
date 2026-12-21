@@ -100,6 +100,36 @@ impl SendStream {
         poll_fn(|cx| self.execute_poll(cx, |s| s.write_chunks(bufs))).await
     }
 
+    /// Write a slice of [`Bytes`] into this stream, as [`write_chunks`](Self::write_chunks) does,
+    /// where the chunk at each index `message_starts` yields, in ascending order, begins a message
+    /// with its first byte
+    ///
+    /// LORE: not upstream. Re-apply this with quinn-proto's `SendStream::write_message_chunks`,
+    /// which describes the frames it sends, when re-vendoring.
+    ///
+    /// To a peer that accepts marked stream frames, each frame that begins at a message start is
+    /// a marked stream frame. The indices are read only as far as the chunks written reach, from
+    /// a clone of `message_starts` for each attempt. A chunk written in part keeps the rest of its
+    /// bytes, which begin inside its message, so its index belongs in the `message_starts` of no
+    /// later call.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancellation safe. If this does not resolve, no bytes were written.
+    pub async fn write_message_chunks<I>(
+        &mut self,
+        bufs: &mut [Bytes],
+        message_starts: I,
+    ) -> Result<Written, WriteError>
+    where
+        I: Iterator<Item = usize> + Clone,
+    {
+        poll_fn(|cx| {
+            self.execute_poll(cx, |s| s.write_message_chunks(bufs, message_starts.clone()))
+        })
+        .await
+    }
+
     /// Write a single [`Bytes`] into this stream in its entirety
     ///
     /// Bytes to write are provided to this method as an single cheaply cloneable chunk. This

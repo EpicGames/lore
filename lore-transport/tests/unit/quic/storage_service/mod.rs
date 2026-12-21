@@ -2,5 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 mod client;
+mod marked_frames;
 mod reconnect;
 pub(crate) mod test_server;

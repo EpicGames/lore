@@ -101,6 +101,39 @@ pub fn set_finish_frame_timeout(timeout: Option<Duration>) {
     );
 }
 
+/// The remote URLs a test made this client connect to as a peer that predates marked stream
+/// frames ([`connect_without_marked_stream_frames`]).
+#[cfg(feature = "test-util")]
+static PLAIN_STREAM_FRAME_REMOTES: parking_lot::Mutex<Vec<String>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// Makes every connection to `remote_url` made while the returned guard lives accept no marked
+/// stream frames, as a client that predates them, so that the server sends it plain stream frames
+/// and it sends plain ones too.
+#[cfg(feature = "test-util")]
+pub fn connect_without_marked_stream_frames(remote_url: &str) -> PlainStreamFrames {
+    PLAIN_STREAM_FRAME_REMOTES
+        .lock()
+        .push(remote_url.to_string());
+    PlainStreamFrames(remote_url.to_string())
+}
+
+/// Keeps the connections to its remote URL from accepting marked stream frames until dropped
+/// ([`connect_without_marked_stream_frames`]).
+#[cfg(feature = "test-util")]
+#[must_use]
+pub struct PlainStreamFrames(String);
+
+#[cfg(feature = "test-util")]
+impl Drop for PlainStreamFrames {
+    fn drop(&mut self) {
+        let mut remotes = PLAIN_STREAM_FRAME_REMOTES.lock();
+        if let Some(index) = remotes.iter().position(|remote| *remote == self.0) {
+            remotes.swap_remove(index);
+        }
+    }
+}
+
 fn finish_frame_timeout() -> Duration {
     #[cfg(feature = "test-util")]
     if let ms @ 1.. = FINISH_FRAME_TIMEOUT_MS.load(Ordering::Relaxed) {
@@ -612,6 +645,12 @@ impl QuicConnection {
         self.connection.read().await.connection.stats().into()
     }
 
+    /// The statistics of the connection held now, as quinn reports them.
+    #[cfg(feature = "test-util")]
+    pub async fn quinn_connection_stats(&self) -> quinn::ConnectionStats {
+        self.connection.read().await.connection.stats()
+    }
+
     /// The congestion controller the connection held now runs, as quinn reports it, or `None` for
     /// one that is neither algorithm.
     #[cfg(feature = "test-util")]
@@ -1054,6 +1093,16 @@ pub async fn connect(
         .time_threshold(TIME_THRESHOLD)
         .max_rtt(Duration::from_millis(MAX_RTT_MS))
         .ack_frequency_config(Some(ack_freq_config));
+    #[cfg(not(feature = "test-util"))]
+    transport_config.accept_marked_stream_frames();
+    #[cfg(feature = "test-util")]
+    if !PLAIN_STREAM_FRAME_REMOTES
+        .lock()
+        .iter()
+        .any(|remote| remote == remote_url)
+    {
+        transport_config.accept_marked_stream_frames();
+    }
 
     transport_config.congestion_controller_factory(
         transport
@@ -1896,7 +1945,9 @@ async fn write_stream(
             }
         };
         while failed.is_none() && !queue.frames.is_empty() {
-            let written = std::pin::pin!(send.write_chunks(queue.frames.unwritten())).poll(cx);
+            let (chunks, message_starts) = queue.frames.unwritten();
+            let written =
+                std::pin::pin!(send.write_message_chunks(chunks, message_starts)).poll(cx);
             match written {
                 Poll::Ready(Ok(_)) => queue.pop_written(&stream.pending, inflight),
                 Poll::Ready(Err(err)) => {

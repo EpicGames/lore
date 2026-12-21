@@ -20,7 +20,7 @@ pub use recv::{Chunks, ReadError, ReadableError};
 
 mod send;
 pub(crate) use send::{ByteSlice, BytesArray};
-use send::{BytesSource, Send, SendState};
+use send::{BytesSource, MessageChunks, Send, SendState};
 pub use send::{FinishError, WriteError, Written};
 
 mod state;
@@ -232,6 +232,36 @@ impl<'a> SendStream<'a> {
     /// the chunk will be advanced and contain only non-written data after the call.
     pub fn write_chunks(&mut self, data: &mut [Bytes]) -> Result<Written, WriteError> {
         self.write_source(&mut BytesArray::from_chunks(data))
+    }
+
+    /// Send data on the given stream, as [`write_chunks`](Self::write_chunks) does, where the
+    /// chunk at each index `message_starts` yields, in ascending order, begins a message with its
+    /// first byte
+    ///
+    /// LORE: not upstream. Re-apply this and quinn's `SendStream::write_message_chunks` when
+    /// re-vendoring.
+    ///
+    /// Where both this connection and its peer accept marked stream frames
+    /// ([`TransportConfig::accept_marked_stream_frames`]), each frame that begins at a message
+    /// start, retransmissions included, is a marked stream frame, and a frame that begins inside a
+    /// message ends at the next message start, so that a marked frame can carry on from there.
+    /// The stream records the offset of each message start until it is acknowledged, without an
+    /// allocation once the record has grown to the messages in flight. The indices are read only
+    /// as far as the chunks written reach. Otherwise the chunks are written as by `write_chunks`.
+    /// A chunk written in part keeps the rest of its bytes, which begin inside its message, so its
+    /// index belongs in the `message_starts` of no later call.
+    ///
+    /// [`TransportConfig::accept_marked_stream_frames`]: crate::TransportConfig::accept_marked_stream_frames
+    pub fn write_message_chunks(
+        &mut self,
+        data: &mut [Bytes],
+        message_starts: impl IntoIterator<Item = usize>,
+    ) -> Result<Written, WriteError> {
+        if self.state.marks_frames {
+            self.write_source(&mut MessageChunks::new(data, message_starts.into_iter()))
+        } else {
+            self.write_source(&mut BytesArray::from_chunks(data))
+        }
     }
 
     fn write_source<B: BytesSource>(&mut self, source: &mut B) -> Result<Written, WriteError> {

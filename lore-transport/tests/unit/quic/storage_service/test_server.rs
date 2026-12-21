@@ -6,6 +6,10 @@
 //! under. An [`ECHO`] request is answered with its payload, and every other command with an empty
 //! success. A test can fault the stream that answers a request ([`StreamFault`]).
 //!
+//! The server accepts marked stream frames and marks the header of each answer, as Lore's server
+//! does, unless started as one that predates them
+//! ([`TestStorageServer::start_without_marked_stream_frames`]).
+//!
 //! Each connection serves one `get` at a time. How the server answers is its [`Answering`]. Its
 //! reading of request payloads can be paused, so that a client's large write is held.
 
@@ -32,6 +36,7 @@ use lore_transport::quic::command_header::COMMAND_HEADER_SIZE_V4;
 use lore_transport::quic::command_header::CommandHeader;
 use lore_transport::quic::storage_service::Command;
 use lore_transport::quic::storage_service::client::StorageClient;
+use lore_transport::test_util::marked_messages::write_marked_frames;
 use lore_transport::traits::Storage;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::CertificateDer;
@@ -84,6 +89,7 @@ pub(crate) struct TestStorageServer {
     reading: tokio::sync::watch::Sender<bool>,
     fault: Arc<parking_lot::Mutex<Option<StreamFault>>>,
     closed: Arc<AtomicUsize>,
+    close_codes: Arc<parking_lot::Mutex<Vec<u64>>>,
     endpoint: quinn::Endpoint,
 }
 
@@ -98,6 +104,9 @@ pub(crate) enum StreamFault {
     /// Answers, then answers a command the client never sent, and keeps the stream open: the
     /// client's reader stops while its writes to the stream still succeed.
     StrayAnswer,
+    /// Answers with a payload whose second half is marked as the start of a message, which is
+    /// inside the answer, and keeps the stream open.
+    MarkInsideAnswer,
 }
 
 /// The sessions one connection has started and not stopped, numbered from 1 as a server's
@@ -166,6 +175,12 @@ impl TestStorageServer {
         Self::serve(Answering::AtOnce)
     }
 
+    /// Serves on a loopback port, answering each request at once, as a server that predates
+    /// marked stream frames: it doesn't accept them, so neither it nor its clients send them.
+    pub fn start_without_marked_stream_frames() -> Self {
+        Self::serve_marking(Answering::AtOnce, MarkedStreamFrames::Refused)
+    }
+
     /// Serves on a loopback port, holding each `get` until each of `connections` connections has
     /// one in flight.
     pub fn start_gathering(connections: usize) -> Self {
@@ -208,28 +223,22 @@ impl TestStorageServer {
     }
 
     fn serve(answering: Answering) -> Self {
-        let certificate = lore_transport::tls::generate_self_signed(vec!["127.0.0.1".to_string()])
-            .expect("self-signed certificate");
-        let chain = vec![
-            CertificateDer::from_pem_slice(certificate.cert_pem.as_bytes()).expect("certificate"),
-        ];
-        let key = PrivateKeyDer::from_pem_slice(certificate.key_pem.as_bytes()).expect("key");
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .expect("server certificate");
+        Self::serve_marking(answering, MarkedStreamFrames::Accepted)
+    }
+
+    fn serve_marking(answering: Answering, marked_stream_frames: MarkedStreamFrames) -> Self {
+        let (mut tls, _) = self_signed_tls();
         tls.alpn_protocols = vec![b"lore-storage/0.4".to_vec()];
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(tls).expect("QUIC server crypto"),
         ));
-        Arc::get_mut(&mut server_config.transport)
-            .expect("fresh transport config")
+        let transport = Arc::get_mut(&mut server_config.transport).expect("fresh transport config");
+        transport
             .max_concurrent_bidi_streams(lore_transport::quic::client::STREAM_COUNT.into())
             .stream_receive_window(STREAM_WINDOW.into());
+        if marked_stream_frames == MarkedStreamFrames::Accepted {
+            transport.accept_marked_stream_frames();
+        }
 
         let address: SocketAddr = "127.0.0.1:0".parse().expect("loopback address");
         let endpoint = quinn::Endpoint::server(server_config, address).expect("server endpoint");
@@ -241,15 +250,17 @@ impl TestStorageServer {
         let reading = tokio::sync::watch::Sender::new(true);
         let fault: Arc<parking_lot::Mutex<Option<StreamFault>>> = Arc::default();
         let closed: Arc<AtomicUsize> = Arc::default();
+        let close_codes: Arc<parking_lot::Mutex<Vec<u64>>> = Arc::default();
 
         let accepting = endpoint.clone();
-        let (accepted, accepted_sessions, logged, read, armed, ended) = (
+        let (accepted, accepted_sessions, logged, read, armed, ended, codes) = (
             gets.clone(),
             sessions.clone(),
             presented.clone(),
             reading.subscribe(),
             fault.clone(),
             closed.clone(),
+            close_codes.clone(),
         );
         lore_spawn!(async move {
             while let Some(incoming) = accepting.accept().await {
@@ -271,6 +282,7 @@ impl TestStorageServer {
                         reading: read.clone(),
                         fault: armed.clone(),
                         closed: ended.clone(),
+                        close_codes: codes.clone(),
                     }),
                 ));
             }
@@ -284,6 +296,7 @@ impl TestStorageServer {
             reading,
             fault,
             closed,
+            close_codes,
             endpoint,
         }
     }
@@ -307,6 +320,12 @@ impl TestStorageServer {
     /// Accepted connections that have closed so far.
     pub fn closed_connections(&self) -> usize {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    /// The application close code of each accepted connection its client closed, in the order
+    /// they closed.
+    pub fn client_close_codes(&self) -> Vec<u64> {
+        self.close_codes.lock().clone()
     }
 
     /// The authorizations session starts presented so far, in order.
@@ -425,6 +444,25 @@ impl TestStorageServer {
     }
 }
 
+/// A TLS 1.3 server configuration with a self-signed certificate for 127.0.0.1, and the
+/// certificate, for a client to trust.
+pub(crate) fn self_signed_tls() -> (rustls::ServerConfig, CertificateDer<'static>) {
+    let certificate = lore_transport::tls::generate_self_signed(vec!["127.0.0.1".to_string()])
+        .expect("self-signed certificate");
+    let cert =
+        CertificateDer::from_pem_slice(certificate.cert_pem.as_bytes()).expect("certificate");
+    let key = PrivateKeyDer::from_pem_slice(certificate.key_pem.as_bytes()).expect("key");
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .expect("TLS 1.3")
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key)
+    .expect("server certificate");
+    (tls, cert)
+}
+
 /// What the streams of one connection share: the `get`s it served, the lock that serves them one
 /// at a time, its sessions, how it answers, and the server's record of authorizations presented,
 /// whether it reads payloads, its armed fault and its count of closed connections.
@@ -437,11 +475,30 @@ struct Served {
     reading: tokio::sync::watch::Receiver<bool>,
     fault: Arc<parking_lot::Mutex<Option<StreamFault>>>,
     closed: Arc<AtomicUsize>,
+    close_codes: Arc<parking_lot::Mutex<Vec<u64>>>,
+}
+
+/// Whether a server accepts marked stream frames.
+#[derive(Clone, Copy, PartialEq)]
+enum MarkedStreamFrames {
+    Accepted,
+    Refused,
 }
 
 async fn serve_connection(connection: quinn::Connection, served: Arc<Served>) {
-    while let Ok((send, recv)) = connection.accept_bi().await {
-        lore_spawn!(serve_stream(send, recv, served.clone()));
+    let closed = loop {
+        match connection.accept_bi().await {
+            Ok((send, recv)) => {
+                lore_spawn!(serve_stream(send, recv, served.clone()));
+            }
+            Err(closed) => break closed,
+        }
+    };
+    if let quinn::ConnectionError::ApplicationClosed(close) = closed {
+        served
+            .close_codes
+            .lock()
+            .push(close.error_code.into_inner());
     }
     served.closed.fetch_add(1, Ordering::Relaxed);
 }
@@ -460,6 +517,7 @@ async fn serve_stream(
         reading,
         fault,
         closed: _,
+        close_codes: _,
     } = &*served;
     let mut reading = reading.clone();
     let mut header_bytes = [0u8; COMMAND_HEADER_SIZE_V4];
@@ -493,21 +551,42 @@ async fn serve_stream(
             Err(status) => header.response_error(*status),
         }
         .response_bytes();
-        let mut chunks = [
-            Bytes::copy_from_slice(&response_header[..length]),
-            response.unwrap_or_default(),
-        ];
+        let payload = response.unwrap_or_default();
         let fault = fault.lock().take();
         if matches!(fault, Some(StreamFault::StopReading)) {
             let _ = recv.stop(0u32.into());
         }
-        if send.write_all_chunks(&mut chunks).await.is_err() {
+        let answer_header = Bytes::copy_from_slice(&response_header[..length]);
+        let written = if matches!(fault, Some(StreamFault::MarkInsideAnswer)) {
+            write_answer_marked_inside(&mut send, answer_header, payload).await
+        } else {
+            write_marked_frames(&mut send, std::iter::once((answer_header, payload))).await
+        };
+        if written.is_err() {
             return;
         }
         if let Some(fault) = fault {
             return hold_faulted(fault, &header, send, recv).await;
         }
     }
+}
+
+/// Writes an answer of `header` and `payload` in full with the second half of `payload` marked as
+/// the start of a message, which is inside the answer. A
+/// [`FrameQueue`](lore_transport::quic::frame_queue::FrameQueue) marks only the headers of
+/// its frames, so this writes the chunks itself: the first write marks the header and the second
+/// half, and the chunks it leaves are written unmarked.
+async fn write_answer_marked_inside(
+    send: &mut quinn::SendStream,
+    header: Bytes,
+    mut payload: Bytes,
+) -> Result<(), quinn::WriteError> {
+    let second_half = payload.split_off(payload.len() / 2);
+    let mut chunks = [header, payload, second_half];
+    let written = send
+        .write_message_chunks(&mut chunks, [0, 2].into_iter())
+        .await?;
+    send.write_all_chunks(&mut chunks[written.chunks..]).await
 }
 
 /// Completes `fault` on a stream that has answered `header`, then holds both its halves without

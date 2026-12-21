@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+pub mod chunk_batch;
 pub mod chunking;
 pub mod client;
 pub mod command_header;
@@ -42,6 +43,17 @@ pub const RESERVED_ERROR_CODE_START: u32 = 200;
 /// The application close code of a connection the server closed because one of its streams held
 /// more bytes or chunks not yet framed into messages than the stream's cap allows.
 pub const HELD_OVER_CAP_CLOSE_CODE: u32 = 1;
+
+/// The most chunks a stream's reader takes from its stream in one read, under one lock of the
+/// connection ([`chunk_batch::ChunkBatch`]). The server's reader takes fewer where the room left
+/// under a stream's held cap is less. With marked stream frames, a packet that begins inside a
+/// message and holds the start of another carries two chunks of its stream, which a read of one
+/// chunk at a time would take the lock for twice.
+pub const READ_BATCH_CHUNKS: usize = 32;
+
+/// The application close code of a connection closed because its peer marked a message start
+/// inside a message ([`chunking::FramingRefusal::MarkInsideMessage`]).
+pub const MARK_INSIDE_MESSAGE_CLOSE_CODE: u32 = 2;
 
 /// These are the error status that a service can return.
 /// Service-agnostic errors can occur (such as failing to read bytes) surfaced

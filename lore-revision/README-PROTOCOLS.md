@@ -8,6 +8,11 @@ The client can use up to 32 parallel QUIC streams on each connection. Commands c
 
 When a connection is made the connect command must be sent on stream 0 before any other commands are issued on any stream.
 
+## Marked stream frames
+A stream frame whose first data byte is the first byte of a command or reply header can be sent as a marked stream frame. It carries the fields of a stream frame under a frame type of Lore's own, `0x3140` to `0x3147`, whose low three bits are the offset, length and FIN bits of a stream frame. Each side sends Lore's transport parameter `0x1c7e2995`, with an empty value, to say it accepts marked stream frames, and frames are marked only where both sides sent it. A peer that doesn't send it gets plain stream frames and sends them. The bytes on a stream are the same either way.
+
+The sender marks every frame that begins at the start of a header. A frame that begins inside a command or reply ends at the next header, and a marked frame carries on from there. Retransmitted data follows the same rules. The receiver starts a command or reply at each mark, so after a lost packet it frames those after the lost header before the retransmission arrives. A mark inside a command or reply whose header the receiver has read, inside the header of the one before it, or too close before the next mark for a header, and a command or reply that ends past the next mark or too close before it for a header, close the connection with application error code 2. ADR-00070 records the decision.
+
 ## Protocol header
 Both command and reply have the same 8 byte header defined as
 

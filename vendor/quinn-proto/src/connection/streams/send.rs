@@ -1,3 +1,5 @@
+use std::{iter::Peekable, mem};
+
 use bytes::Bytes;
 use thiserror::Error;
 
@@ -82,6 +84,10 @@ impl Send {
             }
 
             limit -= chunk.len();
+            // LORE: not upstream.
+            if source.began_message() {
+                self.pending.record_message_start();
+            }
             self.pending.write(chunk);
         }
 
@@ -199,6 +205,81 @@ impl BytesSource for BytesArray<'_> {
     }
 }
 
+/// A [`BytesSource`] over `&'a mut [Bytes]` that yields chunks as [`BytesArray`] does, and knows
+/// that the chunk at each index `message_starts` yields begins a message with its first byte
+///
+/// LORE: not upstream. Re-apply this, [`BytesSource::began_message`] and its use in `Send::write`
+/// when re-vendoring.
+///
+/// The indices ascend, and are read only as far as the chunks yielded reach, so a write costs no
+/// more than the chunks it takes, however many messages follow.
+pub(crate) struct MessageChunks<'a, I: Iterator<Item = usize>> {
+    chunks: &'a mut [Bytes],
+    message_starts: Peekable<I>,
+    /// The amount of chunks consumed from this source
+    consumed: usize,
+    /// Whether the chunk at `consumed` has been yielded in part
+    split: bool,
+    /// Whether the chunk last yielded begins a message
+    began_message: bool,
+}
+
+impl<'a, I: Iterator<Item = usize>> MessageChunks<'a, I> {
+    pub(crate) fn new(chunks: &'a mut [Bytes], message_starts: I) -> Self {
+        Self {
+            chunks,
+            message_starts: message_starts.peekable(),
+            consumed: 0,
+            split: false,
+            began_message: false,
+        }
+    }
+
+    /// Whether yielding the chunk at `index` from its first byte begins a message
+    fn begins_message(&mut self, index: usize) -> bool {
+        while self
+            .message_starts
+            .next_if(|&start| start < index)
+            .is_some()
+        {}
+        !self.split && self.message_starts.peek() == Some(&index)
+    }
+}
+
+impl<I: Iterator<Item = usize>> BytesSource for MessageChunks<'_, I> {
+    fn pop_chunk(&mut self, limit: usize) -> (Bytes, usize) {
+        let mut chunks_consumed = 0;
+        self.began_message = false;
+
+        while self.consumed < self.chunks.len() {
+            let index = self.consumed;
+            if self.chunks[index].len() <= limit {
+                let chunk = mem::take(&mut self.chunks[index]);
+                self.began_message = !chunk.is_empty() && self.begins_message(index);
+                self.consumed += 1;
+                self.split = false;
+                chunks_consumed += 1;
+                if chunk.is_empty() {
+                    continue;
+                }
+                return (chunk, chunks_consumed);
+            } else if limit > 0 {
+                self.began_message = self.begins_message(index);
+                self.split = true;
+                return (self.chunks[index].split_to(limit), chunks_consumed);
+            } else {
+                break;
+            }
+        }
+
+        (Bytes::new(), chunks_consumed)
+    }
+
+    fn began_message(&self) -> bool {
+        self.began_message
+    }
+}
+
 /// A [`BytesSource`] implementation for `&[u8]`
 ///
 /// The type allows to dequeue a single [`Bytes`] chunk, which will be lazily
@@ -248,6 +329,13 @@ pub(super) trait BytesSource {
     ///   source had been truncated in order to adhere to the limit. It can also
     ///   be more than 1, if zero-length chunks had been skipped.
     fn pop_chunk(&mut self, limit: usize) -> (Bytes, usize);
+
+    /// Whether the chunk the last [`Self::pop_chunk`] returned begins a message
+    ///
+    /// LORE: not upstream, see [`MessageChunks`].
+    fn began_message(&self) -> bool {
+        false
+    }
 }
 
 /// Indicates how many bytes and chunks had been transferred in a write operation
@@ -367,6 +455,77 @@ mod tests {
                 assert_eq!(chunks_consumed, chunks_popped + 2);
             }
         }
+    }
+
+    // LORE: not upstream, the tests of `MessageChunks`.
+
+    /// Pops every chunk of `source`, `limit` bytes at most a pop, and answers each popped chunk
+    /// with whether it began a message.
+    fn pop_all(source: &mut impl BytesSource, limit: usize) -> Vec<(Bytes, bool)> {
+        std::iter::from_fn(|| {
+            let (chunk, _) = source.pop_chunk(limit);
+            (!chunk.is_empty()).then(|| (chunk, source.began_message()))
+        })
+        .collect()
+    }
+
+    #[test]
+    fn message_chunks_report_the_chunks_at_the_message_starts() {
+        let mut chunks = [
+            Bytes::from_static(b"head"),
+            Bytes::from_static(b"body"),
+            Bytes::from_static(b"head"),
+            Bytes::from_static(b"body"),
+        ];
+        let mut source = MessageChunks::new(&mut chunks, [0, 2].into_iter());
+        let popped: Vec<bool> = pop_all(&mut source, usize::MAX)
+            .into_iter()
+            .map(|(_, began)| began)
+            .collect();
+        assert_eq!(popped, [true, false, true, false]);
+    }
+
+    #[test]
+    fn message_chunks_report_a_chunk_popped_in_part_once() {
+        let mut chunks = [Bytes::from_static(b"header"), Bytes::from_static(b"body")];
+        let mut source = MessageChunks::new(&mut chunks, [0, 1].into_iter());
+        let popped = pop_all(&mut source, 4);
+        assert_eq!(
+            popped,
+            [
+                (Bytes::from_static(b"head"), true),
+                (Bytes::from_static(b"er"), false),
+                (Bytes::from_static(b"body"), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn message_chunks_skip_an_empty_chunk_at_a_message_start() {
+        let mut chunks = [
+            Bytes::new(),
+            Bytes::from_static(b"body"),
+            Bytes::from_static(b"head"),
+        ];
+        let mut source = MessageChunks::new(&mut chunks, [0, 2].into_iter());
+        let popped = pop_all(&mut source, usize::MAX);
+        assert_eq!(
+            popped,
+            [
+                (Bytes::from_static(b"body"), false),
+                (Bytes::from_static(b"head"), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn message_chunks_consume_the_starts_only_as_far_as_the_chunks_popped() {
+        let mut chunks = [Bytes::from_static(b"head"), Bytes::from_static(b"body")];
+        let mut starts = [0, 2, 4].into_iter();
+        let mut source = MessageChunks::new(&mut chunks, starts.by_ref());
+        assert_eq!(pop_all(&mut source, usize::MAX).len(), 2);
+        drop(source);
+        assert_eq!(starts.next(), Some(4));
     }
 
     #[test]

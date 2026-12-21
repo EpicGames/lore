@@ -26,6 +26,9 @@ impl FrameType {
     fn stream(self) -> Option<StreamInfo> {
         if STREAM_TYS.contains(&self.0) {
             Some(StreamInfo(self.0 as u8))
+        } else if MARKED_STREAM_TYS.contains(&self.0) {
+            // LORE: not upstream, see `MARKED_STREAM_TYS`.
+            Some(StreamInfo((self.0 & 0x07) as u8 | StreamInfo::MARKED))
         } else {
             None
         }
@@ -73,6 +76,8 @@ macro_rules! frame_types {
                 match self.0 {
                     $($val => f.write_str(stringify!($name)),)*
                     x if STREAM_TYS.contains(&x) => f.write_str("STREAM"),
+                    // LORE: not upstream.
+                    x if MARKED_STREAM_TYS.contains(&x) => f.write_str("MARKED_STREAM"),
                     x if DATAGRAM_TYS.contains(&x) => f.write_str("DATAGRAM"),
                     _ => write!(f, "<unknown {:02x}>", self.0),
                 }
@@ -85,6 +90,13 @@ macro_rules! frame_types {
 struct StreamInfo(u8);
 
 impl StreamInfo {
+    /// The bit that says the frame is a marked stream frame. LORE: not upstream.
+    const MARKED: u8 = 0x80;
+
+    /// Whether the frame is a marked stream frame. LORE: not upstream.
+    fn marked(self) -> bool {
+        self.0 & Self::MARKED != 0
+    }
     fn fin(self) -> bool {
         self.0 & 0x01 != 0
     }
@@ -137,6 +149,18 @@ frame_types! {
 }
 
 const STREAM_TYS: RangeInclusive<u64> = RangeInclusive::new(0x08, 0x0f);
+/// The types of a marked stream frame, a stream frame whose first data byte is the first byte of a
+/// message. The low three bits carry the offset, length and FIN bits, as in [`STREAM_TYS`].
+///
+/// LORE: not upstream. Re-apply this, its decoding in `FrameType::stream`, `Stream::marked`,
+/// `StreamMeta::marked` and their encoding when re-vendoring.
+///
+/// A marked stream frame is sent only to a peer that accepts it
+/// (`TransportConfig::accept_marked_stream_frames`), and a peer that doesn't closes the connection
+/// on it as on any frame type it doesn't know. The types were chosen at random from the two-byte
+/// range, as RFC 9000 section 22.1.2 recommends for a codepoint without a permanent registration.
+/// None of them is a frame type quinn knows, so the encoding of every other frame stays the same.
+const MARKED_STREAM_TYS: RangeInclusive<u64> = RangeInclusive::new(0x3140, 0x3147);
 const DATAGRAM_TYS: RangeInclusive<u64> = RangeInclusive::new(0x30, 0x31);
 
 #[derive(Debug)]
@@ -187,7 +211,12 @@ impl Frame {
             RetireConnectionId { .. } => FrameType::RETIRE_CONNECTION_ID,
             Ack(_) => FrameType::ACK,
             Stream(ref x) => {
-                let mut ty = *STREAM_TYS.start();
+                // LORE: the marked types, where upstream had only the stream types.
+                let mut ty = if x.marked {
+                    *MARKED_STREAM_TYS.start()
+                } else {
+                    *STREAM_TYS.start()
+                };
                 if x.fin {
                     ty |= 0x01;
                 }
@@ -457,10 +486,15 @@ pub(crate) struct Stream {
     pub(crate) offset: u64,
     pub(crate) fin: bool,
     pub(crate) data: Bytes,
+    /// Whether the frame is a marked stream frame, so that `offset` begins a message.
+    ///
+    /// LORE: not upstream, see [`MARKED_STREAM_TYS`].
+    pub(crate) marked: bool,
 }
 
 impl FrameStruct for Stream {
-    const SIZE_BOUND: usize = 1 + 8 + 8 + 8;
+    /// LORE: two bytes of type, which a marked stream frame takes, where upstream counted one.
+    const SIZE_BOUND: usize = 2 + 8 + 8 + 8;
 }
 
 /// Metadata from a stream frame
@@ -469,6 +503,10 @@ pub(crate) struct StreamMeta {
     pub(crate) id: StreamId,
     pub(crate) offsets: Range<u64>,
     pub(crate) fin: bool,
+    /// Whether the frame is a marked stream frame, which begins a message.
+    ///
+    /// LORE: not upstream, see [`MARKED_STREAM_TYS`].
+    pub(crate) marked: bool,
 }
 
 // This manual implementation exists because `Default` is not implemented for `StreamId`
@@ -478,13 +516,19 @@ impl Default for StreamMeta {
             id: StreamId(0),
             offsets: 0..0,
             fin: false,
+            marked: false,
         }
     }
 }
 
 impl StreamMeta {
     pub(crate) fn encode<W: BufMut>(&self, length: bool, out: &mut W) {
-        let mut ty = *STREAM_TYS.start();
+        // LORE: the marked types, where upstream had only the stream types.
+        let mut ty = if self.marked {
+            *MARKED_STREAM_TYS.start()
+        } else {
+            *STREAM_TYS.start()
+        };
         if self.offsets.start != 0 {
             ty |= 0x04;
         }
@@ -494,7 +538,7 @@ impl StreamMeta {
         if self.fin {
             ty |= 0x01;
         }
-        out.write_var(ty); // 1 byte
+        out.write_var(ty); // 1 byte, or 2 for a marked frame (LORE: not upstream)
         out.write(self.id); // <=8 bytes
         if self.offsets.start != 0 {
             out.write_var(self.offsets.start); // <=8 bytes
@@ -506,7 +550,13 @@ impl StreamMeta {
 }
 
 /// A vector of [`StreamMeta`] with optimization for the single element case
-pub(crate) type StreamMetaVec = TinyVec<[StreamMeta; 1]>;
+///
+/// LORE: room for two inline, where upstream kept one: with marked stream frames, a packet that
+/// begins inside a message and holds the start of another carries a frame that ends at the next
+/// message start and a marked frame that carries on from there, both of one stream, and a sent
+/// packet keeps its frames without an allocation. Each sent packet holds one `StreamMeta`, 32
+/// bytes on a 64-bit target, more for it.
+pub(crate) type StreamMetaVec = TinyVec<[StreamMeta; 2]>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Crypto {
@@ -706,6 +756,8 @@ impl Iter {
                         } else {
                             self.take_remaining()
                         },
+                        // LORE: not upstream.
+                        marked: s.marked(),
                     })
                 } else if let Some(d) = ty.datagram() {
                     Frame::Datagram(Datagram {
@@ -950,6 +1002,31 @@ mod test {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    // LORE: not upstream.
+    #[test]
+    fn marked_stream_coding() {
+        let mut buf = Vec::new();
+        let meta = StreamMeta {
+            id: StreamId(4),
+            offsets: 5..8,
+            fin: false,
+            marked: true,
+        };
+        meta.encode(true, &mut buf);
+        buf.extend_from_slice(b"abc");
+        let marked_type = *MARKED_STREAM_TYS.start() | 0x04 | 0x02;
+        assert_eq!(buf[..2], (0x4000 | marked_type as u16).to_be_bytes());
+
+        let frames = frames(buf);
+        assert_eq!(frames.len(), 1);
+        assert_matches!(
+            &frames[0],
+            Frame::Stream(Stream { id: StreamId(4), offset: 5, fin: false, data, marked: true })
+                if &data[..] == b"abc"
+        );
+        assert_eq!(frames[0].ty(), FrameType(*MARKED_STREAM_TYS.start() | 0x04));
     }
 
     #[test]
