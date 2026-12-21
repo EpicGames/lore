@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod accepted_connections;
+
 use lore_server::grpc::server::*;
 use tonic::transport::server::Server;
 

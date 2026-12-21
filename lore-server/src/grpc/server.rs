@@ -31,6 +31,7 @@ use tonic::transport::Certificate;
 use tonic::transport::Identity;
 use tonic::transport::ServerTlsConfig;
 use tonic::transport::server::Server;
+use tonic::transport::server::TcpIncoming;
 use tower::Layer;
 use tower::ServiceBuilder;
 use tower::layer::util::Stack;
@@ -1013,27 +1014,34 @@ impl GrpcServerBuilder<WantsAddress> {
     ///
     /// The socket arrives as [`std::net::TcpListener`] rather than tokio's, because a tokio
     /// listener belongs to the runtime that created it and this serves on the net runtime; the
-    /// conversion happens there.
+    /// conversion happens there. Each connection it accepts has `TCP_NODELAY` set, as on the
+    /// address [`Self::serve`] binds.
     pub async fn serve_with_listener(
         self,
         listener: std::net::TcpListener,
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
         lore_spawn_net!(async move {
-            listener.set_nonblocking(true)?;
-            let listener = tokio::net::TcpListener::from_std(listener)?;
             self.0
                 .router
-                .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(listener),
-                    signal,
-                )
+                .serve_with_incoming_shutdown(accepted_connections(listener)?, signal)
                 .await
                 .map_err(anyhow::Error::from)
         })
         .await??;
         Ok(())
     }
+}
+
+/// The connections `listener` accepts, each with `TCP_NODELAY` set, as on the address
+/// [`GrpcServerBuilder::serve`] binds: without it, a small write the server makes while an earlier
+/// segment is unacknowledged waits for the peer's delayed acknowledgement. Call it on the runtime
+/// that serves the connections: the listener registers with the runtime it is converted on.
+pub(super) fn accepted_connections(
+    listener: std::net::TcpListener,
+) -> std::io::Result<TcpIncoming> {
+    listener.set_nonblocking(true)?;
+    Ok(TcpIncoming::from(tokio::net::TcpListener::from_std(listener)?).with_nodelay(Some(true)))
 }
 
 /// Serves a minimal gRPC server with only the environment endpoint in maintenance mode.

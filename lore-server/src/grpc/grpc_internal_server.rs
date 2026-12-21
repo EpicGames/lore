@@ -299,14 +299,9 @@ impl GrpcInternalServerBuilder<WantsAddress> {
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
         lore_spawn_net!(async move {
-            listener.set_nonblocking(true)?;
-            let listener = tokio::net::TcpListener::from_std(listener)?;
             self.0
                 .router
-                .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(listener),
-                    signal,
-                )
+                .serve_with_incoming_shutdown(grpc::server::accepted_connections(listener)?, signal)
                 .await?;
             Ok::<(), anyhow::Error>(())
         })
