@@ -16,4 +16,5 @@ type: feature
   only the remote held, and the working tree between the two revisions, so a status with scan
   reports the files it changed. Past the last point where it stops, which follows its last file, a
   call runs to its end, records the result and reports its own status. Where the local and remote
-  branches have diverged, a sync stops only before it starts to merge.
+  branches have diverged, a sync that merges them stops only before the merge starts to write the
+  working tree.

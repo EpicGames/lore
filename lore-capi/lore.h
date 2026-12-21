@@ -14215,8 +14215,10 @@ void lore_revision_metadata_set_async(const struct lore_global_args_t *globals,
 // `LORE_EVENT_REVISION_SYNC_TARGET`, before each change it checks against the working tree and
 // each directory of the working tree it reads, between two deletes, before each change it writes
 // and each entry of a link's tree it clones, between two fragments of a file it writes, and once
-// more after its last change. Where the local and the remote latest have diverged, it stops before
-// the merge and not in it.
+// more after its last change. Where the local and the remote latest have diverged and it merges
+// them, it also stops before the merge, before the merge records the dirty marks it carries, in
+// the merge's reads of the branch and the history and in its three-way diff, and once just before
+// it applies the merge.
 //
 // A stopped call leaves the anchor's branch and revision, the staged changes, the view file, the
 // latest of each branch with its status, and each layer's revision as they were. It removes the
@@ -14231,13 +14233,20 @@ void lore_revision_metadata_set_async(const struct lore_global_args_t *globals,
 // `LORE_EVENT_REVISION_SYNC_TARGET`, where sent, names the revision the call was carrying the
 // working tree to.
 //
+// Where it merges, a stopped call leaves the working tree as it was. Where the staged changes hold
+// dirty marks alone, the merge first records those marks, and a stop after that leaves the record,
+// as a merge that fails there does.
+//
 // Once past its stop after its last change, and where it has no change to make, the call runs to
 // its end and completes with its own status: it records each layer, carried in full, the anchor,
 // the modified times, the staged changes, the view file, and the latest of the branch and of each
 // link it moves. That stretch grows with the layers, the files written, the paths marked dirty and
 // the links, 8 levels deep at most. It and the writes in flight, up to 10,000 files and 100 more
 // of a link it clones, and the fragments of each, bound the time from the cancel to
-// `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take a cancel yet.
+// `LORE_EVENT_COMPLETE`. Where it merges, the call runs to its end from the merge's apply on and
+// completes with its own status: it writes the working tree and the staged changes and commits the
+// merge unless it stops on conflicts; the changes merged and the files committed bound that
+// stretch. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //
@@ -14288,8 +14297,10 @@ int32_t lore_revision_sync(const struct lore_global_args_t *globals,
 // `LORE_EVENT_REVISION_SYNC_TARGET`, before each change it checks against the working tree and
 // each directory of the working tree it reads, between two deletes, before each change it writes
 // and each entry of a link's tree it clones, between two fragments of a file it writes, and once
-// more after its last change. Where the local and the remote latest have diverged, it stops before
-// the merge and not in it.
+// more after its last change. Where the local and the remote latest have diverged and it merges
+// them, it also stops before the merge, before the merge records the dirty marks it carries, in
+// the merge's reads of the branch and the history and in its three-way diff, and once just before
+// it applies the merge.
 //
 // A stopped call leaves the anchor's branch and revision, the staged changes, the view file, the
 // latest of each branch with its status, and each layer's revision as they were. It removes the
@@ -14304,13 +14315,20 @@ int32_t lore_revision_sync(const struct lore_global_args_t *globals,
 // `LORE_EVENT_REVISION_SYNC_TARGET`, where sent, names the revision the call was carrying the
 // working tree to.
 //
+// Where it merges, a stopped call leaves the working tree as it was. Where the staged changes hold
+// dirty marks alone, the merge first records those marks, and a stop after that leaves the record,
+// as a merge that fails there does.
+//
 // Once past its stop after its last change, and where it has no change to make, the call runs to
 // its end and completes with its own status: it records each layer, carried in full, the anchor,
 // the modified times, the staged changes, the view file, and the latest of the branch and of each
 // link it moves. That stretch grows with the layers, the files written, the paths marked dirty and
 // the links, 8 levels deep at most. It and the writes in flight, up to 10,000 files and 100 more
 // of a link it clones, and the fragments of each, bound the time from the cancel to
-// `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take a cancel yet.
+// `LORE_EVENT_COMPLETE`. Where it merges, the call runs to its end from the merge's apply on and
+// completes with its own status: it writes the working tree and the staged changes and commits the
+// merge unless it stops on conflicts; the changes merged and the files committed bound that
+// stretch. On a virtual instance the call does not take a cancel yet.
 //
 // # Events
 //

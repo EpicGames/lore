@@ -19,7 +19,8 @@
 //! left in progress, and a stage and commit of a new file. A new process makes the same calls on a
 //! copy of the instance taken where the run left it, and each call reports there what it reports in
 //! this process. After a cancelled run, the swept call made again succeeds. The sweeps on an
-//! instance with a link, whose calls reach a remote, are in [`link`].
+//! instance with a link, whose calls reach a remote, are in [`link`], and the sweeps of a sync that
+//! merges, over a remote, in [`sync`].
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -66,6 +67,7 @@ use super::write;
 use crate::call::test_support::recording_callback;
 
 mod link;
+mod sync;
 
 /// The branch the sweeps merge into the default branch.
 const FEATURE: &str = "feature";
@@ -270,6 +272,9 @@ enum SweptCall {
     RevertResolve,
     RevertResolveMine,
     RevertUnresolve,
+    /// A sync of the instance's branch with no revision named, which merges where the local and
+    /// the remote latest have diverged.
+    Sync,
 }
 
 impl SweptCall {
@@ -409,6 +414,14 @@ impl SweptCall {
                 )
                 .await
             }
+            SweptCall::Sync => {
+                lore::revision::sync(
+                    globals,
+                    lore::revision::LoreRevisionSyncArgs::default(),
+                    callback,
+                )
+                .await
+            }
         }
     }
 
@@ -458,6 +471,7 @@ impl SweptCall {
             "RevertResolve" => SweptCall::RevertResolve,
             "RevertResolveMine" => SweptCall::RevertResolveMine,
             "RevertUnresolve" => SweptCall::RevertUnresolve,
+            "Sync" => SweptCall::Sync,
             other => panic!("a call the sweeps do not make: {other}"),
         }
     }

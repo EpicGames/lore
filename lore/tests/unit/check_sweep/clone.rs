@@ -185,7 +185,7 @@ async fn served_source(root: &Path) -> ServedRemote {
 
 /// Arguments of a call that clones `url`, over the shared store at `shared_store` where given, and
 /// with a store of the instance's own otherwise.
-fn clone_args(url: &str, shared_store: Option<&Path>) -> LoreRepositoryCloneArgs {
+pub(super) fn clone_args(url: &str, shared_store: Option<&Path>) -> LoreRepositoryCloneArgs {
     LoreRepositoryCloneArgs {
         repository_url: url.into(),
         use_shared_store: match shared_store {
@@ -201,7 +201,7 @@ fn clone_args(url: &str, shared_store: Option<&Path>) -> LoreRepositoryCloneArgs
 
 /// Clones with `args` into `target`, forcing where `force`, carrying `token`, and answers the
 /// status with the events the call delivered.
-async fn clone_with(
+pub(super) async fn clone_with(
     target: &Path,
     token: u32,
     force: bool,
@@ -903,7 +903,7 @@ fn files_with_link() -> Tree {
 /// revision of the linked repository at [`LINK`]. The source adds the link through the remote,
 /// pinned at that revision's number, which the remote's listing of the linked repository's
 /// revisions resolves, and commits it.
-async fn served_source_with_link(root: &Path) -> ServedRemote {
+pub(super) async fn served_source_with_link(root: &Path) -> ServedRemote {
     let source = root.join("source");
     let linked = root.join("linked");
     source_instance(&source, "source").await;

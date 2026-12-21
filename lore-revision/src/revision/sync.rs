@@ -626,13 +626,15 @@ async fn store_confirmed_latest(
 ///
 /// A cancel of the call stops the sync before it sends the sync target event, in its realize
 /// ([`realize_state`]), and at a check once the realize has ended. Where the branches have diverged
-/// it stops before the merge and not in it. The task that caches the target state's fragments runs
-/// beside the realize and is joined before the realize's result is returned, on every path, a
-/// failed or cancelled realize included ([`realize_joining`]). Past the check after the realize,
-/// the records that make the sync official run with no cancel ([`no_cancel`]) to their end: each
-/// layer, carried in full, the anchor's branch and revision, the modified times, the staged anchor,
-/// the view file, and the latest of the branch and of each link it moves. A sync with no change to
-/// make records its latest with no cancel too.
+/// it stops before the merge and in the merge up to its apply ([`merge::merge_start`]), from which
+/// the merge runs with no cancel to its end, and so does the read of the merge's result after it.
+/// The task that caches the target state's fragments runs beside the realize and is joined before
+/// the realize's result is returned, on every path, a failed or cancelled realize included
+/// ([`realize_joining`]). Past the check after the realize, the records that make the sync official
+/// run with no cancel ([`no_cancel`]) to their end: each layer, carried in full, the anchor's
+/// branch and revision, the modified times, the staged anchor, the view file, and the latest of the
+/// branch and of each link it moves. A sync with no change to make records its latest with no
+/// cancel too.
 pub(crate) async fn sync(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1012,7 +1014,6 @@ pub(crate) async fn sync(
             }
 
             check_cancelled()?;
-            let _merge = no_cancel();
             lore_info!("Remote and local branch have diverged, performing merge",);
             let merge_options = merge::MergeStartOptions {
                 message: String::new(),
@@ -1032,6 +1033,7 @@ pub(crate) async fn sync(
             .forward::<SyncError>(
                 "Synchronizing with local changes failed to merge with remote revision",
             )?;
+            let _tail = no_cancel();
 
             let state_staged = State::deserialize(repository.clone(), revision_staged)
                 .await
