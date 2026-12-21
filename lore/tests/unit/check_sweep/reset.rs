@@ -10,14 +10,18 @@
 //! as cancelled and leaves the anchor, the staged changes and the dirty marks as they were, a
 //! working tree each of whose files holds whole what it held before the call or what the call
 //! puts there, and no temporary file. A write stopped there completes as cancelled and leaves no
-//! file at its destination and no temporary file. A call the sweep does not stop, one stopped
-//! where it takes no cancel included, completes with its own status and leaves what the call run
-//! to its end leaves. Nothing of the call changes the instance once it has completed.
+//! file at its destination and no temporary file. A call the sweep does not stop completes with
+//! its own status. A call stopped where it takes no cancel goes on: where a check that takes a
+//! cancel follows, it completes as cancelled there, and where none does, it completes with its own
+//! status and leaves what the call run to its end leaves. Nothing of the call changes the instance
+//! once it has completed.
 //!
 //! One sweep runs on an instance whose fourth revision links a repository the served remote
 //! serves, with a change of the link's pin staged and local work beside it. The reset puts the pin
 //! change back before it walks, and takes no cancel from its first check there to the storing of
-//! the staged tree that drops the change. A reset stopped before that leaves the instance as it was
+//! the staged tree that drops the change. A reset stopped at any of its checks completes as
+//! cancelled: one stopped inside the put-back runs the put-back to its end and stops at the next
+//! check after it. A reset stopped before the put-back leaves the instance as it was
 //! before the call. One stopped from there on leaves the staged changes and the dirty marks as the
 //! instance holds them without the pin change, the mount holding the content of the committed pin,
 //! and each other file of the working tree whole, as above.
@@ -59,8 +63,8 @@ use super::globals_at;
 use super::globals_with_token;
 use super::merge::LinkRow;
 use super::merge::links;
+use super::move_link_pin;
 use super::name_the_remote_at;
-use super::online_at;
 use super::served_remote::ServedRemote;
 use super::served_remote::serve;
 use super::stage_and_commit;
@@ -443,7 +447,7 @@ struct SweptChange<Setup> {
     /// Each file the call checks or waits in, with how many times it does so there run to its end.
     checks: &'static [(&'static str, usize)],
     /// What a reset leaves from where it puts back the staged link change the setup stages, where
-    /// the setup stages one.
+    /// the setup stages one. Such a reset completes as cancelled wherever it is stopped.
     put_back: Option<PutBack>,
 }
 
@@ -781,7 +785,7 @@ async fn sweep_change(root: &Path, swept: SweptChange<impl AsyncFn()>) {
                 continue;
             }
             stopped.insert(site.clone());
-            if status == 0 {
+            if status == 0 && swept.put_back.is_none() {
                 assert_eq!(
                     (&after, &tree),
                     (&done, &to),
@@ -1007,16 +1011,7 @@ async fn instance_with_a_link(scratch: &TempDir) -> (ServedRemote, Hash) {
 /// repository staged, which puts the content of that revision at the mount.
 async fn with_a_staged_pin_change(root: &Path, latest: Hash) {
     with_local_work(root, latest).await;
-    let updated = lore::link::update(
-        online_at(root),
-        lore::link::LoreLinkUpdateArgs {
-            link_path: root.join(LINK).display().to_string().as_str().into(),
-            pin: format!("{}@2", lore_revision::branch::DEFAULT_DEFAULT_NAME).into(),
-        },
-        None,
-    )
-    .await;
-    assert_eq!(updated, 0, "stage the change of the link's pin");
+    move_link_pin(root, LINK).await;
 }
 
 /// Where a reset of local work that puts back a staged change of a link's pin checks: as it reads

@@ -846,8 +846,8 @@ async fn the_sweep_stops_a_clone_of_a_file_and_its_dependencies_at_each_of_its_c
     .await;
 }
 
-/// The path at which the source of [`served_source_with_link`] mounts the linked repository.
-const LINK: &str = "lib";
+/// The path at which a source instance mounts the linked repository.
+pub(super) const LINK: &str = "lib";
 
 /// Bytes of the file of the linked repository stored as several fragments.
 const LINKED_LARGE_FILE_BYTES: usize = 320 * 1024;
@@ -898,20 +898,50 @@ fn files_with_link() -> Tree {
     files
 }
 
+/// A remote serving a source instance and a linked instance, and the paths of the two instances.
+pub(super) struct SourceAndLinked {
+    pub(super) remote: ServedRemote,
+    pub(super) source: PathBuf,
+    pub(super) linked: PathBuf,
+}
+
+impl SourceAndLinked {
+    /// The repositories the remote serves, as [`serve`] takes them.
+    pub(super) fn served(&self) -> [(&Path, &str); 2] {
+        source_and_linked(&self.source, &self.linked)
+    }
+}
+
+/// The repositories of the source instance at `source` and the linked instance at `linked`, each
+/// with the name a remote serves it under.
+fn source_and_linked<'a>(source: &'a Path, linked: &'a Path) -> [(&'a Path, &'a str); 2] {
+    [(source, "source"), (linked, "linked")]
+}
+
 /// A remote serving a source instance ([`source_instance`]) and a linked instance
-/// ([`linked_instance`]) made under `root`, whose source's latest revision mounts the first
-/// revision of the linked repository at [`LINK`]. The source adds the link through the remote,
-/// pinned at that revision's number, which the remote's listing of the linked repository's
-/// revisions resolves, and commits it.
-pub(super) async fn served_source_with_link(root: &Path) -> ServedRemote {
+/// ([`linked_instance`]) made under `root`, named as the remote of the source.
+pub(super) async fn served_source_and_linked(root: &Path) -> SourceAndLinked {
     let source = root.join("source");
     let linked = root.join("linked");
     source_instance(&source, "source").await;
     linked_instance(&linked, "linked").await;
-    let remote = serve(&[(&source, "source"), (&linked, "linked")]).await;
+    let remote = serve(&source_and_linked(&source, &linked)).await;
     super::name_the_remote_at(&source, &remote.server);
-    add_and_commit_link(&source, LINK, true).await;
-    remote
+    SourceAndLinked {
+        remote,
+        source,
+        linked,
+    }
+}
+
+/// A remote serving the source and the linked instance of [`served_source_and_linked`] made under
+/// `root`, whose source's latest revision mounts the first revision of the linked repository at
+/// [`LINK`]. The source adds the link through the remote, pinned at that revision's number, which
+/// the remote's listing of the linked repository's revisions resolves, and commits it.
+pub(super) async fn served_source_with_link(root: &Path) -> ServedRemote {
+    let served = served_source_and_linked(root).await;
+    add_and_commit_link(&served.source, LINK, true).await;
+    served.remote
 }
 
 /// Where the call that clones [`files_with_link`] into a new path checks: as [`CLONE_CHECKS`] says,

@@ -37,6 +37,7 @@ use lore_base::cancellation::test_util::start_sweep_with;
 use lore_base::error::Cancelled;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
+use lore_base::types::BranchId;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
 use lore_error_set::FfiError;
@@ -484,6 +485,54 @@ fn copy_directory(from: &Path, to: &Path) {
             std::fs::copy(entry.path(), &target).expect("copy a file");
         }
     }
+}
+
+/// Copies the instance at `from` to `to`, which does not exist yet, while nothing in this process
+/// holds the instance open ([`served_remote::while_at_rest`]).
+async fn copy_instance(from: &Path, to: &Path) {
+    served_remote::while_at_rest(&[from], || copy_directory(from, to)).await;
+}
+
+/// A copy of the instance at `template` ([`copy_instance`]), in a directory of its own whose name
+/// starts with `prefix`.
+async fn copy_of(template: &Path, prefix: &str) -> (TempDir, std::path::PathBuf) {
+    let directory = TempDir::new(prefix);
+    let root = directory.path().join("instance");
+    copy_instance(template, &root).await;
+    (directory, root)
+}
+
+/// Creates the branch `name` on the instance `globals` name, from its current branch, with the
+/// branch ID `id`, or a new one where `id` is `None`.
+async fn create_branch(globals: LoreGlobalArgs, name: &str, id: Option<BranchId>) {
+    let created = lore::branch::create(
+        globals,
+        lore::branch::LoreBranchCreateArgs {
+            branch: name.into(),
+            category: LoreString::default(),
+            id: id.map_or_default(|id| id.to_string().as_str().into()),
+            scope: LoreString::default(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(created, 0, "create the branch {name}");
+}
+
+/// Switches the instance `globals` name to `branch` at its latest revision.
+async fn switch(globals: LoreGlobalArgs, branch: &str) {
+    let switched = lore::branch::switch(
+        globals,
+        lore::branch::LoreBranchSwitchArgs {
+            branch: branch.into(),
+            revision: LoreString::default(),
+            reset: 0,
+            bare: 0,
+        },
+        None,
+    )
+    .await;
+    assert_eq!(switched, 0, "switch to {branch}");
 }
 
 /// Makes the flush call ([`settled`]) and waits for the library's work on the instance at `root` to
@@ -1183,6 +1232,22 @@ async fn add_and_commit_link(root: &std::path::Path, link_path: &str, disable_br
     .await;
     assert_eq!(added, 0, "add the link");
     stage_and_commit(root, "the link").await;
+}
+
+/// Moves the link at `link_path` below the instance at `root` to the second revision of the linked
+/// repository's default branch, through the remote, which stages the change and puts that
+/// revision's content at the mount.
+async fn move_link_pin(root: &std::path::Path, link_path: &str) {
+    let updated = lore::link::update(
+        online_at(root),
+        lore::link::LoreLinkUpdateArgs {
+            link_path: root.join(link_path).display().to_string().as_str().into(),
+            pin: format!("{}@2", lore_revision::branch::DEFAULT_DEFAULT_NAME).into(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(updated, 0, "move the link's pin");
 }
 
 /// Names a remote of the instance at `root` that answers every branch query with `latest` as the

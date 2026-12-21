@@ -18,36 +18,53 @@
 //! After each run the process carries on with a fixed set of calls: a status with scan, the swept
 //! call with no token, the listing of the working tree, a status with scan, and a stage and commit
 //! of a new file. A new process makes the same calls on a copy of the instance taken where the
-//! run left it, and each call reports there what it reports in this process.
+//! run left it, and each call reports there what it reports in this process. The sweeps of a sync
+//! and a branch switch that add or move a link, over the served remote, are in [`link`].
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::hash::Hash as _;
 use std::hash::Hasher as _;
+use std::panic::Location;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use lore::interface::LoreEventCallback;
 use lore::interface::LoreString;
+use lore_base::cancellation::test_util::Sweep;
 use lore_base::cancellation::test_util::end_sweep;
 use lore_base::cancellation::test_util::start_sweep;
 use lore_base::cancellation::test_util::start_sweep_at;
 use lore_base::error::Cancelled;
+use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
+use lore_base::types::BranchId;
 use lore_base::types::Hash;
 use lore_error_set::FfiError;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::runtime::Cancellation;
 
-use super::PASSES;
 use super::assert_completed_once;
 use super::by_file;
+use super::copy_of;
+use super::create_branch;
 use super::distinct_sites;
 use super::globals_at;
 use super::globals_with_token;
+use super::online_at;
+use super::served_remote::ServedRemote;
+use super::served_remote::Unreachable;
+use super::served_remote::described;
+use super::served_remote::serve_copies;
+use super::served_remote::while_at_rest;
 use super::stage_and_commit;
 use super::stage_and_commit_with;
+use super::stop_once_at_each;
 use crate::call::test_support::recording_callback;
+
+mod link;
 
 /// The file of several fragments the revisions rewrite, and its size: past the size from which a
 /// file is stored as a list of fragments.
@@ -69,6 +86,11 @@ const OTHER_BRANCH: &str = "other";
 const NEW_PROCESS_INSTANCE: &str = "LORE_SWEEP_NEW_PROCESS_INSTANCE";
 const NEW_PROCESS_CALL: &str = "LORE_SWEEP_NEW_PROCESS_CALL";
 const NEW_PROCESS_REPORT: &str = "LORE_SWEEP_NEW_PROCESS_REPORT";
+/// The variables naming, to a new process of this binary, the repositories the remote of the
+/// sweep's calls serves, as [`described`] writes them, empty where the calls run offline, and the
+/// queries of a branch that remote answers as unreachable, a line each ([`Unreachable::line`]).
+const NEW_PROCESS_SERVED: &str = "LORE_SWEEP_NEW_PROCESS_SERVED";
+const NEW_PROCESS_UNREACHABLE: &str = "LORE_SWEEP_NEW_PROCESS_UNREACHABLE";
 /// The test a new process of this binary runs.
 const NEW_PROCESS_TEST: &str = "check_sweep::sync::later_calls_in_a_new_process";
 
@@ -210,12 +232,12 @@ async fn records(root: &Path) -> Records {
     }
 }
 
-/// The files a status with scan of the instance at `root` reports, each with its action and
+/// The files a status with scan of the instance `globals` name reports, each with its action and
 /// whether it is reported modified.
-async fn scanned(root: &Path) -> BTreeSet<(String, u32, bool)> {
+async fn scanned(globals: LoreGlobalArgs) -> BTreeSet<(String, u32, bool)> {
     let (events, callback) = recording_callback();
     let status = lore::repository::status(
-        globals_at(root),
+        globals,
         lore::repository::LoreRepositoryStatusArgs {
             staged: 0,
             scan: 1,
@@ -249,7 +271,8 @@ async fn scanned(root: &Path) -> BTreeSet<(String, u32, bool)> {
         .collect()
 }
 
-/// A call the sweeps make: a sync to a revision, or a switch to a branch at a revision.
+/// A call the sweeps make: a sync to a revision, a switch to a branch at a revision, or a switch to
+/// a branch, named by its ID, at its latest revision.
 #[derive(Clone, Debug)]
 enum SweptCall {
     Sync {
@@ -261,6 +284,10 @@ enum SweptCall {
         branch: &'static str,
         revision: Hash,
     },
+    SwitchToLatest {
+        branch: BranchId,
+        latest: Hash,
+    },
 }
 
 impl SweptCall {
@@ -268,6 +295,7 @@ impl SweptCall {
     fn target(&self) -> Hash {
         match self {
             SweptCall::Sync { revision, .. } | SweptCall::Switch { revision, .. } => *revision,
+            SweptCall::SwitchToLatest { latest, .. } => *latest,
         }
     }
 
@@ -312,6 +340,19 @@ impl SweptCall {
                     )
                     .await
                 }
+                SweptCall::SwitchToLatest { branch, .. } => {
+                    lore::branch::switch(
+                        globals,
+                        lore::branch::LoreBranchSwitchArgs {
+                            branch: branch.to_string().as_str().into(),
+                            revision: LoreString::default(),
+                            reset: 0,
+                            bare: 0,
+                        },
+                        callback,
+                    )
+                    .await
+                }
             }
         }
     }
@@ -330,6 +371,9 @@ impl SweptCall {
                     .map_or(String::from("-"), |view| view.display().to_string())
             ),
             SweptCall::Switch { branch, revision } => format!("switch {revision} {branch}"),
+            SweptCall::SwitchToLatest { branch, latest } => {
+                format!("switch-to-latest {latest} {branch}")
+            }
         }
     }
 
@@ -342,6 +386,10 @@ impl SweptCall {
                 forward_changes: parts[2] == "1",
                 view: (parts[3] != "-").then(|| PathBuf::from(parts[3])),
             },
+            "switch-to-latest" => SweptCall::SwitchToLatest {
+                branch: parts[2].parse().expect("a branch ID"),
+                latest: revision,
+            },
             _ => SweptCall::Switch {
                 branch: [OTHER_BRANCH, lore_revision::branch::DEFAULT_DEFAULT_NAME]
                     .into_iter()
@@ -353,8 +401,8 @@ impl SweptCall {
     }
 }
 
-/// A sweep of one call: where it starts from, the call, what it leaves run to its end, and where
-/// it checks.
+/// A sweep of one call on an instance put back where the call starts from before each run: how it
+/// is put there, the call, the local work it keeps, and where it checks.
 struct SweptChange<Setup> {
     /// Puts the instance where the call starts from, with no token.
     setup: Setup,
@@ -363,6 +411,54 @@ struct SweptChange<Setup> {
     local: BTreeMap<String, Vec<u8>>,
     /// Each file the call checks or waits in, with how many times it does so there run to its end.
     checks: &'static [(&'static str, usize)],
+}
+
+/// The remote the calls of a sweep reach: the remote, the repositories it serves, each by the path
+/// of the instance holding it and the name it serves it under, none in the new process, which
+/// serves copies of them, and the queries of a branch it answers as unreachable during each swept
+/// call, numbered from the call's start.
+#[derive(Clone, Copy)]
+struct SweptRemote<'a> {
+    remote: &'a ServedRemote,
+    sources: &'a [(&'a Path, &'a str)],
+    unreachable: &'a [Unreachable],
+}
+
+/// Makes `call` on the instance at `root`, carrying `token`: online where `remote` names the remote
+/// it reaches, which answers as unreachable the queries it names during the call, numbered from its
+/// start, with each open of the instance connected before it goes on, so that the call counts no
+/// wait for the connect; and offline otherwise.
+async fn run_swept(
+    call: &SweptCall,
+    root: &Path,
+    token: u32,
+    remote: Option<&SweptRemote<'_>>,
+    callback: LoreEventCallback,
+) -> i32 {
+    match remote {
+        Some(remote) => {
+            remote.remote.served.answer_unreachable(remote.unreachable);
+            let globals = LoreGlobalArgs {
+                cancel_token: token,
+                ..online_at(root)
+            };
+            let status =
+                lore_revision::test_util::open_connected(call.run(globals, callback)).await;
+            remote.remote.served.answer_unreachable(&[]);
+            status
+        }
+        None => call.run(globals_with_token(root, token), callback).await,
+    }
+}
+
+/// The globals of a later call on the instance at `root` that reads the trees of its links: online
+/// where the sweep's calls reach a remote, as the instance reads those trees from there.
+fn reading_links(root: &Path, remote: Option<&SweptRemote<'_>>) -> LoreGlobalArgs {
+    if remote.is_some() {
+        online_at(root)
+    } else {
+        globals_at(root)
+    }
 }
 
 /// What the fixed set of later calls reports: the files a status with scan reports, the status of
@@ -378,16 +474,21 @@ struct LaterCalls {
     committed: u64,
 }
 
-/// Makes the fixed set of later calls on the instance at `root`.
-async fn later_calls(root: &Path, call: &SweptCall) -> LaterCalls {
-    let scanned_before = scanned(root).await;
+/// Makes the fixed set of later calls on the instance at `root`, the statuses, the swept call and
+/// the stage and commit reaching `remote`, where given.
+async fn later_calls(
+    root: &Path,
+    call: &SweptCall,
+    remote: Option<&SweptRemote<'_>>,
+) -> LaterCalls {
+    let scanned_before = scanned(reading_links(root, remote)).await;
     let (_events, callback) = recording_callback();
-    let status = call.run(globals_at(root), callback).await;
+    let status = run_swept(call, root, 0, remote, callback).await;
     let tree = digests(&working_tree(root));
-    let scanned_after = scanned(root).await;
+    let scanned_after = scanned(reading_links(root, remote)).await;
     reset_branch(root, "", call.target()).await;
     write(root, "later.txt", b"a later call");
-    stage_and_commit_with(globals_at(root), "later").await;
+    stage_and_commit_with(reading_links(root, remote), "later").await;
     let (events, callback) = recording_callback();
     let info = lore::revision::info(
         globals_at(root),
@@ -415,34 +516,42 @@ async fn later_calls(root: &Path, call: &SweptCall) -> LaterCalls {
     }
 }
 
-/// Copies the directory `from` to `to`, which does not exist yet.
-fn copy_directory(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("make the copy's directory");
-    for entry in std::fs::read_dir(from).expect("list a directory") {
-        let entry = entry.expect("read an entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("the entry's type").is_dir() {
-            copy_directory(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("copy a file");
-        }
-    }
-}
-
 /// What the fixed set of later calls reports in a new process of this binary, made on a copy of
-/// the instance at `root` as it stands.
-fn reported_by_a_new_process(root: &Path, call: &SweptCall) -> String {
-    let copies = TempDir::new("lore-check-sweep-sync-copy-");
-    let copy = copies.path().join("instance");
-    copy_directory(root, &copy);
+/// the instance at `root` as it stands, reaching a remote that serves copies of the repositories
+/// `remote` serves and answers as unreachable the queries it names, where given.
+async fn reported_by_a_new_process(
+    root: &Path,
+    call: &SweptCall,
+    remote: Option<&SweptRemote<'_>>,
+) -> String {
+    let (copies, copy) = copy_of(root, "lore-check-sweep-sync-copy-").await;
     let report = copies.path().join("report");
-    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args([NEW_PROCESS_TEST, "--exact", "--ignored", "--nocapture"])
-        .env(NEW_PROCESS_INSTANCE, &copy)
-        .env(NEW_PROCESS_CALL, call.line())
-        .env(NEW_PROCESS_REPORT, &report)
-        .output()
-        .expect("run a new process of this binary");
+    let sources: Vec<&Path> =
+        remote.map_or_default(|remote| remote.sources.iter().map(|&(source, _)| source).collect());
+    let output = while_at_rest(&sources, || {
+        std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([NEW_PROCESS_TEST, "--exact", "--ignored", "--nocapture"])
+            .env(NEW_PROCESS_INSTANCE, &copy)
+            .env(NEW_PROCESS_CALL, call.line())
+            .env(
+                NEW_PROCESS_SERVED,
+                remote.map_or_default(|remote| described(remote.sources)),
+            )
+            .env(
+                NEW_PROCESS_UNREACHABLE,
+                remote.map_or_default(|remote| {
+                    remote
+                        .unreachable
+                        .iter()
+                        .map(|queries| format!("{}\n", queries.line()))
+                        .collect::<String>()
+                }),
+            )
+            .env(NEW_PROCESS_REPORT, &report)
+            .output()
+    })
+    .await
+    .expect("run a new process of this binary");
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "the new process makes the later calls: {}\n{}",
@@ -453,18 +562,31 @@ fn reported_by_a_new_process(root: &Path, call: &SweptCall) -> String {
 }
 
 /// Run by a new process of this binary that [`reported_by_a_new_process`] starts, and by no
-/// other run.
+/// other run. Where the sweep's calls reach a remote, the process serves copies of the instances
+/// holding the repositories that remote serves, names its own remote as the remote of the
+/// instance, and answers as unreachable the queries the sweep names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "the new process of the sync sweeps, which starts it"]
 async fn later_calls_in_a_new_process() {
-    let (Ok(root), Ok(call), Ok(report)) = (
+    let (Ok(root), Ok(call), Ok(served), Ok(unreachable), Ok(report)) = (
         std::env::var(NEW_PROCESS_INSTANCE),
         std::env::var(NEW_PROCESS_CALL),
+        std::env::var(NEW_PROCESS_SERVED),
+        std::env::var(NEW_PROCESS_UNREACHABLE),
         std::env::var(NEW_PROCESS_REPORT),
     ) else {
         return;
     };
-    let reported = later_calls(Path::new(&root), &SweptCall::parse(&call)).await;
+    let root = Path::new(&root);
+    let sources = TempDir::new("lore-check-sweep-sync-sources-");
+    let remote = serve_copies(&served, sources.path(), root).await;
+    let unreachable: Vec<Unreachable> = unreachable.lines().map(Unreachable::parse).collect();
+    let reached = remote.as_ref().map(|remote| SweptRemote {
+        remote,
+        sources: &[],
+        unreachable: &unreachable,
+    });
+    let reported = later_calls(root, &SweptCall::parse(&call), reached.as_ref()).await;
     std::fs::write(report, format!("{reported:?}")).expect("write the report");
 }
 
@@ -546,114 +668,286 @@ async fn flushed(root: &Path) {
     drop(lore_revision::repository::RepositoryWriteToken::acquire(&path).await);
 }
 
-/// Sweeps `swept` on the instance at `root`: the working tree the setup leaves is where each run
-/// starts from, and the one the call leaves run to its end with no token where it goes.
-async fn sweep_change(root: &Path, swept: SweptChange<impl AsyncFn()>) {
-    set_up(root, &swept.setup).await;
-    let from = working_tree(root);
+/// What each run of a sweep makes and asserts: the call, the local work it keeps beside what the
+/// two revisions hold, the remote its calls reach, `None` where they run offline, the branches
+/// whose local records each stop reports ([`Stopped::held`]), and what the call starts from and
+/// leaves run to its end.
+struct Run<'a> {
+    call: &'a SweptCall,
+    local: &'a BTreeMap<String, Vec<u8>>,
+    remote: Option<&'a SweptRemote<'a>>,
+    created: &'a [BranchId],
+    ends: Ends,
+}
+
+/// What a sweep's call starts from and leaves run to its end with no token: the working tree it
+/// starts from, and the records and the working tree it leaves.
+struct Ends {
+    from: BTreeMap<String, Vec<u8>>,
+    done: Records,
+    to: BTreeMap<String, Vec<u8>>,
+}
+
+/// A stop of a sweep: the site it stopped the call at, the call's status, and whether the instance
+/// holds each branch of [`Run::created`] locally once the call completed ([`held_locally`]).
+struct Stopped {
+    site: &'static Location<'static>,
+    status: i32,
+    held: Vec<bool>,
+}
+
+/// The instance a run of a sweep makes its call on, put where the call starts from: the directory
+/// the run made to hold it, if any, and its root.
+type Prepared = (Option<TempDir>, PathBuf);
+
+/// The latest revision the instance at `root` holds for `branch` in its local store, zero for none,
+/// or `None` where the store holds no metadata of the branch.
+async fn held_locally(root: &Path, branch: BranchId) -> Option<Hash> {
+    let execution = lore::call::setup_execution(globals_at(root), None);
+    LORE_CONTEXT
+        .scope(execution, async {
+            let instance = lore_revision::repository::load_and_connect(
+                root,
+                lore_revision::repository::RepositoryAccess::ReadOnly,
+            )
+            .await
+            .expect("open the instance");
+            if !lore_revision::branch::exist_local(instance.clone(), branch).await {
+                return None;
+            }
+            Some(
+                lore_revision::branch::load_latest_local(instance, branch)
+                    .await
+                    .unwrap_or_default(),
+            )
+        })
+        .await
+}
+
+/// Runs `call` to its end with no token on an instance `prepare` puts where the call starts from,
+/// then again on one it puts there afresh, carrying `token`, counting its checks and waits, which
+/// lie as `checks` says, and answers what the call starts from and leaves run to its end, with
+/// where it checked, in the order counted.
+async fn count_change(
+    call: &SweptCall,
+    remote: Option<&SweptRemote<'_>>,
+    checks: &[(&str, usize)],
+    token: u32,
+    prepare: &impl AsyncFn() -> Prepared,
+) -> (Ends, Vec<&'static Location<'static>>) {
+    let (_done_directory, done_root) = prepare().await;
+    let from = working_tree(&done_root);
     let (events, callback) = recording_callback();
     assert_eq!(
-        swept.call.run(globals_at(root), callback).await,
+        run_swept(call, &done_root, 0, remote, callback).await,
         0,
         "the call succeeds"
     );
     assert_completed_once(&events, 0);
-    let (done, to) = instance_state(root).await;
+    let (done, to) = instance_state(&done_root).await;
 
-    let token = lore::cancel::create();
     let within = lore::cancel::find(token).expect("the token exists");
-    set_up(root, &swept.setup).await;
+    let (_counting_directory, counting_root) = prepare().await;
     let counting = start_sweep(&within, 0);
     let (events, callback) = recording_callback();
-    let counted_status = swept
-        .call
-        .run(globals_with_token(root, token), callback)
-        .await;
+    let counted_status = run_swept(call, &counting_root, token, remote, callback).await;
     end_sweep(&counting);
     assert_eq!(counted_status, 0, "the call succeeds with a token");
     assert_completed_once(&events, 0);
     let counted = counting.sites();
     assert_eq!(
         by_file(&counted),
-        swept
-            .checks
+        checks
             .iter()
             .map(|&(file, count)| (file.to_string(), count))
             .collect(),
         "the call checks where it is documented to"
     );
-    let sites = distinct_sites(&counted);
+    (Ends { from, done, to }, counted)
+}
 
-    let mut stopped = BTreeSet::new();
-    for _ in 0..PASSES {
-        for (site, &location) in &sites {
-            if stopped.contains(site) {
-                continue;
-            }
-            set_up(root, &swept.setup).await;
-            let before = records(root).await;
-            let sweep = start_sweep_at(&within, location);
-            let (events, callback) = recording_callback();
-            let status = swept
-                .call
-                .run(globals_with_token(root, token), callback)
-                .await;
-            end_sweep(&sweep);
-            assert_completed_once(&events, status);
-            let (after, tree) = instance_state(root).await;
-            flushed(root).await;
-            assert_eq!(
-                instance_state(root).await,
-                (after.clone(), tree.clone()),
-                "nothing of the call runs once it completed, stopped at {site}"
-            );
-            if sweep.stopped_at().is_none() {
-                assert_eq!(status, 0, "a call not stopped reports its own status");
-                continue;
-            }
-            stopped.insert(site.clone());
-            if status == 0 {
-                assert_eq!(
-                    (&after, &tree),
-                    (&done, &to),
-                    "a call stopped at {site} goes on"
-                );
-            } else {
-                assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
-            }
-            let in_a_new_process = reported_by_a_new_process(root, &swept.call);
-            let in_this_process = later_calls(root, &swept.call).await;
-            if status != 0 {
-                assert_stopped_state(
-                    site,
-                    (&before, &after),
-                    &tree,
-                    [&from, &to],
-                    &swept.local,
-                    &in_this_process.scanned_before,
-                );
-            }
-            assert_eq!(
-                (in_this_process.call, &in_this_process.tree),
-                (0, &digests(&to)),
-                "the call made again after a stop at {site} carries the working tree"
-            );
-            assert_eq!(
-                format!("{in_this_process:?}"),
-                in_a_new_process,
-                "the later calls after a stop at {site} report as in a new process"
-            );
-        }
-        if stopped.len() == sites.len() {
-            break;
-        }
+/// Runs the call of `run` on the instance at `root`, where the call starts from, carrying `token`,
+/// under the sweep `start` starts over the token's cancellation, and answers the stop it made,
+/// `None` where it made none. A call not stopped completes with its own status. A call stopped
+/// completes as cancelled and leaves what [`assert_stopped_state`] says, or completes with its own
+/// status and leaves what the call leaves run to its end. Nothing of the call changes the instance
+/// once it completed. The fixed set of later calls then reports here what it reports in a new
+/// process, and the swept call made again carries the working tree where the call goes.
+async fn stop_change(
+    root: &Path,
+    run: &Run<'_>,
+    token: u32,
+    start: impl FnOnce(&Cancellation) -> Arc<Sweep>,
+) -> Option<Stopped> {
+    let within = lore::cancel::find(token).expect("the token exists");
+    let before = records(root).await;
+    let sweep = start(&within);
+    let (events, callback) = recording_callback();
+    let status = run_swept(run.call, root, token, run.remote, callback).await;
+    end_sweep(&sweep);
+    assert_completed_once(&events, status);
+    let (after, tree) = instance_state(root).await;
+    flushed(root).await;
+    let stop = sweep.stopped_at();
+    assert_eq!(
+        instance_state(root).await,
+        (after.clone(), tree.clone()),
+        "nothing of the call runs once it completed, stopped at {stop:?}"
+    );
+    let Some(site) = stop else {
+        assert_eq!(status, 0, "a call not stopped reports its own status");
+        return None;
+    };
+    let mut held = Vec::new();
+    for &branch in run.created {
+        held.push(held_locally(root, branch).await.is_some());
     }
+    let Ends { from, done, to } = &run.ends;
+    if status == 0 {
+        assert_eq!(
+            (&after, &tree),
+            (done, to),
+            "a call stopped at {site} goes on"
+        );
+    } else {
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
+    }
+    let in_a_new_process = reported_by_a_new_process(root, run.call, run.remote).await;
+    let in_this_process = later_calls(root, run.call, run.remote).await;
+    if status != 0 {
+        assert_stopped_state(
+            &site.to_string(),
+            (&before, &after),
+            &tree,
+            [from, to],
+            run.local,
+            &in_this_process.scanned_before,
+        );
+    }
+    assert_eq!(
+        (in_this_process.call, &in_this_process.tree),
+        (0, &digests(to)),
+        "the call made again after a stop at {site} carries the working tree"
+    );
+    assert_eq!(
+        format!("{in_this_process:?}"),
+        in_a_new_process,
+        "the later calls after a stop at {site} report as in a new process"
+    );
+    Some(Stopped { site, status, held })
+}
+
+/// Sweeps `swept` on the instance at `root`: the working tree the setup leaves is where each run
+/// starts from, and the one the call leaves run to its end with no token where it goes. Stops the
+/// call once at each site it checks or waits at ([`stop_change`]).
+async fn sweep_change(root: &Path, swept: SweptChange<impl AsyncFn()>) {
+    let prepare = async || {
+        set_up(root, &swept.setup).await;
+        (None, root.to_path_buf())
+    };
+    let token = lore::cancel::create();
+    let (ends, counted) = count_change(&swept.call, None, swept.checks, token, &prepare).await;
+    let run = Run {
+        call: &swept.call,
+        local: &swept.local,
+        remote: None,
+        created: &[],
+        ends,
+    };
+    stop_once_at_each(&distinct_sites(&counted), async |location| {
+        let (_directory, root) = prepare().await;
+        stop_change(&root, &run, token, |within| {
+            start_sweep_at(within, location)
+        })
+        .await
+        .map(|stop| stop.site.to_string())
+    })
+    .await;
     lore::cancel::destroy(token);
-    let never: Vec<_> = sites
-        .keys()
-        .filter(|site| !stopped.contains(*site))
-        .collect();
-    assert!(never.is_empty(), "never stopped at {never:#?}");
+}
+
+/// A sweep of one call each of whose runs starts from a copy of an instance: the instance, where
+/// the call starts from, the prefix of the directory of each run's copy, which names the sweep, the
+/// call, where it checks, the remote its calls reach, and each branch the call creates locally
+/// where only the remote holds it, with the number, from one, of the check, in the order counted,
+/// from which on a stop leaves the branch created.
+struct CopiedChange<'a> {
+    template: &'a Path,
+    runs: &'static str,
+    call: SweptCall,
+    checks: &'static [(&'static str, usize)],
+    remote: SweptRemote<'a>,
+    created: &'a [(BranchId, usize)],
+}
+
+/// Sweeps the call of `swept` at each of its checks and waits, however many lie at one site, as the
+/// checks in a link's tree share their sites with those in the tree holding it, each run on a copy
+/// of its instance ([`stop_change`]): stops it once at each place in the order counted, then once
+/// at each site none of those stops reached, as the order can differ from run to run. Each stop
+/// completes as cancelled, and a stop at a place leaves each branch of [`CopiedChange::created`]
+/// held locally from its place on and not before.
+async fn sweep_change_at_each_check(swept: CopiedChange<'_>) {
+    let prepare = async || {
+        let (directory, root) = copy_of(swept.template, swept.runs).await;
+        (Some(directory), root)
+    };
+    let token = lore::cancel::create();
+    let (ends, counted) = count_change(
+        &swept.call,
+        Some(&swept.remote),
+        swept.checks,
+        token,
+        &prepare,
+    )
+    .await;
+    let created: Vec<BranchId> = swept.created.iter().map(|&(branch, _)| branch).collect();
+    let run = Run {
+        call: &swept.call,
+        local: &BTreeMap::new(),
+        remote: Some(&swept.remote),
+        created: &created,
+        ends,
+    };
+    let mut stopped = BTreeSet::new();
+    for position in 1..=counted.len() {
+        let (_directory, root) = prepare().await;
+        let stop = stop_change(&root, &run, token, |within| start_sweep(within, position))
+            .await
+            .expect("each run checks as often as the counted one");
+        assert_eq!(
+            stop.status,
+            Cancelled.ffi_code(),
+            "the call stopped at its check {position}, at {}, takes the cancel",
+            stop.site
+        );
+        for (&(branch, from), held) in swept.created.iter().zip(&stop.held) {
+            assert_eq!(
+                *held,
+                position >= from,
+                "branch {branch} is held locally after a stop at check {position}, at {}",
+                stop.site
+            );
+        }
+        stopped.insert(stop.site.to_string());
+    }
+    let mut unreached = distinct_sites(&counted);
+    unreached.retain(|site, _| !stopped.contains(site));
+    stop_once_at_each(&unreached, async |location| {
+        let (_directory, root) = prepare().await;
+        let stop = stop_change(&root, &run, token, |within| {
+            start_sweep_at(within, location)
+        })
+        .await?;
+        assert_eq!(
+            stop.status,
+            Cancelled.ffi_code(),
+            "the call stopped at {} takes the cancel",
+            stop.site
+        );
+        Some(stop.site.to_string())
+    })
+    .await;
+    lore::cancel::destroy(token);
 }
 
 /// Moves the local latest of `branch`, the current branch where empty, of the instance at `root` to
@@ -825,18 +1119,7 @@ async fn the_sweep_stops_a_sync_changing_the_view_at_each_of_its_checks() {
 /// latest revision of each branch.
 async fn instance_with_two_branches(root: &Path) -> (Hash, Hash) {
     let Revisions([_, _, third]) = instance_with_three_revisions(root).await;
-    let created = lore::branch::create(
-        globals_at(root),
-        lore::branch::LoreBranchCreateArgs {
-            branch: OTHER_BRANCH.into(),
-            category: LoreString::default(),
-            id: LoreString::default(),
-            scope: LoreString::default(),
-        },
-        None,
-    )
-    .await;
-    assert_eq!(created, 0, "create a branch");
+    create_branch(globals_at(root), OTHER_BRANCH, None).await;
     made_with_no_token(
         root,
         SweptCall::Switch {
@@ -1004,7 +1287,12 @@ async fn stopped_in_a_listed_write(
     lore::cancel::destroy(token);
     assert_completed_once(&events, status);
     let tree = working_tree(root.path());
-    (status, tree, scanned(root.path()).await, first_tree)
+    (
+        status,
+        tree,
+        scanned(globals_at(root.path())).await,
+        first_tree,
+    )
 }
 
 /// A sync stopped in the write of a file of several fragments leaves the file holding the content

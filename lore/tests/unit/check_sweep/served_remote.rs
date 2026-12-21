@@ -3,7 +3,9 @@
 //! A remote that serves the repositories of instances this process holds open.
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::Weak;
 
 use async_trait::async_trait;
@@ -67,6 +69,10 @@ use super::HeldService;
 /// The most revisions a page of a revision listing holds, as Lore Server sends them.
 const LISTED_PER_PAGE: usize = 100;
 
+/// Every repository the served remotes of this process serve, kept as long as the process runs, as
+/// the registration of each remote's scheme keeps the remote.
+static SERVED: Mutex<Vec<Arc<ServedRepository>>> = Mutex::new(Vec::new());
+
 /// What a [`Served`] remote reports of a repository it serves: its default branch and that
 /// branch's latest revision.
 #[derive(Clone, Copy)]
@@ -75,17 +81,60 @@ pub(crate) struct ServedRecords {
     pub(crate) latest: Hash,
 }
 
-/// A repository a [`Served`] remote serves under `name`: the repository of `source`, an instance
-/// this process holds open. Its revision service answers a query of any branch the source holds,
-/// by id or name, with the branch's latest and metadata as the source holds them when asked, the
-/// metadata of any such branch, and a listing of the revisions from one on back along their first
-/// parents. A storage session of its partition answers what the source's stores hold, and which
-/// addresses they hold, and takes each put and keeps nothing.
+/// A repository a [`Served`] remote serves under `name`: the repository of the instance at `root`,
+/// which `source` holds open other than while [`while_at_rest`] runs over it; each read of the
+/// source holds it open until the read ends. Its revision service answers a query of any branch
+/// the source holds, by id or name, other than one a test names ([`Unreachable`]), with the
+/// branch's latest and metadata as the source holds them when asked, the metadata of any such
+/// branch, and a listing of the revisions from one on back along their first parents. A storage
+/// session of its partition answers what the source's stores hold, and which addresses they hold,
+/// and takes each put and keeps nothing.
 struct ServedRepository {
-    source: Arc<RepositoryContext>,
+    root: PathBuf,
+    id: RepositoryId,
+    source: tokio::sync::RwLock<Option<Arc<RepositoryContext>>>,
     name: String,
     metadata: Hash,
     default_branch: BranchId,
+    /// The queries the repository answers as unreachable, each with how many of its queries were
+    /// asked.
+    unreachable: Mutex<Vec<(Unreachable, usize)>>,
+}
+
+/// The branch queries a [`Served`] remote answers as a remote that can't be reached answers them:
+/// of the queries of `branch`, by its ID or by its name `name`, numbered from one from when a test
+/// names them ([`Served::answer_unreachable`]), those numbered as in `at`.
+#[derive(Clone, Debug)]
+pub(crate) struct Unreachable {
+    pub(crate) branch: BranchId,
+    pub(crate) name: String,
+    pub(crate) at: Vec<usize>,
+}
+
+impl Unreachable {
+    /// Whether the query numbered `asked` is one the remote answers as unreachable.
+    fn answers(&self, asked: usize) -> bool {
+        self.at.contains(&asked)
+    }
+
+    /// The queries as a line [`Self::parse`] reads back.
+    pub(crate) fn line(&self) -> String {
+        let at: Vec<String> = self.at.iter().map(usize::to_string).collect();
+        format!("{} {} {}", self.branch, at.join(","), self.name)
+    }
+
+    /// The queries a line of [`Self::line`] names.
+    pub(crate) fn parse(line: &str) -> Self {
+        let parts: Vec<&str> = line.splitn(3, ' ').collect();
+        Self {
+            branch: parts[0].parse().expect("a branch ID"),
+            at: parts[1]
+                .split(',')
+                .map(|number| number.parse().expect("a number"))
+                .collect(),
+            name: parts[2].to_owned(),
+        }
+    }
 }
 
 impl ServedRepository {
@@ -101,12 +150,34 @@ impl ServedRepository {
         }
     }
 
+    /// Whether the query of the branch `id` or `name` names, asked now, is one the repository
+    /// answers as unreachable ([`Unreachable`]).
+    fn unreachable(&self, id: Option<BranchId>, name: Option<&str>) -> bool {
+        let mut named = self.unreachable.lock().unwrap();
+        let Some((queries, asked)) = named
+            .iter_mut()
+            .find(|(queries, _)| id == Some(queries.branch) || name == Some(queries.name.as_str()))
+        else {
+            return false;
+        };
+        *asked += 1;
+        queries.answers(*asked)
+    }
+
+    /// The source, held open until the guard drops.
+    async fn source(&self) -> tokio::sync::RwLockReadGuard<'_, Arc<RepositoryContext>> {
+        tokio::sync::RwLockReadGuard::map(self.source.read().await, |source| {
+            source.as_ref().expect("the source is open")
+        })
+    }
+
     /// What the source's stores hold at `address`, `NotFound` where they hold nothing.
     async fn serve(&self, address: Address) -> Result<(Fragment, Bytes), ProtocolError> {
         let stored = self
-            .source
+            .source()
+            .await
             .immutable_store()
-            .get(self.source.id, address)
+            .get(self.id, address)
             .await
             .map_err(|err| match err {
                 StoreError::AddressNotFound(_) => ProtocolError::from(NotFound),
@@ -122,9 +193,10 @@ impl ServedRepository {
     /// of a storage session answers.
     async fn holds(&self, addresses: &[Address]) -> Result<Bytes, ProtocolError> {
         let mut found = vec![StoreMatchResult::default(); addresses.len()];
-        self.source
+        self.source()
+            .await
             .immutable_store()
-            .query(self.source.id, addresses, &mut found)
+            .query(self.id, addresses, &mut found)
             .await
             .map_err(|err| ProtocolError::internal(err.to_string()))?;
         Ok(found
@@ -143,17 +215,18 @@ impl ServedRepository {
         id: Option<BranchId>,
         name: Option<&str>,
     ) -> Result<BranchRecord, ProtocolError> {
+        let source = self.source().await;
         let id = match (id, name) {
             (Some(id), _) => id,
-            (None, Some(name)) => branch::load_name_to_id_local(self.source.clone(), name)
+            (None, Some(name)) => branch::load_name_to_id_local(source.clone(), name)
                 .await
                 .map_err(branch_read_failed)?,
             (None, None) => return Err(NotFound.into()),
         };
-        let latest = branch::load_latest_local(self.source.clone(), id)
+        let latest = branch::load_latest_local(source.clone(), id)
             .await
             .map_err(branch_read_failed)?;
-        let (metadata, described) = branch::local_metadata(self.source.clone(), id)
+        let (metadata, described) = branch::local_metadata(source.clone(), id)
             .await
             .map_err(branch_read_failed)?
             .ok_or_else(|| ProtocolError::from(NotFound))?;
@@ -215,7 +288,7 @@ impl ServedRepository {
     /// The repository's answer to a query.
     fn repository_data(&self) -> RepositoryData {
         RepositoryData {
-            id: self.source.id,
+            id: self.id,
             name: self.name.clone(),
             metadata: self.metadata,
         }
@@ -228,7 +301,9 @@ impl ServedRepository {
 /// storage service opens a session of a served repository's partition, or of the zero partition,
 /// which it serves as the repository its URL names. It answers a load of a mutable value as
 /// holding none, and refuses every other request, among them the create, delete, push and list of
-/// branches, every metadata set, scopes, and the lock and administration services.
+/// branches, every metadata set, scopes, and the lock and administration services. The queries of a
+/// branch a test names ([`Served::answer_unreachable`]) it answers as a remote that can't be
+/// reached answers them.
 pub(crate) struct Served {
     repositories: Vec<Arc<ServedRepository>>,
     /// The gate each connect of the repository service passes.
@@ -239,6 +314,14 @@ impl Served {
     /// The records of the repository the remote's URL names, as its instance holds them now.
     pub(crate) async fn records(&self) -> ServedRecords {
         self.repositories[0].records().await
+    }
+
+    /// Answers the queries each of `queries` names of the repository the remote's URL names as a
+    /// remote that can't be reached answers them, numbered from now on, in place of those named
+    /// before.
+    pub(crate) fn answer_unreachable(&self, queries: &[Unreachable]) {
+        *self.repositories[0].unreachable.lock().unwrap() =
+            queries.iter().map(|queries| (queries.clone(), 0)).collect();
     }
 
     /// The served repository of the storage session `session`, as [`Storage::session_start`]
@@ -253,9 +336,7 @@ impl Served {
 
     /// The served repository `id` names.
     fn repository(&self, id: RepositoryId) -> Option<&Arc<ServedRepository>> {
-        self.repositories
-            .iter()
-            .find(|served| served.source.id == id)
+        self.repositories.iter().find(|served| served.id == id)
     }
 }
 
@@ -291,7 +372,9 @@ pub(crate) async fn serve(sources: &[(&Path, &str)]) -> ServedRemote {
         .scope(execution, async {
             let mut repositories = Vec::new();
             for &(source, name) in sources {
-                repositories.push(Arc::new(served_repository(source, name).await));
+                let served = Arc::new(served_repository(source, name).await);
+                SERVED.lock().unwrap().push(served.clone());
+                repositories.push(served);
             }
             Arc::new(Served {
                 repositories,
@@ -308,11 +391,100 @@ pub(crate) async fn serve(sources: &[(&Path, &str)]) -> ServedRemote {
     }
 }
 
-/// The repository of the instance at `source`, opened and held open, served under `name`.
-async fn served_repository(source: &Path, name: &str) -> ServedRepository {
-    let context = repository::load_and_connect(source, RepositoryAccess::ReadOnly)
+/// Runs `work` once nothing in this process holds any of the instances at `roots` open
+/// ([`super::at_rest`]), and answers what it answers. Each served repository whose source is at
+/// one of those paths, as it was served, releases its hold on the source until `work` has
+/// returned, then holds it open again; a read of the source asked meanwhile waits until then. Not
+/// while a call on one of them is in flight: [`super::at_rest`] waits for the call, which can wait
+/// for a read of the source through its remote.
+pub(crate) async fn while_at_rest<T>(roots: &[&Path], work: impl FnOnce() -> T) -> T {
+    let serving: Vec<Arc<ServedRepository>> = SERVED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|served| roots.contains(&served.root.as_path()))
+        .cloned()
+        .collect();
+    let mut released = Vec::with_capacity(serving.len());
+    for served in &serving {
+        let mut source = served.source.write().await;
+        *source = None;
+        released.push((served, source));
+    }
+    for root in roots {
+        super::at_rest(root).await;
+    }
+    let done = work();
+    for (served, mut source) in released {
+        *source = Some(opened(&served.root, globals_offline()).await);
+    }
+    done
+}
+
+/// The repositories `sources` names, each by the path of the instance holding it and the name it is
+/// served under, as text [`serve_copies`] reads: a line of the name and the path for each.
+pub(crate) fn described(sources: &[(&Path, &str)]) -> String {
+    sources
+        .iter()
+        .map(|(source, name)| format!("{name}\t{}\n", source.display()))
+        .collect()
+}
+
+/// A remote serving copies of the instances `sources` names, as [`described`] writes them, under
+/// the names it gives, named as the remote of the instance at `root`. The copies are made in
+/// `directory`, while the process serving the instances runs this one inside [`while_at_rest`]
+/// over them. `None` where `sources` names no instance.
+pub(crate) async fn serve_copies(
+    sources: &str,
+    directory: &Path,
+    root: &Path,
+) -> Option<ServedRemote> {
+    let copies: Vec<(std::path::PathBuf, &str)> = sources
+        .lines()
+        .map(|line| {
+            let (name, source) = line.split_once('\t').expect("a name and a path");
+            let copy = directory.join(name);
+            super::copy_directory(Path::new(source), &copy);
+            (copy, name)
+        })
+        .collect();
+    if copies.is_empty() {
+        return None;
+    }
+    let named: Vec<(&Path, &str)> = copies
+        .iter()
+        .map(|(copy, name)| (copy.as_path(), *name))
+        .collect();
+    let remote = serve(&named).await;
+    super::name_the_remote_at(root, &remote.server);
+    Some(remote)
+}
+
+/// The instance at `root`, opened read-only under `globals`, as a served remote holds its source.
+async fn opened(root: &Path, globals: LoreGlobalArgs) -> Arc<RepositoryContext> {
+    let execution = lore::call::setup_execution(globals, None);
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            execution,
+            repository::load_and_connect(root, RepositoryAccess::ReadOnly),
+        )
         .await
-        .expect("open the source");
+        .expect("open the source")
+}
+
+/// The globals of an open of a source after the first, which reads the source's stores alone and
+/// so needs no remote.
+fn globals_offline() -> LoreGlobalArgs {
+    LoreGlobalArgs {
+        offline: 1,
+        ..LoreGlobalArgs::default()
+    }
+}
+
+/// The repository of the instance at `source`, opened and held open ([`opened`]), served under
+/// `name`.
+async fn served_repository(source: &Path, name: &str) -> ServedRepository {
+    let context = opened(source, LoreGlobalArgs::default()).await;
     let metadata = repository::metadata_hash(context.clone())
         .await
         .expect("the source's metadata");
@@ -320,10 +492,13 @@ async fn served_repository(source: &Path, name: &str) -> ServedRepository {
         .await
         .expect("the source's metadata");
     ServedRepository {
-        source: context,
+        root: source.to_path_buf(),
+        id: context.id,
+        source: tokio::sync::RwLock::new(Some(context)),
         name: name.to_owned(),
         metadata,
         default_branch: described.default_branch,
+        unreachable: Mutex::default(),
     }
 }
 
@@ -439,7 +614,7 @@ impl Repository for Served {
     ) -> Result<RepositoryData, ProtocolError> {
         self.repositories
             .iter()
-            .find(|served| id == Some(served.source.id) || name == Some(served.name.as_str()))
+            .find(|served| id == Some(served.id) || name == Some(served.name.as_str()))
             .map(|served| served.repository_data())
             .ok_or_else(|| NotFound.into())
     }
@@ -533,6 +708,9 @@ impl Revision for ServedRepository {
         id: Option<BranchId>,
         name: Option<&str>,
     ) -> Result<BranchQueryResponse, ProtocolError> {
+        if self.unreachable(id, name) {
+            return Err(Disconnected.into());
+        }
         self.branch(id, name).await
     }
 
@@ -599,7 +777,7 @@ impl Storage for Served {
         } else {
             self.repositories
                 .iter()
-                .position(|served| served.source.id == partition)
+                .position(|served| served.id == partition)
                 .ok_or_else(|| ProtocolError::from(NotFound))?
         };
         Ok(u32::try_from(index).expect("a few repositories"))

@@ -26,7 +26,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::panic::Location;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -50,18 +49,20 @@ use lore_revision::runtime::Cancellation;
 
 use super::assert_completed_once;
 use super::by_file;
-use super::copy_directory;
+use super::copy_of;
+use super::create_branch;
 use super::digests;
 use super::distinct_sites;
 use super::flushed;
 use super::globals_at;
 use super::globals_with_token;
-use super::name_the_remote_at;
 use super::online_at;
-use super::served_remote::serve;
-use super::settled;
+use super::served_remote::described;
+use super::served_remote::serve_copies;
+use super::served_remote::while_at_rest;
 use super::stage_and_commit;
 use super::stop_once_at_each;
+use super::switch;
 use super::working_tree;
 use super::write;
 use crate::call::test_support::recording_callback;
@@ -73,6 +74,8 @@ mod sync;
 const FEATURE: &str = "feature";
 /// The path at which the instance of the link sweeps mounts its linked repository.
 const LINK: &str = "lib";
+/// The prefix of the directory of each run's copy of the instance.
+const MERGE_RUN: &str = "lore-check-sweep-merge-run-";
 /// The file both branches change in the instance with a conflict.
 const BOTH: &str = "dir0/file0.txt";
 /// The file of several fragments the branch the sweeps merge rewrites, and its size: past the size
@@ -114,39 +117,6 @@ struct Diverged {
     main: Hash,
 }
 
-/// Switches the instance `globals` name to `branch` at its latest revision.
-async fn switch(globals: LoreGlobalArgs, branch: &str) {
-    let switched = lore::branch::switch(
-        globals,
-        lore::branch::LoreBranchSwitchArgs {
-            branch: branch.into(),
-            revision: LoreString::default(),
-            reset: 0,
-            bare: 0,
-        },
-        None,
-    )
-    .await;
-    assert_eq!(switched, 0, "switch to {branch}");
-}
-
-/// Creates [`FEATURE`] on the instance `globals` name, with the branch ID `id` names, or a new one
-/// where `id` is empty.
-async fn create_feature(globals: LoreGlobalArgs, id: LoreString) {
-    let created = lore::branch::create(
-        globals,
-        lore::branch::LoreBranchCreateArgs {
-            branch: FEATURE.into(),
-            category: LoreString::default(),
-            id,
-            scope: LoreString::default(),
-        },
-        None,
-    )
-    .await;
-    assert_eq!(created, 0, "create the branch");
-}
-
 /// Writes the files of the revision [`FEATURE`] is made from in the working tree at `root`: a file
 /// in each of four directories, and [`LISTED`].
 fn write_base(root: &Path) {
@@ -186,7 +156,7 @@ async fn diverged_instance(root: &Path, conflicting: bool) -> Diverged {
     crate::call::new_local_repository(root).await;
     write_base(root);
     stage_and_commit(root, "base").await;
-    create_feature(globals_at(root), LoreString::default()).await;
+    create_branch(globals_at(root), FEATURE, None).await;
     switch(globals_at(root), FEATURE).await;
     write_feature_changes(root, conflicting);
     stage_and_commit(root, "feature").await;
@@ -788,23 +758,25 @@ async fn later_calls(root: &Path, call: SweptCall, online: bool) -> LaterCalls {
 /// What the fixed set of later calls reports in a new process of this binary, made on a copy of
 /// the instance at `root` as it stands, where `served` names the repositories of the remote the
 /// online calls reach, as [`MergeSweep::served`] does.
-fn reported_by_a_new_process(root: &Path, call: SweptCall, served: &[(&Path, &str)]) -> String {
-    let copies = TempDir::new("lore-check-sweep-merge-copy-");
-    let copy = copies.path().join("instance");
-    copy_directory(root, &copy);
+async fn reported_by_a_new_process(
+    root: &Path,
+    call: SweptCall,
+    served: &[(&Path, &str)],
+) -> String {
+    let (copies, copy) = copy_of(root, "lore-check-sweep-merge-copy-").await;
     let report = copies.path().join("report");
-    let served: String = served
-        .iter()
-        .map(|(source, name)| format!("{name}\t{}\n", source.display()))
-        .collect();
-    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args([NEW_PROCESS_TEST, "--exact", "--ignored", "--nocapture"])
-        .env(NEW_PROCESS_INSTANCE, &copy)
-        .env(NEW_PROCESS_CALL, call.line())
-        .env(NEW_PROCESS_SERVED, served)
-        .env(NEW_PROCESS_REPORT, &report)
-        .output()
-        .expect("run a new process of this binary");
+    let sources: Vec<&Path> = served.iter().map(|&(source, _)| source).collect();
+    let output = while_at_rest(&sources, || {
+        std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([NEW_PROCESS_TEST, "--exact", "--ignored", "--nocapture"])
+            .env(NEW_PROCESS_INSTANCE, &copy)
+            .env(NEW_PROCESS_CALL, call.line())
+            .env(NEW_PROCESS_SERVED, described(served))
+            .env(NEW_PROCESS_REPORT, &report)
+            .output()
+    })
+    .await
+    .expect("run a new process of this binary");
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "the new process makes the later calls: {}\n{}",
@@ -831,28 +803,8 @@ async fn later_calls_in_a_new_process() {
     };
     let root = Path::new(&root);
     let sources = TempDir::new("lore-check-sweep-merge-sources-");
-    let served: Vec<(PathBuf, &str)> = served
-        .lines()
-        .map(|line| {
-            let (name, source) = line.split_once('\t').expect("a name and a path");
-            let copy = sources.path().join(name);
-            copy_directory(Path::new(source), &copy);
-            (copy, name)
-        })
-        .collect();
-    let online = !served.is_empty();
-    let _remote = if online {
-        let named: Vec<(&Path, &str)> = served
-            .iter()
-            .map(|(copy, name)| (copy.as_path(), *name))
-            .collect();
-        let remote = serve(&named).await;
-        name_the_remote_at(root, &remote.server);
-        Some(remote)
-    } else {
-        None
-    };
-    let reported = later_calls(root, SweptCall::parse(&call), online).await;
+    let remote = serve_copies(&served, sources.path(), root).await;
+    let reported = later_calls(root, SweptCall::parse(&call), remote.is_some()).await;
     std::fs::write(report, format!("{reported:?}")).expect("write the report");
 }
 
@@ -889,21 +841,6 @@ impl MergeSweep<'_> {
             }
         }
     }
-
-    /// Waits for the library's work on the template to end ([`flushed`]), or makes the flush call
-    /// alone ([`settled`]) where the sweep's remote serves the template's repository and so holds
-    /// the template open.
-    async fn template_settled(&self) {
-        if self
-            .served
-            .iter()
-            .any(|&(source, _)| source == self.template)
-        {
-            settled(self.template).await;
-        } else {
-            flushed(self.template).await;
-        }
-    }
 }
 
 /// A stop of a sweep: the site it stopped the call at, whether the call ended as cancelled, whether
@@ -914,14 +851,6 @@ struct Stopped {
     cancelled: bool,
     carrying: bool,
     skipped: usize,
-}
-
-/// A copy of the instance at `template`, in a directory of its own.
-fn copy_of(template: &Path) -> (TempDir, PathBuf) {
-    let directory = TempDir::new("lore-check-sweep-merge-run-");
-    let root = directory.path().join("instance");
-    copy_directory(template, &root);
-    (directory, root)
 }
 
 /// How many links `events` report skipped.
@@ -947,8 +876,7 @@ async fn count_merge(
         None,
         "the instance carries no dirty marks"
     );
-    sweep.template_settled().await;
-    let (_done_directory, done_root) = copy_of(sweep.template);
+    let (_done_directory, done_root) = copy_of(sweep.template, MERGE_RUN).await;
     let (events, callback) = recording_callback();
     assert_eq!(
         sweep.call.run(sweep.globals(&done_root, 0), callback).await,
@@ -960,7 +888,7 @@ async fn count_merge(
     let done = instance_state(&done_root).await;
 
     let within = lore::cancel::find(token).expect("the token exists");
-    let (_counting_directory, counting_root) = copy_of(sweep.template);
+    let (_counting_directory, counting_root) = copy_of(sweep.template, MERGE_RUN).await;
     let counting = start_sweep(&within, 0);
     let (events, callback) = recording_callback();
     let counted_status = sweep
@@ -1000,7 +928,7 @@ async fn stop_merge(
     start: impl FnOnce(&Cancellation) -> Arc<Sweep>,
 ) -> Option<Stopped> {
     let within = lore::cancel::find(token).expect("the token exists");
-    let (_run_directory, root) = copy_of(sweep.template);
+    let (_run_directory, root) = copy_of(sweep.template, MERGE_RUN).await;
     let before = instance_state(&root).await;
     let sweep_of_the_run = start(&within);
     let (events, callback) = recording_callback();
@@ -1041,8 +969,7 @@ async fn stop_merge(
         }
     }
     let online = !sweep.served.is_empty();
-    flushed(&root).await;
-    let in_a_new_process = reported_by_a_new_process(&root, sweep.call, sweep.served);
+    let in_a_new_process = reported_by_a_new_process(&root, sweep.call, sweep.served).await;
     let in_this_process = later_calls(&root, sweep.call, online).await;
     if status != 0 {
         assert_eq!(
