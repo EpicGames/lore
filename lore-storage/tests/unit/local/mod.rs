@@ -25,6 +25,59 @@ async fn fail_commit_at_rename<E, F: Future<Output = Result<(), E>>>(
     std::fs::remove_dir_all(blocked).expect("unblock the bucket");
 }
 
+/// Copy the tree at `source` to `destination`: a copy of a store directory with no write in
+/// flight is what a process killed then leaves on disk.
+fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
+    std::fs::create_dir_all(destination).expect("create the copy");
+    for entry in std::fs::read_dir(source).expect("list the store") {
+        let entry = entry.expect("entry");
+        let target = destination.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy a file");
+        }
+    }
+}
+
+/// The names of the files in the group directory `group_path`, leaving out its directories.
+fn group_file_names(group_path: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(group_path)
+        .expect("group directory")
+        .flatten()
+        .filter(|entry| !entry.file_type().expect("type").is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Require the group directory `group_path` to hold its level marker, at `level`, and at least one
+/// bucket file, and none of the files a two-phase commit writes: no `level.pending`, no `.new` file
+/// and no temporary file.
+async fn assert_holds_marker_and_bucket_files_only(group_path: &std::path::Path, level: usize) {
+    use lore_storage::local::fan_out::is_bucket_file_name;
+    assert_eq!(
+        lore_storage::local::fan_out::read_level_marker(group_path)
+            .await
+            .expect("read the level marker"),
+        Some(level),
+        "{} records its level",
+        group_path.display()
+    );
+    let names = group_file_names(group_path);
+    assert!(
+        names.iter().any(|name| is_bucket_file_name(name)),
+        "{} holds no bucket file",
+        group_path.display()
+    );
+    for name in names {
+        assert!(
+            name == lore_storage::local::fan_out::MARKER_FILENAME || is_bucket_file_name(&name),
+            "{} holds {name}",
+            group_path.display()
+        );
+    }
+}
+
 /// The bucket files under the index directory `root`, at any depth, by path, with the identity and
 /// length of each, see [`lore_base::test_util::file_identity`]. Fails on a temporary file left
 /// behind.

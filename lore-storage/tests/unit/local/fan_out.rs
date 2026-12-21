@@ -170,7 +170,6 @@ async fn commit_if_initial_level_records_the_level_below_the_maximum() {
             &held_flush_guard().await,
             &std::sync::Arc::default(),
             &committed,
-            &AtomicUsize::new(0),
             &bucket_count,
             dir.path(),
             0x2a,
@@ -195,7 +194,6 @@ async fn commit_if_initial_level_creates_the_group_directory() {
         &held_flush_guard().await,
         &std::sync::Arc::default(),
         &committed,
-        &AtomicUsize::new(0),
         &bucket_count,
         dir.path(),
         0x2a,
@@ -223,7 +221,6 @@ async fn commit_if_initial_level_leaves_a_committed_group_alone() {
         &held_flush_guard().await,
         &std::sync::Arc::default(),
         &committed,
-        &AtomicUsize::new(0),
         &bucket_count,
         dir.path(),
         0x2a,
@@ -246,7 +243,6 @@ async fn commit_if_initial_level_leaves_a_group_at_the_maximum_alone() {
         &held_flush_guard().await,
         &std::sync::Arc::default(),
         &committed,
-        &AtomicUsize::new(0),
         &bucket_count,
         dir.path(),
         0x2a,
@@ -254,31 +250,6 @@ async fn commit_if_initial_level_leaves_a_group_at_the_maximum_alone() {
     )
     .await
     .expect("commit the level");
-
-    assert_eq!(read_level_marker(&group_path).await.unwrap(), None);
-    assert_eq!(committed.load(Ordering::Relaxed), 0);
-}
-
-/// A group whose first fan-out commit is pending is left alone: rolling that commit forward
-/// records its level.
-#[tokio::test]
-async fn commit_if_initial_level_leaves_a_group_with_a_commit_pending_alone() {
-    let (dir, group_path) = temp_store_with_group(0x2a);
-    let committed = AtomicUsize::new(0);
-    let bucket_count = AtomicUsize::new(32);
-
-    commit_if_initial_level(
-        &held_flush_guard().await,
-        &std::sync::Arc::default(),
-        &committed,
-        &AtomicUsize::new(32),
-        &bucket_count,
-        dir.path(),
-        0x2a,
-        false,
-    )
-    .await
-    .unwrap();
 
     assert_eq!(read_level_marker(&group_path).await.unwrap(), None);
     assert_eq!(committed.load(Ordering::Relaxed), 0);
@@ -297,7 +268,6 @@ async fn commit_if_initial_level_returns_a_marker_it_cannot_write() {
         &held_flush_guard().await,
         &std::sync::Arc::default(),
         &committed,
-        &AtomicUsize::new(0),
         &bucket_count,
         dir.path(),
         0x2a,

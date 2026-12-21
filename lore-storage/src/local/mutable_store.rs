@@ -189,10 +189,11 @@ pub struct MutableStoreGroup {
     /// `MutableStoreSettings::fan_out_threshold` so the per-group serialize task has access
     /// without holding a store reference. Same value across all groups in a store.
     pub fan_out_threshold: usize,
-    /// Bucket count recorded by the on-disk `level` marker. `0` means "no marker exists yet"
-    /// (a fresh fan-out-aware store before its first flush). Updated only after a successful
-    /// two-phase commit (`level.pending` deleted), so a mismatch with `bucket_count` indicates a
-    /// pending level transition that needs the two-phase commit on the next flush.
+    /// Bucket count recorded by the on-disk `level` marker, or `0` while the group has none.
+    /// Below the top level, the first write of a bucket file records the marker first, see
+    /// [`crate::local::fan_out::commit_if_initial_level`]. Any other difference from
+    /// `bucket_count` is a level transition that the next flush makes through the two-phase
+    /// commit, which updates this once the level is recorded.
     pub committed_level: std::sync::atomic::AtomicUsize,
     /// The level a fan-out commit names in the `level.pending` it wrote, until the commit completes
     /// or a flush rolls it forward, or `0`. The commit holds the flush lock throughout, so under it
@@ -1658,7 +1659,6 @@ impl LocalMutableStore {
                     &flush_guard,
                     &group.writes,
                     &group.committed_level,
-                    &group.pending_level,
                     &group.bucket_count,
                     path,
                     group_index,
@@ -1730,7 +1730,7 @@ impl LocalMutableStore {
                 // commit path, and the writes themselves are one atomic unit: an
                 // overlapping flush must not observe a half-finished level transition
                 // and take the other path. See `MutableStoreGroup::flush_lock`.
-                let _flush_guard =
+                let flush_guard =
                     crate::local::fan_out::lock_flush(&group.flush_lock, &group.writes).await;
                 let _in_flight = crate::local::fan_out::write_share(&group.writes);
 
@@ -1775,7 +1775,6 @@ impl LocalMutableStore {
                 }
 
                 let active_buckets = group.bucket_count.load(atomic::Ordering::Relaxed);
-                let committed_level = group.committed_level.load(atomic::Ordering::Relaxed);
                 let group_path = {
                     let mut p = path.as_path().to_path_buf();
                     p.push("index");
@@ -1784,19 +1783,45 @@ impl LocalMutableStore {
                 };
                 let fan_out_aware = group.serialize_version.load(atomic::Ordering::Relaxed)
                     == MutableStoreVersion::LazyFanOut as u32;
+
+                // A group never committed holds no bucket file below the top level; at the top
+                // level, the flat layout may have left some. Below it, the level marker goes first,
+                // and the buckets are then written as at an unchanged level.
+                if fan_out_aware
+                    && first_err.is_none()
+                    && let Err(err) = crate::local::fan_out::commit_if_initial_level(
+                        &flush_guard,
+                        &group.writes,
+                        &group.committed_level,
+                        &group.bucket_count,
+                        path.as_ref(),
+                        group_index,
+                        options.sync_data,
+                    )
+                    .await
+                {
+                    first_err = Some(LocalMutableStoreError::internal_with_context(
+                        err,
+                        "writing the level marker of a group never committed",
+                    ));
+                }
+                let committed_level = group.committed_level.load(atomic::Ordering::Relaxed);
                 let needs_two_phase_commit = fan_out_aware && committed_level != active_buckets;
 
                 if needs_two_phase_commit && first_err.is_none() {
                     // T10 two-phase commit. Every [0..active_buckets] bucket gets a .new file (skipping clean buckets at index >= committed_level). After all .new files are durable, write level.pending as the commit point. Then rename .new -> final, write the level marker, delete level.pending. Recovery on the next store open rolls forward from any pending state.
-                    if let Err(e) = lore_io::IoDriver::global()
-                        .create_dir_all(&group_path)
-                        .await
-                        .map_err(|e| {
-                            LocalMutableStoreError::internal_with_context(
-                                e,
-                                "Failed to create group directory for fan-out commit",
-                            )
-                        })
+                    // A group with a committed level holds its level marker, so its directory is
+                    // there.
+                    if committed_level == 0
+                        && let Err(e) = lore_io::IoDriver::global()
+                            .create_dir_all(&group_path)
+                            .await
+                            .map_err(|e| {
+                                LocalMutableStoreError::internal_with_context(
+                                    e,
+                                    "Failed to create group directory for fan-out commit",
+                                )
+                            })
                     {
                         first_err = Some(e);
                     }
@@ -1838,7 +1863,7 @@ impl LocalMutableStore {
                     }
 
                     if commit.wrote_new.is_empty() {
-                        // No .new files were written for this group — skip the level.pending sentinel entirely. The sentinel exists to drive roll-forward recovery of a partially-completed transition; with no .new files there is no in-progress state to recover, so a direct marker write is sufficient. This restores ~256x throughput on the fresh-store-first-flush-with-sync_data case where most groups are empty (the common shape on `lore repository create`).
+                        // No .new files were written for this group — skip the level.pending sentinel entirely. The sentinel exists to drive roll-forward recovery of a partially-completed transition; with no .new files there is no in-progress state to recover, so a direct marker write is sufficient.
                         if first_err.is_none()
                             && let Err(err) = crate::local::fan_out::write_level_marker(
                                 &group_path,

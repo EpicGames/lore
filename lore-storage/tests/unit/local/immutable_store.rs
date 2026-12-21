@@ -40,6 +40,7 @@ mod payload_gate;
 use lore_storage::FlushOptions;
 use lore_storage::local::immutable_store::*;
 
+use super::copy_tree;
 use crate::store_fixture::COMPACTION_HANG_TIMEOUT;
 use crate::store_fixture::assert_payloads_read_back;
 use crate::store_fixture::compact_group_toward;
@@ -756,8 +757,8 @@ async fn a_fan_out_commit_removes_new_files_it_did_not_write() {
 
 /// A flush dropped part way through a fan-out commit, as a caller giving up on it drops it, leaves
 /// the commit running to its end under the group's flush lock: once the lock is free, the group is
-/// committed, and every entry reads back after a reopen. The flush here is the group's first,
-/// dropped writing its second `.new` file.
+/// committed, and every entry reads back after a reopen. The flush here fans out the group its
+/// first flush committed at level 1, dropped writing its second `.new` file.
 #[tokio::test]
 async fn a_flush_dropped_while_its_commit_writes_new_files_runs_the_commit_to_its_end() {
     let dir = lore_base::test_util::TempDir::new("is_dropped_commit_");
@@ -774,9 +775,16 @@ async fn a_flush_dropped_while_its_commit_writes_new_files_runs_the_commit_to_it
             .await
             .expect("store opens");
         let dyn_store: Arc<dyn lore_storage::immutable_store::ImmutableStore> = store.clone();
-        for payload in &payloads {
+        for (index, payload) in payloads.iter().enumerate() {
             let address = put_payload(&store, partition, Context::default(), payload, false).await;
             stored.push((address, payload.clone()));
+            if index == 1 {
+                dyn_store
+                    .clone()
+                    .flush(FlushOptions::default())
+                    .await
+                    .expect("flush at level 1");
+            }
         }
 
         let first = pause_at(PausePoint::Serializing);
@@ -817,7 +825,8 @@ async fn a_flush_dropped_while_its_commit_writes_new_files_runs_the_commit_to_it
 /// that records the group's level and writes a bucket file directly, as an obliterate does, waits
 /// for it. Otherwise the commit left `level.pending` and a `.new` file older than that bucket file
 /// on disk, and the next open rolled the commit forward over the bucket file, losing what it held
-/// since. Here the commit is the group's first.
+/// since. Here the commit fans out the group its first flush committed at level 1, and what is
+/// written since is in the bucket the obliterate writes.
 #[tokio::test]
 async fn a_flush_dropped_while_its_commit_writes_level_pending_runs_the_commit_to_its_end() {
     let dir = lore_base::test_util::TempDir::new("is_dropped_pending_");
@@ -827,7 +836,22 @@ async fn a_flush_dropped_while_its_commit_writes_level_pending_runs_the_commit_t
         ..client_settings()
     };
     let partition = Partition::from([7u8; 16]);
-    let (_, payloads) = payloads_in_one_group(5);
+    let (_, payloads) = payloads_in_one_group(64);
+    let level = lore_storage::local::fan_out::level_for(1, 5, 4);
+    let bucket_of = |payload: &[u8]| {
+        lore_storage::local::fan_out::bucket_index_for(&hash::hash_slice(payload), level)
+    };
+    let mut by_bucket: HashMap<usize, Vec<&Vec<u8>>> = HashMap::new();
+    for payload in &payloads[5..] {
+        by_bucket
+            .entry(bucket_of(payload))
+            .or_default()
+            .push(payload);
+    }
+    let later = by_bucket
+        .into_values()
+        .find(|payloads| payloads.len() >= 3)
+        .expect("three payloads in one bucket once the group fans out");
     let mut stored = vec![];
     {
         let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), settings())
@@ -835,6 +859,15 @@ async fn a_flush_dropped_while_its_commit_writes_level_pending_runs_the_commit_t
             .expect("store opens");
         let dyn_store: Arc<dyn lore_storage::immutable_store::ImmutableStore> = store.clone();
         for payload in &payloads[..2] {
+            let address = put_payload(&store, partition, Context::default(), payload, false).await;
+            stored.push((address, payload.clone()));
+        }
+        dyn_store
+            .clone()
+            .flush(FlushOptions::default())
+            .await
+            .expect("flush at level 1");
+        for payload in &payloads[2..5] {
             let address = put_payload(&store, partition, Context::default(), payload, false).await;
             stored.push((address, payload.clone()));
         }
@@ -848,13 +881,12 @@ async fn a_flush_dropped_while_its_commit_writes_level_pending_runs_the_commit_t
         assert!(flush.await.is_err(), "the flush was dropped");
         committing.resume.notify_one();
 
-        for payload in &payloads[2..4] {
+        for payload in &later[..2] {
             let address = put_payload(&store, partition, Context::default(), payload, false).await;
-            stored.push((address, payload.clone()));
+            stored.push((address, (*payload).clone()));
         }
         // An obliterate writes the bucket holding its tombstone itself, durably.
-        let obliterated =
-            put_payload(&store, partition, Context::default(), &payloads[4], false).await;
+        let obliterated = put_payload(&store, partition, Context::default(), later[2], false).await;
         dyn_store
             .clone()
             .obliterate(
@@ -876,9 +908,10 @@ async fn a_flush_dropped_while_its_commit_writes_level_pending_runs_the_commit_t
 /// run to its end the store stays claimed and a store opened on the directory waits for it. Read
 /// before the commit ends, the group is at the level the commit replaces, and what a store writes
 /// at that level then sits under the marker the commit records, where no lookup finds it and the
-/// next fan-out gathers it beside the key's current entry. The commit here is the group's first,
-/// dropped as it takes the contents of its last `.new` file: every bucket's flag is claimed and no
-/// write is in flight, so nothing but the commit itself keeps the store.
+/// next fan-out gathers it beside the key's current entry. The commit here fans out the group its
+/// first flush committed at level 1, dropped as it takes the contents of its last `.new` file:
+/// every bucket's flag is claimed and no write is in flight, so nothing but the commit itself
+/// keeps the store.
 #[tokio::test]
 async fn a_store_opened_while_a_dropped_flush_commits_waits_for_the_commit() {
     let dir = lore_base::test_util::TempDir::new("is_open_during_commit_");
@@ -893,15 +926,24 @@ async fn a_store_opened_while_a_dropped_flush_commits_waits_for_the_commit() {
         .await
         .expect("store opens");
     let dyn_store: Arc<dyn lore_storage::immutable_store::ImmutableStore> = store.clone();
-    for payload in &payloads {
+    for (index, payload) in payloads.iter().enumerate() {
         put_payload(&store, partition, Context::default(), payload, false).await;
+        if index == 1 {
+            dyn_store
+                .clone()
+                .flush(FlushOptions::default())
+                .await
+                .expect("flush at level 1");
+        }
     }
     let level = lore_storage::local::fan_out::level_for(1, payloads.len(), 4);
+    // Bucket 0 is below the committed level, so the commit rewrites it whatever it holds.
     let written: std::collections::HashSet<usize> = payloads
         .iter()
         .map(|payload| {
             lore_storage::local::fan_out::bucket_index_for(&hash::hash_slice(payload), level)
         })
+        .chain([0])
         .collect();
 
     let mut serializing = pause_at(PausePoint::Serializing);
@@ -991,21 +1033,6 @@ async fn a_group_flush_left_by_a_dropped_flush_releases_the_flock_once_it_ends()
         "the group flush releases the flock once it ends",
     )
     .await;
-}
-
-/// Copy the tree at `source` to `destination`: a copy of a store directory with no write in
-/// flight is what a process killed then leaves on disk.
-fn copy_tree(source: &Path, destination: &Path) {
-    std::fs::create_dir_all(destination).expect("create the copy");
-    for entry in std::fs::read_dir(source).expect("list the store") {
-        let entry = entry.expect("entry");
-        let target = destination.join(entry.file_name());
-        if entry.file_type().expect("type").is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).expect("copy a file");
-        }
-    }
 }
 
 /// After a group's second fan-out commit fails once its `level.pending` is on disk, the next flush
@@ -1112,7 +1139,7 @@ async fn a_delayed_flush_rolls_a_pending_commit_forward_before_it_writes_a_bucke
         ..client_settings()
     };
     let partition = Partition::from([0x4du8; 16]);
-    let (group_index, payloads) = payloads_in_one_group(5);
+    let (group_index, payloads) = payloads_in_one_group(7);
     let pending = format_bucket_path(&dir.path().join("immutable"), group_index, 0)
         .with_file_name(lore_storage::local::fan_out::LEVEL_PENDING_FILENAME);
     let mut stored = vec![];
@@ -1121,9 +1148,16 @@ async fn a_delayed_flush_rolls_a_pending_commit_forward_before_it_writes_a_bucke
             .await
             .expect("store opens");
         let dyn_store: Arc<dyn lore_storage::immutable_store::ImmutableStore> = store.clone();
-        for payload in &payloads {
+        for (index, payload) in payloads.iter().enumerate() {
             let address = put_payload(&store, partition, Context::default(), payload, false).await;
             stored.push((address, payload.clone()));
+            if index == 1 {
+                dyn_store
+                    .clone()
+                    .flush(FlushOptions::default())
+                    .await
+                    .expect("flush at level 1");
+            }
         }
         let level = lore_storage::local::fan_out::level_for(1, payloads.len(), 4);
         let bucket = lore_storage::local::fan_out::bucket_index_for(&stored[0].0.hash, level);
@@ -1155,10 +1189,10 @@ async fn a_delayed_flush_rolls_a_pending_commit_forward_before_it_writes_a_bucke
     assert_payloads_read_back(&store, partition, stored).await;
 }
 
-/// An eviction in a group whose first fan-out commit is pending writes no level marker: rolling the
-/// commit forward records the group's level.
+/// An eviction in a group whose fan-out commit is pending records no level: the level marker keeps
+/// the level the group's first flush committed.
 #[tokio::test]
-async fn an_eviction_writes_no_level_marker_while_a_commit_is_pending() {
+async fn an_eviction_records_no_level_while_a_commit_is_pending() {
     let dir = lore_base::test_util::TempDir::new("is_evict_pending_");
     let store = LocalImmutableStore::new(
         Some(dir.path().to_path_buf()),
@@ -1172,10 +1206,17 @@ async fn an_eviction_writes_no_level_marker_while_a_commit_is_pending() {
     .expect("store opens");
     let dyn_store: Arc<dyn lore_storage::immutable_store::ImmutableStore> = store.clone();
     let partition = Partition::from([0x4eu8; 16]);
-    let (group_index, payloads) = payloads_in_one_group(5);
+    let (group_index, payloads) = payloads_in_one_group(7);
     let mut addresses = vec![];
-    for payload in &payloads {
+    for (index, payload) in payloads.iter().enumerate() {
         addresses.push(put_payload(&store, partition, Context::default(), payload, true).await);
+        if index == 1 {
+            dyn_store
+                .clone()
+                .flush(FlushOptions::default())
+                .await
+                .expect("flush at level 1");
+        }
     }
     let level = lore_storage::local::fan_out::level_for(1, payloads.len(), 4);
     let bucket = lore_storage::local::fan_out::bucket_index_for(&addresses[0].hash, level);
@@ -1191,14 +1232,22 @@ async fn an_eviction_writes_no_level_marker_while_a_commit_is_pending() {
         .await;
 
     assert!(evicted > 0, "nothing was evicted, so no bucket write ran");
-    let marker = format_bucket_path(&dir.path().join("immutable"), group_index, 0)
-        .with_file_name(lore_storage::local::fan_out::MARKER_FILENAME);
-    assert!(!marker.exists(), "the eviction wrote the level marker");
+    let group_path = format_bucket_path(&dir.path().join("immutable"), group_index, 0)
+        .parent()
+        .expect("a group directory")
+        .to_path_buf();
+    assert_eq!(
+        lore_storage::local::fan_out::read_level_marker(&group_path)
+            .await
+            .expect("the marker reads"),
+        Some(1),
+        "the eviction recorded a level"
+    );
     assert_eq!(
         store.group[group_index]
             .committed_level
             .load(atomic::Ordering::Relaxed),
-        0
+        1
     );
 }
 
@@ -1384,10 +1433,249 @@ async fn a_group_the_delayed_flush_persisted_reopens_at_its_written_level() {
     }
 }
 
+/// A group never committed records its level marker before it writes its first bucket file, and
+/// leaves neither `level.pending` nor a `.new` file: a process stopped between the two, as a copy
+/// of the store's directory then is, leaves the group at the marker's level, where the store
+/// reopens and takes writes. It does so with and without `fast_flush`, and with `sync_data` the
+/// marker is on disk before the bucket's write starts as well.
+#[tokio::test]
+async fn a_group_never_committed_records_its_level_before_its_first_bucket_file() {
+    use lore_storage::immutable_store::ImmutableStore;
+    let settings = || ImmutableStoreSettings {
+        flush_delay_seconds: 3600,
+        ..client_settings()
+    };
+    let partition = Partition::from([9u8; 16]);
+    let (group_index, payloads) = payloads_in_one_group(2);
+    let group_path = |root: &Path| {
+        lore_storage::local::fan_out::group_dir_path(
+            &root.join("immutable").join("index"),
+            group_index,
+        )
+    };
+    for (fast_flush, sync_data) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = lore_base::test_util::TempDir::new("is_first_flush_");
+        let stopped = lore_base::test_util::TempDir::new("is_first_flush_stopped_");
+        let options = FlushOptions {
+            sync_data,
+            fast_flush,
+        };
+        let first = {
+            let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), settings())
+                .await
+                .expect("store opens");
+            let dyn_store: Arc<dyn ImmutableStore> = store.clone();
+            let address =
+                put_payload(&store, partition, Context::default(), &payloads[0], false).await;
+
+            let serializing = pause_at(PausePoint::Serializing);
+            let flushing = dyn_store.clone();
+            let flush = lore_base::lore_spawn!(async move { flushing.flush(options).await });
+            serializing.reached.notified().await;
+            assert_eq!(
+                lore_storage::local::fan_out::read_level_marker(&group_path(dir.path()))
+                    .await
+                    .expect("read the level marker"),
+                Some(1),
+                "fast flush {fast_flush} sync data {sync_data}: the level marker is on disk before the first bucket file"
+            );
+            assert!(
+                !format_bucket_path(&dir.path().join("immutable"), group_index, 0).exists(),
+                "fast flush {fast_flush} sync data {sync_data}: the bucket file is written after the level marker"
+            );
+            copy_tree(dir.path(), stopped.path());
+            serializing.resume.notify_one();
+            flush.await.expect("the flush task").expect("flush");
+            super::assert_holds_marker_and_bucket_files_only(&group_path(dir.path()), 1).await;
+            address
+        };
+
+        let second = {
+            let store = LocalImmutableStore::new(Some(stopped.path().to_path_buf()), settings())
+                .await
+                .expect("the stopped store reopens");
+            assert_eq!(
+                store.group[group_index]
+                    .committed_level
+                    .load(atomic::Ordering::Relaxed),
+                1,
+                "fast flush {fast_flush} sync data {sync_data}: the stopped store reopens at the marker's level"
+            );
+            assert!(
+                matches!(
+                    store.clone().get(partition, first).await,
+                    Err(StoreError::AddressNotFound(_))
+                ),
+                "fast flush {fast_flush} sync data {sync_data}: the stopped store holds an entry it never wrote"
+            );
+            let address =
+                put_payload(&store, partition, Context::default(), &payloads[1], false).await;
+            let dyn_store: Arc<dyn ImmutableStore> = store.clone();
+            dyn_store.flush(options).await.expect("flush");
+            address
+        };
+
+        let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), settings())
+            .await
+            .expect("store reopens");
+        assert_payloads_read_back(&store, partition, [(first, payloads[0].clone())]).await;
+        let store = LocalImmutableStore::new(Some(stopped.path().to_path_buf()), settings())
+            .await
+            .expect("the stopped store reopens");
+        assert_payloads_read_back(&store, partition, [(second, payloads[1].clone())]).await;
+    }
+}
+
+/// A group whose first flush fans it out records the level it fans out to before it writes its
+/// first bucket file, and writes each bucket file at that level in place, with no
+/// `level.pending` or `.new` file. The store reopens with the group at that level and every entry in it.
+#[tokio::test]
+async fn a_group_whose_first_flush_fans_it_out_records_that_level() {
+    use lore_storage::immutable_store::ImmutableStore;
+    let dir = lore_base::test_util::TempDir::new("is_first_flush_fanned_");
+    let settings = || ImmutableStoreSettings {
+        fan_out_threshold: 4,
+        flush_delay_seconds: 3600,
+        ..client_settings()
+    };
+    let partition = Partition::from([11u8; 16]);
+    let (group_index, payloads) = payloads_in_one_group(12);
+    let level = lore_storage::local::fan_out::level_for(1, payloads.len(), 4);
+    assert!(level > 1, "the payloads fan the group out");
+    let group_path = lore_storage::local::fan_out::group_dir_path(
+        &dir.path().join("immutable").join("index"),
+        group_index,
+    );
+    let mut stored = vec![];
+    {
+        let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), settings())
+            .await
+            .expect("store opens");
+        for payload in &payloads {
+            let address = put_payload(&store, partition, Context::default(), payload, false).await;
+            stored.push((address, payload.clone()));
+        }
+        let serializing = pause_at(PausePoint::Serializing);
+        let flushing: Arc<dyn ImmutableStore> = store.clone();
+        let flush =
+            lore_base::lore_spawn!(async move { flushing.flush(FlushOptions::default()).await });
+        serializing.reached.notified().await;
+        assert_eq!(
+            lore_storage::local::fan_out::read_level_marker(&group_path)
+                .await
+                .expect("read the level marker"),
+            Some(level),
+            "the level marker is on disk before the first bucket file"
+        );
+        let next = pause_at(PausePoint::Serializing);
+        serializing.resume.notify_one();
+        next.reached.notified().await;
+        let names = super::group_file_names(&group_path);
+        assert!(
+            names
+                .iter()
+                .any(|name| lore_storage::local::fan_out::is_bucket_file_name(name)),
+            "the first bucket file is written in place before the second is"
+        );
+        assert!(
+            !names.iter().any(|name| name.ends_with(".new")),
+            "the first flush writes no .new file"
+        );
+        next.resume.notify_one();
+        flush.await.expect("the flush task").expect("flush");
+        assert_eq!(
+            store.group[group_index]
+                .bucket_count
+                .load(atomic::Ordering::Relaxed),
+            level
+        );
+    }
+    super::assert_holds_marker_and_bucket_files_only(&group_path, level).await;
+
+    let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), settings())
+        .await
+        .expect("store reopens");
+    assert_eq!(
+        store.group[group_index]
+            .bucket_count
+            .load(atomic::Ordering::Relaxed),
+        level
+    );
+    assert_payloads_read_back(&store, partition, stored).await;
+}
+
+/// A flush that cannot record the level marker of a group never committed fails, writes none of
+/// the group's bucket files, and keeps its buckets flagged and the store claimed: a bucket file
+/// without its marker reads at another level. Once the marker can be written, the next flush
+/// records the level the group fanned out to and writes the buckets, and the store reopens with
+/// every entry.
+#[tokio::test]
+async fn a_flush_that_cannot_record_a_new_group_s_level_writes_none_of_its_buckets() {
+    use lore_storage::immutable_store::ImmutableStore;
+    let dir = lore_base::test_util::TempDir::new("is_first_flush_marker_blocked_");
+    let settings = || ImmutableStoreSettings {
+        fan_out_threshold: 4,
+        ..quiet_settings()
+    };
+    let partition = Partition::from([13u8; 16]);
+    let (group_index, payloads) = payloads_in_one_group(12);
+    let level = lore_storage::local::fan_out::level_for(1, payloads.len(), 4);
+    let group_path = lore_storage::local::fan_out::group_dir_path(
+        &dir.path().join("immutable").join("index"),
+        group_index,
+    );
+    let marker = group_path.join(lore_storage::local::fan_out::MARKER_FILENAME);
+    let mut stored = vec![];
+    {
+        let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), settings())
+            .await
+            .expect("store opens");
+        let lock = store.lock.clone().expect("a disk-backed store has a lock");
+        for payload in &payloads {
+            let address = put_payload(&store, partition, Context::default(), payload, false).await;
+            stored.push((address, payload.clone()));
+        }
+        std::fs::create_dir_all(marker.join("blocker")).expect("block the level marker");
+        let dyn_store: Arc<dyn ImmutableStore> = store.clone();
+        assert!(
+            dyn_store
+                .clone()
+                .flush(FlushOptions::default())
+                .await
+                .is_err(),
+            "the level marker cannot be written"
+        );
+        assert!(
+            !super::group_file_names(&group_path)
+                .iter()
+                .any(|name| lore_storage::local::fan_out::is_bucket_file_name(name)),
+            "a bucket file is written without its level marker"
+        );
+        assert!(
+            (0..level).any(|bucket| store.group[group_index].needs_flush(bucket)),
+            "the buckets stay flagged"
+        );
+        assert!(lock.is_held(), "and keep the store claimed");
+
+        std::fs::remove_dir_all(&marker).expect("unblock the level marker");
+        dyn_store
+            .flush(FlushOptions::default())
+            .await
+            .expect("the level is recorded");
+        wait_for(async || !lock.is_held(), "the flush releases the store").await;
+    }
+    super::assert_holds_marker_and_bucket_files_only(&group_path, level).await;
+
+    let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), settings())
+        .await
+        .expect("store reopens");
+    assert_payloads_read_back(&store, partition, stored).await;
+}
+
 /// A flush asked for `fast_flush` writes each bucket file in place, keeping the file, and one not
 /// asked for it through a renamed temporary file, with and without `sync_data`. Either way it leaves
 /// no temporary file, and the store reopens with every entry. The second flush is the one observed:
-/// the first commits the groups' level, which renames `.new` files whatever the options.
+/// the first writes the files it then rewrites.
 ///
 /// The fragments are durable and the store does not flush in the background, so it schedules no
 /// delayed flush and the test's flushes are the only writes. A delayed flush writes through a
@@ -5698,15 +5986,21 @@ async fn a_flush_that_fails_to_commit_its_level_keeps_the_store_claimed_until_on
     use lore_storage::immutable_store::ImmutableStore;
 
     let dir = lore_base::test_util::TempDir::new("is_failed_flush_");
-    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
-        .await
-        .unwrap();
+    let store = LocalImmutableStore::new(
+        Some(dir.to_path_buf()),
+        ImmutableStoreSettings {
+            initial_fan_out_level: lore_storage::local::fan_out::FAN_OUT_LEVEL_MAX,
+            ..quiet_settings()
+        },
+    )
+    .await
+    .unwrap();
     let lock = store.lock.clone().expect("a disk-backed store has a lock");
     let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
     store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
 
-    // A group's first flush commits its level through `level.pending`, after writing
-    // its buckets; a directory there fails the commit.
+    // A group at the full bucket level commits its first flush through `level.pending`, after
+    // writing its buckets; a directory there fails the commit.
     let root = store.path.clone().expect("a disk-backed store has a path");
     let mut group_path = root.as_path().join("index");
     lore_storage::local::fan_out::push_group_dir(&mut group_path, group_index);
@@ -8690,9 +8984,10 @@ mod obliteration {
 
     /// A fan-out commit that fails after writing its `level.pending` is one the next open's
     /// recovery completes, renaming its `.new` files over whatever is there. Until a flush rolls it
-    /// forward, nothing writes a bucket file outside it: here a group's first commit fails at one
-    /// rename, and an obliterate's tombstone in that bucket must survive the recovery rather than
-    /// be renamed over, bringing the zeroed payload back as live.
+    /// forward, nothing writes a bucket file outside it: here the commit fanning out a group its
+    /// first flush committed at level 1 fails at one rename, and an obliterate's tombstone in that
+    /// bucket must survive the recovery rather than be renamed over, bringing the zeroed payload
+    /// back as live.
     #[tokio::test]
     async fn a_commit_failing_after_its_pending_marker_is_rolled_forward_before_any_write() {
         let dir = lore_base::test_util::TempDir::new("is_commit_tail_fails_");
@@ -8708,8 +9003,15 @@ mod obliteration {
         let partition = Partition::from([0x7au8; 16]);
         let (group_index, payloads) = payloads_in_one_group(6);
         let mut addresses = vec![];
-        for payload in &payloads {
+        for (index, payload) in payloads.iter().enumerate() {
             addresses.push(put(&dyn_store, partition, payload).await);
+            if index == 1 {
+                dyn_store
+                    .clone()
+                    .flush(FlushOptions::default())
+                    .await
+                    .expect("flush at level 1");
+            }
         }
         let level = lore_storage::local::fan_out::level_for(1, payloads.len(), 2);
         let bucket = lore_storage::local::fan_out::bucket_index_for(&addresses[0].hash, level);
@@ -9591,8 +9893,9 @@ async fn a_failed_bucket_write_leaves_the_bucket_dirty() {
     assert!(!Path::new(&temporary).exists());
 }
 
-/// A fan-out commit that fails once a bucket's `.new` file is written leaves the bucket dirty,
-/// so that the next flush writes it again, and its payload reads back once the store reopens.
+/// A level commit that fails once a bucket's `.new` file is written leaves the bucket dirty, so
+/// that the next flush writes it again, and its payload reads back once the store reopens. The
+/// commit is the first of a group at the full bucket level, which commits in two phases.
 #[tokio::test]
 async fn a_failed_fan_out_commit_leaves_its_buckets_dirty() {
     use lore_storage::immutable_store::ImmutableStore;
@@ -9602,23 +9905,31 @@ async fn a_failed_fan_out_commit_leaves_its_buckets_dirty() {
     let (group_index, payloads) = payloads_in_one_group(1);
     let pending = format_bucket_path(&dir.join("immutable"), group_index, 0)
         .with_file_name(lore_storage::local::fan_out::LEVEL_PENDING_FILENAME);
+    let settings = || ImmutableStoreSettings {
+        initial_fan_out_level: lore_storage::local::fan_out::FAN_OUT_LEVEL_MAX,
+        ..client_settings()
+    };
     let address = {
-        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings())
             .await
             .unwrap();
         let address = put_payload(&store, partition, Context::default(), &payloads[0], false).await;
         std::fs::create_dir_all(&pending).unwrap();
         std::fs::write(pending.join("blocker"), b"x").unwrap();
 
+        let bucket = lore_storage::local::fan_out::bucket_index_for(
+            &address.hash,
+            lore_storage::local::fan_out::FAN_OUT_LEVEL_MAX,
+        );
         assert!(store.clone().flush(FlushOptions::default()).await.is_err());
-        assert!(store.group[group_index].dirty[0].load(atomic::Ordering::Relaxed));
+        assert!(store.group[group_index].dirty[bucket].load(atomic::Ordering::Relaxed));
 
         std::fs::remove_dir_all(&pending).unwrap();
         store.clone().flush(FlushOptions::default()).await.unwrap();
         address
     };
 
-    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings())
         .await
         .unwrap();
     assert_payloads_read_back(&store, partition, [(address, payloads[0].clone())]).await;
@@ -11930,45 +12241,6 @@ mod background_stamps {
         assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
         assert!(stamp_on_disk(&store, stamped, &payloads[1]).await > STALE_ACCESS);
         assert_eq!(flags(&store, stamped), (false, false));
-    }
-
-    /// **A fan-out commit of a delayed flush skips a bucket holding only access stamps at or past
-    /// the committed level**, which a group whose level no marker records holds once its buckets
-    /// are loaded from their files. The buckets are loaded from files, and the committed level is
-    /// then set directly to 0.
-    #[tokio::test]
-    async fn a_background_fan_out_commit_skips_a_bucket_holding_only_stamps_of_a_group_with_no_level_marker()
-     {
-        let dir = lore_base::test_util::TempDir::new("is_commit_unmarked_stamps_");
-        let payloads = two_buckets_of_one_group();
-        let [changed, stamped] = {
-            let (store, buckets) = written_with_stale_stamps(&dir, true, &payloads).await;
-            for group in store.group.iter() {
-                group.flush.lock().await.abort_all();
-            }
-            buckets
-        };
-        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings(true))
-            .await
-            .unwrap();
-        let group = &store.group[changed.0];
-        group.committed_level.store(0, atomic::Ordering::Relaxed);
-        store
-            .find(partition(), address_of(&payloads[1]))
-            .await
-            .unwrap();
-        assert_eq!(flags(&store, stamped), (false, true));
-        add_row(&store, &payloads[0]).await;
-
-        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), changed.0, Duration::ZERO).await;
-
-        assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
-        assert_eq!(entries_on_disk(&store, changed.0, changed.1).await, 2);
-        assert_eq!(
-            stamp_on_disk(&store, stamped, &payloads[1]).await,
-            STALE_ACCESS
-        );
-        assert_eq!(flags(&store, stamped), (false, true));
     }
 }
 
