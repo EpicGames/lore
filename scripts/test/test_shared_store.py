@@ -316,29 +316,25 @@ def test_create_repo_custom_non_default(new_lore_repo, scratch_dir, create_repo)
 
 
 @pytest.mark.smoke
-def test_create_repo_relative_path(
-    new_lore_repo, scratch_dir, create_repo, monkeypatch
-):
+def test_create_repo_relative_path(new_lore_repo, scratch_dir, create_repo):
     # Create a non-default shared store
     repo: Lore = new_lore_repo(create_repo=False)
     non_default_store_path = str(scratch_dir("non_default_store"))
-    try:
-        non_default_store_relative_path = os.path.relpath(
-            non_default_store_path, os.getcwd()
-        )
-    except ValueError:
-        pytest.skip("No relative path between test location and temp path location")
-        return
     repo.shared_store_create(repo.remote, non_default_store_path, make_default=False)
 
-    # Create a repo using the non-default shared store and verify it used the correct immutable store
+    # Work from a folder of the test's own, one level deeper than the repositories, so a relative
+    # path to the store exists on every platform and names the store from that folder alone
+    work = scratch_dir("relative_path_work", create=True) / "nested"
+    work.mkdir()
+    non_default_store_relative_path = os.path.relpath(non_default_store_path, work)
+
+    # Create a repo using the non-default shared store by its relative path, run from that folder,
+    # and verify it used the correct immutable store
     repo = create_repo(
         use_shared_store=True,
         shared_store_path=non_default_store_relative_path,
-        cwd=os.getcwd(),
+        cwd=str(work),
     )
-
-    monkeypatch.chdir(repo.path)
 
     non_default_store_path = per_url_store_path(non_default_store_path, repo.remote)
     non_default_immutable_store_bytes = verify_shared_store_repo(
