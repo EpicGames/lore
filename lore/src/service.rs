@@ -191,7 +191,8 @@ pub enum ServiceStopError {
 /// something holds it refuses the stop with `MountsBusy`, unless the global
 /// `force` argument is set, which detaches busy mounts lazily. Fails with
 /// `ServiceUnavailable` while a move of the external root holds the service
-/// socket.
+/// socket, and where the service closes the connection without answering, as a
+/// service of an earlier release or one that is stopping does.
 ///
 /// # Events
 ///

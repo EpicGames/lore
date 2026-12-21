@@ -207,28 +207,69 @@ fn a_service_that_closes_without_answering_refuses_the_call() {
     ));
 }
 
-/// A connection that the peer reset, as the OS may report a peer that closed it with this side's
-/// data unread.
-struct Reset;
+/// A connection whose every read fails with `self.0`.
+struct FailsWith(std::io::ErrorKind);
 
-impl std::io::Read for Reset {
+impl std::io::Read for FailsWith {
     fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
-        Err(std::io::ErrorKind::ConnectionReset.into())
+        Err(self.0.into())
     }
 }
 
+/// The kinds of I/O failure that find a connection closed by the peer, on a read or a write.
+const CLOSED_BY_PEER: [std::io::ErrorKind; 5] = [
+    std::io::ErrorKind::UnexpectedEof,
+    std::io::ErrorKind::BrokenPipe,
+    std::io::ErrorKind::ConnectionReset,
+    std::io::ErrorKind::ConnectionAborted,
+    std::io::ErrorKind::NotConnected,
+];
+
 /// A service of an older protocol closes the connection on a hello it can't read, with the call
-/// that follows the hello unread, which the OS may report as a reset.
+/// that follows the hello unread, which the OS may report as a reset. A read that finds the
+/// connection closed in any way the OS reports reads as closed.
 #[test]
 fn a_service_that_resets_the_connection_refuses_the_call() {
-    assert!(matches!(
-        blocking_read_answer(&mut Reset).expect("a reset connection must read as closed"),
-        Answer::Closed
-    ));
-    assert_eq!(
-        blocking_read_stop_result(&mut Reset).expect("a reset connection must read as closed"),
-        None
-    );
+    for kind in CLOSED_BY_PEER {
+        assert!(
+            matches!(
+                blocking_read_answer(&mut FailsWith(kind))
+                    .expect("a closed connection must read as closed"),
+                Answer::Closed
+            ),
+            "{kind:?}"
+        );
+        assert_eq!(
+            blocking_read_stop_result(&mut FailsWith(kind))
+                .expect("a closed connection must read as closed"),
+            None,
+            "{kind:?}"
+        );
+    }
+}
+
+/// A service that closes the connection partway through its answer, as one that exits between
+/// the writes of a frame does, leaves the request unanswered: the answer reads as closed.
+#[test]
+fn an_answer_cut_short_reads_as_closed() {
+    let hello = written(write_hello);
+    let result = written(|bytes| write_stop_result(bytes, 0, ""));
+    for cut in [1, hello.len() - 1] {
+        assert!(
+            matches!(
+                blocking_read_answer(&mut &hello[..cut]).expect("a cut answer must read"),
+                Answer::Closed
+            ),
+            "cut at {cut}"
+        );
+    }
+    for cut in [1, result.len() - 1] {
+        assert_eq!(
+            blocking_read_stop_result(&mut &result[..cut]).expect("a cut answer must read"),
+            None,
+            "cut at {cut}"
+        );
+    }
 }
 
 /// A service of another protocol answers in its own, as this one answers a client of another, so
@@ -362,8 +403,8 @@ fn a_client_fails_a_call_the_service_did_not_accept() {
             .expect_err("a call the service didn't accept must fail");
         assert!(error.is_service_unavailable(), "{error}");
     }
-    let error =
-        blocking_check_answer(&mut Reset, Ok(())).expect_err("a reset connection must fail");
+    let error = blocking_check_answer(&mut FailsWith(std::io::ErrorKind::ConnectionReset), Ok(()))
+        .expect_err("a reset connection must fail");
     assert!(error.is_service_unavailable(), "{error}");
 }
 
@@ -415,6 +456,120 @@ fn a_client_stop_reads_the_service_answer() {
     let error = blocking_request_stop(&mut Vec::new(), &mut [].as_slice(), false)
         .expect_err("an unanswered stop must fail");
     assert!(error.is_service_unavailable(), "{error}");
+}
+
+/// A connection that takes `accepted` writes, then fails each write after those with `kind`.
+struct FailsAfterWrites {
+    accepted: usize,
+    kind: std::io::ErrorKind,
+}
+
+impl std::io::Write for FailsAfterWrites {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let Some(left) = self.accepted.checked_sub(1) else {
+            return Err(self.kind.into());
+        };
+        self.accepted = left;
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A reader that fails the test where the stop reads an answer.
+struct MustNotRead;
+
+impl std::io::Read for MustNotRead {
+    fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+        panic!("the stop read an answer after its write failed");
+    }
+}
+
+/// A service that closes the connection before the client has written the whole stop fails the
+/// client's write of the rest: one that exited, before it reads any of the stop, or one of an older
+/// protocol, after it reads the first byte. Whichever way the OS reports the closed connection to
+/// the write, the stop fails with `ServiceUnavailable`, without a read for an answer the service
+/// sends only once it has read the whole stop.
+#[test]
+fn a_stop_whose_write_fails_on_a_closed_connection_is_unavailable() {
+    for kind in CLOSED_BY_PEER {
+        for accepted in [0, 1] {
+            let mut connection = FailsAfterWrites { accepted, kind };
+            let error = blocking_request_stop(&mut connection, &mut MustNotRead, false)
+                .expect_err("a stop the service closed the connection on must fail");
+            assert!(error.is_service_unavailable(), "{kind:?}: {error}");
+        }
+    }
+}
+
+/// A write that fails on a connection the service has not closed, as one short of memory does,
+/// fails the stop with the write's failure, without a read for an answer the service sends only
+/// once it has read the whole stop.
+#[test]
+fn a_stop_whose_write_fails_on_an_open_connection_gives_the_write_failure() {
+    let mut connection = FailsAfterWrites {
+        accepted: 1,
+        kind: std::io::ErrorKind::OutOfMemory,
+    };
+    let error = blocking_request_stop(&mut connection, &mut MustNotRead, false)
+        .expect_err("a stop whose write failed must fail");
+    assert!(error.is_internal(), "{error}");
+    let kinds: Vec<_> =
+        std::iter::successors(std::error::Error::source(&error), |&error| error.source())
+            .filter_map(|error| error.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind)
+            .collect();
+    assert_eq!(kinds, [std::io::ErrorKind::OutOfMemory], "{error}");
+}
+
+/// A stop written over a socket the service has closed fails with `ServiceUnavailable`, whatever
+/// the OS reports of the closed connection: closed before the client wrote, as by a service that
+/// exited, or closed with part of an earlier write unread, as by a service of an older protocol,
+/// which the OS may report as a reset.
+#[cfg(any(target_os = "windows", target_family = "unix"))]
+#[test]
+fn a_stop_over_a_socket_the_service_closed_is_unavailable() {
+    use std::io::Read;
+    use std::io::Write;
+
+    use lore::remote::network::UdsListener;
+    use lore::remote::network::UdsStream;
+
+    /// The name of a socket, whose claim lock is removed when the test ends, passed or failed.
+    struct Socket(String);
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            crate::test_util::remove_claim_lock(&self.0);
+        }
+    }
+
+    let socket = Socket(crate::test_util::socket_name("stop-closed"));
+    let listener = UdsListener::new(&socket.0).expect("listen on the socket");
+    for unread in [0, 2] {
+        let mut client = UdsStream::connect(&socket.0).expect("connect to the socket");
+        let mut service = listener.accept().expect("accept the connection");
+        if unread > 0 {
+            client
+                .writer()
+                .write_all(&vec![3; unread + 1])
+                .expect("write to the service");
+            service
+                .reader()
+                .read_exact(&mut [0; 1])
+                .expect("read the first byte");
+        }
+        drop(service);
+        let mut reader = client.try_clone().expect("clone the connection");
+        let error = blocking_request_stop(client.writer(), reader.reader(), false)
+            .expect_err("a stop over a closed connection must fail");
+        assert!(
+            error.is_service_unavailable(),
+            "{unread} bytes unread: {error}"
+        );
+    }
 }
 
 #[test]

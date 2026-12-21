@@ -10011,7 +10011,9 @@ pub type LoreServiceStopArgs = crate::service::LoreServiceStopArgs;
 /// cannot release because something holds it refuses the stop with `MountsBusy`,
 /// unless the global `force` argument is set, which detaches busy mounts lazily.
 /// Fails with error code 32 (service unavailable) while a move of the external
-/// directories holds the service socket.
+/// directories holds the service socket, and where the service closes the
+/// connection without answering, as a service of an earlier release or one that
+/// is stopping does.
 ///
 /// # Events
 ///

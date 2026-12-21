@@ -27,6 +27,7 @@ use crate::remote::message::UNANSWERED;
 use crate::remote::message::blocking_read_answer;
 use crate::remote::message::blocking_read_message;
 use crate::remote::message::blocking_read_stop_result;
+use crate::remote::message::closed_by_peer;
 use crate::remote::message::schemas_differ;
 use crate::remote::message::write_hello;
 use crate::remote::message::write_message;
@@ -231,37 +232,48 @@ fn blocking_check_answer<Reader: Read>(
              version 3; stop it with the `lore` it came from to use a service of the client's \
              build"
         ),
-        Answer::Closed => match sent {
-            Ok(()) => UNANSWERED.to_string(),
-            // Kept, as it tells a service that exited from one that closed on the hello.
-            Err(err) => {
-                let reason = format!("{UNANSWERED}; sending the call failed: {err}");
-                return Err(ServiceCallError::ServiceUnavailable(
-                    ServiceUnavailable { reason }.chain_err_from(err, "sending message"),
-                ));
-            }
-        },
+        Answer::Closed => return Err(unanswered(sent)),
     };
     Err(ServiceUnavailable { reason }.into())
 }
 
-/// Writes a request that the service stop and reads the status and message it answers with,
-/// failing with `ServiceUnavailable` where the service closes the connection without answering.
+/// The failure of a request whose service closed the connection without answering it:
+/// `ServiceUnavailable`, whose reason gives the failure of `sent`, the write of the request, where
+/// it failed.
+#[cold]
+fn unanswered(sent: Result<(), MessageError>) -> ServiceCallError {
+    let Err(err) = sent else {
+        return ServiceUnavailable {
+            reason: UNANSWERED.to_string(),
+        }
+        .into();
+    };
+    let reason = format!("{UNANSWERED}; sending the request failed: {err}");
+    ServiceCallError::ServiceUnavailable(
+        ServiceUnavailable { reason }.chain_err_from(err, "sending the request"),
+    )
+}
+
+/// Writes a request that the service stop and reads the status and message it answers with.
+/// Fails with `ServiceUnavailable` where the service closes the connection without answering,
+/// before the request is written whole or after, and with the write's failure where the write
+/// fails on a connection the service has not closed. A service answers a stop only once it has
+/// read the whole request, so no answer is read after a failed write.
 #[lore_macro::test_pub]
 fn blocking_request_stop<Writer: Write, Reader: Read>(
     writer: &mut Writer,
     reader: &mut Reader,
     force: bool,
 ) -> Result<(i32, String), ServiceCallError> {
-    write_stop(writer, force)
-        .and_then(|()| blocking_read_stop_result(reader))
+    if let Err(err) = write_stop(writer, force) {
+        if closed_by_peer(&err) {
+            return Err(unanswered(Err(err)));
+        }
+        return Err(err).forward::<ServiceCallError>("asking the service to stop");
+    }
+    blocking_read_stop_result(reader)
         .forward::<ServiceCallError>("asking the service to stop")?
-        .ok_or_else(|| {
-            ServiceUnavailable {
-                reason: UNANSWERED.to_string(),
-            }
-            .into()
-        })
+        .ok_or_else(|| unanswered(Ok(())))
 }
 
 /// Asks the service on `connection` to stop, with a request that a service of this protocol

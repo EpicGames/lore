@@ -126,7 +126,8 @@ pub(crate) fn blocking_read_opening<Reader: Read>(
 }
 
 /// Reads the service's answer to a hello, or [`Answer::Closed`] where the service closes the
-/// connection without one, or [`Answer::OtherProtocol`] where it answers in another protocol.
+/// connection before the whole answer, or [`Answer::OtherProtocol`] where it answers in another
+/// protocol.
 #[lore_macro::test_pub]
 pub(crate) fn blocking_read_answer<Reader: Read>(
     reader: &mut Reader,
@@ -137,7 +138,10 @@ pub(crate) fn blocking_read_answer<Reader: Read>(
     if protocol != MessageProtocol::V3 as u8 {
         return Ok(Answer::OtherProtocol(protocol));
     }
-    match read_frame(reader, false)? {
+    let Some(frame) = read_answer_frame(reader)? else {
+        return Ok(Answer::Closed);
+    };
+    match frame {
         (FrameKind::Hello, payload) => Ok(Answer::Hello(Schemas::from_payload(&payload)?)),
         (FrameKind::Refusal, payload) => Ok(Answer::Refusal(
             String::from_utf8_lossy(&payload).into_owned(),
@@ -153,8 +157,8 @@ pub(crate) const UNANSWERED: &str = "the Lore service closed the connection with
                                      that is stopping, does";
 
 /// Reads the status the service answers a stop with, and the message of its failure, or `None`
-/// where the service closed the connection without answering, for the reason [`UNANSWERED`]
-/// gives.
+/// where the service closed the connection before the whole answer, for the reason
+/// [`UNANSWERED`] gives.
 #[lore_macro::test_pub]
 pub(crate) fn blocking_read_stop_result<Reader: Read>(
     reader: &mut Reader,
@@ -163,7 +167,10 @@ pub(crate) fn blocking_read_stop_result<Reader: Read>(
         return Ok(None);
     };
     check_protocol(protocol)?;
-    match read_frame(reader, false)? {
+    let Some(frame) = read_answer_frame(reader)? else {
+        return Ok(None);
+    };
+    match frame {
         (FrameKind::StopResult, payload) => match payload.split_first_chunk::<4>() {
             Some((status, message)) => Ok(Some((
                 i32::from_le_bytes(*status),
@@ -275,28 +282,55 @@ fn write_frame<Writer: Write>(
 }
 
 /// Reads the byte a frame starts with, which names its protocol, or `None` when the peer has
-/// closed the connection. A connection reset before the byte counts as closed: the OS may report
-/// a reset where the peer closed the connection with data of this side unread, as a peer that
-/// can't read this side's protocol does.
+/// closed the connection, as [`closed_by_peer_kind`] tells.
 fn read_protocol<Reader: Read>(reader: &mut Reader) -> Result<Option<u8>, MessageError> {
     let mut protocol = [0; 1];
     match reader.read_exact(&mut protocol) {
         Ok(()) => Ok(Some(protocol[0])),
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::UnexpectedEof
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-            ) =>
-        {
-            Ok(None)
-        }
+        Err(error) if closed_by_peer_kind(error.kind()) => Ok(None),
         Err(error) => Err(MessageError::internal_with_context(
             error,
             "reading the protocol byte",
         )),
     }
+}
+
+/// Reads the rest of a frame that answers a request, after its protocol byte, as [`read_frame`]
+/// reads a control frame, or `None` where the peer closed the connection before the frame's end,
+/// as [`closed_by_peer`] tells.
+fn read_answer_frame<Reader: Read>(
+    reader: &mut Reader,
+) -> Result<Option<(FrameKind, Vec<u8>)>, MessageError> {
+    match read_frame(reader, false) {
+        Ok(frame) => Ok(Some(frame)),
+        Err(error) if closed_by_peer(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether a read or a write that failed with `kind` found the connection closed by the peer: a
+/// read that finds it ended, a write to it once closed, or either finding it reset, aborted or no
+/// longer connected. The OS may report a reset where the peer closed the connection with data of
+/// this side unread, as a peer that can't read this side's protocol does. This side never shuts
+/// down a connection it still reads or writes, so a broken pipe or a connection no longer
+/// connected is one the peer left.
+fn closed_by_peer_kind(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+    )
+}
+
+/// Whether `error`, the failure of a read or a write, found the connection closed by the peer, as
+/// [`closed_by_peer_kind`] tells of the I/O failure it holds.
+pub(crate) fn closed_by_peer(error: &MessageError) -> bool {
+    std::iter::successors(std::error::Error::source(error), |&error| error.source())
+        .filter_map(|error| error.downcast_ref::<std::io::Error>())
+        .any(|error| closed_by_peer_kind(error.kind()))
 }
 
 fn check_protocol(protocol: u8) -> Result<(), MessageError> {
