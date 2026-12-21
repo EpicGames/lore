@@ -8,6 +8,7 @@ use crate::event;
 use crate::interface::LoreString;
 use crate::lore::RepositoryId;
 use crate::lore_debug;
+use crate::lore_trace;
 use crate::protocol;
 
 /// One entry in a repository listing.
@@ -48,7 +49,7 @@ pub async fn list(url: &str, identity: &str) -> Result<(), RepositoryError> {
     lore_debug!("Got repository list with {} entries", list.len());
 
     for entry in list {
-        lore_debug!("{:?}", entry);
+        lore_trace!("{:?}", entry);
         event::LoreEvent::RepositoryListEntry(LoreRepositoryListEntryEventData {
             id: entry.id,
             name: entry.name.into(),

@@ -2589,7 +2589,7 @@ async fn stage_node_below(
     }
     node.sibling = 0;
 
-    lore_debug!(
+    lore_trace!(
         "Staging single path from node: {} : {:?}",
         relative_path.as_str(),
         node
@@ -2970,7 +2970,7 @@ async fn stage_delete_node(
         return Ok(None);
     }
 
-    lore_debug!("Stage delete of node {}", node_id);
+    lore_trace!("Stage delete of node {}", node_id);
     report_staged_delete(stats, &node, relative_path);
 
     let held_add = if node_flags.contains(NodeFlags::StagedMerge) {

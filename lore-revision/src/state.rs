@@ -2858,7 +2858,7 @@ impl State {
         block_count: usize,
         write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
     ) -> Result<(), StateError> {
-        lore_debug!("Serializing {} dirty blocks", block_dirty.len());
+        lore_trace!("Serializing {} dirty blocks", block_dirty.len());
         self.thread_unused_blocks(repository, block_dirty, block_count)
             .await?;
         let mut tasks: JoinSet<Result<(Address, usize), StateError>> = JoinSet::new();
@@ -13412,7 +13412,7 @@ pub async fn collect_fragments(
         vec![]
     };
     let diff_block_address_len = diff_block_address.len();
-    lore_debug!(
+    lore_trace!(
         "Collecting fragments, from blocks {from_len}, to blocks {to_len} -> {diff_block_address_len} diff",
     );
 
@@ -13499,7 +13499,7 @@ pub async fn collect_fragments(
     } else {
         vec![]
     };
-    lore_debug!(
+    lore_trace!(
         "Collecting fragments, from state {from_len}, to state new {to_len} -> {} new",
         new_state_address.len()
     );
@@ -13579,7 +13579,7 @@ pub async fn collect_fragments(
         } else {
             (vec![], JoinSet::new(), None)
         };
-    lore_debug!(
+    lore_trace!(
         "Collecting fragments, from file metadata {from_file_metadata_block_len} blocks, to file metadata new {to_file_metadata_block_len} blocks -> {} new blocks",
         new_file_metadata_block_address.len()
     );
@@ -13628,7 +13628,7 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected node block from {} diff -> {} new",
         diff_block_address_len,
         new_block_address.len(),
@@ -13644,13 +13644,13 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected name block from {} diff -> {} new",
         diff_block_address_len,
         new_name_address.len(),
     );
 
-    lore_debug!(
+    lore_trace!(
         "Collected file metadata blobs from {} blocks -> {} new",
         to_file_metadata_block_len,
         new_file_metadata_blob_address.len(),
@@ -13670,7 +13670,7 @@ pub async fn collect_fragments(
     fragments.append(&mut new_file_metadata_block_address);
     fragments.append(&mut new_file_metadata_blob_address);
 
-    lore_debug!("Collected {} new addresses from state", fragments.len());
+    lore_trace!("Collected {} new addresses from state", fragments.len());
 
     // Add branch metadata
     let branch_metadata_fragments = tracker
@@ -13719,7 +13719,7 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected {} new addresses from files",
         new_file_address.len()
     );
@@ -13737,7 +13737,7 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected {} new addresses from revision metadata",
         new_revision_metadata_address.len()
     );

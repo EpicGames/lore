@@ -675,7 +675,7 @@ pub(crate) async fn load_record_key<T, E: record::RecordError>(
     {
         Ok(value) if value.is_zero() => None,
         Ok(value) => {
-            lore_debug!("Load {function} of {id} repository {repository_id}: {value}");
+            lore_trace!("Load {function} of {id} repository {repository_id}: {value}");
             Some(value)
         }
         Err(err) if err.is_address_not_found() || err.is_payload_not_found() => None,
@@ -693,7 +693,7 @@ async fn mutable_store(
     value: Hash,
 ) -> Result<(), BranchError> {
     let (key, key_type) = mutable_key(repository.salt(), function, repository.id, branch);
-    lore_debug!(
+    lore_trace!(
         "Store {function} = {value} for branch {branch} repository {}",
         repository.id
     );

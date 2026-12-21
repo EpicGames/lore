@@ -55,6 +55,7 @@ use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_error;
+use crate::lore_trace;
 use crate::repository;
 use crate::repository::MountKind;
 use crate::repository::RepositoryContext;
@@ -3555,7 +3556,7 @@ async fn upload_revision_fragments(
         .await
         .forward::<PushError>("deserializing parent state")?;
 
-    lore_debug!(
+    lore_trace!(
         "Calculating new fragments from {} to {}",
         state_parent.revision(),
         state.revision()
