@@ -89,6 +89,7 @@ use lore_base::types::Partition;
 use lore_base::types::RepositoryId;
 use lore_base::types::ScopeId;
 use lore_revision::branch;
+use lore_revision::branch::BranchError;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::branch::push::MountPolicy;
 use lore_revision::branch::push::PushError;
@@ -923,7 +924,7 @@ pub(crate) async fn commit_tagged_on(
     parent: Hash,
     (key, value): (&str, LoreMetadata),
 ) -> Hash {
-    let (handle, _) = tree_with_new_file(store, repository, branch, parent, None).await;
+    let (handle, _) = tree_with_new_file(store, repository, branch, parent, None, 1).await;
     events_of("tagging the revision", |callback| {
         metadata_set(
             LoreGlobalArgs::default(),
@@ -940,9 +941,7 @@ pub(crate) async fn commit_tagged_on(
         )
     })
     .await;
-    let (status, committed) = commit_tree(handle).await;
-    assert_eq!(status, 0, "committing must succeed");
-    let revision = committed_revision(&committed).expect("the commit reports its revision");
+    let revision = commit_tree_revision(handle, commit_options(1, Hash::default())).await;
     close_tree(handle).await;
     revision
 }
@@ -963,12 +962,14 @@ pub(crate) async fn commit_named_on(
         parent,
         Some(name),
         Hash::default(),
+        1,
     )
     .await
 }
 
 /// Commits on `parent` as [`commit_on`] does, with `parent_other` as the second parent, and returns
-/// the merge revision's hash.
+/// the merge revision's hash. The merge holds the tree of `parent` and the new file, and nothing of
+/// `parent_other`.
 pub(crate) async fn commit_merge_on(
     store: LoreStore,
     repository: Partition,
@@ -976,11 +977,24 @@ pub(crate) async fn commit_merge_on(
     parent: Hash,
     parent_other: Hash,
 ) -> Hash {
-    commit_new_file_on(store, repository, branch, parent, None, parent_other).await
+    commit_new_file_on(store, repository, branch, parent, None, parent_other, 1).await
 }
 
-/// Commits a tree [`tree_with_new_file`] builds, with `parent_other` as the second parent where it
-/// isn't zero, and returns the revision's hash.
+/// Commits on `parent` as [`commit_merge_on`] does, to the local store of `store` alone, and returns
+/// the merge revision's hash.
+pub(crate) async fn commit_merge_locally_on(
+    store: LoreStore,
+    repository: Partition,
+    branch: BranchId,
+    parent: Hash,
+    parent_other: Hash,
+) -> Hash {
+    commit_new_file_on(store, repository, branch, parent, None, parent_other, 0).await
+}
+
+/// Commits a tree [`tree_with_new_file`] builds with `remote_write`, with `parent_other` as the
+/// second parent where it isn't zero, writing the revision to the remote of `store` where
+/// `remote_write` is set, and returns the revision's hash.
 async fn commit_new_file_on(
     store: LoreStore,
     repository: Partition,
@@ -988,11 +1002,11 @@ async fn commit_new_file_on(
     parent: Hash,
     name: Option<&str>,
     parent_other: Hash,
+    remote_write: u8,
 ) -> Hash {
-    let (handle, _) = tree_with_new_file(store, repository, branch, parent, name).await;
-    let (status, committed) = commit_tree_merging(handle, parent_other).await;
-    assert_eq!(status, 0, "committing must succeed");
-    let revision = committed_revision(&committed).expect("the commit reports its revision");
+    let (handle, _) =
+        tree_with_new_file(store, repository, branch, parent, name, remote_write).await;
+    let revision = commit_tree_revision(handle, commit_options(remote_write, parent_other)).await;
     close_tree(handle).await;
     revision
 }
@@ -1004,10 +1018,8 @@ async fn commit_file_on(
     branch: BranchId,
     parent: Hash,
 ) -> (Hash, Address) {
-    let (handle, address) = tree_with_new_file(store, repository, branch, parent, None).await;
-    let (status, committed) = commit_tree(handle).await;
-    assert_eq!(status, 0, "committing must succeed");
-    let revision = committed_revision(&committed).expect("the commit reports its revision");
+    let (handle, address) = tree_with_new_file(store, repository, branch, parent, None, 1).await;
+    let revision = commit_tree_revision(handle, commit_options(1, Hash::default())).await;
     close_tree(handle).await;
     (revision, address)
 }
@@ -1021,8 +1033,8 @@ pub(crate) async fn try_commit_on(
     branch: BranchId,
     parent: Hash,
 ) -> (i32, Hash) {
-    let (handle, _) = tree_with_new_file(store, repository, branch, parent, None).await;
-    let (status, committed) = commit_tree(handle).await;
+    let (handle, _) = tree_with_new_file(store, repository, branch, parent, None, 1).await;
+    let (status, committed) = commit_tree_with(handle, commit_options(1, Hash::default())).await;
     close_tree(handle).await;
     (status, committed_revision(&committed).unwrap_or_default())
 }
@@ -1036,20 +1048,26 @@ fn committed_revision(committed: &[LoreEvent]) -> Option<Hash> {
 }
 
 /// A tree loaded on `store` at `parent`, with one new file under the root, whose content is stored
-/// in `store` and no other file shares, and the `branch` metadata key naming `branch`, and the
-/// address of the file's content. The file is named `name`, or for its content where `name` is
-/// `None`, since adding a name the parent already holds fails.
+/// in `store`, and at its remote where `remote_write` is set, and no other file shares, and the
+/// `branch` metadata key naming `branch`, and the address of the file's content. The file is named
+/// `name`, or for its content where `name` is `None`, since adding a name the parent already holds
+/// fails.
 async fn tree_with_new_file(
     store: LoreStore,
     repository: Partition,
     branch: BranchId,
     parent: Hash,
     name: Option<&str>,
+    remote_write: u8,
 ) -> (LoreRevisionTree, Address) {
-    let file_id = uuid::Uuid::now_v7();
-    let name = name.map_or_else(|| file_id.simple().to_string(), str::to_string);
-    let content = file_id.as_bytes();
-    let address = put_content(store, repository, Context::from(file_id), content, 1, 0).await;
+    let handle = load_tree(store, repository, parent).await;
+    let address = add_new_file(store, repository, handle, name, remote_write).await;
+    name_branch(handle, branch).await;
+    (handle, address)
+}
+
+/// A tree loaded on `store` at `parent`.
+async fn load_tree(store: LoreStore, repository: Partition, parent: Hash) -> LoreRevisionTree {
     let loaded = events_of("loading the parent", |callback| {
         load(
             LoreGlobalArgs::default(),
@@ -1062,7 +1080,7 @@ async fn tree_with_new_file(
         )
     })
     .await;
-    let handle = loaded
+    loaded
         .iter()
         .find_map(|event| match event {
             LoreEvent::RevisionTreeLoaded(data) => Some(LoreRevisionTree {
@@ -1070,8 +1088,31 @@ async fn tree_with_new_file(
             }),
             _ => None,
         })
-        .expect("the load reports its handle");
+        .expect("the load reports its handle")
+}
 
+/// Adds to the tree of `handle` one new file under the root, whose content no other file shares,
+/// stored in `store` and, where `remote_write` is set, at its remote, and returns the address of
+/// the content. The file is named `name`, or for its content where `name` is `None`.
+async fn add_new_file(
+    store: LoreStore,
+    repository: Partition,
+    handle: LoreRevisionTree,
+    name: Option<&str>,
+    remote_write: u8,
+) -> Address {
+    let file_id = uuid::Uuid::now_v7();
+    let name = name.map_or_else(|| file_id.simple().to_string(), str::to_string);
+    let content = file_id.as_bytes();
+    let address = put_content(
+        store,
+        repository,
+        Context::from(file_id),
+        content,
+        remote_write,
+        0,
+    )
+    .await;
     events_of("adding a file", |callback| {
         add(
             LoreGlobalArgs::default(),
@@ -1084,6 +1125,11 @@ async fn tree_with_new_file(
         )
     })
     .await;
+    address
+}
+
+/// Sets the `branch` metadata key of the tree of `handle` to name `branch`.
+async fn name_branch(handle: LoreRevisionTree, branch: BranchId) {
     events_of("naming the branch", |callback| {
         metadata_set(
             LoreGlobalArgs::default(),
@@ -1100,19 +1146,55 @@ async fn tree_with_new_file(
         )
     })
     .await;
-    (handle, address)
 }
 
-/// The status and events of a commit of `handle`, which writes the revision to the remote of the
-/// tree's storage handle, if it has one.
-async fn commit_tree(handle: LoreRevisionTree) -> (i32, Vec<LoreEvent>) {
-    commit_tree_merging(handle, Hash::default()).await
+/// Commits `count` revisions on `branch`, each on the one before, from `parent`, through one
+/// revision tree on `store`, to its local store alone, and returns the last. Each adds one new file
+/// under the root, whose content no other file shares. Where [`commit_on`] writes each revision to
+/// the remote as it commits it, these reach the remote with a push of the branch.
+pub(crate) async fn commit_line_locally_on(
+    store: LoreStore,
+    repository: Partition,
+    branch: BranchId,
+    parent: Hash,
+    count: usize,
+) -> Hash {
+    let handle = load_tree(store, repository, parent).await;
+    name_branch(handle, branch).await;
+    let mut latest = parent;
+    for _ in 0..count {
+        add_new_file(store, repository, handle, None, 0).await;
+        latest = commit_tree_revision(handle, commit_options(0, Hash::default())).await;
+    }
+    close_tree(handle).await;
+    latest
 }
 
-/// [`commit_tree`] with `parent_other` as the second parent, zero for none.
-async fn commit_tree_merging(
+/// The options of a commit that writes the revision to the remote of the tree's storage handle
+/// where `remote_write` is set and it has one, with `parent_other` as the second parent, zero for
+/// none.
+fn commit_options(remote_write: u8, parent_other: Hash) -> LoreRevisionTreeCommitOptions {
+    LoreRevisionTreeCommitOptions {
+        remote_write,
+        parent_other,
+    }
+}
+
+/// Commits the tree of `handle` with `options`, asserts that committing succeeds, and returns the
+/// revision.
+async fn commit_tree_revision(
     handle: LoreRevisionTree,
-    parent_other: Hash,
+    options: LoreRevisionTreeCommitOptions,
+) -> Hash {
+    let (status, committed) = commit_tree_with(handle, options).await;
+    assert_eq!(status, 0, "committing must succeed");
+    committed_revision(&committed).expect("committing reports the revision")
+}
+
+/// The status and events of committing the tree of `handle` with `options`.
+async fn commit_tree_with(
+    handle: LoreRevisionTree,
+    options: LoreRevisionTreeCommitOptions,
 ) -> (i32, Vec<LoreEvent>) {
     status_and_events_of(|callback| {
         commit(
@@ -1120,10 +1202,7 @@ async fn commit_tree_merging(
             LoreRevisionTreeCommitArgs {
                 id: 1,
                 handle,
-                options: LoreRevisionTreeCommitOptions {
-                    remote_write: 1,
-                    parent_other,
-                },
+                options,
             },
             callback,
         )
@@ -1515,17 +1594,51 @@ pub(crate) async fn local_value(f: &Fixture, function: &str, branch: BranchId) -
 }
 
 /// Stores `latest`, the local latest of `branch`, as its latest status in the local store of `f`'s
-/// handle, which records the local latest divergent.
+/// handle where no status is recorded, which records the local latest divergent.
 pub(crate) async fn record_divergent(f: &Fixture, branch: BranchId, latest: Hash) {
-    in_client(branch::mutable_try_store(
-        local_writer(f),
+    in_client(store_latest_status(local_writer(f), branch, latest))
+        .await
+        .expect("records the latest divergent");
+}
+
+/// Records the latest of `branch` in the instance at `dir` divergent, as [`record_divergent`]
+/// records it, in a write call on the instance: the state an instance is left in where the remote
+/// holds its latest but no push of the instance recorded that.
+pub(crate) async fn record_instance_divergent(dir: &Path, branch: BranchId) {
+    let globals = LoreGlobalArgs {
+        repository_path: dir.into(),
+        ..graph_globals()
+    };
+    events_of("recording the instance's latest divergent", |callback| {
+        lore::call::repository_call_write(
+            globals,
+            callback,
+            branch,
+            record_instance_divergent,
+            |instance, _token, branch| async move {
+                let latest = branch::load_latest(instance.clone(), branch).await?;
+                store_latest_status(instance, branch, latest).await
+            },
+        )
+    })
+    .await;
+}
+
+/// Stores `latest`, the local latest of `branch`, as its latest status in the store of `context`
+/// where no status is recorded, which records the local latest divergent.
+async fn store_latest_status(
+    context: Arc<RepositoryContext>,
+    branch: BranchId,
+    latest: Hash,
+) -> Result<Hash, BranchError> {
+    branch::mutable_try_store(
+        context,
         branch::LATEST_STATUS,
         branch,
         Hash::default(),
         latest,
-    ))
+    )
     .await
-    .expect("records the latest divergent");
 }
 
 /// The latest of `branch` of `repository` that a [`mutable_load`] of its latest key reads, through
