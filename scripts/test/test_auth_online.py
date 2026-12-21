@@ -1564,12 +1564,14 @@ class TestForwardedRepositoryGetWithAuth:
     check for these probes is the target's."""
 
     @pytest.fixture(scope="class")
-    def server_hostname(self, request):
+    @classmethod
+    def server_hostname(cls, request):
         return request.config.getoption("--lore-server-hostname")
 
     @pytest.fixture(scope="class")
+    @classmethod
     def target_server(
-        self,
+        cls,
         request,
         tmp_path_factory,
         auth_env,
@@ -1608,8 +1610,9 @@ class TestForwardedRepositoryGetWithAuth:
             log_fd.close()
 
     @pytest.fixture(scope="class")
+    @classmethod
     def origin_server(
-        self,
+        cls,
         request,
         tmp_path_factory,
         auth_env,

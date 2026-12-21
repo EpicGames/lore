@@ -10,8 +10,21 @@ if os.name == "nt":
     removed = [path for path in split if not path.lower().endswith(r"git\usr\bin")]
     os.environ["PATH"] = os.pathsep.join(removed)
 
+# `-D warnings` denies rustc's and clippy's warnings in the workspace's members. `build.warnings`
+# denies every lint warning, cargo's own lints such as `unused_dependencies` among them, of every
+# package built from a path: the members and the crates under `vendor/`.
 result = subprocess.run(
-    ["cargo", "clippy", "--all-targets", "--", "-D", "warnings", "--no-deps"]
+    [
+        "cargo",
+        "clippy",
+        "--all-targets",
+        "--config",
+        'build.warnings="deny"',
+        "--",
+        "-D",
+        "warnings",
+        "--no-deps",
+    ]
 )
 
 exit(result.returncode)

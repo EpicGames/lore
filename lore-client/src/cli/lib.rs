@@ -33,3 +33,6 @@ mod util;
 pub mod util;
 
 pub use client_main::client_main;
+// Names the workspace-hack crate, which sets the features of the workspace's dependencies
+// (scripts/workspace-hack/generate.py), so that cargo counts the dependency as used.
+use lore_workspace_hack as _;

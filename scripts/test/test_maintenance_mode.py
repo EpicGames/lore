@@ -173,7 +173,8 @@ class TestMaintenanceModePublic:
     """Maintenance mode with no internal endpoints enabled (the default config)."""
 
     @pytest.fixture(scope="class")
-    def maintenance_server_config(self, request, tmp_path_factory):
+    @classmethod
+    def maintenance_server_config(cls, request, tmp_path_factory):
         shared_port = allocate_free_port()
         ports = {
             "quic": shared_port,
@@ -188,9 +189,8 @@ class TestMaintenanceModePublic:
         return server_root, server_env, ports
 
     @pytest.fixture(scope="class")
-    def maintenance_server(
-        self, maintenance_server_config, lore_server_executable_path
-    ):
+    @classmethod
+    def maintenance_server(cls, maintenance_server_config, lore_server_executable_path):
         server_root, server_env, _ = maintenance_server_config
         server_proc, log_path, log_fd = _launch_maintenance_server(
             server_root, server_env, lore_server_executable_path
@@ -271,7 +271,8 @@ class TestMaintenanceModeGrpcInternal:
     """
 
     @pytest.fixture(scope="class")
-    def maintenance_server_config(self, request, tmp_path_factory):
+    @classmethod
+    def maintenance_server_config(cls, request, tmp_path_factory):
         shared_port = allocate_free_port()
         ports = {
             "quic": shared_port,
@@ -289,9 +290,8 @@ class TestMaintenanceModeGrpcInternal:
         return server_root, server_env, ports
 
     @pytest.fixture(scope="class")
-    def maintenance_server(
-        self, maintenance_server_config, lore_server_executable_path
-    ):
+    @classmethod
+    def maintenance_server(cls, maintenance_server_config, lore_server_executable_path):
         server_root, server_env, _ = maintenance_server_config
         server_proc, log_path, log_fd = _launch_maintenance_server(
             server_root, server_env, lore_server_executable_path
@@ -345,7 +345,8 @@ class TestMaintenanceModeQuicInternal:
     """
 
     @pytest.fixture(scope="class")
-    def maintenance_server_config(self, request, tmp_path_factory):
+    @classmethod
+    def maintenance_server_config(cls, request, tmp_path_factory):
         shared_port = allocate_free_port()
         ports = {
             "quic": shared_port,
@@ -363,9 +364,8 @@ class TestMaintenanceModeQuicInternal:
         return server_root, server_env, ports
 
     @pytest.fixture(scope="class")
-    def maintenance_server(
-        self, maintenance_server_config, lore_server_executable_path
-    ):
+    @classmethod
+    def maintenance_server(cls, maintenance_server_config, lore_server_executable_path):
         server_root, server_env, _ = maintenance_server_config
         server_proc, log_path, log_fd = _launch_maintenance_server(
             server_root, server_env, lore_server_executable_path

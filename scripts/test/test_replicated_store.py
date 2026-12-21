@@ -49,8 +49,9 @@ def ensure_fragment_exists_output(wants_exists: bool, json_output: str):
 @pytest.mark.xdist_group("replicated_store")
 class TestReplicatedStore:
     @pytest.fixture(scope="class")
+    @classmethod
     def lore_local_server_2_config(
-        self, request, tmp_path_factory, lore_main_server_ports
+        cls, request, tmp_path_factory, lore_main_server_ports
     ):
         # QUIC and GRPC share one port by convention (UDP vs TCP; no collision)
         shared_port = allocate_free_port()
@@ -94,8 +95,9 @@ class TestReplicatedStore:
         return new_server_root, server_2_env
 
     @pytest.fixture(scope="class")
+    @classmethod
     def lore_server_with_replicated_store(
-        self, lore_local_server_2_config, lore_server_executable_path
+        cls, lore_local_server_2_config, lore_server_executable_path
     ):
         """
         Runs a loreserver that delegates store operations to the main lore server

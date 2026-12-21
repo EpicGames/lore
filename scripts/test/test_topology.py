@@ -71,8 +71,9 @@ class TestTopology:
     """
 
     @pytest.fixture(scope="class")
+    @classmethod
     def lore_local_server_2_config(
-        self, request, tmp_path_factory, lore_main_server_ports
+        cls, request, tmp_path_factory, lore_main_server_ports
     ):
         # QUIC and GRPC share one port by convention (UDP vs TCP; no collision)
         shared_port = allocate_free_port()
@@ -130,8 +131,9 @@ class TestTopology:
         return new_server_root, server_2_env
 
     @pytest.fixture(scope="class")
+    @classmethod
     def lore_local_server_3_config(
-        self, request, tmp_path_factory, lore_main_server_ports
+        cls, request, tmp_path_factory, lore_main_server_ports
     ):
         # QUIC and GRPC share one port by convention (UDP vs TCP; no collision)
         shared_port = allocate_free_port()
@@ -188,8 +190,9 @@ class TestTopology:
         return new_server_root, server_3_env
 
     @pytest.fixture(scope="class")
+    @classmethod
     def lore_server_with_no_read_replicas(
-        self, lore_local_server_2_config, lore_server_executable_path
+        cls, lore_local_server_2_config, lore_server_executable_path
     ):
         """
         Runs a loreserver locally that write replicates to the main server
@@ -207,8 +210,9 @@ class TestTopology:
         server_log_fd.close()
 
     @pytest.fixture(scope="class")
+    @classmethod
     def lore_server_with_read_replicas(
-        self, lore_local_server_3_config, lore_server_executable_path
+        cls, lore_local_server_3_config, lore_server_executable_path
     ):
         """
         Runs a loreserver locally that read and write replicates to the main server
@@ -458,7 +462,8 @@ class TestCompositeTopology:
     """
 
     @pytest.fixture(scope="class")
-    def other_region_server_config(self, request, tmp_path_factory):
+    @classmethod
+    def other_region_server_config(cls, request, tmp_path_factory):
         """Config for a standalone server that acts as the OtherRegion peer."""
         shared_port = allocate_free_port()
         ports = {
@@ -470,8 +475,9 @@ class TestCompositeTopology:
         return generate_server_config(request, tmp_path_factory, ports), ports
 
     @pytest.fixture(scope="class")
+    @classmethod
     def other_region_server(
-        self, other_region_server_config, lore_server_executable_path
+        cls, other_region_server_config, lore_server_executable_path
     ):
         """Launches the other-region server."""
         (server_root, server_env), _ports = other_region_server_config
@@ -487,8 +493,9 @@ class TestCompositeTopology:
         server_log_fd.close()
 
     @pytest.fixture(scope="class")
+    @classmethod
     def composite_server_config(
-        self,
+        cls,
         request,
         tmp_path_factory,
         lore_main_server_ports,
@@ -564,7 +571,8 @@ class TestCompositeTopology:
         return new_server_root, server_env
 
     @pytest.fixture(scope="class")
-    def composite_server(self, composite_server_config, lore_server_executable_path):
+    @classmethod
+    def composite_server(cls, composite_server_config, lore_server_executable_path):
         """Launches the composite topology server."""
         (server_root, server_env) = composite_server_config
         server_proc, server_log_path, server_log_fd = launch_lore_server(

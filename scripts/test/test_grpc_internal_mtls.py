@@ -188,7 +188,8 @@ class TestGrpcInternalMtls:
     """
 
     @pytest.fixture(scope="class")
-    def pki(self, request, tmp_path_factory):
+    @classmethod
+    def pki(cls, request, tmp_path_factory):
         # Class-scoped, so it cannot use the function-scoped scratch_dir; the
         # certificates are removed with the class instead, once the servers
         # using them have been torn down.
@@ -198,7 +199,8 @@ class TestGrpcInternalMtls:
         return _generate_pki(pki_dir)
 
     @pytest.fixture(scope="class")
-    def mtls_server_config(self, request, tmp_path_factory, pki):
+    @classmethod
+    def mtls_server_config(cls, request, tmp_path_factory, pki):
         shared_port = allocate_free_port()
         ports = {
             "quic": shared_port,
@@ -226,7 +228,8 @@ class TestGrpcInternalMtls:
         return server_root, server_env, ports
 
     @pytest.fixture(scope="class")
-    def mtls_server(self, mtls_server_config, lore_server_executable_path):
+    @classmethod
+    def mtls_server(cls, mtls_server_config, lore_server_executable_path):
         server_root, server_env, ports = mtls_server_config
         server_proc, log_path, log_fd = launch_lore_server(
             server_root, server_env, lore_server_executable_path

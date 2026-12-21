@@ -67,7 +67,8 @@ class TestLocalStoreWarnings:
     """One server start, both warnings read back out of its log."""
 
     @pytest.fixture(scope="class")
-    def store_directory(self, request):
+    @classmethod
+    def store_directory(cls, request):
         """A store directory under the system temporary directory.
 
         Not `tmp_path_factory`: CI sets `--basetemp=/dev/shm/lore-smoke`, which
@@ -79,8 +80,9 @@ class TestLocalStoreWarnings:
             shutil.rmtree(path, ignore_errors=True)
 
     @pytest.fixture(scope="class")
+    @classmethod
     def server_log_path(
-        self, request, tmp_path_factory, store_directory, lore_server_executable_path
+        cls, request, tmp_path_factory, store_directory, lore_server_executable_path
     ):
         shared_port = allocate_free_port()
         ports = {
@@ -173,7 +175,8 @@ class TestUnconfiguredLocalStore:
     """A server the configuration names no store path for."""
 
     @pytest.fixture(scope="class")
-    def temp_root(self, request):
+    @classmethod
+    def temp_root(cls, request):
         """The temporary directory the server generates its store path under.
 
         Supplied through the environment so the generated path lands somewhere
@@ -185,8 +188,9 @@ class TestUnconfiguredLocalStore:
             shutil.rmtree(path, ignore_errors=True)
 
     @pytest.fixture(scope="class")
+    @classmethod
     def server_log_path(
-        self, request, tmp_path_factory, temp_root, lore_server_executable_path
+        cls, request, tmp_path_factory, temp_root, lore_server_executable_path
     ):
         shared_port = allocate_free_port()
         ports = {

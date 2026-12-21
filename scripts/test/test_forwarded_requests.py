@@ -208,7 +208,8 @@ class TestForwardedBranch:
     """
 
     @pytest.fixture(scope="class")
-    def server_1_config(self, request, tmp_path_factory):
+    @classmethod
+    def server_1_config(cls, request, tmp_path_factory):
         """
         Config for Server 1: the delegation *target*. Its internal gRPC server
         is enabled without mTLS so Server 2 can reach it over plain HTTP/2.
@@ -229,7 +230,8 @@ class TestForwardedBranch:
         return server_root, server_env
 
     @pytest.fixture(scope="class")
-    def server_1(self, server_1_config, lore_server_executable_path):
+    @classmethod
+    def server_1(cls, server_1_config, lore_server_executable_path):
         """Launches Server 1 and tears it down after the class finishes."""
         server_root, server_env = server_1_config
         server_proc, log_path, log_fd = launch_lore_server(
@@ -242,7 +244,8 @@ class TestForwardedBranch:
         log_fd.close()
 
     @pytest.fixture(scope="class")
-    def server_2_config(self, request, tmp_path_factory, server_1_config):
+    @classmethod
+    def server_2_config(cls, request, tmp_path_factory, server_1_config):
         """
         Config for Server 2: the delegation *source*. Its local.toml is extended
         with the forwarded_requests block that tells it to forward operations
@@ -280,7 +283,8 @@ class TestForwardedBranch:
         return server_root, server_env
 
     @pytest.fixture(scope="class")
-    def server_2(self, server_2_config, server_1, lore_server_executable_path):
+    @classmethod
+    def server_2(cls, server_2_config, server_1, lore_server_executable_path):
         """
         Launches Server 2 and tears it down after the class finishes.
         Depends on server_1 so that Server 1's internal gRPC port is ready
@@ -428,7 +432,8 @@ class TestForwardedRepositoryCreate:
     """
 
     @pytest.fixture(scope="class")
-    def server_1_config(self, request, tmp_path_factory):
+    @classmethod
+    def server_1_config(cls, request, tmp_path_factory):
         """
         Config for Server 1: the delegation *target*. Its internal gRPC server
         is enabled without mTLS so Server 2 can reach it over plain HTTP/2.
@@ -448,7 +453,8 @@ class TestForwardedRepositoryCreate:
         return server_root, server_env
 
     @pytest.fixture(scope="class")
-    def server_1(self, server_1_config, lore_server_executable_path):
+    @classmethod
+    def server_1(cls, server_1_config, lore_server_executable_path):
         """Launches Server 1 and tears it down after the class finishes."""
         server_root, server_env = server_1_config
         server_proc, log_path, log_fd = launch_lore_server(
@@ -461,7 +467,8 @@ class TestForwardedRepositoryCreate:
         log_fd.close()
 
     @pytest.fixture(scope="class")
-    def server_2_config(self, request, tmp_path_factory, server_1_config):
+    @classmethod
+    def server_2_config(cls, request, tmp_path_factory, server_1_config):
         """
         Config for Server 2: the delegation *source*. Its local.toml is extended
         with the forwarded_requests block that tells it to forward RepositoryCreate
@@ -495,7 +502,8 @@ class TestForwardedRepositoryCreate:
         return server_root, server_env
 
     @pytest.fixture(scope="class")
-    def server_2(self, server_2_config, server_1, lore_server_executable_path):
+    @classmethod
+    def server_2(cls, server_2_config, server_1, lore_server_executable_path):
         """
         Launches Server 2 and tears it down after the class finishes.
         Depends on server_1 so that Server 1's internal gRPC port is ready
@@ -586,11 +594,13 @@ class TestForwardedRepositoryGet:
     """
 
     @pytest.fixture(scope="class")
-    def server_1_config(self, request, tmp_path_factory):
+    @classmethod
+    def server_1_config(cls, request, tmp_path_factory):
         return delegation_target_config(request, tmp_path_factory)
 
     @pytest.fixture(scope="class")
-    def server_1(self, server_1_config, lore_server_executable_path):
+    @classmethod
+    def server_1(cls, server_1_config, lore_server_executable_path):
         server_root, server_env = server_1_config
         server_proc, log_path, log_fd = launch_lore_server(
             server_root, server_env, lore_server_executable_path
@@ -602,13 +612,15 @@ class TestForwardedRepositoryGet:
         log_fd.close()
 
     @pytest.fixture(scope="class")
-    def server_2_config(self, request, tmp_path_factory, server_1_config):
+    @classmethod
+    def server_2_config(cls, request, tmp_path_factory, server_1_config):
         return delegation_source_config(
             request, tmp_path_factory, server_1_config, ["repository_get"]
         )
 
     @pytest.fixture(scope="class")
-    def server_2(self, server_2_config, server_1, lore_server_executable_path):
+    @classmethod
+    def server_2(cls, server_2_config, server_1, lore_server_executable_path):
         """
         Depends on server_1 so the target's internal gRPC port is ready before
         Server 2 starts. Server 2 connects to its peer while starting up and
@@ -710,11 +722,13 @@ class TestForwardedLocks:
     """
 
     @pytest.fixture(scope="class")
-    def server_1_config(self, request, tmp_path_factory):
+    @classmethod
+    def server_1_config(cls, request, tmp_path_factory):
         return delegation_target_config(request, tmp_path_factory)
 
     @pytest.fixture(scope="class")
-    def server_1(self, server_1_config, lore_server_executable_path):
+    @classmethod
+    def server_1(cls, server_1_config, lore_server_executable_path):
         server_root, server_env = server_1_config
         server_proc, log_path, log_fd = launch_lore_server(
             server_root, server_env, lore_server_executable_path
@@ -724,7 +738,8 @@ class TestForwardedLocks:
         log_fd.close()
 
     @pytest.fixture(scope="class")
-    def server_2_config(self, request, tmp_path_factory, server_1_config):
+    @classmethod
+    def server_2_config(cls, request, tmp_path_factory, server_1_config):
         return delegation_source_config(
             request,
             tmp_path_factory,
@@ -733,7 +748,8 @@ class TestForwardedLocks:
         )
 
     @pytest.fixture(scope="class")
-    def server_2(self, server_2_config, server_1, lore_server_executable_path):
+    @classmethod
+    def server_2(cls, server_2_config, server_1, lore_server_executable_path):
         """
         Depends on server_1 so the target's internal gRPC port is ready before
         Server 2 starts. Server 2 connects to its peer while starting up and
@@ -887,13 +903,15 @@ class TestForwardedUnlockChecksOwnership:
     """
 
     @pytest.fixture(scope="class")
-    def server_1_config(self, request, tmp_path_factory):
+    @classmethod
+    def server_1_config(cls, request, tmp_path_factory):
         server_root, server_env = delegation_target_config(request, tmp_path_factory)
         server_env["LORE__SERVER__TRUST_UNSIGNED_IDENTITY"] = "true"
         return server_root, server_env
 
     @pytest.fixture(scope="class")
-    def server_1(self, server_1_config, lore_server_executable_path):
+    @classmethod
+    def server_1(cls, server_1_config, lore_server_executable_path):
         server_root, server_env = server_1_config
         server_proc, log_path, log_fd = launch_lore_server(
             server_root, server_env, lore_server_executable_path
@@ -905,7 +923,8 @@ class TestForwardedUnlockChecksOwnership:
         log_fd.close()
 
     @pytest.fixture(scope="class")
-    def server_2_config(self, request, tmp_path_factory, server_1_config):
+    @classmethod
+    def server_2_config(cls, request, tmp_path_factory, server_1_config):
         server_root, server_env = delegation_source_config(
             request, tmp_path_factory, server_1_config, ["lock_query", "lock_unlock"]
         )
@@ -913,7 +932,8 @@ class TestForwardedUnlockChecksOwnership:
         return server_root, server_env
 
     @pytest.fixture(scope="class")
-    def server_2(self, server_2_config, server_1, lore_server_executable_path):
+    @classmethod
+    def server_2(cls, server_2_config, server_1, lore_server_executable_path):
         """
         Depends on server_1 so the target's internal gRPC port is ready before
         Server 2 starts. Server 2 connects to its peer while starting up and
@@ -1004,11 +1024,13 @@ class TestForwardedRequestUnreachablePeer:
     """
 
     @pytest.fixture(scope="class")
-    def server_1_config(self, request, tmp_path_factory):
+    @classmethod
+    def server_1_config(cls, request, tmp_path_factory):
         return delegation_target_config(request, tmp_path_factory)
 
     @pytest.fixture(scope="class")
-    def server_1(self, server_1_config, lore_server_executable_path):
+    @classmethod
+    def server_1(cls, server_1_config, lore_server_executable_path):
         server_root, server_env = server_1_config
         server_proc, log_path, log_fd = launch_lore_server(
             server_root, server_env, lore_server_executable_path
@@ -1021,13 +1043,15 @@ class TestForwardedRequestUnreachablePeer:
         log_fd.close()
 
     @pytest.fixture(scope="class")
-    def server_2_config(self, request, tmp_path_factory, server_1_config):
+    @classmethod
+    def server_2_config(cls, request, tmp_path_factory, server_1_config):
         return delegation_source_config(
             request, tmp_path_factory, server_1_config, ["repository_get"]
         )
 
     @pytest.fixture(scope="class")
-    def server_2(self, server_2_config, server_1, lore_server_executable_path):
+    @classmethod
+    def server_2(cls, server_2_config, server_1, lore_server_executable_path):
         server_root, server_env = server_2_config
         server_proc, log_path, log_fd = launch_lore_server(
             server_root, server_env, lore_server_executable_path

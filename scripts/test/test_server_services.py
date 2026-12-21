@@ -147,7 +147,8 @@ class TestThinClientServices:
     """Run a thin server beside the unrestricted main server."""
 
     @pytest.fixture(scope="class")
-    def thin_ports(self):
+    @classmethod
+    def thin_ports(cls):
         # QUIC and gRPC share one port by convention (UDP vs TCP). QUIC is
         # disabled here, so the entry only satisfies the config generator.
         shared_port = allocate_free_port()
@@ -159,8 +160,9 @@ class TestThinClientServices:
         }
 
     @pytest.fixture(scope="class")
+    @classmethod
     def thin_server(
-        self, request, tmp_path_factory, thin_ports, lore_server_executable_path
+        cls, request, tmp_path_factory, thin_ports, lore_server_executable_path
     ):
         server_root, server_env = generate_server_config(
             request, tmp_path_factory, thin_ports
@@ -172,15 +174,18 @@ class TestThinClientServices:
         )
 
     @pytest.fixture(scope="class")
-    def thin_target(self, thin_ports):
+    @classmethod
+    def thin_target(cls, thin_ports):
         return f"127.0.0.1:{thin_ports['grpc']}"
 
     @pytest.fixture(scope="class")
-    def full_target(self, lore_main_server_ports):
+    @classmethod
+    def full_target(cls, lore_main_server_ports):
         return f"127.0.0.1:{lore_main_server_ports['grpc']}"
 
     @pytest.fixture(scope="class")
-    def thin_services_in_effect(self, thin_server, thin_target):
+    @classmethod
+    def thin_services_in_effect(cls, thin_server, thin_target):
         require_thin_services(thin_target)
 
     @pytest.mark.parametrize("method", REGISTERED_BY_THIN)
@@ -221,7 +226,8 @@ class TestThinClientServesData:
     """
 
     @pytest.fixture(scope="class")
-    def thin_ports(self):
+    @classmethod
+    def thin_ports(cls):
         shared_port = allocate_free_port()
         return {
             "quic": shared_port,
@@ -231,8 +237,9 @@ class TestThinClientServesData:
         }
 
     @pytest.fixture(scope="class")
+    @classmethod
     def thin_server(
-        self,
+        cls,
         request,
         tmp_path_factory,
         thin_ports,
@@ -282,15 +289,18 @@ class TestThinClientServesData:
         )
 
     @pytest.fixture(scope="class")
-    def thin_target(self, thin_ports):
+    @classmethod
+    def thin_target(cls, thin_ports):
         return f"127.0.0.1:{thin_ports['grpc']}"
 
     @pytest.fixture(scope="class")
-    def full_target(self, lore_main_server_ports):
+    @classmethod
+    def full_target(cls, lore_main_server_ports):
         return f"127.0.0.1:{lore_main_server_ports['grpc']}"
 
     @pytest.fixture(scope="class")
-    def thin_services_in_effect(self, thin_server, thin_target):
+    @classmethod
+    def thin_services_in_effect(cls, thin_server, thin_target):
         require_thin_services(thin_target)
 
     @pytest.fixture

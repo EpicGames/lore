@@ -14481,8 +14481,8 @@ impl ListsSeen {
     }
 
     /// The deepest depth a reference reached the list at `address` at, where one has.
-    #[lore_macro::test_pub]
-    fn depth_of(&self, address: Address) -> Option<u8> {
+    #[cfg(feature = "test-util")]
+    pub fn depth_of(&self, address: Address) -> Option<u8> {
         self.0.lock().get(&address).map(|seen| seen.depth)
     }
 }
