@@ -105,13 +105,7 @@ PROC_MACRO_ALLOWED = {
 # Features the tests layer leaves off a crate's test build, by crate and package, because that
 # crate's tests need them off. Each entry names why. The crate's test build then compiles the
 # package, and every crate above it, separately from the workspace's test build.
-TESTS_KEPT_OFF = {
-    # lore-aws's `test-util` swaps its S3 and DynamoDB facades for mocks, and the workspace's
-    # `cargo test` turns it on for lore-aws's own tests. lore-integration-tests drives the real
-    # services, so `tests/integration.rs` refuses to compile while
-    # `lore_aws::FACADES_ARE_MOCKS` is true.
-    "lore-integration-tests": {"lore-aws": {"test-util"}},
-}
+TESTS_KEPT_OFF: dict[str, dict[str, set[str]]] = {}
 
 ROUNDS = 8
 

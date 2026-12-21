@@ -25,5 +25,6 @@ mod shutdown;
 mod shutdown_ends_calls_in_time;
 mod shutdown_waits_for_calls;
 mod shutdown_waits_for_cancelled_call_flush;
+mod store_retention;
 #[path = "../support/test_util.rs"]
 mod test_util;

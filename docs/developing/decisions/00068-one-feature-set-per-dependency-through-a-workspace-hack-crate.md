@@ -72,8 +72,11 @@ carry the target section's dependencies.
 A feature a crate's tests need off is kept off by an entry of `TESTS_KEPT_OFF`, by crate and
 package, with the reason: the generator leaves it off that crate's test build, and fails where the
 crate's test build turns it on anyway or where an entry keeps off a feature that isn't on.
-`lore-integration-tests` keeps `lore-aws`'s `test-util` off, since its tests drive the real S3 and
-DynamoDB services and refuse to compile against the mocks that feature swaps in.
+`lore-integration-tests` needs no entry: its only test target requires `integration_tests`, so the
+generator's test build of it, which turns on no feature, builds nothing, and no generated section
+turns on `lore-aws`'s `test-util`, whose mocks its suite refuses to compile against. No generated
+section aligns that suite's build either, so it compiles its dependencies separately from the
+workspace's test build.
 
 A generated entry asks for the semver-compatible range of the locked version, so a compatible
 update of the lock file leaves the sections as they are. The generator works in a copy of the

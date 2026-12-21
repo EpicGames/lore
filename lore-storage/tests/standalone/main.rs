@@ -9,3 +9,4 @@
 
 mod gc_limits;
 mod oodle_migration_bench;
+mod store_gc_trigger;

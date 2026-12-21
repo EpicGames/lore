@@ -11,8 +11,7 @@
 //! with `no_block` loads as one made without it.
 //!
 //! A process of its own: whether a process retains stores is read once per process, so each test runs
-//! its scenario in a copy of this binary started with the variable set or removed. Needs no
-//! service from compose.yaml, so it is not behind `integration_tests`.
+//! its scenario in a copy of this binary started with the variable set or removed.
 //!
 //! [`across_processes`] has processes reload what they keep of a store after another process
 //! changes it. [`locks`] has calls take the stores' and the repository's locks in one order,

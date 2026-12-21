@@ -10,9 +10,8 @@
 //! the report, so the assertion is about the trigger rather than about who wins that race.
 //!
 //! A process of its own: [`lore_storage::gc_event::set_gc_event_sink_provider`] takes the first
-//! registration process-wide, and `lore-revision` registers its own on the first client store
-//! open, so a sink installed from inside the shared suite binary would be used or ignored
-//! depending on test order.
+//! registration process-wide and keeps it, so a sink registered in the crate's unit test binary
+//! would also receive the passes that the binary's other tests trigger.
 
 use std::sync::Arc;
 use std::sync::OnceLock;
