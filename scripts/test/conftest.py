@@ -1220,6 +1220,7 @@ def pytest_configure(config):
     _start_shared_service(config)
     config.pluginmanager.register(_SessionCleanup(), "lore_session_cleanup")
     _check_xdist_groups(config)
+    _start_slow_tests_first(config)
     config.addinivalue_line(
         "markers", "regression: mark tests that don't run on every CI"
     )
@@ -1307,6 +1308,43 @@ class _XdistGroupCheck:
         )
         for group, workers in sorted(self.split.items()):
             terminalreporter.write_line(f"{group}: {', '.join(workers)}")
+
+
+def _start_order(items):
+    """`items` in the order a run on xdist workers starts them: first the units that hold a test
+    marked `slow`, then the others by their count of tests, most first. A unit is the tests of one
+    `xdist_group`, or a test in none, as xdist divides a run under `--dist loadgroup`. Units of one
+    rank keep the order they first appear in, and the tests of a unit keep theirs."""
+    units = {}
+    for item in items:
+        units.setdefault(_xdist_group(item) or item.nodeid, []).append(item)
+    ranked = sorted(
+        units.values(),
+        key=lambda unit: (
+            not any(item.get_closest_marker("slow") for item in unit),
+            -len(unit),
+        ),
+    )
+    return [item for unit in ranked for item in unit]
+
+
+def _start_slow_tests_first(config):
+    """On each xdist worker of a run under `--dist loadgroup`, puts the collection in
+    `_start_order`, after the hooks that deselect by keyword, marker and `--deselect`. xdist hands
+    out the units in the order of the collection, as `--no-loadscope-reorder` asks, so a slow test
+    starts as the run starts rather than at its end. A run without xdist workers keeps the
+    collection's order: its one process runs the tests one after another, so their order doesn't
+    change how long it takes."""
+    if hasattr(config, "workerinput") and config.getoption("loadgroup", False):
+        config.pluginmanager.register(_SlowTestsFirst(), "lore_slow_tests_first")
+
+
+class _SlowTestsFirst:
+    """Puts a worker's collection in `_start_order`."""
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, items):
+        items[:] = _start_order(items)
 
 
 def pytest_collection_modifyitems(config, items):

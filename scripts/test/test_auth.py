@@ -331,6 +331,7 @@ def _http_status(http_port: int, token: str) -> int:
 
 
 @pytest.mark.smoke
+@pytest.mark.slow
 def test_a_withdrawn_signing_key_is_refused_once_the_key_set_is_older_than_the_max_age(
     request, tmp_path_factory, lore_server_executable_path
 ):

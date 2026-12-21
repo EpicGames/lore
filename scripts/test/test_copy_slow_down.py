@@ -91,6 +91,7 @@ def held_under_two_files(repo: Lore) -> None:
 
 
 @pytest.mark.smoke
+@pytest.mark.slow
 @pytest.mark.requires_instrumented_lore
 def test_a_commit_keeps_a_throttled_copy_local(
     new_lore_repo, throttled_copy_remote_url
@@ -124,6 +125,7 @@ def test_a_commit_keeps_a_throttled_copy_local(
 
 
 @pytest.mark.smoke
+@pytest.mark.slow
 @pytest.mark.requires_instrumented_lore
 def test_a_push_fails_when_its_copy_stays_throttled(
     new_lore_repo, throttled_copy_remote_url

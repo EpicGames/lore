@@ -26,7 +26,11 @@ target-version = "py313"
 extend-exclude = [".urc", ".lore"]
 
 [tool.pytest.ini_options]
-addopts = "--dist loadgroup --tb=short -rsxX"
+# --no-loadscope-reorder has xdist hand out the units of a run in the order of
+# the workers' collection, which _start_slow_tests_first in
+# scripts/test/conftest.py arranges. Under --dist loadscope and --dist loadfile
+# it also hands out the scopes in collection order, not the largest first.
+addopts = "--dist loadgroup --no-loadscope-reorder --tb=short -rsxX"
 # The harness logs every Lore command's output at INFO; capturing it means a
 # failure report shows what the command printed, not only the assertion.
 log_level = "INFO"
@@ -42,7 +46,7 @@ log_level = "INFO"
 # tmp_path directories are handled by a fixture in scripts/test/conftest.py.
 markers = [
     "smoke: marks as smoke test",
-    "slow: marks as a slow running test",
+    "slow: marks as a slow running test, which a run on xdist workers under --dist loadgroup starts first",
     "swfs: marks tests that need the EpicVFS driver (Windows only); deselect with 'not swfs'",
     "requires_instrumented_lore: marks tests that need an instrumented build",
 ]
