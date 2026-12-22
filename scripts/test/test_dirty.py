@@ -3193,6 +3193,35 @@ def test_clone_and_sync_record_times_in_the_instance(new_lore_repo):
     assert_scan_answers_from_records(clone, cloned_count + changed_count)
 
 
+@pytest.mark.own_vfs("counts the hash checks and modified-time matches a scan of an ordinary working tree makes, where a virtual clone's status diffs by address")
+@pytest.mark.smoke
+def test_switch_and_reset_record_times_of_the_files_they_write(new_lore_repo):
+    """A branch switch records the times of the files it writes in the instance's records, and so
+    does a reset of files changed in the working tree, so the scan after either hashes nothing.
+    Each writes many files, so that a record missing the time a volume gives a file as it closes,
+    a clock tick later, shows in the scan.
+    """
+    repo: Lore = new_lore_repo()
+    file_count = 300
+    os.makedirs(os.path.join(repo.path, "written"))
+    write_random_files(repo, "written/file", file_count)
+    repo.stage(scan=True, offline=True)
+    repo.commit("Seed", offline=True)
+    repo.push()
+    repo.branch_create("other")
+    write_random_files(repo, "written/file", file_count)
+    repo.stage(scan=True, offline=True)
+    repo.commit("Other", offline=True)
+
+    repo.branch_switch("main")
+    assert_scan_answers_from_records(repo, file_count)
+
+    write_random_files(repo, "written/file", file_count)
+    repo.status(scan=True, offline=True)
+    repo.reset("written", offline=True)
+    assert_scan_answers_from_records(repo, file_count)
+
+
 @pytest.mark.own_vfs("copies an instance's directory, where a virtual clone keeps its .lore outside its mount")
 @pytest.mark.smoke
 def test_a_copied_instance_answers_from_the_records_it_carries(new_lore_repo, scratch_dir):

@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -481,6 +482,39 @@ impl SharedStoreToUseConfig {
     }
 }
 
+/// How the volume of a working tree sets the modified time of a file Lore writes, read on Windows
+/// once per command, as a command with write access to the instance loads the repository. The
+/// volume is known by the name of its file system alone, so a network share whose server reports
+/// NTFS or `ReFS` takes that file system's variant, though no share is measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WrittenTime {
+    /// Not measured: a time read on a file's open handle may differ from the one the file keeps
+    /// once closed. Any file system but NTFS and `ReFS`, a volume that cannot be read, a working
+    /// tree whose volume is not read (a virtual instance, a dry run, a command without write
+    /// access), and every working tree off Windows.
+    Unmeasured,
+    /// The file keeps the time a write reads on its open handle, as observed on NTFS.
+    KeptAtWrite,
+    /// The volume settles the time when the file's handle closes, as `ReFS` does, a Dev Drive
+    /// included, and can give the file a time a tick of the system clock later than one read on
+    /// the open handle. A file of one fragment keeps the time its write sets on the handle
+    /// ([`lore_storage::ReadOptions::stamps_written_time`]).
+    SettledAtClose,
+}
+
+impl WrittenTime {
+    /// The variant whose discriminant is `discriminant`, and [`Self::Unmeasured`] for a value no
+    /// variant has.
+    fn from_discriminant(discriminant: u8) -> Self {
+        match discriminant {
+            value if value == Self::KeptAtWrite as u8 => Self::KeptAtWrite,
+            value if value == Self::SettledAtClose as u8 => Self::SettledAtClose,
+            _ => Self::Unmeasured,
+        }
+    }
+}
+
 pub struct RepositoryRuntimeSettings {
     /// Disable store fragments on remote
     pub disable_upload: AtomicBool,
@@ -490,10 +524,9 @@ pub struct RepositoryRuntimeSettings {
     pub direct_file_write: AtomicBool,
     /// Write every file at its own path, with no temporary file, whatever `direct_file_write` says
     pub write_in_place: AtomicBool,
-    /// Set the time of last write of each file of one fragment a read writes on its handle, in
-    /// place of reading it there: the working tree lies on a volume that settles that time when the
-    /// handle closes, as `ReFS` does on Windows
-    pub stamp_written_time: AtomicBool,
+    /// How the working tree's volume sets the modified time of a file Lore writes, the
+    /// discriminant of a [`WrittenTime`]
+    written_time: AtomicU8,
     /// Prefetch a sync target's tree in bulk, from `[sync] prefetch_tree`
     pub prefetch_tree: AtomicBool,
 }
@@ -505,7 +538,7 @@ impl Default for RepositoryRuntimeSettings {
             disable_cache: AtomicBool::new(true),
             direct_file_write: AtomicBool::new(false),
             write_in_place: AtomicBool::new(false),
-            stamp_written_time: AtomicBool::new(false),
+            written_time: AtomicU8::new(WrittenTime::Unmeasured as u8),
             prefetch_tree: AtomicBool::new(false),
         }
     }
@@ -518,7 +551,7 @@ impl Clone for RepositoryRuntimeSettings {
             disable_cache: AtomicBool::new(self.disable_cache.load(Ordering::Relaxed)),
             direct_file_write: AtomicBool::new(self.direct_file_write.load(Ordering::Relaxed)),
             write_in_place: AtomicBool::new(self.write_in_place.load(Ordering::Relaxed)),
-            stamp_written_time: AtomicBool::new(self.stamp_written_time.load(Ordering::Relaxed)),
+            written_time: AtomicU8::new(self.written_time.load(Ordering::Relaxed)),
             prefetch_tree: AtomicBool::new(self.prefetch_tree.load(Ordering::Relaxed)),
         }
     }
@@ -540,8 +573,8 @@ impl Clone for RepositoryRuntimeSettings {
             source.write_in_place.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
-        self.stamp_written_time.store(
-            source.stamp_written_time.load(Ordering::Relaxed),
+        self.written_time.store(
+            source.written_time.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         self.prefetch_tree.store(
@@ -1797,16 +1830,17 @@ impl RepositoryContext {
             .store(in_place, Ordering::Relaxed);
     }
 
-    /// See [`RepositoryRuntimeSettings::stamp_written_time`].
-    pub fn stamp_written_time(&self) -> bool {
-        self.settings.stamp_written_time.load(Ordering::Relaxed)
+    /// How the working tree's volume sets the modified time of a file Lore writes: see
+    /// [`WrittenTime`].
+    pub fn written_time(&self) -> WrittenTime {
+        WrittenTime::from_discriminant(self.settings.written_time.load(Ordering::Relaxed))
     }
 
-    /// See [`RepositoryRuntimeSettings::stamp_written_time`].
-    pub fn set_stamp_written_time(&self, stamp: bool) {
+    /// Sets what [`Self::written_time`] answers.
+    pub fn set_written_time(&self, written_time: WrittenTime) {
         self.settings
-            .stamp_written_time
-            .store(stamp, Ordering::Relaxed);
+            .written_time
+            .store(written_time as u8, Ordering::Relaxed);
     }
 
     pub fn prefetch_tree(&self) -> bool {
@@ -4292,7 +4326,7 @@ fn finish_open(
         let repository = Arc::new(repository);
         #[cfg(target_family = "windows")]
         if reads_volume {
-            repository.set_stamp_written_time(volume_settles_written_time_at_close(path).await);
+            repository.set_written_time(volume_written_time(path).await);
         }
 
         // Instance registration and lazy anchor migrations only run in write-mode
@@ -4310,30 +4344,35 @@ fn finish_open(
     }
 }
 
-/// Whether the volume that holds the working tree at `path` settles the time of last write of a
-/// file when its handle closes, rather than when the file is written, as `ReFS` does, a Dev Drive
-/// included: a time read on the open handle can then differ from the one the file keeps by a tick
-/// of the system clock, so the working tree's writes set the time on the handle instead
-/// ([`RepositoryRuntimeSettings::stamp_written_time`]). Any other file system, NTFS among them,
-/// and a volume that cannot be read answer no, and the writes read the time on the handle. The
-/// volume of the working tree's root answers for the whole tree, a volume mounted inside it
-/// included.
+/// How the volume that holds the working tree at `path` sets the modified time of a file Lore
+/// writes, read from the name of its file system alone: `ReFS` settles it when the handle closes,
+/// NTFS keeps the time a write reads on its open handle, and any other file system, and a volume
+/// that cannot be read, are unmeasured. A network share answers as the file system its server
+/// reports. The volume of the working tree's root answers for the whole tree, a volume mounted
+/// inside it included.
+#[lore_macro::test_pub]
 #[cfg(target_family = "windows")]
-async fn volume_settles_written_time_at_close(path: &Path) -> bool {
+async fn volume_written_time(path: &Path) -> WrittenTime {
     match lore_io::IoDriver::global()
         .filesystem_of(path.to_path_buf())
         .await
     {
         Ok(filesystem) => {
             lore_debug!("The working tree {} is on {filesystem}", path.display());
-            filesystem.eq_ignore_ascii_case("ReFS")
+            if filesystem.eq_ignore_ascii_case("ReFS") {
+                WrittenTime::SettledAtClose
+            } else if filesystem.eq_ignore_ascii_case("NTFS") {
+                WrittenTime::KeptAtWrite
+            } else {
+                WrittenTime::Unmeasured
+            }
         }
         Err(err) => {
             lore_debug!(
                 "Reading the file system of the working tree {} failed: {err}",
                 path.display()
             );
-            false
+            WrittenTime::Unmeasured
         }
     }
 }

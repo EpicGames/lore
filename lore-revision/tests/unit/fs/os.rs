@@ -19,12 +19,14 @@ use lore_revision::infer::ConflictMarkers;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFileMode;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::WrittenTime;
 use lore_revision::runtime::Cancellation;
 use lore_revision::util::path::RelativePath;
 
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::helper::cancellable_test_execution;
 use crate::helper::case_insensitive;
+use crate::helper::in_place;
 use crate::repository::test_helpers::file_node;
 use crate::repository::test_helpers::store_fragment;
 use crate::repository::test_helpers::stored_as_list;
@@ -1469,17 +1471,13 @@ async fn a_refused_rename_of_a_directory_to_its_own_entry_keeps_it() {
     );
 }
 
-/// The jobs [`held_duplicate`] queues on the syscall pool, of every kind and priority, and its
-/// answer.
-async fn held_duplicate_counted(
-    from: &Path,
-    to: &Path,
-    held: HeldFiles,
-) -> (u64, std::io::Result<HeldDuplicate>) {
+/// The jobs this thread queues on the syscall pool while `future` runs, of every kind and
+/// priority, and what `future` answers.
+async fn jobs_queued_while<T>(future: impl Future<Output = T>) -> (u64, T) {
     let before = lore_io::pool::queued_on_this_thread();
-    let answer = held_duplicate(from, to, held).await;
+    let output = future.await;
     let queued = lore_io::pool::queued_on_this_thread().since(before);
-    (queued.reads.iter().chain(&queued.writes).sum(), answer)
+    (queued.reads.iter().chain(&queued.writes).sum(), output)
 }
 
 /// The duplicate check of a move reads both names, and whether they are one entry, in one job on
@@ -1539,7 +1537,7 @@ async fn a_duplicate_check_reads_both_names_in_one_job() {
         cases.push(("link", "link", HeldFiles::Kept, HeldDuplicate::OneEntry));
     }
     for (from, to, held, answer) in cases {
-        let (jobs, held) = held_duplicate_counted(&path(from), &path(to), held).await;
+        let (jobs, held) = jobs_queued_while(held_duplicate(&path(from), &path(to), held)).await;
         assert_eq!(held.expect("an answer"), answer, "{from} onto {to}");
         assert_eq!(jobs, 1, "{from} onto {to}");
     }
@@ -1626,6 +1624,99 @@ async fn a_written_node_answers_what_the_file_holds() {
             }
         })
         .await;
+}
+
+/// On Windows, on a volume that keeps the time a write answers, NTFS or `ReFS`, a node of one
+/// fragment answers what its write answered, which is what a stat of the closed file reads, and
+/// queues one job fewer than on a volume not measured, where the file is stat'd once written:
+/// written through the file cache or past it, with its time read on the handle or set there.
+/// Elsewhere the file is stat'd whatever the volume. A node written from a fragment list answers
+/// what a stat reads. The content's length is not a multiple of the unbuffered alignment, so a
+/// write past the file cache sets the file's end after the write, and each case writes a hundred
+/// files, so that a time the file system moved as a file closed shows in one of them.
+#[tokio::test]
+async fn a_whole_node_on_a_measured_windows_volume_answers_its_write_without_a_stat() {
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async {
+        let dir = temp_dir();
+        #[cfg(target_family = "windows")]
+        let measured = lore_revision::repository::volume_written_time(dir.path()).await;
+        #[cfg(not(target_family = "windows"))]
+        let measured = WrittenTime::KeptAtWrite;
+        if measured == WrittenTime::Unmeasured {
+            eprintln!("the temporary directory is on neither NTFS nor ReFS");
+            return;
+        }
+        let repository = working_tree_repository(dir.path()).await;
+        let operation = repository
+            .file_system()
+            .begin_operation()
+            .await
+            .expect("beginning an operation over the working tree");
+        let content: Vec<u8> = (0..40 * 1024 + 1)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let whole = stored_node(&repository, &content, false, false).await;
+        let listed = stored_node(&repository, &content, true, false).await;
+        operation
+            .write_node(repository.clone(), &whole, &relative("warm"))
+            .await
+            .expect("writing the node");
+
+        let mut unmeasured = Vec::new();
+        let mut trusted = Vec::new();
+        for (case, node, written_time, direct) in [
+            ("unmeasured", &whole, WrittenTime::Unmeasured, false),
+            ("measured", &whole, measured, false),
+            ("measured-direct", &whole, measured, true),
+            ("stamped", &whole, WrittenTime::SettledAtClose, false),
+            ("stamped-direct", &whole, WrittenTime::SettledAtClose, true),
+            ("unmeasured-again", &whole, WrittenTime::Unmeasured, false),
+            ("listed", &listed, measured, false),
+        ] {
+            repository.set_written_time(written_time);
+            repository.set_direct_file_write(direct);
+            for index in 0..100 {
+                let name = format!("{case}-{index}");
+                let at = relative(&name);
+                let write = operation.write_node(repository.clone(), node, &at);
+                let (jobs, info) = jobs_queued_while(write).await;
+                let info = info.expect("writing the node");
+                let path = dir.path().join(&name);
+                assert_eq!(
+                    FileInfo::from_metadata(&std::fs::metadata(&path).expect("stat the file")),
+                    info,
+                    "{name} answers what a stat reads"
+                );
+                assert_eq!(
+                    content,
+                    std::fs::read(&path).expect("read the file"),
+                    "{name} holds the node's content"
+                );
+                if std::ptr::eq(node, &listed) {
+                    continue;
+                }
+                if written_time == WrittenTime::Unmeasured {
+                    unmeasured.push(jobs);
+                } else {
+                    trusted.push((name, jobs));
+                }
+            }
+        }
+
+        assert!(
+            unmeasured.iter().all(|jobs| *jobs == unmeasured[0]),
+            "a write queues as many jobs each time: {unmeasured:?}"
+        );
+        let stats_left_out = u64::from(cfg!(target_family = "windows"));
+        for (name, jobs) in trusted {
+            assert_eq!(
+                jobs + stats_left_out,
+                unmeasured[0],
+                "{name} is stat'd once written only off Windows"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A node written below directories that are not there creates them, one level or several

@@ -52,6 +52,7 @@ use crate::lore_debug;
 use crate::node::Node;
 use crate::node::NodeFileMode;
 use crate::repository::RepositoryContext;
+use crate::repository::WrittenTime;
 use crate::state::ChangeStream;
 use crate::state::FilesystemDiffStats;
 use crate::state::NodeComparison;
@@ -644,10 +645,17 @@ impl InstanceOperation for OsOperation {
     }
 
     /// Takes the mode for the executable bit from what the write answered, or from a stat by
-    /// path where the write answered nothing, and stats the file by path for the [`FileInfo`] it
-    /// answers: the write reads the time on the open handle unless it stamps it
-    /// ([`lore_storage::ReadOptions::stamps_written_time`]), and a filesystem that settles the
-    /// time at close can give a file whose time the write read a later one.
+    /// path where the write answered nothing.
+    ///
+    /// Answers the [`FileInfo`] the write answered for a file of one fragment on Windows, where
+    /// the volume of the working tree's root keeps the time the write answers ([`WrittenTime`])
+    /// and nothing changes the file's mode after the write. Every other file is stat'd by path
+    /// once closed: one written from a fragment list, whose write answers nothing; one in a
+    /// working tree whose volume is not measured, where the time read on the open handle may not
+    /// be the time the file keeps; and one on Unix, whose volumes are not measured, and where
+    /// setting the executable bit changes the mode the write answered. A `ReFS` volume that
+    /// refuses the time set on the handle answers the time read there, which can be a tick
+    /// early, and the next scan hashes the file once.
     ///
     /// The directory above the file is created where the write finds it missing, so a file
     /// written into a directory that is there costs no call on that directory.
@@ -658,12 +666,17 @@ impl InstanceOperation for OsOperation {
         path: &RelativePath,
     ) -> Result<FileInfo, FsError> {
         let path = self.absolute(path)?;
+        let keeps_written_time =
+            cfg!(target_family = "windows") && repository.written_time() != WrittenTime::Unmeasured;
         {
             let options = immutable::read_options_from_repository(&repository).creating_parent();
             let (_, written) =
                 write_addressed_content(repository, node.address, &path, options).await?;
             let executable = node.mode & NodeFileMode::Executable == NodeFileMode::Executable;
             util::fs::metadata_set_executable(&path, written.as_ref(), executable).await;
+            if keeps_written_time && let Some(stat) = written {
+                return Ok(FileInfo::from_stat(&stat));
+            }
         }
         Ok(FileInfo::from_stat(
             &lore_io::IoDriver::global().stat(path).await?,

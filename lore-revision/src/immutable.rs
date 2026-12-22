@@ -34,6 +34,8 @@ use crate::lore_warn;
 use crate::node::Node;
 use crate::repository::LocalReads;
 use crate::repository::RepositoryContext;
+#[cfg(target_family = "windows")]
+use crate::repository::WrittenTime;
 use crate::store::ImmutableStore;
 use crate::store::StoreError;
 use crate::store::StoreMatch;
@@ -186,7 +188,7 @@ pub fn read_options_from_repository(repository: &RepositoryContext) -> ReadOptio
         direct_write: repository.direct_file_write(),
         write_in_place: repository.write_in_place(),
         #[cfg(target_family = "windows")]
-        stamp_written_time: repository.stamp_written_time(),
+        stamp_written_time: repository.written_time() == WrittenTime::SettledAtClose,
         sync_data,
         trust_remote: repository.remote_trust.unwrap_or(globals_trust_remote),
         ..Default::default()
