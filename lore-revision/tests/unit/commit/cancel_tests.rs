@@ -86,7 +86,7 @@ where
 }
 
 /// Stages every change of `instance`'s working tree, as a scan finds it.
-async fn stage_all(instance: &TestRepository) {
+pub(crate) async fn stage_all(instance: &TestRepository) {
     lore_revision::file::stage::stage(
         instance.repository.clone(),
         &instance.write_token,
@@ -101,7 +101,7 @@ async fn stage_all(instance: &TestRepository) {
 }
 
 /// Commits what `instance` holds staged with `options`, as the sweep's call.
-async fn commit_with(
+pub(crate) async fn commit_with(
     instance: &TestRepository,
     options: CommitOptions,
 ) -> Result<Hash, CommitError> {
@@ -231,14 +231,14 @@ async fn a_commit_stopped_at_its_first_check_has_read_no_state() {
     .await;
 }
 
-/// The linked repository [`commit_through_a_link_stopped_at`] mounts at `vendor`.
-fn vendor() -> RepositoryId {
+/// The linked repository the tests mount at `vendor`.
+pub(crate) fn vendor() -> RepositoryId {
     RepositoryId::from([0x5c; 16])
 }
 
 /// Commits `other.txt`, then a link mounted at `vendor` whose tree holds the file
 /// `src/Intermediate`, and edits that file and `other.txt`, staged.
-async fn linked_and_edited(instance: &TestRepository, linked: RepositoryId) {
+pub(crate) async fn linked_and_edited(instance: &TestRepository, linked: RepositoryId) {
     committed(instance, &["other.txt"]).await;
     mount_intermediate_at(&instance.repository, "vendor", linked, true).await;
     written(instance, &["vendor/src/Intermediate"]);
@@ -373,6 +373,38 @@ async fn outer_tree_linking(
     .expect("Serializing the linked tree failed")
 }
 
+/// Commits `other.txt`, then a link mounted at `vendor` to a revision of one repository holding
+/// the link `sub/inner` to another, whose tree holds the file `c.txt`, and edits that file and
+/// `other.txt`, staged. Answers the two linked repositories, the outer first.
+pub(crate) async fn nested_links_edited(instance: &TestRepository) -> [RepositoryId; 2] {
+    let (inner, outer) = (
+        RepositoryId::from([0x6d; 16]),
+        RepositoryId::from([0x6e; 16]),
+    );
+    committed(instance, &["other.txt"]).await;
+    let file = Node {
+        flags: NodeFlags::File.bits(),
+        ..Default::default()
+    };
+    let (inner_pin, _) = linked_tree(&instance.repository, inner, &[("c.txt", file)]).await;
+    let outer_pin = outer_tree_linking(instance, outer, (inner, inner_pin)).await;
+    mount_at(
+        &instance.repository,
+        "vendor",
+        outer,
+        outer_pin,
+        ROOT_NODE,
+        true,
+    )
+    .await;
+    written(instance, &["vendor/sub/inner/c.txt"]);
+    test_commit(instance, "Nested").await;
+    test_file_write(&instance.path.join("vendor/sub/inner/c.txt"), b"edited");
+    test_file_write(&instance.path.join("other.txt"), b"edited");
+    stage_all(instance).await;
+    [outer, inner]
+}
+
 /// A commit of an edit inside a link nested in the link mounted at `vendor`, or of that nested link
 /// alone where `alone`, stopped at `stop`. The walk commits the inner linked repository inside the
 /// outer one's commit, so a cancelled commit moves both branches back to the latest each replaced.
@@ -380,32 +412,7 @@ async fn outer_tree_linking(
 /// commit of the outer repository included, so a stop there commits both.
 async fn commit_through_nested_links_stopped_at(stop: usize, alone: bool) -> Outcome {
     on_instance(|instance| async move {
-        let (inner, outer) = (
-            RepositoryId::from([0x6d; 16]),
-            RepositoryId::from([0x6e; 16]),
-        );
-        committed(&instance, &["other.txt"]).await;
-        let file = Node {
-            flags: NodeFlags::File.bits(),
-            ..Default::default()
-        };
-        let (inner_pin, _) = linked_tree(&instance.repository, inner, &[("c.txt", file)]).await;
-        let outer_pin = outer_tree_linking(&instance, outer, (inner, inner_pin)).await;
-        mount_at(
-            &instance.repository,
-            "vendor",
-            outer,
-            outer_pin,
-            ROOT_NODE,
-            true,
-        )
-        .await;
-        written(&instance, &["vendor/sub/inner/c.txt"]);
-        test_commit(&instance, "Nested").await;
-        test_file_write(&instance.path.join("vendor/sub/inner/c.txt"), b"edited");
-        test_file_write(&instance.path.join("other.txt"), b"edited");
-        stage_all(&instance).await;
-        let linked = [outer, inner];
+        let linked = nested_links_edited(&instance).await;
         let before = Records::of(&instance.repository, &linked).await;
 
         let options = CommitOptions {

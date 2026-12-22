@@ -169,7 +169,6 @@ pub(crate) async fn amend_revision(
         branch_previous,
         signature,
         current_branch,
-        None,
     )
     .await
     .forward::<AmendRevisionError>("Failed to store branch latest")?;

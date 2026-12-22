@@ -9,15 +9,18 @@ use std::time::Duration;
 
 use lore_base::cancellation::test_util;
 use lore_base::error::Cancelled;
+use lore_base::error::Disconnected;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::commit::CommitError;
+use lore_revision::commit::CommitOptions;
 use lore_revision::commit::CommittedLink;
 use lore_revision::commit::LinkCommits;
 use lore_revision::commit::MovedLinkBranch;
 use lore_revision::commit::UncommittedPin;
+use lore_revision::commit::commit_boxed;
 use lore_revision::commit::commit_in_memory_revision;
 use lore_revision::commit::latest_behind_or_advanced;
 use lore_revision::commit::latest_to_replace;
@@ -36,6 +39,7 @@ use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::SALT_LORE;
 use lore_revision::runtime::Cancellation;
 use lore_revision::state::Ext;
 use lore_revision::state::LinkReference;
@@ -47,11 +51,22 @@ use lore_storage::StoreError;
 use lore_storage::test_util::HookedStore;
 use lore_storage::test_util::StoreCall;
 
+use super::cancel_tests::Records;
+use super::cancel_tests::commit_with;
+use super::cancel_tests::linked_and_edited;
+use super::cancel_tests::nested_links_edited;
+use super::cancel_tests::on_instance;
+use super::cancel_tests::stage_all;
+use super::cancel_tests::vendor;
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
+use crate::helper::RepositoryContextCreationArgsExt;
+use crate::helper::TestRepository;
 use crate::helper::cancellable_test_execution;
+use crate::helper::default_repository_creation_args;
 use crate::helper::in_memory;
 use crate::helper::in_memory::child;
+use crate::helper::test_file_write;
 use crate::refusal::context_with_remote;
 
 /// A link at `mount_path` to one repository, pinning `pin` on `branch`, held by the repository
@@ -554,7 +569,6 @@ async fn a_commit_takes_a_registered_link_staged_or_committed() {
 
 /// Rolling back a failed commit moves each linked branch it moved back to the latest it replaced,
 /// clearing the divergent status it stored, and leaves a branch another commit moved since there.
-/// A commit that published the revision pinning them keeps them.
 #[tokio::test]
 async fn rolling_back_a_commit_restores_its_branches_and_keeps_one_moved_since() {
     LORE_CONTEXT
@@ -597,10 +611,6 @@ async fn rolling_back_a_commit_restores_its_branches_and_keeps_one_moved_since()
                     .expect("reading the latest")
             };
 
-            link_commits
-                .roll_back_unpublished((&repository, restored, signature))
-                .await;
-            assert_eq!(latest(restored).await, signature);
             link_commits.roll_back().await;
 
             assert_eq!(latest(restored).await, previous);
@@ -782,4 +792,281 @@ async fn a_cancel_while_a_link_commit_walks_the_history_of_its_latest_is_not_rea
 
     assert!(stopping.stopped_at().is_some(), "{:?}", stopping.sites());
     assert!(refused.is_err_and(|err| err.is_cancelled()));
+}
+
+/// A context of `instance` whose mutable store fails each call `failing` names with
+/// `Disconnected`, once it has been shown the call `from` names, that one included. Answers the
+/// context and whether the store was shown that call.
+fn failing_from(
+    instance: &TestRepository,
+    from: (StoreCall, Hash),
+    failing: Vec<(StoreCall, Hash)>,
+) -> (Arc<RepositoryContext>, Arc<AtomicBool>) {
+    let reached = Arc::new(AtomicBool::new(false));
+    let arming = reached.clone();
+    let mutable: Arc<dyn MutableStore> = HookedStore::wrap(
+        instance.repository.mutable_store.clone(),
+        move |call, key, _| {
+            if (call, key) == from {
+                arming.store(true, Ordering::Release);
+            }
+            if arming.load(Ordering::Acquire) && failing.contains(&(call, key)) {
+                return Err(StoreError::from(Disconnected));
+            }
+            Ok(())
+        },
+        None,
+    );
+    let context = RepositoryContext::new(
+        default_repository_creation_args(instance.repository.immutable_store(), mutable)
+            .with_path(&instance.path)
+            .with_id(instance.repository.id)
+            .with_instance_id(instance.repository.instance_id),
+    )
+    .with_write_token(instance.write_token.share());
+    (Arc::new(context), reached)
+}
+
+/// The key of the latest of `branch` in `repository`.
+fn latest_key(branch: BranchId, repository: RepositoryId) -> Hash {
+    branch::mutable_key(SALT_LORE, branch::LATEST, repository, branch).0
+}
+
+/// The key of the latest status of `branch` in `repository`.
+fn latest_status_key(branch: BranchId, repository: RepositoryId) -> Hash {
+    branch::mutable_key(SALT_LORE, branch::LATEST_STATUS, repository, branch).0
+}
+
+/// The key of the current anchor of `instance`, and of each repository linked in it.
+fn current_anchor_key(instance: &TestRepository) -> Hash {
+    lore_revision::instance::anchor_key(
+        SALT_LORE,
+        lore_revision::instance::ANCHOR_CURRENT,
+        instance.repository.instance_id,
+    )
+    .0
+}
+
+/// Whether the latest of `branch` in each of `linked` is divergent.
+async fn linked_divergent(
+    instance: &TestRepository,
+    branch: BranchId,
+    linked: &[RepositoryId],
+) -> Vec<bool> {
+    let mut divergent = Vec::with_capacity(linked.len());
+    for id in linked {
+        let context = instance.repository.to_link_context(*id).await;
+        divergent.push(
+            branch::load_latest_divergent(context, branch)
+                .await
+                .expect("reading the latest status"),
+        );
+    }
+    divergent
+}
+
+/// Commits what `instance` holds staged, which moves the branch of each repository linked where it
+/// edits a file, divergent, then edits the file at `path` again, staged.
+async fn committed_and_edited_again(instance: &TestRepository, path: &str) {
+    commit_with(instance, CommitOptions::new("Edits".into()))
+        .await
+        .expect("committing the edits");
+    test_file_write(&instance.path.join(path), b"edited again");
+    stage_all(instance).await;
+}
+
+/// A commit through a link whose final step fails before it stores the instance's branch latest
+/// moves the link's branch back to the latest it replaced, though a read of the instance's branch
+/// latest fails too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_failing_before_it_stores_its_latest_moves_the_linked_branch_back() {
+    on_instance(|instance| async move {
+        linked_and_edited(&instance, vendor()).await;
+        committed_and_edited_again(&instance, "vendor/src/Intermediate").await;
+        let before = Records::of(&instance.repository, &[vendor()]).await;
+        let latest = latest_key(before.current.1, instance.repository.id);
+        let (context, reached) = failing_from(
+            &instance,
+            (StoreCall::CompareAndSwap, latest),
+            vec![
+                (StoreCall::CompareAndSwap, latest),
+                (StoreCall::Load, latest),
+            ],
+        );
+
+        let committed = commit_boxed(
+            context,
+            &instance.write_token,
+            CommitOptions::new("Edits".into()),
+        )
+        .await;
+
+        assert!(
+            reached.load(Ordering::Acquire),
+            "the commit stores its latest"
+        );
+        assert!(committed.is_err_and(|err| err.is_disconnected()));
+        let after = Records::of(&instance.repository, &[vendor()]).await;
+        assert_eq!(after.linked, before.linked, "the link's branch moved back");
+        assert_eq!(after.latest, before.latest);
+        assert_eq!(after.current, before.current);
+    })
+    .await;
+}
+
+/// A commit through a link whose final step fails after it stores the instance's branch latest, at
+/// the write of the current anchor, keeps the link's branch where it moved it, though a read of the
+/// instance's branch latest fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_failing_after_it_stores_its_latest_keeps_the_linked_branch() {
+    on_instance(|instance| async move {
+        linked_and_edited(&instance, vendor()).await;
+        committed_and_edited_again(&instance, "vendor/src/Intermediate").await;
+        let before = Records::of(&instance.repository, &[vendor()]).await;
+        let latest = latest_key(before.current.1, instance.repository.id);
+        let (context, reached) = failing_from(
+            &instance,
+            (StoreCall::CompareAndSwap, latest),
+            vec![
+                (StoreCall::Store, current_anchor_key(&instance)),
+                (StoreCall::Load, latest),
+            ],
+        );
+
+        let committed = commit_boxed(
+            context,
+            &instance.write_token,
+            CommitOptions::new("Edits".into()),
+        )
+        .await;
+
+        assert!(
+            reached.load(Ordering::Acquire),
+            "the commit stores its latest"
+        );
+        assert!(committed.is_err_and(|err| err.is_internal()));
+        let after = Records::of(&instance.repository, &[vendor()]).await;
+        assert_ne!(after.latest, before.latest, "the instance's branch moved");
+        assert_ne!(after.linked, before.linked, "the link's branch stays moved");
+        assert_eq!(after.current, before.current);
+    })
+    .await;
+}
+
+/// A commit of a link alone whose final step fails after it stores the link's branch latest, at the
+/// write of the link's current anchor, moves that branch back to the latest it replaced, though a
+/// read of the branch's latest fails, and leaves every record of the instance as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_commit_failing_after_it_stores_its_latest_moves_its_branch_back() {
+    on_instance(|instance| async move {
+        linked_and_edited(&instance, vendor()).await;
+        committed_and_edited_again(&instance, "vendor/src/Intermediate").await;
+        let before = Records::of(&instance.repository, &[vendor()]).await;
+        let latest = latest_key(before.current.1, vendor());
+        let (context, reached) = failing_from(
+            &instance,
+            (StoreCall::CompareAndSwap, latest),
+            vec![
+                (StoreCall::Store, current_anchor_key(&instance)),
+                (StoreCall::Load, latest),
+            ],
+        );
+        let options = CommitOptions {
+            link: Some("vendor".to_string()),
+            ..CommitOptions::new("The link".into())
+        };
+
+        let committed = commit_boxed(context, &instance.write_token, options).await;
+
+        assert!(
+            reached.load(Ordering::Acquire),
+            "the commit stores the link's latest"
+        );
+        assert!(committed.is_err_and(|err| err.is_internal()));
+        assert_eq!(Records::of(&instance.repository, &[vendor()]).await, before);
+    })
+    .await;
+}
+
+/// A commit through nested links whose read of the inner link's latest status fails fails with
+/// that failure before either linked branch moves, and leaves both at their latest, divergent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_of_a_link_latest_status_fails_the_commit_before_any_branch_moves() {
+    on_instance(|instance| async move {
+        let linked @ [_, inner] = nested_links_edited(&instance).await;
+        committed_and_edited_again(&instance, "vendor/sub/inner/c.txt").await;
+        let before = Records::of(&instance.repository, &linked).await;
+        assert_eq!(
+            linked_divergent(&instance, before.current.1, &linked).await,
+            [true, true]
+        );
+        let status = latest_status_key(before.current.1, inner);
+        let (context, reached) = failing_from(
+            &instance,
+            (StoreCall::Load, status),
+            vec![(StoreCall::Load, status)],
+        );
+
+        let committed = commit_boxed(
+            context,
+            &instance.write_token,
+            CommitOptions::new("Again".into()),
+        )
+        .await;
+
+        assert!(
+            reached.load(Ordering::Acquire),
+            "the commit reads the status"
+        );
+        assert!(committed.is_err_and(|err| err.is_disconnected()));
+        assert_eq!(Records::of(&instance.repository, &linked).await, before);
+        assert_eq!(
+            linked_divergent(&instance, before.current.1, &linked).await,
+            [true, true]
+        );
+    })
+    .await;
+}
+
+/// A commit of a nested link alone whose read of the outer link's latest status fails fails with
+/// that failure before the outer branch moves, and moves the inner branch, which it moved first,
+/// back to its latest, divergent as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_of_a_link_latest_status_moves_back_the_branches_a_link_commit_moved() {
+    on_instance(|instance| async move {
+        let linked @ [outer, inner] = nested_links_edited(&instance).await;
+        committed_and_edited_again(&instance, "vendor/sub/inner/c.txt").await;
+        let before = Records::of(&instance.repository, &linked).await;
+        assert_eq!(
+            linked_divergent(&instance, before.current.1, &linked).await,
+            [true, true]
+        );
+        let status = latest_status_key(before.current.1, outer);
+        let (context, reached) = failing_from(
+            &instance,
+            (
+                StoreCall::CompareAndSwap,
+                latest_key(before.current.1, inner),
+            ),
+            vec![(StoreCall::Load, status)],
+        );
+        let options = CommitOptions {
+            link: Some("vendor/sub/inner".to_string()),
+            ..CommitOptions::new("The inner link".into())
+        };
+
+        let committed = commit_boxed(context, &instance.write_token, options).await;
+
+        assert!(
+            reached.load(Ordering::Acquire),
+            "the commit moves the inner branch"
+        );
+        assert!(committed.is_err_and(|err| err.is_disconnected()));
+        assert_eq!(Records::of(&instance.repository, &linked).await, before);
+        assert_eq!(
+            linked_divergent(&instance, before.current.1, &linked).await,
+            [true, true]
+        );
+    })
+    .await;
 }
