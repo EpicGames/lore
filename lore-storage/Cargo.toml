@@ -40,7 +40,6 @@ zerocopy = { workspace = true }
 
 [features]
 default = []
-failure_generator = []
 oodle = []
 store-stress = []
 test-util = []

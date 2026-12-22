@@ -106,7 +106,6 @@ use lore_revision::instance::InstanceId;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreBranchLocation;
-use lore_revision::interface::LoreEventCallback;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreMetadata;
 use lore_revision::interface::LoreNodeType;
@@ -146,10 +145,13 @@ use crate::common::net_common::CountingStore;
 use crate::common::net_common::Partitions;
 use crate::common::net_common::TestServerStop;
 use crate::common::net_common::close_handle;
+pub(crate) use crate::common::net_common::events_of;
 use crate::common::net_common::make_backends;
+pub(crate) use crate::common::net_common::make_sink;
 use crate::common::net_common::open_handle;
 use crate::common::net_common::put_content;
 use crate::common::net_common::start_grpc_server_with;
+pub(crate) use crate::common::net_common::status_and_events_of;
 
 /// The name of the fixture repository's default branch.
 pub(crate) const DEFAULT_BRANCH_NAME: &str = "main";
@@ -418,18 +420,6 @@ pub(crate) async fn connection_for(url: &str, partition: Partition) -> Arc<Conne
         .expect("connects to the server")
 }
 
-/// A list, and a callback that keeps a copy of every event it receives in it. A kept event's
-/// `LoreBytes` point at memory that is valid only during the callback, so a test reads none of
-/// them.
-pub(crate) fn make_sink() -> (Arc<Mutex<Vec<LoreEvent>>>, LoreEventCallback) {
-    let sink = Arc::new(Mutex::new(Vec::new()));
-    let kept = sink.clone();
-    let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| {
-        kept.lock().unwrap().push(event.clone());
-    }));
-    (sink, callback)
-}
-
 /// The global arguments of the suite's revision graph calls: no location flag, and the correlation
 /// id `revision-graph-tests`.
 pub(crate) fn graph_globals() -> LoreGlobalArgs {
@@ -457,44 +447,6 @@ pub(crate) fn graph_globals_at(location: LoreBranchLocation) -> LoreGlobalArgs {
             ..graph_globals()
         },
     }
-}
-
-/// The status of a call, from its `Complete` event.
-pub(crate) fn status_of(events: &[LoreEvent]) -> i32 {
-    events
-        .iter()
-        .find_map(|event| match event {
-            LoreEvent::Complete(data) => Some(data.status),
-            _ => None,
-        })
-        .expect("the call completes")
-}
-
-/// The status and the events of a call `run` makes with the callback it is passed. Panics where
-/// the call sends no `Complete` event, or returns a status other than the one that event carries.
-pub(crate) async fn status_and_events_of<F: Future<Output = i32>>(
-    run: impl FnOnce(LoreEventCallback) -> F,
-) -> (i32, Vec<LoreEvent>) {
-    let (sink, callback) = make_sink();
-    let status = run(callback).await;
-    let events = std::mem::take(&mut *sink.lock().unwrap());
-    assert_eq!(
-        status,
-        status_of(&events),
-        "the call returns the status its `Complete` event carries"
-    );
-    (status, events)
-}
-
-/// The events of a call `run` makes with the callback it is passed. Panics unless the call
-/// succeeds, as [`status_and_events_of`] reports it.
-pub(crate) async fn events_of<F: Future<Output = i32>>(
-    what: &str,
-    run: impl FnOnce(LoreEventCallback) -> F,
-) -> Vec<LoreEvent> {
-    let (status, events) = status_and_events_of(run).await;
-    assert_eq!(status, 0, "{what} must succeed");
-    events
 }
 
 /// Clones the fixture repository into `dir` with `args`.

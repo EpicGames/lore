@@ -178,8 +178,7 @@ jobs:
         run: docker compose --file lore-integration-tests/compose.yaml down --volumes
 
   # Runs the tests in scripts/test that carry the `smoke` marker, through uv,
-  # against release binaries built here. The server build enables
-  # failure_generator so the fault injection tests run instead of skipping.
+  # against release binaries built here.
   smoke:
     name: smoke (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -236,7 +235,6 @@ jobs:
         run: >
           cargo build --release
           --package lore-client --package lore-server
-          --features lore-server/failure_generator
           --bin lore --bin loreserver
 
       # The FUSE smoke tests mount through fusermount3, which needs the fuse

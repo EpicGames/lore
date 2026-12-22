@@ -490,12 +490,9 @@ async fn launch_quinn_server(
 /// Returns the names of the optional cargo features this server binary was
 /// compiled with. Reported through the `ServerInfo` RPC so clients and tests
 /// can detect capabilities that are only present in some builds (for example
-/// `failure_generator`, which enables fault-injection used by smoke tests).
+/// `oodle`).
 pub fn compiled_features() -> Vec<String> {
     let mut features = Vec::new();
-    if cfg!(feature = "failure_generator") {
-        features.push("failure_generator".to_string());
-    }
     if cfg!(feature = "oodle") {
         features.push("oodle".to_string());
     }
@@ -587,7 +584,7 @@ async fn launch_grpc_server(
 
     // The settings map has no relevant entries to surface yet, so it stays empty.
     // The features list reports the cargo features the binary was compiled with so
-    // clients and tests can detect optional capabilities (e.g. failure_generator).
+    // clients and tests can detect optional capabilities (for example oodle).
     let settings_map: HashMap<String, String> = HashMap::new();
     let features_list = compiled_features();
 

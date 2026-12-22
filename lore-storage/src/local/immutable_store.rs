@@ -23,8 +23,6 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(feature = "failure_generator")]
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
@@ -80,8 +78,6 @@ use crate::errors::AddressNotFound;
 use crate::errors::Cancelled;
 use crate::errors::NotSupported;
 use crate::errors::PayloadNotFound;
-#[cfg(feature = "failure_generator")]
-use crate::errors::SlowDown;
 use crate::fs_util;
 use crate::hash;
 use crate::immutable_store::CopyBehavior;
@@ -620,28 +616,6 @@ impl BucketGroup for ImmutableStoreGroup {
     }
 }
 
-#[cfg(feature = "failure_generator")]
-pub struct LocalImmutableStoreFailureGenerator {
-    retry_rate: f32,
-    miss_fragment_writes: HashSet<Hash>,
-    /// Hashes whose first write fails, from `LORE_REFUSE_FRAGMENT_WRITES`.
-    refuse_fragment_writes: parking_lot::Mutex<HashSet<Hash>>,
-    /// Whether every copy returns `SlowDown`, set by `LORE_THROTTLE_COPIES=1`.
-    throttle_copies: bool,
-}
-
-#[cfg(feature = "failure_generator")]
-impl LocalImmutableStoreFailureGenerator {
-    /// The hashes the environment variable `name` lists, separated by commas.
-    fn hashes_from_env(name: &str) -> HashSet<Hash> {
-        std::env::var(name).map_or_default(|val| {
-            val.split(",")
-                .filter_map(|hash| Hash::from_str(hash.trim()).ok())
-                .collect()
-        })
-    }
-}
-
 /// Holds a store's garbage collection stop raised while it lives. A terminating request
 /// stays raised once dropped; any other lowers, so a drain that is cancelled rather than
 /// completed — a shutdown timing out, say — cannot leave collection stopped by accident.
@@ -775,9 +749,6 @@ pub struct LocalImmutableStore {
     /// load-triggered automatic GC. Shared (by `Arc` clone) with this store's
     /// packstores. See [`crate::maintenance::GcCounters`].
     gc_counters: Arc<crate::maintenance::GcCounters>,
-
-    #[cfg(feature = "failure_generator")]
-    failure_generator: LocalImmutableStoreFailureGenerator,
 
     /// This store's cross-process lock, or `None` for an in-memory store, which
     /// has no on-disk state for another process to touch.
@@ -2438,21 +2409,6 @@ impl LocalImmutableStore {
             Arc::new(path)
         });
 
-        #[cfg(feature = "failure_generator")]
-        let failure_generator = LocalImmutableStoreFailureGenerator {
-            retry_rate: std::env::var("LORE_GENERATE_RETRY_RATE")
-                .unwrap_or_default()
-                .parse::<f32>()
-                .unwrap_or_default(),
-            miss_fragment_writes: LocalImmutableStoreFailureGenerator::hashes_from_env(
-                "LORE_MISS_FRAGMENT_WRITES",
-            ),
-            refuse_fragment_writes: parking_lot::Mutex::new(
-                LocalImmutableStoreFailureGenerator::hashes_from_env("LORE_REFUSE_FRAGMENT_WRITES"),
-            ),
-            throttle_copies: std::env::var("LORE_THROTTLE_COPIES").is_ok_and(|value| value == "1"),
-        };
-
         // Target 70% percentage of max size by default if the given setting is invalid
         let mut settings = settings;
         if settings.target_size_percentage == 0 || settings.target_size_percentage >= 100 {
@@ -2533,8 +2489,6 @@ impl LocalImmutableStore {
             background_flushes,
             instruments: StoreInstruments::default(),
             gc_counters,
-            #[cfg(feature = "failure_generator")]
-            failure_generator,
         };
 
         let store = Arc::new(store);
@@ -5845,13 +5799,6 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
         let _hold = self.hold(Intent::Read).await?;
-        #[cfg(feature = "failure_generator")]
-        if self.failure_generator.retry_rate > 0.0
-            && rand::random::<f32>() < self.failure_generator.retry_rate
-        {
-            return Err(StoreError::from(SlowDown));
-        }
-
         let gate = self.group[address.hash.data()[0] as usize]
             .payload_gate
             .hold();
@@ -6000,37 +5947,6 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             crate::immutable_store::refuse_put(&fragment, payload_len, enforced)?;
         }
 
-        #[cfg(feature = "failure_generator")]
-        if self.failure_generator.retry_rate > 0.0
-            && rand::random::<f32>() < self.failure_generator.retry_rate
-        {
-            return Err(StoreError::from(SlowDown));
-        }
-
-        #[cfg(feature = "failure_generator")]
-        if self
-            .failure_generator
-            .miss_fragment_writes
-            .contains(&address.hash)
-        {
-            lore_base::lore_warn!(
-                "Skipping write for fragment with hash: {} based on failure generator configuration",
-                address.hash
-            );
-            return Ok(());
-        }
-        #[cfg(feature = "failure_generator")]
-        if self
-            .failure_generator
-            .refuse_fragment_writes
-            .lock()
-            .remove(&address.hash)
-        {
-            return Err(StoreError::internal(format!(
-                "Refusing the first write for fragment with hash {} based on failure generator configuration",
-                address.hash
-            )));
-        }
         // The read claim the check takes is kept until the write claim joins it: released in
         // between, the write claim would be the first after a release, which reloads a store that
         // does not reuse its state across holds. It goes once the write claim holds the store, so
@@ -6676,10 +6592,6 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         behavior: CopyBehavior,
     ) -> Result<(), StoreError> {
         let _hold = self.hold(Intent::Write).await?;
-        #[cfg(feature = "failure_generator")]
-        if self.failure_generator.throttle_copies {
-            return Err(StoreError::from(SlowDown));
-        }
         // Hash is preserved across the copy; the destination address only differs in context.
         // Same hash → same bucket, so source and destination always live in one bucket — including
         // the same-partition different-context case used for in-partition payload dedup, and the

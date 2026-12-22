@@ -88,12 +88,6 @@ uv run pytest scripts/test/
 
 `cargo unit`, an alias in `.cargo/config.toml` for the workspace's `lore-test-launcher`, takes the options and test name filter of `cargo test`, and the options after `--` of the test binaries, and builds as `cargo test --release` builds. It then runs the test binaries in parallel, longest first, within one budget of test threads (`RUST_TEST_THREADS`, else the processors) shared out among the binaries running at once, while cargo runs the doc tests, each in a process of its own as under `cargo test`. It runs every binary whether or not another failed, as `cargo test --no-fail-fast` does, prints each binary's output whole, then each failed test with the command that runs it again, and exits as `cargo test` does. `cargo test --release` runs the same tests, one binary after another. The launcher's documentation in `lore-test-launcher/src/lib.rs` covers its environment variables and the files it keeps in `<target dir>/release/test-launcher/`: each binary's output in the last run, its wall time and its wall time times its threads, which order the next run and share out its threads, the report of the run, and the lock a run holds while it uses them, so a second run in the same target directory waits for the first.
 
-None of these builds turns on `lore-server`'s `failure_generator`, so the smoke tests that inject faults into the server skip: they ask the server for its features and need that one. CI builds the two binaries with it, and so does a local smoke build that should run those tests:
-
-```bash
-cargo build --release --target-dir target/smoke -p lore-client -p lore-server --features lore-server/failure_generator --bin lore --bin loreserver
-```
-
 ### The State node operations' scenarios
 
 When a change touches the State's implementation, `lore-revision/src/state.rs` and `lore-revision/src/state/` with the node module in `state/node/`, or the scenarios of its node operations and the stress harness they share, also run those scenarios and lint them. Other changes need neither. The scenarios live in `lore-revision/tests/state_scenarios/`, and those that run the C API's verbs in `lore/tests/state_scenarios/`. They drive the node operations through scheduling hooks built into `lore-revision`, so each builds only with its package's `state-stress` feature: neither a plain `cargo test` nor the pre-commit hook's clippy reaches them, and a plain run tests the build that ships.

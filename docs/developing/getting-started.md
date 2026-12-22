@@ -76,8 +76,6 @@ uv run pytest scripts/test/ -m "smoke and not swfs" --lore-client-binary=smoke -
 
 Where no test build shares the target directory, as in CI, the binaries of a plain `cargo build --release` serve too: the smoke tests run them from `target/release` by default.
 
-None of these builds turns on `lore-server`'s `failure_generator`, so the smoke tests that inject faults into the server skip. CI builds the smoke binaries with `--features lore-server/failure_generator`, and a local build that should run those tests does the same.
-
 The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`: run them with `cargo test --release -p lore-client-tests` or `-p lore-server-tests`.
 
 [Build profile](code-standards/testing.md#build-profile) in `testing.md` describes the two builds and how to run one test. [`testing.md`](code-standards/testing.md) also describes what a change must test and the other ways to run the tests.

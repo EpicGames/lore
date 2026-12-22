@@ -3,6 +3,7 @@
 #[cfg(all(test, feature = "integration_tests"))]
 pub(crate) mod net_common {
     use std::collections::HashMap;
+    use std::collections::HashSet;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
@@ -20,6 +21,7 @@ pub(crate) mod net_common {
     use lore_base::types::Address;
     use lore_base::types::Context;
     use lore_base::types::Fragment;
+    use lore_base::types::Hash;
     use lore_base::types::HealResult;
     use lore_base::types::Partition;
     use lore_revision::environment::EnvironmentConfig;
@@ -36,6 +38,10 @@ pub(crate) mod net_common {
     use lore_server::grpc::server::GrpcServerBuilder;
     use lore_server::grpc::server::GrpcTimeouts;
     use lore_server::hooks::HookDispatcher;
+    use lore_server::quic::quinn::QuinnConfigBuilder;
+    use lore_server::quic::quinn::QuinnServer;
+    use lore_server::quic::tests::TestHandlerFactory;
+    use lore_server::quic::tests::server_certs;
     use lore_server::settings::BaselineAccess;
     use lore_storage::CorrelationHold;
     use lore_storage::FlushOptions;
@@ -224,6 +230,95 @@ pub(crate) mod net_common {
             stopped: Some(stopped_rx),
             serve_ended,
         }
+    }
+
+    /// Binds a port on the loopback interface and serves a `lore://` server on it as
+    /// [`spawn_lore_server`] does. Returns the server's `lore://` URL, and what stops it.
+    pub(crate) fn start_lore_server(
+        backend_immutable: Arc<dyn ImmutableStore>,
+        backend_mutable: Arc<dyn lore_storage::MutableStore>,
+    ) -> (String, TestServerStop) {
+        let (listener, udp) = bind_matched_pair();
+        let addr = listener.local_addr().expect("the listener has an address");
+        let stop = spawn_lore_server(listener, udp, backend_immutable, backend_mutable);
+        (format!("lore://{addr}"), stop)
+    }
+
+    /// Serves a `lore://` server until the returned [`TestServerStop`] stops it or is dropped:
+    /// QUIC for storage on `udp`, and gRPC for everything else on `listener`, which is bound to
+    /// the same port. `LoreProtocol` routes storage over QUIC and every other service over gRPC,
+    /// so a `lore://` peer serves both, over the same stores.
+    pub(crate) fn spawn_lore_server(
+        listener: std::net::TcpListener,
+        udp: std::net::UdpSocket,
+        backend_immutable: Arc<dyn ImmutableStore>,
+        backend_mutable: Arc<dyn lore_storage::MutableStore>,
+    ) -> TestServerStop {
+        let (cert_path, key_path, _ca) = server_certs().expect("test certs");
+        let quic = QuinnServer::start(
+            QuinnConfigBuilder::new()
+                .socket(udp)
+                .cert_file(cert_path)
+                .pkey_file(key_path)
+                .stream_handler_factory(Box::new(TestHandlerFactory::new(
+                    backend_immutable.clone(),
+                    backend_mutable.clone(),
+                )))
+                .build()
+                .expect("quinn config"),
+        )
+        .expect("quinn server start");
+        spawn_grpc_server(listener, backend_immutable, backend_mutable).with_quic(quic)
+    }
+
+    /// A list, and a callback that keeps a copy of every event it receives in it. A kept event's
+    /// `LoreBytes` point at memory that is valid only during the callback, so a test reads none of
+    /// them.
+    pub(crate) fn make_sink() -> (Arc<Mutex<Vec<LoreEvent>>>, LoreEventCallback) {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let kept = sink.clone();
+        let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| {
+            kept.lock().unwrap().push(event.clone());
+        }));
+        (sink, callback)
+    }
+
+    /// The status of a call, from its `Complete` event.
+    pub(crate) fn status_of(events: &[LoreEvent]) -> i32 {
+        events
+            .iter()
+            .find_map(|event| match event {
+                LoreEvent::Complete(data) => Some(data.status),
+                _ => None,
+            })
+            .expect("the call completes")
+    }
+
+    /// The status and the events of a call `run` makes with the callback it is passed. Panics where
+    /// the call sends no `Complete` event, or returns a status other than the one that event carries.
+    pub(crate) async fn status_and_events_of<F: Future<Output = i32>>(
+        run: impl FnOnce(LoreEventCallback) -> F,
+    ) -> (i32, Vec<LoreEvent>) {
+        let (sink, callback) = make_sink();
+        let status = run(callback).await;
+        let events = std::mem::take(&mut *sink.lock().unwrap());
+        assert_eq!(
+            status,
+            status_of(&events),
+            "the call returns the status its `Complete` event carries"
+        );
+        (status, events)
+    }
+
+    /// The events of a call `run` makes with the callback it is passed. Panics unless the call
+    /// succeeds, as [`status_and_events_of`] reports it.
+    pub(crate) async fn events_of<F: Future<Output = i32>>(
+        what: &str,
+        run: impl FnOnce(LoreEventCallback) -> F,
+    ) -> Vec<LoreEvent> {
+        let (status, events) = status_and_events_of(run).await;
+        assert_eq!(status, 0, "{what} must succeed");
+        events
     }
 
     /// Bound on the wait for a test gRPC server's stop report.
@@ -508,44 +603,147 @@ pub(crate) mod net_common {
         }
     }
 
-    #[async_trait::async_trait]
-    impl ImmutableStore for CountingStore {
-        async fn hold_for_command(self: Arc<Self>) -> Result<Option<StoreGuard>, StoreError> {
-            self.inner.clone().hold_for_command().await
-        }
+    /// Implements `ImmutableStore` for a type with an `inner: Arc<dyn ImmutableStore>` field: the
+    /// methods given, and every other method listed here forwarded to `inner`.
+    macro_rules! immutable_store_over_inner {
+        ($store:ty { $($own:tt)* }) => {
+            #[async_trait::async_trait]
+            impl ImmutableStore for $store {
+                $($own)*
 
-        fn try_join_claim(&self) -> Option<StoreGuard> {
-            self.inner.try_join_claim()
-        }
+                async fn hold_for_command(self: Arc<Self>) -> Result<Option<StoreGuard>, StoreError> {
+                    self.inner.clone().hold_for_command().await
+                }
 
-        fn store_lock(&self) -> Option<Arc<StoreLock>> {
-            self.inner.store_lock()
-        }
+                fn try_join_claim(&self) -> Option<StoreGuard> {
+                    self.inner.try_join_claim()
+                }
 
-        fn hold_correlation(&self, correlation_id: &str) -> Option<CorrelationHold> {
-            self.inner.hold_correlation(correlation_id)
-        }
+                fn store_lock(&self) -> Option<Arc<StoreLock>> {
+                    self.inner.store_lock()
+                }
 
-        async fn hold_for_task(self: Arc<Self>) -> Result<Option<StoreGuard>, StoreError> {
-            self.inner.clone().hold_for_task().await
-        }
+                fn hold_correlation(&self, correlation_id: &str) -> Option<CorrelationHold> {
+                    self.inner.hold_correlation(correlation_id)
+                }
 
-        fn is_local(&self) -> bool {
-            self.inner.is_local()
-        }
+                async fn hold_for_task(self: Arc<Self>) -> Result<Option<StoreGuard>, StoreError> {
+                    self.inner.clone().hold_for_task().await
+                }
 
-        fn isolates_partitions(&self) -> bool {
-            self.inner.isolates_partitions()
-        }
+                fn is_local(&self) -> bool {
+                    self.inner.is_local()
+                }
 
-        fn read_scope(&self) -> StoreMatch {
-            self.inner.read_scope()
-        }
+                fn isolates_partitions(&self) -> bool {
+                    self.inner.isolates_partitions()
+                }
 
-        fn query_scope(&self) -> StoreMatch {
-            self.inner.query_scope()
-        }
+                fn read_scope(&self) -> StoreMatch {
+                    self.inner.read_scope()
+                }
 
+                fn query_scope(&self) -> StoreMatch {
+                    self.inner.query_scope()
+                }
+
+                async fn is_available(self: Arc<Self>, timeout: Duration) -> bool {
+                    self.inner.clone().is_available(timeout).await
+                }
+
+                async fn query(
+                    self: Arc<Self>,
+                    partition: Partition,
+                    addresses: &[Address],
+                    results: &mut [StoreMatchResult],
+                ) -> Result<(), StoreError> {
+                    self.inner
+                        .clone()
+                        .query(partition, addresses, results)
+                        .await
+                }
+
+                async fn obliterate(
+                    self: Arc<Self>,
+                    partition: Partition,
+                    address: Address,
+                    stats: Arc<StoreObliterateStats>,
+                ) -> Result<(), StoreError> {
+                    self.inner
+                        .clone()
+                        .obliterate(partition, address, stats)
+                        .await
+                }
+
+                async fn evict(
+                    self: Arc<Self>,
+                    max_capacity: usize,
+                    sync_data: bool,
+                    sink: Option<GcEventSinkRef>,
+                ) -> Result<usize, StoreError> {
+                    self.inner
+                        .clone()
+                        .evict(max_capacity, sync_data, sink)
+                        .await
+                }
+
+                async fn compact(
+                    self: Arc<Self>,
+                    max_size: usize,
+                    at: Option<usize>,
+                    sync_data: bool,
+                    sink: Option<GcEventSinkRef>,
+                ) -> Result<Option<usize>, StoreError> {
+                    self.inner
+                        .clone()
+                        .compact(max_size, at, sync_data, sink)
+                        .await
+                }
+
+                async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
+                    self.inner.clone().compact_resume_at().await
+                }
+
+                async fn load_index(self: Arc<Self>) -> Result<(), StoreError> {
+                    self.inner.clone().load_index().await
+                }
+
+                async fn stop_gc(self: Arc<Self>, terminate: bool) {
+                    self.inner.clone().stop_gc(terminate).await;
+                }
+
+                fn max_query_batch(&self) -> Option<usize> {
+                    self.inner.max_query_batch()
+                }
+
+                async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
+                    self.inner.clone().flush(options).await
+                }
+
+                async fn fragment_count(self: Arc<Self>) -> Option<usize> {
+                    self.inner.clone().fragment_count().await
+                }
+
+                async fn verify(self: Arc<Self>, heal: bool) -> Result<(), StoreError> {
+                    self.inner.clone().verify(heal).await
+                }
+
+                async fn heal(
+                    self: Arc<Self>,
+                    partition: Partition,
+                    address: Address,
+                ) -> Result<HealResult, StoreError> {
+                    self.inner.clone().heal(partition, address).await
+                }
+
+                async fn settle(self: Arc<Self>, partition: Partition, address: Address) {
+                    self.inner.clone().settle(partition, address).await;
+                }
+            }
+        };
+    }
+
+    immutable_store_over_inner!(CountingStore {
         async fn get(
             self: Arc<Self>,
             partition: Partition,
@@ -553,22 +751,6 @@ pub(crate) mod net_common {
         ) -> Result<StoreGetData, StoreError> {
             self.gets.fetch_add(1, Ordering::SeqCst);
             self.inner.clone().get(partition, address).await
-        }
-
-        async fn is_available(self: Arc<Self>, timeout: Duration) -> bool {
-            self.inner.clone().is_available(timeout).await
-        }
-
-        async fn query(
-            self: Arc<Self>,
-            partition: Partition,
-            addresses: &[Address],
-            results: &mut [StoreMatchResult],
-        ) -> Result<(), StoreError> {
-            self.inner
-                .clone()
-                .query(partition, addresses, results)
-                .await
         }
 
         async fn get_metadata(
@@ -597,83 +779,6 @@ pub(crate) mod net_common {
                 .clone()
                 .put(partition, address, fragment, payload, force)
                 .await
-        }
-
-        async fn obliterate(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            stats: Arc<StoreObliterateStats>,
-        ) -> Result<(), StoreError> {
-            self.inner
-                .clone()
-                .obliterate(partition, address, stats)
-                .await
-        }
-
-        async fn evict(
-            self: Arc<Self>,
-            max_capacity: usize,
-            sync_data: bool,
-            sink: Option<GcEventSinkRef>,
-        ) -> Result<usize, StoreError> {
-            self.inner
-                .clone()
-                .evict(max_capacity, sync_data, sink)
-                .await
-        }
-
-        async fn compact(
-            self: Arc<Self>,
-            max_size: usize,
-            at: Option<usize>,
-            sync_data: bool,
-            sink: Option<GcEventSinkRef>,
-        ) -> Result<Option<usize>, StoreError> {
-            self.inner
-                .clone()
-                .compact(max_size, at, sync_data, sink)
-                .await
-        }
-
-        async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-            self.inner.clone().compact_resume_at().await
-        }
-
-        async fn load_index(self: Arc<Self>) -> Result<(), StoreError> {
-            self.inner.clone().load_index().await
-        }
-
-        async fn stop_gc(self: Arc<Self>, terminate: bool) {
-            self.inner.clone().stop_gc(terminate).await;
-        }
-
-        fn max_query_batch(&self) -> Option<usize> {
-            self.inner.max_query_batch()
-        }
-
-        async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
-            self.inner.clone().flush(options).await
-        }
-
-        async fn fragment_count(self: Arc<Self>) -> Option<usize> {
-            self.inner.clone().fragment_count().await
-        }
-
-        async fn verify(self: Arc<Self>, heal: bool) -> Result<(), StoreError> {
-            self.inner.clone().verify(heal).await
-        }
-
-        async fn heal(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-        ) -> Result<HealResult, StoreError> {
-            self.inner.clone().heal(partition, address).await
-        }
-
-        async fn settle(self: Arc<Self>, partition: Partition, address: Address) {
-            self.inner.clone().settle(partition, address).await;
         }
 
         async fn copy(
@@ -705,7 +810,181 @@ pub(crate) mod net_common {
                 )
                 .await
         }
+    });
+
+    /// Which `put`s an [`InterceptStore`] intercepts.
+    pub(crate) enum Intercepted {
+        /// The puts of fragments with this content size.
+        Size(u64),
+        /// The puts of addresses with one of these hashes.
+        Hashes(HashSet<Hash>),
     }
+
+    impl Intercepted {
+        fn covers(&self, address: &Address, fragment: &Fragment) -> bool {
+            match self {
+                Intercepted::Size(size) => fragment.size_content == *size,
+                Intercepted::Hashes(hashes) => hashes.contains(&address.hash),
+            }
+        }
+    }
+
+    /// What an [`InterceptStore`] returns for an intercepted `put`.
+    pub(crate) enum PutFault {
+        /// Refuses this many intercepted puts with an internal error, then forwards the rest.
+        RefuseFirst(usize),
+        /// Returns `Ok` for every intercepted put, and stores none of them.
+        Discard,
+    }
+
+    /// Wraps a store to return a [`PutFault`] for the `put`s that [`Intercepted`] selects, each
+    /// after a delay. Every other call passes straight through.
+    pub(crate) struct InterceptStore {
+        inner: Arc<dyn ImmutableStore>,
+        intercepted: Intercepted,
+        fault: PutFault,
+        /// How long each intercepted `put` is held before it returns.
+        delay: Duration,
+        /// Intercepted `put`s this store was asked for, whether refused, discarded or forwarded.
+        seen: AtomicUsize,
+        /// Intercepted `put`s that reached the inner store.
+        forwarded: AtomicUsize,
+    }
+
+    impl InterceptStore {
+        /// A store over `inner` that returns `fault` for the `put`s `intercepted` selects, each
+        /// after `delay`.
+        pub(crate) fn intercepting_puts(
+            inner: Arc<dyn ImmutableStore>,
+            intercepted: Intercepted,
+            fault: PutFault,
+            delay: Duration,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                intercepted,
+                fault,
+                delay,
+                seen: AtomicUsize::new(0),
+                forwarded: AtomicUsize::new(0),
+            })
+        }
+
+        /// The intercepted `put`s that reached the inner store.
+        pub(crate) fn forwarded(&self) -> usize {
+            self.forwarded.load(Ordering::SeqCst)
+        }
+    }
+
+    immutable_store_over_inner!(InterceptStore {
+        fn hold_background_flush(
+            self: Arc<Self>,
+        ) -> Option<lore_storage::local::immutable_store::BackgroundFlushHold> {
+            self.inner.clone().hold_background_flush()
+        }
+
+        async fn get(
+            self: Arc<Self>,
+            partition: Partition,
+            address: Address,
+        ) -> Result<StoreGetData, StoreError> {
+            self.inner.clone().get(partition, address).await
+        }
+
+        async fn get_into(
+            self: Arc<Self>,
+            partition: Partition,
+            address: Address,
+            dst: &mut lore_storage::CallerBuffer,
+        ) -> Result<(Fragment, lore_storage::PayloadRead), StoreError> {
+            self.inner.clone().get_into(partition, address, dst).await
+        }
+
+        async fn get_metadata(
+            self: Arc<Self>,
+            partition: Partition,
+            address: Address,
+        ) -> Result<StoreGetData, StoreError> {
+            self.inner.clone().get_metadata(partition, address).await
+        }
+
+        async fn put(
+            self: Arc<Self>,
+            partition: Partition,
+            address: Address,
+            fragment: Fragment,
+            payload: Option<Bytes>,
+            force: bool,
+        ) -> Result<(), StoreError> {
+            if self.intercepted.covers(&address, &fragment) {
+                let seen = self.seen.fetch_add(1, Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                match self.fault {
+                    PutFault::RefuseFirst(count) if seen < count => {
+                        return Err(StoreError::internal("refused on purpose"));
+                    }
+                    PutFault::RefuseFirst(_) => {}
+                    PutFault::Discard => return Ok(()),
+                }
+                self.forwarded.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner
+                .clone()
+                .put(partition, address, fragment, payload, force)
+                .await
+        }
+
+        async fn evict_waiting_for_store(
+            self: Arc<Self>,
+            max_capacity: usize,
+            sync_data: bool,
+            sink: Option<GcEventSinkRef>,
+        ) -> Result<usize, StoreError> {
+            self.inner
+                .clone()
+                .evict_waiting_for_store(max_capacity, sync_data, sink)
+                .await
+        }
+
+        async fn compact_waiting_for_store(
+            self: Arc<Self>,
+            max_size: usize,
+            at: Option<usize>,
+            sync_data: bool,
+            sink: Option<GcEventSinkRef>,
+        ) -> Result<Option<usize>, StoreError> {
+            self.inner
+                .clone()
+                .compact_waiting_for_store(max_size, at, sync_data, sink)
+                .await
+        }
+
+        fn gc_counters(&self) -> Option<Arc<lore_storage::maintenance::GcCounters>> {
+            self.inner.gc_counters()
+        }
+
+        async fn copy(
+            self: Arc<Self>,
+            source_partition: Partition,
+            source_address: Address,
+            destination_partition: Partition,
+            destination_context: Context,
+            behavior: CopyBehavior,
+        ) -> Result<(), StoreError> {
+            self.inner
+                .clone()
+                .copy(
+                    source_partition,
+                    source_address,
+                    destination_partition,
+                    destination_context,
+                    behavior,
+                )
+                .await
+        }
+    });
 }
 
 #[cfg(all(test, feature = "integration_tests"))]

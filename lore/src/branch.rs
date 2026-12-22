@@ -1061,6 +1061,7 @@ fn push_local(
     )
 }
 
+#[lore_macro::test_pub]
 async fn push_impl(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,

@@ -25,13 +25,12 @@ mod storage_remote_tests {
     use lore_revision::interface::LoreEventCallback;
     use lore_revision::interface::LoreGlobalArgs;
     use lore_revision::interface::LoreString;
-    use lore_server::quic::quinn::QuinnConfigBuilder;
-    use lore_server::quic::quinn::QuinnServer;
-    use lore_server::quic::tests::TestHandlerFactory;
-    use lore_server::quic::tests::server_certs;
     use lore_storage::immutable_store::CopyBehavior;
 
+    use crate::common::net_common::InterceptStore;
+    use crate::common::net_common::Intercepted;
     use crate::common::net_common::Partitions;
+    use crate::common::net_common::PutFault;
     use crate::common::net_common::TestServerStop;
     use crate::common::net_common::bind_matched_pair;
     use crate::common::net_common::close_handle;
@@ -40,6 +39,7 @@ mod storage_remote_tests {
     use crate::common::net_common::open_handle_with_globals;
     use crate::common::net_common::put_content;
     use crate::common::net_common::spawn_grpc_server;
+    use crate::common::net_common::spawn_lore_server;
     use crate::common::net_common::start_grpc_server;
     use crate::setup_execution;
 
@@ -80,211 +80,6 @@ mod storage_remote_tests {
         /// to fail can still be answered.
         async fn shutdown(mut self) {
             self.stop.stop().await;
-        }
-    }
-
-    /// A server-side store that refuses to store exactly one leaf fragment.
-    ///
-    /// Everything else delegates, so a fragmented upload lands with every leaf present but one —
-    /// the mixed tree that tells an intersection fold apart from a union.
-    ///
-    /// The rejected fragment is picked by size: leaves carry a full chunk of content, the list
-    /// that roots them does not, so no prediction of upload order is needed.
-    /// Wraps a store to interfere with `put` for one content size, so a test can make an upload
-    /// fail or hold it long enough that a concurrent writer of the same address is still in flight
-    /// when it lands. Other sizes pass straight through.
-    struct InterceptPutStore {
-        inner: Arc<dyn lore_storage::ImmutableStore>,
-        size: u64,
-        /// Reject this many `put`s of `size` before letting one through.
-        reject_first: usize,
-        /// Hold each `put` of `size` this long before deciding, so the guard is held meanwhile.
-        delay: Duration,
-        /// `put`s of `size` this store was asked for, whether rejected or forwarded.
-        seen: std::sync::atomic::AtomicUsize,
-        /// `put`s of `size` that reached the inner store.
-        forwarded: std::sync::atomic::AtomicUsize,
-    }
-
-    impl InterceptPutStore {
-        fn new(
-            inner: Arc<dyn lore_storage::ImmutableStore>,
-            size: u64,
-            reject_first: usize,
-            delay: Duration,
-        ) -> Arc<Self> {
-            Arc::new(Self {
-                inner,
-                size,
-                reject_first,
-                delay,
-                seen: std::sync::atomic::AtomicUsize::new(0),
-                forwarded: std::sync::atomic::AtomicUsize::new(0),
-            })
-        }
-
-        fn forwarded(&self) -> usize {
-            self.forwarded.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl lore_storage::ImmutableStore for InterceptPutStore {
-        /// Joins the claim of the store this one wraps.
-        async fn hold_for_command(
-            self: std::sync::Arc<Self>,
-        ) -> std::result::Result<
-            Option<lore_storage::local::store_lock::StoreGuard>,
-            lore_storage::StoreError,
-        > {
-            lore_storage::ImmutableStore::hold_for_command(self.inner.clone()).await
-        }
-
-        fn is_local(&self) -> bool {
-            self.inner.clone().is_local()
-        }
-
-        fn isolates_partitions(&self) -> bool {
-            self.inner.isolates_partitions()
-        }
-
-        fn read_scope(&self) -> lore_storage::StoreMatch {
-            self.inner.read_scope()
-        }
-
-        fn query_scope(&self) -> lore_storage::StoreMatch {
-            self.inner.query_scope()
-        }
-
-        async fn query(
-            self: Arc<Self>,
-            partition: lore_base::types::Partition,
-            addresses: &[lore_base::types::Address],
-            results: &mut [lore_storage::StoreMatchResult],
-        ) -> Result<(), lore_storage::StoreError> {
-            self.inner
-                .clone()
-                .query(partition, addresses, results)
-                .await
-        }
-
-        async fn get(
-            self: Arc<Self>,
-            partition: lore_base::types::Partition,
-            address: lore_base::types::Address,
-        ) -> Result<lore_storage::StoreGetData, lore_storage::StoreError> {
-            self.inner.clone().get(partition, address).await
-        }
-
-        /// Forwarded explicitly, as the trait requires: delegating `query` alone would leave the
-        /// inner store's own override unused.
-        async fn get_metadata(
-            self: Arc<Self>,
-            partition: lore_base::types::Partition,
-            address: lore_base::types::Address,
-        ) -> Result<lore_storage::StoreGetData, lore_storage::StoreError> {
-            self.inner.clone().get_metadata(partition, address).await
-        }
-
-        async fn put(
-            self: Arc<Self>,
-            partition: lore_base::types::Partition,
-            address: lore_base::types::Address,
-            fragment: lore_base::types::Fragment,
-            payload: Option<bytes::Bytes>,
-            force: bool,
-        ) -> Result<(), lore_storage::StoreError> {
-            if fragment.size_content == self.size {
-                let seen = self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if !self.delay.is_zero() {
-                    tokio::time::sleep(self.delay).await;
-                }
-                if seen < self.reject_first {
-                    return Err(lore_storage::StoreError::internal("rejected on purpose"));
-                }
-                self.forwarded
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            self.inner
-                .clone()
-                .put(partition, address, fragment, payload, force)
-                .await
-        }
-
-        async fn obliterate(
-            self: Arc<Self>,
-            partition: lore_base::types::Partition,
-            address: lore_base::types::Address,
-            stats: Arc<lore_storage::StoreObliterateStats>,
-        ) -> Result<(), lore_storage::StoreError> {
-            self.inner
-                .clone()
-                .obliterate(partition, address, stats)
-                .await
-        }
-
-        async fn evict(
-            self: Arc<Self>,
-            max_capacity: usize,
-            sync_data: bool,
-            sink: Option<lore_storage::gc_event::GcEventSinkRef>,
-        ) -> Result<usize, lore_storage::StoreError> {
-            self.inner
-                .clone()
-                .evict(max_capacity, sync_data, sink)
-                .await
-        }
-
-        async fn compact(
-            self: Arc<Self>,
-            max_size: usize,
-            at: Option<usize>,
-            sync_data: bool,
-            sink: Option<lore_storage::gc_event::GcEventSinkRef>,
-        ) -> Result<Option<usize>, lore_storage::StoreError> {
-            self.inner
-                .clone()
-                .compact(max_size, at, sync_data, sink)
-                .await
-        }
-
-        async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-            self.inner.clone().compact_resume_at().await
-        }
-
-        fn max_query_batch(&self) -> Option<usize> {
-            None
-        }
-
-        async fn flush(
-            self: Arc<Self>,
-            options: lore_storage::FlushOptions,
-        ) -> Result<(), lore_storage::StoreError> {
-            self.inner.clone().flush(options).await
-        }
-
-        async fn verify(self: Arc<Self>, heal: bool) -> Result<(), lore_storage::StoreError> {
-            self.inner.clone().verify(heal).await
-        }
-
-        async fn copy(
-            self: Arc<Self>,
-            source_partition: lore_base::types::Partition,
-            source_address: lore_base::types::Address,
-            destination_partition: lore_base::types::Partition,
-            destination_context: lore_base::types::Context,
-            behavior: CopyBehavior,
-        ) -> Result<(), lore_storage::StoreError> {
-            self.inner
-                .clone()
-                .copy(
-                    source_partition,
-                    source_address,
-                    destination_partition,
-                    destination_context,
-                    behavior,
-                )
-                .await
         }
     }
 
@@ -336,7 +131,12 @@ mod storage_remote_tests {
     /// actually landed rather than the refusing wrapper.
     async fn start_server_rejecting_one_leaf(leaf_size: u64) -> TestServer {
         start_server_intercepting_puts(|inner| {
-            InterceptPutStore::new(inner, leaf_size, 1, Duration::ZERO)
+            InterceptStore::intercepting_puts(
+                inner,
+                Intercepted::Size(leaf_size),
+                PutFault::RefuseFirst(1),
+                Duration::ZERO,
+            )
         })
         .await
         .0
@@ -348,8 +148,8 @@ mod storage_remote_tests {
     /// `backend_immutable` on the returned handle is the *inner* store, so assertions see what
     /// actually landed rather than the wrapper.
     async fn start_server_intercepting_puts(
-        intercept: impl FnOnce(Arc<dyn lore_storage::ImmutableStore>) -> Arc<InterceptPutStore>,
-    ) -> (TestServer, Arc<InterceptPutStore>) {
+        intercept: impl FnOnce(Arc<dyn lore_storage::ImmutableStore>) -> Arc<InterceptStore>,
+    ) -> (TestServer, Arc<InterceptStore>) {
         let (backend_immutable, backend_mutable) = make_backends(Partitions::Shared).await;
         let backend_for_test = backend_immutable.clone();
         let intercept = intercept(backend_immutable);
@@ -370,45 +170,34 @@ mod storage_remote_tests {
     }
 
     /// A server on `listener`, backed by fresh in-memory stores: gRPC only, or with `udp`, bound
-    /// to the listener's port, a `lore://` server, QUIC for storage and gRPC for everything else.
-    ///
-    /// `LoreProtocol` routes storage over QUIC but revision, repository, admin and environment
-    /// over gRPC, and `Connection::connect` fetches the environment config before anything else —
-    /// so a `lore://` peer must serve both. QUIC is UDP and gRPC is TCP, so they share one port
-    /// number. Both are backed by the same stores, as a real deployment has them.
+    /// to the listener's port, a `lore://` server as [`spawn_lore_server`] serves one.
     async fn start_server_on(
         listener: std::net::TcpListener,
         udp: Option<std::net::UdpSocket>,
     ) -> TestServer {
         let (backend_immutable, backend_mutable) = make_backends(Partitions::Shared).await;
         let addr: SocketAddr = listener.local_addr().expect("tcp local addr");
-        let quic = udp.map(|udp| {
-            let (cert_path, key_path, _ca) = server_certs().expect("test certs");
-            QuinnServer::start(
-                QuinnConfigBuilder::new()
-                    .socket(udp)
-                    .cert_file(cert_path)
-                    .pkey_file(key_path)
-                    .stream_handler_factory(Box::new(TestHandlerFactory::new(
-                        backend_immutable.clone(),
-                        backend_mutable.clone(),
-                    )))
-                    .build()
-                    .expect("quinn config"),
-            )
-            .expect("quinn server start")
-        });
-        let scheme = if quic.is_some() { "lore" } else { "grpc" };
-        let stop = spawn_grpc_server(listener, backend_immutable.clone(), backend_mutable.clone());
+        let (scheme, stop) = match udp {
+            Some(udp) => (
+                "lore",
+                spawn_lore_server(
+                    listener,
+                    udp,
+                    backend_immutable.clone(),
+                    backend_mutable.clone(),
+                ),
+            ),
+            None => (
+                "grpc",
+                spawn_grpc_server(listener, backend_immutable.clone(), backend_mutable.clone()),
+            ),
+        };
 
         TestServer {
             url: format!("{scheme}://{addr}"),
             backend_immutable,
             backend_mutable,
-            stop: match quic {
-                Some(quic) => stop.with_quic(quic),
-                None => stop,
-            },
+            stop,
         }
     }
 
@@ -7289,10 +7078,10 @@ mod storage_remote_tests {
             .scope(execution, async move {
                 let payload = b"one content, two keys, one upload".to_vec();
                 let (server, intercept) = start_server_intercepting_puts(|inner| {
-                    InterceptPutStore::new(
+                    InterceptStore::intercepting_puts(
                         inner,
-                        payload.len() as u64,
-                        0,
+                        Intercepted::Size(payload.len() as u64),
+                        PutFault::RefuseFirst(0),
                         Duration::from_millis(300),
                     )
                 })
@@ -7349,10 +7138,10 @@ mod storage_remote_tests {
             .scope(execution, async move {
                 let payload = b"the first upload of this is refused".to_vec();
                 let (server, intercept) = start_server_intercepting_puts(|inner| {
-                    InterceptPutStore::new(
+                    InterceptStore::intercepting_puts(
                         inner,
-                        payload.len() as u64,
-                        1,
+                        Intercepted::Size(payload.len() as u64),
+                        PutFault::RefuseFirst(1),
                         Duration::from_millis(300),
                     )
                 })
