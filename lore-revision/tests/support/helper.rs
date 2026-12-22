@@ -1055,8 +1055,8 @@ pub fn in_execution<F: std::future::Future<Output = ()>>(
     in_place(lore_base::runtime::LORE_CONTEXT.scope(setup_test_execution(), body))
 }
 
-/// Boxes a test's `body` for the caller's task to await. Spawning it would require `Send`
-/// (ADR-00070). The box keeps a large body out of the caller's future.
+/// Boxes a test's `body` for the caller's task to await. Spawning it would require `Send`.
+/// The box keeps a large body out of the caller's future.
 #[allow(dead_code)]
 pub fn in_place<F: std::future::Future>(body: F) -> std::pin::Pin<Box<F>> {
     Box::pin(body)

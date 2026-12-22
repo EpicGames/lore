@@ -3,7 +3,7 @@ status: accepted
 date: 2026-12-21
 ---
 
-# ADR-00070: A test awaits its body in its own task
+# ADR-00071: A test awaits its body in its own task
 
 ## Context and Problem Statement
 

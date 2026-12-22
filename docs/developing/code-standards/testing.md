@@ -52,7 +52,7 @@ Build and run tests on the `release` profile, one test or a full suite alike. It
 
 ```bash
 # One unit test, in whichever test binary of its package holds it
-cargo unit -p lore-telemetry observe::result::can_observe_success_no_callback -- --exact
+cargo unit -p lore-telemetry -- observe::result::can_observe_success_no_callback --exact
 
 # One unit test, or the tests a name matches, by its test binary
 cargo test --release -p lore-telemetry --test unit observe::result::can_observe_success_no_callback
@@ -70,6 +70,8 @@ python3 scripts/build-both.py --unit --smoke
 # The full unit suite, its test binaries in parallel
 cargo unit
 ```
+
+Without `--test`, the test name goes after `--`, as in the first command. With the name before `--`, cargo also builds the package's library as a test, whatever `[lib] test = false` says. That build compiles the crate a second time, and in `lore` it fails to link.
 
 The two suites need two builds: the smoke binaries without test hooks, and the unit tests with them. A test build writes no smoke binary (see [A crate that holds a smoke binary keeps its tests in a package of their own](#a-crate-that-holds-a-smoke-binary-keeps-its-tests-in-a-package-of-their-own)), so the smoke tests run what the smoke build built. Cargo locks the `release` directory of a target directory for the whole of a build, so in one target directory a second release build waits for the first. The smoke binaries therefore build into a target directory of their own, `target/smoke`.
 
@@ -186,7 +188,7 @@ A new test goes in a module a binary already holds. A new module goes where its 
 
 A fixture that tests of several binaries use goes in a `fixture` child module of the module that holds it, which the module re-exports (`pub(crate) use fixture::*;`). The table lists it among the helpers, which each binary that doesn't hold the module declares, with no test of its own. A helper allows its dead code, since each binary uses a part of it. Process-wide setup, such as the `#[ctor::ctor]` that gives the tests a global directory of their own, goes in a module that every root declares.
 
-Each binary compiles again the generic code its tests reach, the futures they await among it, so a split pays only where the binaries reach different code. Before choosing a binary count, measure at each count the cold build of the crate's unit test binaries and the rebuild after an edit of one test, at the build job counts developers and CI use: `scripts/unit-test-roots/sweep.py` writes the roots from a table of each count and measures both. Run one test by its binary (`--test unit_stage`), or let `cargo unit -p <crate> <name>` find it.
+Each binary compiles again the generic code its tests reach, the futures they await among it, so a split pays only where the binaries reach different code. Before choosing a binary count, measure at each count the cold build of the crate's unit test binaries and the rebuild after an edit of one test, at the build job counts developers and CI use: `scripts/unit-test-roots/sweep.py` writes the roots from a table of each count and measures both. Run one test by its binary (`--test unit_stage`), or let `cargo unit -p <crate> -- <name>` find it.
 
 ### A crate that holds a smoke binary keeps its tests in a package of their own
 
@@ -332,7 +334,7 @@ Only those crates can build an `ExecutionContext`, the type of the value `LORE_C
 
 ### A test awaits its body in its own task
 
-A `lore-revision` unit test awaits its body in its own task. Helpers that run a test's body, such as `in_execution` or `run` in `tests/unit/revision/instance.rs`, await it in the test's task too. The test or helper passes the scoped body to `in_place` in `tests/support/helper.rs` and awaits the future it returns. A production entry point spawns the body (see [Task spawning](tasks.md#server-crate-lore-server)). A test needs the scope but not a separate task, so it doesn't spawn the body. At every spawn, the compiler must prove that the body's whole future is `Send`. For the large futures of a merge, a branch switch or a commit, these proofs account for most of the cost of checking the crate's unit test binaries. `in_place` boxes the body to keep it out of the future that awaits it. With a large body, the awaiting future would otherwise exceed clippy's `large_futures` limit. A helper that runs a test's body doesn't require the body to be `Send` or `'static`. A test spawns its body and immediately awaits the handle only when it tests the spawn itself, such as whether a spawned task inherits the caller's execution context. Tasks that a body spawns to run beside it, such as racing operations or parallel cases, are still spawned (see [ADR-00070](../decisions/00070-a-test-awaits-its-body-in-its-own-task.md)).
+A `lore-revision` unit test awaits its body in its own task. Helpers that run a test's body, such as `in_execution` or `run` in `tests/unit/revision/instance.rs`, await it in the test's task too. The test or helper passes the scoped body to `in_place` in `tests/support/helper.rs` and awaits the future it returns. A production entry point spawns the body (see [Task spawning](tasks.md#server-crate-lore-server)). A test needs the scope but not a separate task, so it doesn't spawn the body. At every spawn, the compiler must prove that the body's whole future is `Send`. For the large futures of a merge, a branch switch or a commit, these proofs account for most of the cost of checking the crate's unit test binaries. `in_place` boxes the body to keep it out of the future that awaits it. With a large body, the awaiting future would otherwise exceed clippy's `large_futures` limit. A helper that runs a test's body doesn't require the body to be `Send` or `'static`. A test spawns its body and immediately awaits the handle only when it tests the spawn itself, such as whether a spawned task inherits the caller's execution context. Tasks that a body spawns to run beside it, such as racing operations or parallel cases, are still spawned (see [ADR-00071](../decisions/00071-a-test-awaits-its-body-in-its-own-task.md)).
 
 ### Test independence
 
