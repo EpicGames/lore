@@ -8,6 +8,9 @@
 //! They link the library as an ordinary dependency instead of compiling it a second time in test
 //! mode. A test that needs a process of its own goes in the `tests/standalone/` binary instead.
 //!
+//! `cargo test` and `cargo unit` build and run this binary only when `--test unit_check_sweep`
+//! names it.
+//!
 //! Written by `scripts/unit-test-roots/generate.py` from `scripts/unit-test-roots/lore.json`.
 
 #[allow(dead_code, unused_imports)]

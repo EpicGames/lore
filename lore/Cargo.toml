@@ -91,6 +91,7 @@ required-features = ["state-stress"]
 [[test]]
 name = "unit_check_sweep"
 path = "tests/unit/main_check_sweep.rs"
+test = false
 
 # END unit test binaries
 

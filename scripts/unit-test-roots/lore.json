@@ -33,6 +33,7 @@
     {
       "name": "unit_check_sweep",
       "root": "main_check_sweep.rs",
+      "by_hand": true,
       "modules": [
         "check_sweep"
       ]

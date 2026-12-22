@@ -116,6 +116,16 @@ python3 scripts/state-stress/stress.py build
 python3 scripts/state-stress/stress.py chaos --minutes 30
 ```
 
+### The check sweeps
+
+`lore`'s check sweeps, `lore/tests/unit/check_sweep.rs` and the tests in `lore/tests/unit/check_sweep/`, stop each call they cover once at each place it checks for a cancel, and check the events the call delivers, how often it checks in each file, and that the process carries on. On CI's runners they take about 15 minutes on one thread, so the table marks their binary, `unit_check_sweep`, `by_hand`: `cargo test` and `cargo unit` build and run it only when `--test` names it, and CI doesn't run it. Neither does the pre-commit hook's clippy, which lints what `cargo test` builds. When a change touches a call the sweeps cover, the events it delivers, where or how often it checks for a cancel, the files its checks are in included, what it does at a cancel, or the sweeps themselves, also run them and lint them:
+
+```bash
+# The check sweeps of the C API's calls, and their lint
+cargo unit -p lore --test unit_check_sweep
+cargo clippy -p lore --test unit_check_sweep -- -D warnings --no-deps
+```
+
 ### Branch and scope race tests
 
 The unit tests cover specific interleavings of branch and scope operations (`create`, `rename`, `archive`, `restore`, `protect`) using `test_util::BranchStep` checkpoints. Exhaustive interleaving searches (full or preemption-bounded) live in `lore-revision/tests/race_orders/` and share models and fixtures with the unit tests in `lore-revision/tests/support/`. Because they run hundreds of thousands of orders, they are gated behind the `race-orders` feature and skipped by plain `cargo test`.
@@ -174,7 +184,7 @@ Every process of the binary runs its constructors. A `#[ctor::ctor]` that sets p
 
 ### A large crate splits `tests/unit/` into several binaries
 
-A crate whose unit test binary bounds the cold test build, or the rebuild after an edit of one of its tests, splits `tests/unit/` along module lines into several binaries that compile in parallel, sized by what they cost to compile rather than by their lines: today `lore-revision`, in eight, and `lore`, in two. Each binary is a `[[test]]` of the crate's `Cargo.toml` with its root beside `main.rs`, which stays the root of `unit`, and each module's tests are in exactly one binary. The crate's table, `scripts/unit-test-roots/<crate>.json`, names the modules each binary holds, and `scripts/unit-test-roots/generate.py` writes the roots and the `[[test]]` entries from it. Its check refuses a table, or roots, that would declare a file holding a test in two roots, or twice in one, which runs its tests twice, or in none, which runs none of them, and a target of the crate's `Cargo.toml` outside the entries it writes whose file is in `tests/unit/`, which runs a root's tests a second time. The pre-commit hook runs the check for each crate that has a table.
+A crate whose unit test binary bounds the cold test build, or the rebuild after an edit of one of its tests, splits `tests/unit/` along module lines into several binaries that compile in parallel, sized by what they cost to compile rather than by their lines: today `lore-revision`, in eight, and `lore`, in two. Each binary is a `[[test]]` of the crate's `Cargo.toml` with its root beside `main.rs`, which stays the root of `unit`, and each module's tests are in exactly one binary. The crate's table, `scripts/unit-test-roots/<crate>.json`, names the modules each binary holds, and `scripts/unit-test-roots/generate.py` writes the roots and the `[[test]]` entries from it. Its check refuses a table, or roots, that would declare a file holding a test in two roots, or twice in one, which runs its tests twice, or in none, which runs none of them, and a target of the crate's `Cargo.toml` outside the entries it writes whose file is in `tests/unit/`, which runs a root's tests a second time. The pre-commit hook runs the check for each crate that has a table. A binary the table marks `by_hand` gets `test = false`: `cargo test` and `cargo unit` build and run it only when `--test` names it, as `lore`'s check sweeps do.
 
 ```bash
 # Write the roots and the [[test]] entries from the table, then check them
@@ -188,7 +198,7 @@ A new test goes in a module a binary already holds. A new module goes where its 
 
 A fixture that tests of several binaries use goes in a `fixture` child module of the module that holds it, which the module re-exports (`pub(crate) use fixture::*;`). The table lists it among the helpers, which each binary that doesn't hold the module declares, with no test of its own. A helper allows its dead code, since each binary uses a part of it. Process-wide setup, such as the `#[ctor::ctor]` that gives the tests a global directory of their own, goes in a module that every root declares.
 
-Each binary compiles again the generic code its tests reach, the futures they await among it, so a split pays only where the binaries reach different code. Before choosing a binary count, measure at each count the cold build of the crate's unit test binaries and the rebuild after an edit of one test, at the build job counts developers and CI use: `scripts/unit-test-roots/sweep.py` writes the roots from a table of each count and measures both. Run one test by its binary (`--test unit_stage`), or let `cargo unit -p <crate> -- <name>` find it.
+Each binary compiles again the generic code its tests reach, the futures they await among it, so a split pays only where the binaries reach different code. Before choosing a binary count, measure at each count the cold build of the crate's unit test binaries and the rebuild after an edit of one test, at the build job counts developers and CI use: `scripts/unit-test-roots/sweep.py` writes the roots from a table of each count and measures both. Run one test by its binary (`--test unit_stage`), or let `cargo unit -p <crate> -- <name>` find it in the binaries that don't run by hand.
 
 ### A crate that holds a smoke binary keeps its tests in a package of their own
 

@@ -14,8 +14,9 @@ another binary count that `sweep.py` measures. Its fields:
 
 - `binaries`: each binary's `name`, its `root` file in `tests/unit/` (`main.rs` for `unit`, which
   cargo finds by itself), the `modules` whose tests it runs (a module path such as `fs/fuse`, every
-  module below it included), and `linux_only` for a binary whose root holds
-  `#![cfg(target_os = "linux")]`.
+  module below it included), `linux_only` for a binary whose root holds
+  `#![cfg(target_os = "linux")]`, and `by_hand` for a binary that `cargo test` and `cargo unit`
+  build and run only when `--test` names it, whose `[[test]]` entry sets `test = false`.
 - `helpers`: modules that hold no test of their own and that tests of several binaries use. Every
   binary that doesn't hold one declares it.
 - `helper_deps`: helper modules that a module uses, by the module's path. Every binary that
@@ -169,8 +170,13 @@ class Table:
             "They link the library as an ordinary dependency instead of compiling it a second time "
             "in test mode. A test that needs a process of its own goes in the `tests/standalone/` "
             "binary instead.",
-            f"{WRITTEN_BY} from `scripts/unit-test-roots/{self.crate.name}.json`.",
         ]
+        if binary.get("by_hand"):
+            paragraphs.append(
+                f"`cargo test` and `cargo unit` build and run this binary only when "
+                f"`--test {binary['name']}` names it."
+            )
+        paragraphs.append(f"{WRITTEN_BY} from `scripts/unit-test-roots/{self.crate.name}.json`.")
         lines = ["// SPDX-FileCopyrightText: 2026 Epic Games, Inc.", "// SPDX-License-Identifier: MIT"]
         for number, paragraph in enumerate(paragraphs):
             if number > 0:
@@ -195,7 +201,10 @@ class Table:
         for binary in self.binaries:
             if binary["root"] == "main.rs":
                 continue
-            entries += ["[[test]]", f'name = "{binary["name"]}"', f'path = "tests/unit/{binary["root"]}"', ""]
+            entries += ["[[test]]", f'name = "{binary["name"]}"', f'path = "tests/unit/{binary["root"]}"']
+            if binary.get("by_hand"):
+                entries.append("test = false")
+            entries.append("")
         entries.append(END)
         block = "\n".join(entries)
         manifest = without_entries(manifest)
@@ -218,6 +227,8 @@ class Table:
             if root in roots:
                 raise Refused(f"{roots[root]} and {binary['name']} both have the root {binary['root']}")
             roots[root] = binary["name"]
+            if binary.get("by_hand") and root == "main.rs":
+                raise Refused(f"{binary['name']} has the root main.rs, which cargo finds by itself: it can't run by hand")
         seen: dict[str, str] = {}
         for binary in self.binaries:
             for module in binary["modules"]:
