@@ -2353,7 +2353,8 @@ pub async fn settle_linked_staged_state(
     Ok(mounts)
 }
 
-/// Staged content a reset would discard, at the path the working tree holds it at.
+/// Staged content a reset would discard, or a staged link holding none the caller can read, at the
+/// path the working tree holds it at.
 #[lore_macro::test_pub]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StagedContent {
@@ -2361,6 +2362,9 @@ pub(crate) enum StagedContent {
     Node(RelativePath),
     /// The mount of a link a merge, cherry-pick or revert is in progress in.
     Merge(RelativePath),
+    /// The mount of a staged link holding no staged content the caller can read, as a link staged
+    /// for its own change alone, such as a change of its pin, does.
+    Link(RelativePath),
 }
 
 /// Whether a reset walk leaves out `path` of `repository`, as the view drops it there, past which
@@ -2380,8 +2384,10 @@ pub(crate) fn walk_skips(
 /// working tree holds at `path`, then inside the staged links below it, by mount path, or the
 /// mount of one a merge, cherry-pick or revert is in progress in ([`staged_content_in_link`]),
 /// `depth` links below the top. A node the walk leaves out ([`walk_skips`]) counts only inside a
-/// link: putting a link back detaches its staged state whatever the view leaves out. It checks for
-/// a cancel before it resolves the path of each node and each staged link it found.
+/// link: putting a link back detaches its staged state whatever the view leaves out. Where it finds
+/// none at the top, it answers the first of those links by mount path that the walk does not leave
+/// out ([`StagedContent::Link`]). It checks for a cancel before it resolves the path of each node
+/// and each staged link it found.
 #[lore_macro::test_pub]
 pub(crate) async fn staged_content_below(
     tracker: &LinkTracker,
@@ -2424,7 +2430,15 @@ pub(crate) async fn staged_content_below(
             .collect(),
     )
     .await?;
-    Ok(found.into_iter().flatten().next())
+    let content = found.into_iter().flatten().next();
+    if content.is_some() || depth > 0 {
+        return Ok(content);
+    }
+    Ok(mounts
+        .into_iter()
+        .map(|(mount, _)| mount)
+        .find(|mount| !walk_skips(repository, mount, true))
+        .map(StagedContent::Link))
 }
 
 /// The first node staged in its own right inside the link `link` of `state`, mounted at `mount`,

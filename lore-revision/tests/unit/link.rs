@@ -58,6 +58,7 @@ use crate::helper::recorded;
 use crate::helper::relative_path;
 use crate::helper::stage_mounts;
 use crate::helper::store_list_of_one_hole;
+use crate::helper::test_filter;
 use crate::helper::warning_messages;
 
 fn link(link_repository_id: RepositoryId, link_node_id: NodeID) -> LinkContext {
@@ -2990,20 +2991,76 @@ fn path(path: &str) -> RelativePath {
     RelativePath::from_str(path).expect("a path")
 }
 
-/// A link staged for its pin alone holds no staged content.
+/// Links staged for their pin alone hold no staged content, and the first by mount path that the
+/// view keeps is named at the top: none is named one link down, nor where the view drops each.
 #[tokio::test]
-async fn a_link_staged_for_its_pin_alone_holds_no_staged_content() {
+async fn the_first_link_staged_for_its_pin_alone_that_the_view_keeps_is_named_at_the_top() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             let (immutable, mutable, _execution) =
                 test_store_create().await.expect("making test stores");
             let repository = in_memory::repository(immutable, mutable);
-            let (linked, pin) = linked_with_foo(&repository).await;
-            let moved = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let (first, first_pin) = linked_with_foo(&repository).await;
+            let (second, second_pin) = linked_with_foo(&repository).await;
+            let first_moved = revision_with_directories(&first, &["foo", "bar"]).await;
+            let second_moved = revision_with_directories(&second, &["foo", "bar"]).await;
 
-            let (repinned, _) = staged_link_at(&repository, &linked, pin, moved).await;
+            let (repinned, _) = staged_links_at(
+                &repository,
+                &[
+                    ("a", &first, first_pin, first_moved),
+                    ("b", &second, second_pin, second_moved),
+                ],
+            )
+            .await;
 
-            assert_eq!(staged_content(&repository, &repinned, 0).await, None);
+            assert_eq!(
+                staged_content(&repository, &repinned, 0).await,
+                Some(StagedContent::Link(path("a")))
+            );
+            assert_eq!(staged_content(&repository, &repinned, 1).await, None);
+            let viewing = |excluded: &[&str]| {
+                Arc::new(repository.to_filter_context(Arc::new(test_filter(&[], excluded))))
+            };
+            assert_eq!(
+                staged_content(&viewing(&["a"]), &repinned, 0).await,
+                Some(StagedContent::Link(path("b")))
+            );
+            assert_eq!(
+                staged_content(&viewing(&["a", "b"]), &repinned, 0).await,
+                None
+            );
+        })
+        .await;
+}
+
+/// Of an earlier link staged for its pin alone and a later link holding staged content, the content
+/// is named.
+#[tokio::test]
+async fn staged_content_inside_a_later_link_is_named_before_a_link_staged_for_its_pin_alone() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (first, first_pin) = linked_with_foo(&repository).await;
+            let (second, second_pin) = linked_with_foo(&repository).await;
+            let moved = revision_with_directories(&first, &["foo", "bar"]).await;
+            let second_staged = staged_on(&second, second_pin, "qux").await;
+
+            let (state, _) = staged_links_at(
+                &repository,
+                &[
+                    ("a", &first, first_pin, moved),
+                    ("b", &second, second_pin, second_staged),
+                ],
+            )
+            .await;
+
+            assert_eq!(
+                staged_content(&repository, &state, 0).await,
+                Some(StagedContent::Node(path("b/qux")))
+            );
         })
         .await;
 }

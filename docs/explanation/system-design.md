@@ -1937,7 +1937,8 @@ naming the staged path, until the path is unstaged or committed. A merge, cherry
 in progress inside a link counts as staged content there. Everything else under the paths it
 names goes back to the committed revision: unstaged edits, dirty markers, dirty adds, and a
 link's own staged change, such as a pin, a row, an add, a removal or a remount, of a link
-holding no staged content.
+holding no staged content. A reset to the last merge from a branch keeps such a change staged
+instead, and refuses where the view keeps the link's mount.
 
 #### 15.6 Dirty across operations
 

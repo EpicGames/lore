@@ -3136,6 +3136,68 @@ async fn a_reset_of_the_tree_to_another_revision_refuses_a_staged_add_the_curren
     .await;
 }
 
+/// A reset of the whole tree to the last merge from a branch, here to the branch point, as no merge
+/// from the branch is found, without a purge, refuses a link staged as added that the branch point
+/// lacks before it changes anything: the staged tree keeps the link, its content stays at its
+/// mount, and an edited file stays edited and marked.
+#[tokio::test]
+async fn a_reset_of_the_tree_to_the_last_merge_refuses_a_staged_link_add_the_last_merge_lacks() {
+    in_execution(async {
+        let (repository, tempdir) = committed_repository("", &[]).await;
+        let root = tempdir.to_path_buf();
+        let path = |relative: &str| root.join(relative);
+        test_file_write(&path("a.txt"), b"committed");
+        commit_tree(&repository, &root, "First").await;
+        create_branch_on_instance(&repository, "feature", None, "", false)
+            .await
+            .expect("Branch create failed");
+        test_file_write(&path("other.txt"), b"other");
+        commit_tree(&repository, &root, "Second").await;
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let (revision, _) =
+            linked_tree(&repository, linked, &[("x", in_memory::directory("x"))]).await;
+        mount_at(&repository, "lib", linked, revision, ROOT_NODE, true).await;
+        std::fs::create_dir_all(path("lib").join("x"))
+            .expect("write the link's content at its mount");
+        test_file_write(&path("a.txt"), b"edited");
+        file::dirty::dirty(repository.clone(), path_arguments(&root, &["a.txt"]))
+            .await
+            .expect("Dirty failed");
+
+        let reset = reset::reset_to_last_merged(
+            repository.clone(),
+            write_token(&repository),
+            path_arguments(&root, &[""]),
+            LoreString::from(branch::DEFAULT_DEFAULT_NAME),
+            ResetMergeSide::Resolved,
+            ResetOptions::default(),
+        )
+        .await;
+
+        assert!(
+            reset.as_ref().is_err_and(|err| err.is_invalid_arguments()),
+            "{reset:?}"
+        );
+        assert_eq!(
+            std::fs::read(path("a.txt")).ok().as_deref(),
+            Some(&b"edited"[..])
+        );
+        assert!(
+            next_node(&repository, "a.txt").await.is_dirty_or_staged(),
+            "a.txt stays marked"
+        );
+        assert!(
+            path("lib").join("x").is_dir(),
+            "the link's content stays at its mount"
+        );
+        assert!(
+            holds(&repository, &next_tree(&repository).await, "lib").await,
+            "the staged tree keeps the link"
+        );
+    })
+    .await;
+}
+
 /// A reset naming an empty committed directory below a directory an ignore rule excludes
 /// creates it, as a reset consults the view alone.
 #[tokio::test]

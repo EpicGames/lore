@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! The sweeps that stop a file reset, a file reset to the last merge from a branch, and a file
-//! write at each place they can stop, and what each stop leaves.
+//! write at each place they can stop, and what each stop leaves, and the refusal of a reset to the
+//! last merge over a staged link change.
 //!
 //! The instance holds three revisions: the second rewrites a file, deletes a directory whole,
 //! adds one, and rewrites a file of several fragments, and the third rewrites a file and adds
@@ -24,7 +25,9 @@
 //! check after it. A reset stopped before the put-back leaves the instance as it was
 //! before the call. One stopped from there on leaves the staged changes and the dirty marks as the
 //! instance holds them without the pin change, the mount holding the content of the committed pin,
-//! and each other file of the working tree whole, as above.
+//! and each other file of the working tree whole, as above. On a branch created at the fourth
+//! revision, a reset of a path at or above the mount to the last merge from the default branch
+//! refuses the staged pin change before it changes anything, unless the view leaves out the mount.
 //!
 //! After each run the process carries on with a fixed set of calls: a status with scan, the read of
 //! a committed file, the swept call with no token, the listing of the working tree, a status with
@@ -58,6 +61,7 @@ use super::add_and_commit_link;
 use super::assert_completed_once;
 use super::by_file;
 use super::clone::linked_instance;
+use super::create_branch;
 use super::distinct_sites;
 use super::globals_at;
 use super::globals_with_token;
@@ -83,11 +87,12 @@ const UNTRACKED: &str = "local.txt";
 /// The file a dirty move moves, and where it moves it to.
 const MOVED_FROM: &str = "dir2/file2.txt";
 const MOVED_TO: &str = "dir2/moved.txt";
-/// The branch the instance of [`instance_on_a_branch`] works on, created from the default branch.
+/// The branch a test creates from the default branch and puts the instance on.
 const FEATURE_BRANCH: &str = "feature";
 /// Where a write puts the file it writes in the working tree, and beside the instance.
 const WRITTEN: &str = "written.bin";
-/// The path at which the instance of [`instance_with_a_link`] mounts the linked repository.
+/// The mount path of the link of an instance with a link ([`instance_with_a_link`]), where a test
+/// names no other.
 const LINK: &str = "lib";
 /// The variables naming, to a new process of this binary, the instance it carries on in, the call
 /// it makes, and the file it writes what its calls report to.
@@ -170,18 +175,7 @@ async fn instance_with_three_revisions(root: &Path) -> Revisions {
 /// are on [`FEATURE_BRANCH`], created from it at the first, which the instance is on.
 async fn instance_on_a_branch(root: &Path) -> Revisions {
     let first = first_revision(root).await;
-    let created = lore::branch::create(
-        globals_at(root),
-        lore::branch::LoreBranchCreateArgs {
-            branch: FEATURE_BRANCH.into(),
-            category: LoreString::default(),
-            id: LoreString::default(),
-            scope: LoreString::default(),
-        },
-        None,
-    )
-    .await;
-    assert_eq!(created, 0, "create the branch");
+    create_branch(globals_at(root), FEATURE_BRANCH, None).await;
     let [second, third] = second_and_third_revisions(root).await;
     Revisions([first, second, third])
 }
@@ -860,17 +854,22 @@ async fn clean(root: &Path, latest: Hash) {
     assert_eq!(reset, 0, "the clean reset");
 }
 
+/// `paths` of the instance at `root`, as a call takes them.
+fn in_tree(root: &Path, paths: &[&str]) -> LoreArray<LoreString> {
+    LoreArray::from_vec(
+        paths
+            .iter()
+            .map(|path| LoreString::from(root.join(path).display().to_string().as_str()))
+            .collect(),
+    )
+}
+
 /// Marks the files at `paths` of the instance at `root` dirty.
 async fn mark_dirty(root: &Path, paths: &[&str]) {
     let marked = lore::file::dirty(
         globals_at(root),
         lore::file::LoreFileDirtyArgs {
-            paths: LoreArray::from_vec(
-                paths
-                    .iter()
-                    .map(|path| LoreString::from(root.join(path).display().to_string().as_str()))
-                    .collect(),
-            ),
+            paths: in_tree(root, paths),
             check_dirty: 0,
         },
         None,
@@ -990,11 +989,11 @@ async fn the_sweep_stops_a_reset_to_the_last_merge_at_each_of_its_checks() {
 }
 
 /// An instance below `scratch` with the three revisions of [`instance_with_three_revisions`] and a
-/// fourth that mounts at [`LINK`] the first revision of a linked repository ([`linked_instance`])
+/// fourth that mounts at `mount` the first revision of a linked repository ([`linked_instance`])
 /// beside it, added through a remote that serves that repository alone. The instance keeps the
 /// payloads it fetches in its store, so that an offline call reads the linked content there.
 /// Answers the remote and the fourth revision.
-async fn instance_with_a_link(scratch: &TempDir) -> (ServedRemote, Hash) {
+async fn instance_with_a_link(scratch: &TempDir, mount: &str) -> (ServedRemote, Hash) {
     let root = instance_root(scratch);
     let linked = scratch.path().join("linked");
     instance_with_three_revisions(&root).await;
@@ -1002,16 +1001,16 @@ async fn instance_with_a_link(scratch: &TempDir) -> (ServedRemote, Hash) {
     let remote = serve(&[(&linked, "linked")]).await;
     name_the_remote_at(&root, &remote.server);
     enable_in_config(&root, "store", "cache_payloads");
-    add_and_commit_link(&root, LINK, true).await;
+    add_and_commit_link(&root, mount, true).await;
     (remote, super::latest_revision(&root).await)
 }
 
-/// Puts the instance of [`instance_with_a_link`] at `root` at `latest` with local work
-/// ([`with_local_work`]) and the change of the link's pin to the second revision of the linked
-/// repository staged, which puts the content of that revision at the mount.
-async fn with_a_staged_pin_change(root: &Path, latest: Hash) {
+/// Puts the instance of [`instance_with_a_link`] at `root`, mounting the link at `mount`, at
+/// `latest` with local work ([`with_local_work`]) and the change of the link's pin to the second
+/// revision of the linked repository staged, which puts the content of that revision at the mount.
+async fn with_a_staged_pin_change(root: &Path, latest: Hash, mount: &str) {
     with_local_work(root, latest).await;
-    move_link_pin(root, LINK).await;
+    move_link_pin(root, mount).await;
 }
 
 /// Where a reset of local work that puts back a staged change of a link's pin checks: as it reads
@@ -1035,13 +1034,13 @@ const RESET_PUTTING_BACK_A_PIN_CHANGE_CHECKS: &[(&str, usize)] = &[
 async fn the_sweep_stops_a_reset_putting_back_a_staged_pin_change_at_each_of_its_checks() {
     let scratch = TempDir::new("lore-check-sweep-reset-pin-change-");
     let root = instance_root(&scratch);
-    let (_remote, latest) = instance_with_a_link(&scratch).await;
+    let (_remote, latest) = instance_with_a_link(&scratch, LINK).await;
     with_local_work(&root, latest).await;
     let put_back = PutBack {
         records: records(&root).await,
     };
     let swept = SweptChange {
-        setup: async || with_a_staged_pin_change(&root, latest).await,
+        setup: async || with_a_staged_pin_change(&root, latest, LINK).await,
         call: SweptCall::Reset {
             revision: None,
             purge: false,
@@ -1050,6 +1049,110 @@ async fn the_sweep_stops_a_reset_putting_back_a_staged_pin_change_at_each_of_its
         put_back: Some(put_back),
     };
     sweep_change(&root, swept).await;
+}
+
+/// The status of a reset to the last merge from the default branch of `paths` of the instance at
+/// `root`, made with `globals`, which completes once.
+async fn reset_to_the_last_merge(root: &Path, globals: LoreGlobalArgs, paths: &[&str]) -> i32 {
+    let (events, callback) = recording_callback();
+    let status = lore::file::reset_to_last_merged(
+        globals,
+        lore::file::LoreFileResetToLastMergedArgs {
+            paths: in_tree(root, paths),
+            branch: lore_revision::branch::DEFAULT_DEFAULT_NAME.into(),
+            purge: 0,
+            merge_side: 0,
+        },
+        callback,
+    )
+    .await;
+    assert_completed_once(&events, status);
+    status
+}
+
+/// A reset to the last merge from the default branch, on [`FEATURE_BRANCH`] created from it at the
+/// revision of [`instance_with_a_link`], with the change of the link's pin staged beside local work
+/// ([`with_a_staged_pin_change`]), refuses the staged change as invalid arguments before it changes
+/// anything, whether it resets the root, with the link mounted there, a directory of the local work
+/// and then the directory holding the mount, or a directory of the local work and then the mount,
+/// and so does a dry run of the reset of the root: the working tree, the staged changes and the
+/// dirty marks stay as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_to_the_last_merge_refuses_a_staged_pin_change_before_it_changes_anything() {
+    for (mount, paths, dry_run) in [
+        (LINK, &["."][..], 0),
+        ("dir0/lib", &["dir1", "dir0"], 0),
+        (LINK, &["dir1", LINK], 0),
+        (LINK, &["."], 1),
+    ] {
+        let scratch = TempDir::new("lore-check-sweep-reset-last-merged-pin-change-");
+        let root = instance_root(&scratch);
+        let (_remote, latest) = instance_with_a_link(&scratch, mount).await;
+        create_branch(globals_at(&root), FEATURE_BRANCH, None).await;
+        with_a_staged_pin_change(&root, latest, mount).await;
+        let before = instance_state(&root).await;
+        assert!(
+            before.0.files.iter().any(|&(_, _, dirty, _)| dirty),
+            "local work is marked"
+        );
+
+        let globals = LoreGlobalArgs {
+            dry_run,
+            ..globals_at(&root)
+        };
+        let status = reset_to_the_last_merge(&root, globals, paths).await;
+
+        assert_eq!(
+            status,
+            lore_base::error::LoreErrorCode::InvalidArguments as i32,
+            "a reset of {paths:?}, dry run {dry_run}, refuses the change staged at {mount}"
+        );
+        assert_eq!(
+            instance_state(&root).await,
+            before,
+            "the refused reset of {paths:?}, dry run {dry_run}, changes nothing"
+        );
+    }
+}
+
+/// A reset to the last merge as in
+/// [`a_reset_to_the_last_merge_refuses_a_staged_pin_change_before_it_changes_anything`] succeeds
+/// where it resets the mount and the link's pin change is not staged, or is staged and the view
+/// leaves out the mount, which the reset then passes over, and where it resets a directory beside
+/// the mount that holds no local work, the pin change staged: the working tree, the staged changes
+/// and the dirty marks stay as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_to_the_last_merge_passes_a_link_not_staged_or_left_out_by_the_view_or_beside_it() {
+    for (path, staged, left_out) in [
+        (LINK, false, false),
+        (LINK, true, true),
+        ("dir2", true, false),
+    ] {
+        let scratch = TempDir::new("lore-check-sweep-reset-last-merged-mount-");
+        let root = instance_root(&scratch);
+        let (_remote, latest) = instance_with_a_link(&scratch, LINK).await;
+        create_branch(globals_at(&root), FEATURE_BRANCH, None).await;
+        if staged {
+            with_a_staged_pin_change(&root, latest, LINK).await;
+        } else {
+            with_local_work(&root, latest).await;
+        }
+        if left_out {
+            std::fs::write(root.join(".lore").join("view"), format!("/{LINK}\n"))
+                .expect("write the view");
+        }
+        let before = instance_state(&root).await;
+
+        let status = reset_to_the_last_merge(&root, globals_at(&root), &[path]).await;
+
+        let case = format!("a reset of {path}, staged {staged}, left out {left_out}");
+        assert_eq!(status, 0, "{case}");
+        assert_eq!(
+            instance_state(&root).await,
+            before,
+            "{case} changes nothing"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -1262,7 +1262,11 @@ pub async fn reset_to_last_merged(
         ))
         .await?;
         for (path, _) in &paths {
-            refuse_staged_content(&tracker, (&repository, &state_staged), path, path).await?;
+            if let Some(link) =
+                refuse_staged_content(&tracker, (&repository, &state_staged), path, path).await?
+            {
+                return Err(staged_node_refusal(&link));
+            }
         }
         let paths = walk_paths_returning_moves(
             &operation,
@@ -2532,29 +2536,19 @@ fn staged_node_refusal(path: &RelativePath) -> ResetError {
     .into()
 }
 
-/// The refusal of a reset that would discard `content`, the staged content
-/// [`link::staged_content_below`] found.
-fn staged_content_refusal(content: link::StagedContent) -> ResetError {
-    match content {
-        link::StagedContent::Node(path) => staged_node_refusal(&path),
-        link::StagedContent::Merge(mount) => InvalidArguments {
-            reason: format!("Failed to reset staged node {mount}: a merge is in progress there"),
-        }
-        .into(),
-    }
-}
-
 /// Refuses a reset of `relative_path`, which `state_staged`, the staged tree of `repository`, holds
 /// at `state_path`, where it would discard staged content, inside the links below it too
-/// ([`link::staged_content_below`]). A path the staged tree does not hold, or holds in a linked
-/// repository the caller cannot read, holds none, nor does a file the walk leaves out
-/// ([`link::walk_skips`]). It checks for a cancel before it reads the staged tree.
+/// ([`link::staged_content_below`]). Where it finds none, it answers the mount of the first staged
+/// link at or below it that the walk does not leave out ([`link::walk_skips`]), such as a link
+/// staged for its own change alone. A path the staged tree does not hold, or holds in a linked
+/// repository the caller cannot read, holds none, nor does a file the walk leaves out. It checks
+/// for a cancel before it reads the staged tree.
 async fn refuse_staged_content(
     tracker: &link::LinkTracker,
     (repository, state_staged): (&Arc<RepositoryContext>, &Arc<State>),
     relative_path: &RelativePath,
     state_path: &RelativePath,
-) -> Result<(), ResetError> {
+) -> Result<Option<RelativePath>, ResetError> {
     check_cancelled()?;
     let content = if state_path.is_empty() {
         link::staged_content_below(
@@ -2570,8 +2564,8 @@ async fn refuse_staged_content(
             .await
         {
             Ok(Some(held)) => held,
-            Ok(None) => return Ok(()),
-            Err(err) if is_refusal(&err) => return Ok(()),
+            Ok(None) => return Ok(None),
+            Err(err) if is_refusal(&err) => return Ok(None),
             Err(err) => return Err(err).forward::<ResetError>("Failed to find staged node"),
         };
         let node = held
@@ -2579,14 +2573,21 @@ async fn refuse_staged_content(
             .await
             .forward::<ResetError>("Failed to find staged node")?;
         if node.is_link() {
-            link::staged_content_in_link(
+            let content = link::staged_content_in_link(
                 tracker,
                 (held.repository(), held.state()),
                 held.id(),
                 relative_path,
                 0,
             )
-            .await
+            .await;
+            if matches!(content, Ok(None))
+                && node.is_staged()
+                && !link::walk_skips(held.repository(), relative_path, true)
+            {
+                return Ok(Some(relative_path.clone()));
+            }
+            content
         } else if node.is_directory() {
             link::staged_content_below(
                 tracker,
@@ -2596,15 +2597,21 @@ async fn refuse_staged_content(
             )
             .await
         } else if link::walk_skips(held.repository(), relative_path, false) {
-            return Ok(());
+            return Ok(None);
         } else {
             return refuse_staged_node(held.state(), held.repository(), held.id(), relative_path)
-                .await;
+                .await
+                .map(|()| None);
         }
     };
     match content.forward::<ResetError>("Finding the staged content a reset would discard")? {
-        Some(content) => Err(staged_content_refusal(content)),
-        None => Ok(()),
+        None => Ok(None),
+        Some(link::StagedContent::Link(mount)) => Ok(Some(mount)),
+        Some(link::StagedContent::Node(path)) => Err(staged_node_refusal(&path)),
+        Some(link::StagedContent::Merge(mount)) => Err(InvalidArguments {
+            reason: format!("Failed to reset staged node {mount}: a merge is in progress there"),
+        }
+        .into()),
     }
 }
 
