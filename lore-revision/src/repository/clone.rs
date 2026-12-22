@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::collections::VecDeque;
 use std::future::Future;
+use std::future::poll_fn;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -16,6 +17,7 @@ use dashmap::DashSet;
 use dashmap::Entry;
 use futures::FutureExt;
 use lore_base::lore_spawn;
+use lore_base::runtime::DetachingJoinSet;
 use lore_error_set::prelude::*;
 use serde::Serialize;
 use tokio::sync::Notify;
@@ -469,7 +471,6 @@ struct BlockQueue {
 struct BlockDiscoverInner {
     pending: AtomicUsize,
     queues: DashMap<usize, Arc<BlockQueue>>,
-    done: Notify,
     stopped: AtomicBool,
     /// The error that stopped the walk, the first one.
     error: parking_lot::Mutex<Option<CloneError>>,
@@ -479,19 +480,17 @@ struct BlockDiscoverInner {
 }
 
 impl BlockDiscoverInner {
-    /// Closes every block queue, ending its task, and wakes [`BlockDiscoverDispatcher::join`].
+    /// Closes every block queue, ending its task once the task has finished the item in hand.
     fn close(&self) {
         for queue in self.queues.iter() {
             queue.closed.store(true, Ordering::Release);
             queue.wake.notify_one();
         }
         self.queues.clear();
-        self.done.notify_one();
     }
 
-    /// Stops the walk with `error`, unless it stopped already, and closes it. The error is in
-    /// place before the walk reads as stopped, so [`BlockDiscoverDispatcher::join`] never answers a
-    /// stop without it.
+    /// Stops the walk with `error`, unless it stopped already, and closes it. The error of the
+    /// first stop is the one [`BlockDiscoverDispatcher::join`] answers.
     fn stop(&self, error: Option<CloneError>) {
         {
             let mut stopped_with = self.error.lock();
@@ -616,6 +615,10 @@ struct BlockDiscoverDispatcher {
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     walk: Walk,
+    /// The walk's tasks, one for each block and one for each tree a link or layer mounts, which
+    /// [`Self::join`] joins. Locked to spawn a task or to take one that ended, never across an
+    /// await.
+    tasks: parking_lot::Mutex<DetachingJoinSet<()>>,
 }
 
 impl BlockDiscoverDispatcher {
@@ -623,7 +626,6 @@ impl BlockDiscoverDispatcher {
         let inner = Arc::new(BlockDiscoverInner {
             pending: AtomicUsize::new(0),
             queues: DashMap::new(),
-            done: Notify::new(),
             stopped: AtomicBool::new(false),
             error: parking_lot::Mutex::new(None),
             below: parking_lot::Mutex::new(Vec::new()),
@@ -633,6 +635,7 @@ impl BlockDiscoverDispatcher {
             repository,
             state,
             walk,
+            tasks: parking_lot::Mutex::new(DetachingJoinSet::default()),
         }
     }
 
@@ -688,11 +691,11 @@ impl BlockDiscoverDispatcher {
             }
         };
         if created {
-            lore_spawn!(block_discover_task(
-                Arc::clone(self),
-                block_index,
-                queue.clone()
-            ));
+            let mut tasks = self.tasks.lock();
+            lore_spawn!(
+                tasks,
+                block_discover_task(Arc::clone(self), block_index, queue.clone())
+            );
         }
         queue
     }
@@ -713,9 +716,9 @@ impl BlockDiscoverDispatcher {
         self.inner.stopped.load(Ordering::Acquire)
     }
 
-    /// Stops the walk: nothing more is dispatched, no queued item is processed, no block task
-    /// waiting for a load permit loads its block, and [`Self::join`] returns. Loads that hold a
-    /// permit and the item in hand complete.
+    /// Stops the walk: nothing more is dispatched, no queued item is processed, and no block task
+    /// waiting for a load permit loads its block. Loads that hold a permit and the item in hand
+    /// complete, and [`Self::join`] returns once they have.
     fn shut_down(&self) {
         self.inner.stop(None);
         if let Walk::Warm(warm) = &self.walk {
@@ -774,20 +777,23 @@ impl BlockDiscoverDispatcher {
         stopped
     }
 
+    /// Waits for every task the walk spawns to end, those spawned while it waits included, and
+    /// answers the error that stopped the walk, if any. A block task ends once the walk has ended
+    /// or stopped and the task has finished the item in hand, and the walk of a mounted tree once
+    /// its own tasks have. A task that ends without finishing stops the walk with an internal
+    /// error.
     async fn join(&self) -> Result<(), CloneError> {
-        loop {
-            let notified = self.inner.done.notified();
-            if self.is_shutdown() {
-                let error = self.inner.error.lock();
-                return match &*error {
-                    Some(err) => Err(err.clone()),
-                    None => Ok(()),
-                };
+        while let Some(joined) = poll_fn(|cx| self.tasks.lock().poll_join_next(cx)).await {
+            if let Err(error) = joined {
+                self.set_error(CloneError::internal_with_context(
+                    error,
+                    "Joining a task of the per-block discovery walk",
+                ));
             }
-            if self.inner.pending.load(Ordering::Acquire) == 0 {
-                return Ok(());
-            }
-            notified.await;
+        }
+        match &*self.inner.error.lock() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
         }
     }
 }
@@ -2205,7 +2211,8 @@ async fn discover_dependencies(
 
 /// Walks the dependencies of `ctx.options.root_files`, sending each file the view keeps to
 /// `file_tx`. Resolves the root files at the syscall pool's top priority, as the walk loads every
-/// block ([`block_discover_task`]).
+/// block ([`block_discover_task`]). Returns once every task of the walk has ended, each after the
+/// item it holds: a load, a send to `file_tx`, or a create of a dependency's parent directory.
 async fn walk_dependencies(
     ctx: CloneContext,
     file_tx: mpsc::Sender<CloneWorkItem>,
@@ -2286,7 +2293,8 @@ pub struct WarmedTree {
 /// and each block taken into the state's ring of recently loaded blocks, where a warm-up of more
 /// blocks than the ring holds displaces blocks demand reads loaded. The walk shuts down once `stop` answers true,
 /// reading nothing where it does at the start, and when its future is dropped
-/// ([`BlockDiscoverDispatcher::shut_down`]).
+/// ([`BlockDiscoverDispatcher::shut_down`]). It returns once every load it started has ended; the
+/// loads of a dropped walk end after it.
 pub async fn warm_tree(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -2302,7 +2310,7 @@ pub async fn warm_tree(
 /// `files`, in no order. A link or layer whose tree it cannot load, and a directory some of
 /// whose entries it cannot read, in any of these trees, is handed on as failed, and the walk
 /// goes on. The walk waits while `files` is full, and shuts down once its receiver is gone or
-/// `stop` answers true.
+/// `stop` answers true. It returns once every load it started has ended.
 ///
 /// # Errors
 ///
@@ -2375,7 +2383,7 @@ async fn warm_walk(
 }
 
 /// Starts the walk of the tree the link `node` at `link_path` mounts ([`warm_discover_link`]), in
-/// a task the walk of `dispatcher` waits for, and hands a linked tree that cannot be loaded on as
+/// a task the walk of `dispatcher` joins, and hands a linked tree that cannot be loaded on as
 /// failed at `link_path`. It starts none for a warm-up that hands no files on, for a walk that
 /// has stopped, or for a link the repository may not read.
 fn warm_enter_link(
@@ -2399,8 +2407,8 @@ fn warm_enter_link(
     });
 }
 
-/// Runs `enter`, the walk of a tree mounted at `path`, in a task the walk of `dispatcher` waits
-/// for, and hands a tree that cannot be loaded on as failed at `path`. The caller has counted
+/// Runs `enter`, the walk of a tree mounted at `path`, in a task the walk of `dispatcher` joins,
+/// and hands a tree that cannot be loaded on as failed at `path`. The caller has counted
 /// the task among the walk's pending items.
 fn warm_enter_mounted<Enter, Entering>(
     dispatcher: &Arc<BlockDiscoverDispatcher>,
@@ -2411,9 +2419,10 @@ fn warm_enter_mounted<Enter, Entering>(
     Enter: FnOnce(Arc<BlockDiscoverDispatcher>, Arc<WarmUp>) -> Entering + Send + 'static,
     Entering: Future<Output = Result<(), CloneError>> + Send,
 {
+    let mut tasks = dispatcher.tasks.lock();
     let dispatcher = Arc::clone(dispatcher);
     let warm = warm.clone();
-    lore_spawn!(async move {
+    lore_spawn!(tasks, async move {
         let walked = enter(dispatcher.clone(), warm.clone()).await;
         if let Err(error) = walked
             && let Some(failures) = &warm.files

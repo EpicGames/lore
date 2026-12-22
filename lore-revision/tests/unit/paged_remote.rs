@@ -24,6 +24,7 @@ use lore_base::types::Partition;
 use lore_revision::metadata::Metadata;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::prefetch::StopWhen;
 use lore_revision::state::allow_all_repositories;
 use lore_storage::FlushOptions;
 use lore_storage::ImmutableStore;
@@ -1022,7 +1023,7 @@ pub(crate) struct Reads {
 /// names. After [`Self::report_durable_only`] it answers each query as a server's store does. The
 /// query [`Self::fail_query_of`] names fails once its gate opens, and the metadata read
 /// [`Self::fail_metadata_read_of`] names fails. It holds each payload read of the hashes
-/// [`Self::hold_reads_of`] names until [`Self::release_reads`], and each put of the hashes
+/// [`Self::hold_reads_of`] names until released, and each put of the hashes
 /// [`Self::hold_puts_of`] names until [`Self::release_puts`].
 pub(crate) struct CountingStore {
     inner: Arc<dyn ImmutableStore>,
@@ -1045,48 +1046,45 @@ pub(crate) struct CountingStore {
     puts_cut: AtomicUsize,
 }
 
-/// The hashes whose calls a [`CountingStore`] holds, until [`Self::release`].
+/// The hashes whose calls a [`CountingStore`] holds, each until it is released.
 struct HashGate {
-    hashes: Mutex<Vec<Hash>>,
-    /// Closed once the held calls are released.
-    release: tokio::sync::Semaphore,
+    /// The hashes held. A held call waits until its hash leaves the list.
+    hashes: tokio::sync::watch::Sender<Vec<Hash>>,
 }
 
 impl HashGate {
     fn new() -> Self {
         Self {
-            hashes: Mutex::new(Vec::new()),
-            release: tokio::sync::Semaphore::new(0),
+            hashes: tokio::sync::watch::Sender::new(Vec::new()),
         }
     }
 
     /// Hold each call naming one of `hashes` from now on.
     fn hold(&self, hashes: impl IntoIterator<Item = Hash>) {
-        self.hashes
-            .lock()
-            .expect("the held hashes are never poisoned")
-            .extend(hashes);
+        self.hashes.send_modify(|held| held.extend(hashes));
     }
 
     /// Whether a call naming `hash` is held.
     fn holds(&self, hash: &Hash) -> bool {
-        !self.release.is_closed()
-            && self
-                .hashes
-                .lock()
-                .expect("the held hashes are never poisoned")
-                .contains(hash)
+        self.hashes.borrow().contains(hash)
+    }
+
+    /// Let the held calls naming `hash` go on, and hold none of them from now on.
+    fn release_of(&self, hash: &Hash) {
+        self.hashes
+            .send_modify(|held| held.retain(|other| other != hash));
     }
 
     /// Let every held call go on, and hold none from now on.
     fn release(&self) {
-        self.release.close();
+        self.hashes.send_modify(Vec::clear);
     }
 
-    /// Waits for [`Self::release`].
-    async fn released(&self) {
-        // The semaphore has no permit: the wait ends when it closes.
-        self.release.acquire().await.ok();
+    /// Waits until the calls naming `hash` are released.
+    async fn released(&self, hash: &Hash) {
+        // The gate keeps the sender, so the wait ends only at a release.
+        let mut hashes = self.hashes.subscribe();
+        hashes.wait_for(|held| !held.contains(hash)).await.ok();
     }
 }
 
@@ -1126,7 +1124,8 @@ impl CountingStore {
             .extend(hashes);
     }
 
-    /// Hold each payload read of one of `hashes` from now on, until [`Self::release_reads`].
+    /// Hold each payload read of one of `hashes` from now on, until [`Self::release_reads_of`]
+    /// names its hash or [`Self::release_reads`].
     pub(crate) fn hold_reads_of(&self, hashes: impl IntoIterator<Item = Hash>) {
         self.held_reads.hold(hashes);
     }
@@ -1136,19 +1135,40 @@ impl CountingStore {
         self.most_held.load(Ordering::Relaxed)
     }
 
+    /// Let the held payload reads of `hash` go on, and hold none of them from now on.
+    pub(crate) fn release_reads_of(&self, hash: Hash) {
+        self.held_reads.release_of(&hash);
+    }
+
     /// Let every held payload read go on, and hold none from now on.
     pub(crate) fn release_reads(&self) {
         self.held_reads.release();
     }
 
-    /// Waits for [`Self::release_reads`] where `hash` is one whose reads are held.
+    /// A walk's stop that answers true each time it is asked once the store has held `reads`
+    /// payload reads at once, and the flag it sets the first time it does.
+    pub(crate) fn stop_once_held(self: &Arc<Self>, reads: usize) -> (StopWhen, Arc<AtomicBool>) {
+        let told = Arc::new(AtomicBool::new(false));
+        let store = self.clone();
+        let stop: StopWhen = {
+            let told = told.clone();
+            Arc::new(move || {
+                let stop = store.most_held() >= reads;
+                told.fetch_or(stop, Ordering::SeqCst);
+                stop
+            })
+        };
+        (stop, told)
+    }
+
+    /// Waits for the release of `hash` where it is one whose reads are held.
     async fn hold(&self, hash: &Hash) {
         if !self.held_reads.holds(hash) {
             return;
         }
         let now = self.held.fetch_add(1, Ordering::Relaxed) + 1;
         self.most_held.fetch_max(now, Ordering::Relaxed);
-        self.held_reads.released().await;
+        self.held_reads.released(hash).await;
         self.held.fetch_sub(1, Ordering::Relaxed);
     }
 
@@ -1182,7 +1202,7 @@ impl CountingStore {
             released: false,
         };
         self.put_held.notify_one();
-        self.held_puts.released().await;
+        self.held_puts.released(hash).await;
         put.released = true;
     }
 

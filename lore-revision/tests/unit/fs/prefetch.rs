@@ -27,12 +27,15 @@ use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::layer::Layer;
 use lore_revision::layer::layer_config_path;
 use lore_revision::lore::RepositoryId;
+use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::clone::CloneError;
 use lore_revision::repository::clone::Walked;
+use lore_revision::repository::clone::WarmedTree;
 use lore_revision::repository::clone::walk_files;
 use lore_revision::repository::prefetch::PrefetchPlan;
 use lore_revision::repository::prefetch::RecordedPath;
@@ -528,6 +531,125 @@ async fn a_link_that_cannot_be_walked_fails_alone() {
 
         assert_eq!(files, vec![("b.txt".to_string(), repository.id)]);
         assert_eq!(failed, vec!["vendor/lib".to_string()]);
+    })
+    .await;
+}
+
+/// The entries of `b`, which a walk of every file reaches after a root entry the test adds after
+/// them: the files `b/f1` and `b/f2`, walked in that order, then the directory `b/e`, which holds
+/// `b/e/g`.
+fn entries_walked_last<'a>() -> Vec<(&'a str, Held<'a>)> {
+    vec![
+        ("b/e/g", Held::Directory),
+        ("b/f2", Held::File(b"f2")),
+        ("b/f1", Held::File(b"f1")),
+    ]
+}
+
+/// Walks every file of `state`, whose entries end with [`entries_walked_last`], with each file
+/// waiting for room in a channel of one, and answers what the walk walked. The walk is told to
+/// stop at the first time it asks once `store` holds a read: past `b/f2`, which waits until the
+/// store holds one. The store's held reads are released once the walk has been told to stop, and
+/// the walk must not have returned before.
+async fn walked_past_a_held_read(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    store: &Arc<crate::paged_remote::CountingStore>,
+) -> Result<WarmedTree, CloneError> {
+    let (stop, told) = store.stop_once_held(1);
+    let (files, mut handed) = tokio::sync::mpsc::channel(1);
+    let mut walk = std::pin::pin!(walk_files(
+        repository.clone(),
+        state.clone(),
+        Vec::new(),
+        stop,
+        files,
+    ));
+
+    let returned = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            _ = walk.as_mut() => true,
+            () = async {
+                until(|| store.most_held() > 0).await;
+                let _first = handed.recv().await;
+                until(|| told.load(Ordering::SeqCst)).await;
+            } => false,
+        }
+    })
+    .await;
+    assert_eq!(
+        returned,
+        Ok(false),
+        "the walk returned with a load of it in flight"
+    );
+    store.release_reads();
+    tokio::time::timeout(std::time::Duration::from_secs(30), walk)
+        .await
+        .expect("the walk ends")
+}
+
+/// **A walk of every file that stops returns once the block loads it started have ended**: told
+/// to stop while the store holds the load of the block that holds the entries of `a`, the walk
+/// returns only once that load has ended, and counts its block.
+#[tokio::test]
+async fn a_walk_of_every_file_that_stops_returns_once_its_block_loads_end() {
+    in_context(async {
+        let (stores, store) = crate::paged_remote::counted_client_stores().await;
+        let repository = stores.writer.clone();
+        let entries_of_a: Vec<String> = (0..BLOCK_NODE_COUNT)
+            .map(|entry| format!("a/{entry:04}"))
+            .collect();
+        let mut held = entries_walked_last();
+        held.extend(
+            entries_of_a
+                .iter()
+                .map(|path| (path.as_str(), Held::Directory)),
+        );
+        let written = revision_state(&repository, &held).await;
+        let revision = stored(&repository, &written).await;
+        drop(written);
+        let (state, blocks) = read_anew(&repository, revision).await;
+        assert_eq!(blocks.len(), 2, "the tree fills two node blocks");
+        store.hold_reads_of([blocks[1]]);
+
+        let walked = walked_past_a_held_read(&repository, &state, &store)
+            .await
+            .expect("walking the tree");
+
+        assert_eq!(walked.blocks, 2);
+    })
+    .await;
+}
+
+/// **A walk of every file that stops returns once the walk of a linked tree it started has
+/// ended**: told to stop while the store holds the load of the revision a link mounts, the walk
+/// returns only once that load has ended.
+#[tokio::test]
+async fn a_walk_of_every_file_that_stops_returns_once_its_linked_tree_loads_end() {
+    in_context(async {
+        let (stores, store) = crate::paged_remote::counted_client_stores().await;
+        let repository = stores.writer.clone();
+        let linked_id = RepositoryId::from([7; 16]);
+        let linked = repository.to_link_context(linked_id).await;
+        let linked_state = revision_state(&linked, &[("lib.txt", Held::File(b"lib"))]).await;
+        let pin = stored(&linked, &linked_state).await;
+        let mut held = entries_walked_last();
+        held.push((
+            "vendor",
+            Held::LinkTo {
+                repository: linked_id,
+                pin,
+                source: ROOT_NODE,
+            },
+        ));
+        let state = revision_state(&repository, &held).await;
+        stored(&repository, &state).await;
+        store.hold_reads_of([pin]);
+
+        walked_past_a_held_read(&repository, &state, &store)
+            .await
+            .expect("walking the tree");
     })
     .await;
 }

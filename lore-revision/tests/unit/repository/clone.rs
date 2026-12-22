@@ -63,11 +63,17 @@ use crate::branch::null_repository;
 use crate::fs::filesystem_provider::TestFilesystemProvider;
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_execution_with;
+use crate::fs::prefetch::read_anew;
+use crate::fs::swfs::listing_fixture::Held;
+use crate::fs::swfs::listing_fixture::in_context;
+use crate::fs::swfs::listing_fixture::revision_state;
+use crate::fs::swfs::listing_fixture::stored;
 use crate::helper::RepositoryContextCreationArgsExt;
 use crate::helper::default_repository_creation_args;
 use crate::immutable::serving::Serving;
 use crate::immutable::serving::ServingStorage;
 use crate::immutable::serving::serving_remote;
+use crate::immutable::serving::until;
 use crate::instance::registry_tests::store_registration_key;
 use crate::repository::flush_tests::context_with_unflushed_writes;
 use crate::repository::flush_tests::disk_stores;
@@ -335,21 +341,24 @@ async fn adversarial_concurrent_calls_same_parent() {
     assert_eq!(stats.created_parents.len(), 1);
 }
 
-/// A hook that holds each directory create until the sender is sent `true`, and lets every other
-/// call through. The receiver reads how many directory creates the hook has reached, each counted
-/// before the hook waits for the release.
-fn directory_creates_held_until_released() -> (
+/// A hook that holds each create of a directory at a path `holds` answers true for until the
+/// sender is sent `true`, and lets every other call through. The receiver reads how many of those
+/// creates the hook has reached, each counted before the hook waits for the release.
+fn directory_creates_held_until_released(
+    holds: impl Fn(&RelativePath) -> bool + Send + Sync + 'static,
+) -> (
     PathHook,
     tokio::sync::watch::Sender<bool>,
     tokio::sync::watch::Receiver<usize>,
 ) {
     let (release, released) = tokio::sync::watch::channel(false);
     let (held, held_creates) = tokio::sync::watch::channel(0);
-    let hook: PathHook = Arc::new(move |call, _path| {
+    let hook: PathHook = Arc::new(move |call, path| {
         let mut released = released.clone();
         let held = held.clone();
+        let holding = call == PathCall::DirectoryCreate && holds(path);
         Box::pin(async move {
-            if call == PathCall::DirectoryCreate {
+            if holding {
                 held.send_modify(|count| *count += 1);
                 released
                     .wait_for(|released| *released)
@@ -370,7 +379,8 @@ async fn concurrent_files_of_a_new_directory_share_its_create() {
         .scope(setup_test_execution(), async {
             for blocked in [false, true] {
                 let temp = TempDir::new("lore-clone-shared-create-");
-                let (hook, release, mut held_creates) = directory_creates_held_until_released();
+                let (hook, release, mut held_creates) =
+                    directory_creates_held_until_released(|_| true);
                 let provider = TestFilesystemProvider::reading(temp.path()).with_path_hook(hook);
                 let creates = provider.directory_creates.clone();
                 let operation = provider
@@ -598,6 +608,161 @@ async fn root_file_discovery_is_complete_before_its_work_channel_closes() {
         .await;
 }
 
+/// How many checks of the calls `sweep` counts the clone's own code made.
+fn checks_in_clone(sweep: &lore_base::cancellation::test_util::Sweep) -> usize {
+    sweep
+        .sites()
+        .iter()
+        .filter(|site| {
+            site.file()
+                .replace('\\', "/")
+                .ends_with("repository/clone.rs")
+        })
+        .count()
+}
+
+/// A state holding the root files `r1` and `r2`, in different node blocks, and the files
+/// `da/d1` and `db/d2`, with `r1` depending on `da/d1` and `r2` on `db/d2`.
+async fn state_of_two_dependent_roots(repository: &Arc<RepositoryContext>) -> Arc<State> {
+    let state = State::new();
+    let fillers = (0..BLOCK_NODE_COUNT).map(|index| (format!("f{index:04}"), file_node(b"f")));
+    let entries = std::iter::once(("r1".to_string(), file_node(b"r1")))
+        .chain(fillers)
+        .chain([
+            ("r2".to_string(), file_node(b"r2")),
+            ("da".to_string(), empty_directory_node()),
+            ("da/d1".to_string(), file_node(b"d1")),
+            ("db".to_string(), empty_directory_node()),
+            ("db/d2".to_string(), file_node(b"d2")),
+        ]);
+    for (name, node) in entries {
+        stage_single_node(
+            repository.clone(),
+            state.clone(),
+            relative_path(&name),
+            node,
+            Arc::default(),
+            None,
+            FilterMode::Full,
+        )
+        .await
+        .expect("stage the node");
+    }
+    let node_of = async |path: &str| {
+        state
+            .locate_node(repository.clone(), path)
+            .await
+            .expect("locate the node")
+            .into_own_node()
+            .expect("the node is the tree's own")
+    };
+    for (file, dependency) in [("r1", "da/d1"), ("r2", "db/d2")] {
+        let mut data = lore_revision::dependency::DependencyData::new();
+        data.add(node_of(dependency).await, &[]);
+        lore_revision::dependency::store_dependency_data(
+            repository.clone(),
+            &state,
+            node_of(file).await,
+            lore_revision::dependency::DEPENDENCIES_KEY,
+            &data,
+        )
+        .await
+        .expect("record the dependency");
+    }
+    state
+}
+
+/// A dependency walk that a cancel stops returns once every task it spawned has ended. The root
+/// files are in different node blocks, so a task of each follows its root's dependency, and the
+/// hook holds the create of each dependency's directory. Released once the call is cancelled, the
+/// task of `r2` finds the cancel at its dependency and stops the walk while the task of `r1` still
+/// creates `da`: the walk returns only once that create has ended, cancelled.
+#[tokio::test]
+async fn a_dependency_walk_stopped_by_a_cancel_returns_once_its_block_tasks_end() {
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    let sweep = lore_base::cancellation::test_util::start_sweep(&cancellation, 0);
+    LORE_CONTEXT
+        .scope(
+            crate::helper::cancellable_test_execution(cancellation.clone()),
+            async {
+                let temp = TempDir::new("lore-clone-dependency-walk-joins-");
+                let (hold_da, release_da, mut held_da) =
+                    directory_creates_held_until_released(|path| path.as_str() == "da");
+                let (hold_db, release_db, mut held_db) =
+                    directory_creates_held_until_released(|path| path.as_str() == "db");
+                let hook: PathHook = Arc::new(move |call, path| match path.as_str() {
+                    "da" => hold_da(call, path),
+                    _ => hold_db(call, path),
+                });
+                let provider = TestFilesystemProvider::reading(temp.path()).with_path_hook(hook);
+                let repository = working_tree_repository_over(
+                    temp.path(),
+                    Filter::default(),
+                    Some(Arc::new(provider)),
+                )
+                .await;
+                let state = state_of_two_dependent_roots(&repository).await;
+                let ctx = CloneContext {
+                    operation: repository
+                        .file_system()
+                        .begin_operation()
+                        .await
+                        .expect("Starting test operation"),
+                    repository,
+                    state,
+                    options: Arc::new(CloneOptions {
+                        root_files: vec!["r1".to_string(), "r2".to_string()],
+                        ..Default::default()
+                    }),
+                    stats: Arc::default(),
+                    modified_times: Arc::default(),
+                };
+                let (tx, _rx) = tokio::sync::mpsc::channel::<CloneWorkItem>(16);
+                let mut walk = std::pin::pin!(discover_dependencies(ctx, tx));
+
+                let both_held = tokio::time::timeout(Duration::from_secs(30), async {
+                    tokio::select! {
+                        biased;
+                        _ = walk.as_mut() => false,
+                        _ = async {
+                            held_da.wait_for(|held| *held > 0).await.ok();
+                            held_db.wait_for(|held| *held > 0).await.ok();
+                        } => true,
+                    }
+                })
+                .await;
+                assert_eq!(both_held, Ok(true), "each task holds its create");
+                cancellation.cancel();
+                let checks = checks_in_clone(&sweep);
+                release_db.send_replace(true);
+                let returned = tokio::time::timeout(Duration::from_secs(30), async {
+                    tokio::select! {
+                        biased;
+                        _ = walk.as_mut() => true,
+                        () = until(|| checks_in_clone(&sweep) > checks) => false,
+                    }
+                })
+                .await;
+                assert_eq!(
+                    returned,
+                    Ok(false),
+                    "the walk returned while a task of it was creating a directory"
+                );
+                release_da.send_replace(true);
+                let walked = tokio::time::timeout(Duration::from_secs(30), walk)
+                    .await
+                    .expect("the walk ends");
+
+                assert!(
+                    walked.as_ref().is_err_and(CloneError::is_cancelled),
+                    "{walked:?}"
+                );
+            },
+        )
+        .await;
+    lore_base::cancellation::test_util::end_sweep(&sweep);
+}
+
 /// The directories `a` and `a/b`, and the files `a/b/f` and `g`.
 fn nested_entries() -> Vec<(String, Node)> {
     vec![
@@ -716,6 +881,84 @@ async fn a_tree_warm_up_told_to_stop_walks_nothing() {
     let stopped = warmed(test, nested_entries(), u32::MAX, Arc::new(|| true)).await;
 
     assert_eq!((stopped.directories, stopped.blocks), (0, 0));
+}
+
+/// A stored revision whose root holds the directories `a`, `c` and `b`, walked in that order, read
+/// anew through a store that holds each read of its second and third node blocks until released:
+/// the entries of `a` are in the second block and those of `b`, with `b/y/z` below them, in the
+/// third, past the directories `c/d` holds. Answers the repository, the revision's state, the
+/// store and the address of the third block.
+async fn revision_held_in_its_last_blocks() -> (
+    Arc<RepositoryContext>,
+    Arc<State>,
+    Arc<crate::paged_remote::CountingStore>,
+    Hash,
+) {
+    let (stores, store) = crate::paged_remote::counted_client_stores().await;
+    let repository = stores.writer.clone();
+    let fillers: Vec<String> = (0..2 * BLOCK_NODE_COUNT)
+        .map(|index| format!("c/d/{index:04}"))
+        .collect();
+    let (first, second) = fillers.split_at(BLOCK_NODE_COUNT);
+    let entries: Vec<&str> = ["b", "c", "a", "c/d"]
+        .into_iter()
+        .chain(first.iter().map(String::as_str))
+        .chain(["a/x"])
+        .chain(second.iter().map(String::as_str))
+        .chain(["b/y", "b/y/z"])
+        .collect();
+    let held: Vec<(&str, Held<'_>)> = entries
+        .into_iter()
+        .map(|path| (path, Held::Directory))
+        .collect();
+    let written = revision_state(&repository, &held).await;
+    let revision = stored(&repository, &written).await;
+    drop(written);
+    let (state, blocks) = read_anew(&repository, revision).await;
+    assert_eq!(blocks.len(), 3, "the tree fills three node blocks");
+    store.hold_reads_of([blocks[1], blocks[2]]);
+    (repository, state, store, blocks[2])
+}
+
+/// A tree warm-up that stops returns once the block loads it started have ended. Three levels
+/// deep, the walk starts a task for the entries of `a`, in the second block, and one for those of
+/// `b`, in the third, and the store holds the load of each. The walk is told to stop once the
+/// store holds both at once, which neither task sees as it starts, since each asks before its
+/// load. The third block's load is then released alone, and its walk of `b/y` asks: the walk
+/// returns only once the second block's load has ended, and counts the three blocks.
+#[tokio::test]
+async fn a_tree_warm_up_that_stops_returns_once_its_block_loads_end() {
+    in_context(async {
+        let (repository, state, store, third) = Box::pin(revision_held_in_its_last_blocks()).await;
+        let (stop, told) = store.stop_once_held(2);
+        let mut walk = Box::pin(warm_tree(repository, state, 3, stop));
+
+        let returned = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                biased;
+                _ = walk.as_mut() => true,
+                () = async {
+                    until(|| store.most_held() >= 2).await;
+                    store.release_reads_of(third);
+                    until(|| told.load(Ordering::SeqCst)).await;
+                } => false,
+            }
+        })
+        .await;
+        assert_eq!(
+            returned,
+            Ok(false),
+            "the walk returned with a block load in flight"
+        );
+        store.release_reads();
+        let warmed = tokio::time::timeout(Duration::from_secs(30), walk)
+            .await
+            .expect("the walk ends")
+            .expect("warm the tree");
+
+        assert_eq!(warmed.blocks, 3);
+    })
+    .await;
 }
 
 /// A view whose re-inclusion opens with a wildcard sends discovery into every directory the view

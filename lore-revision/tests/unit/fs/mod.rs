@@ -10,7 +10,7 @@ mod linked;
 mod mount_manager;
 mod os;
 mod os_clone;
-mod prefetch;
+pub(crate) mod prefetch;
 mod realize;
 pub(crate) mod swfs;
 mod walk;
