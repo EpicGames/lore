@@ -9,9 +9,14 @@
 //! after the call has ended. The process carries on: a status with scan of a copy of the instance
 //! at a path no call of this process opened reports what the instance reports, and the same call
 //! made again with no token succeeds, on the instance and on the copy.
+//!
+//! An amend of a revision that another instance over the same store has committed on top of fails
+//! as the branch advanced, and replaces that instance's revision where forced. An amend on a branch
+//! with no local latest records the amended revision as the latest.
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
@@ -21,6 +26,7 @@ use lore::interface::LoreString;
 use lore_base::cancellation::test_util::end_sweep;
 use lore_base::cancellation::test_util::start_sweep;
 use lore_base::cancellation::test_util::start_sweep_at;
+use lore_base::error::BranchAdvanced;
 use lore_base::error::Cancelled;
 use lore_base::test_util::TempDir;
 use lore_base::types::BranchId;
@@ -28,15 +34,22 @@ use lore_base::types::Hash;
 use lore_error_set::FfiError;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreEventCallbackConfig;
+use lore_revision::interface::LoreGlobalArgs;
 
 use super::PASSES;
 use super::assert_completed_once;
 use super::by_file;
+use super::clone::without_the_local_latest;
 use super::copy_directory;
 use super::distinct_sites;
 use super::globals_at;
 use super::globals_with_token;
 use super::instance_with_changes;
+use super::instances::clone_args;
+use super::instances::shared_store_instance;
+use super::instances::write_files;
+use super::resolved_revision;
+use super::stage_and_commit;
 use crate::call::test_support::recording_callback;
 
 /// The files of the instance of [`instance_with_changes`].
@@ -343,6 +356,126 @@ async fn the_sweep_stops_amend_at_each_of_its_checks() {
         .await;
     }
     lore::cancel::destroy(token);
+}
+
+/// Two instances of one repository on one branch over the shared store in `dir`: the first at
+/// `dir/first`, and the second, cloned from it at `dir/second`, which commits on top of the
+/// revision the first has current. Answers the paths of the first and the second.
+async fn advanced_by_another_instance(dir: &Path) -> (PathBuf, PathBuf) {
+    let first = dir.join("first");
+    let second = dir.join("second");
+    shared_store_instance(&first, &dir.join("store")).await;
+    let cloned =
+        lore::repository::instance_clone(globals_at(&first), clone_args(&second), None).await;
+    assert_eq!(cloned, 0, "clone a second instance of the repository");
+    write_files(&second, "committed by the second instance");
+    stage_and_commit(&second, "second instance").await;
+    (first, second)
+}
+
+/// The parent of `revision`, as the instance at `root` resolves it.
+async fn parent_of(root: &Path, revision: Hash) -> Hash {
+    resolved_revision(root, &format!("{revision}~1")).await
+}
+
+/// An amend on an instance whose revision another instance over the same store has committed on
+/// top of fails as the branch advanced, before it writes anything: the branch's latest stays the
+/// other instance's revision, and what each instance reports stays as it was. Once a sync has
+/// taken the latest, the amend made again amends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_amend_over_a_branch_another_instance_advanced_fails_as_advanced() {
+    let dir = TempDir::new("lore-amend-advanced-");
+    let (first, second) = advanced_by_another_instance(dir.path()).await;
+    let before = (
+        reported(&first, false).await,
+        reported(&second, false).await,
+    );
+    assert_eq!(
+        before.0.local_latest, before.1.revision,
+        "the second instance's revision is the latest"
+    );
+    assert_ne!(before.0.revision, before.0.local_latest);
+
+    assert_eq!(
+        amend(&first, 0, "amended", None).await,
+        BranchAdvanced::SYNC.ffi_code()
+    );
+    assert_eq!(
+        (
+            reported(&first, false).await,
+            reported(&second, false).await
+        ),
+        before,
+        "the refused amend left nothing"
+    );
+
+    let synced = lore::revision::sync(
+        globals_at(&first),
+        lore::revision::LoreRevisionSyncArgs::default(),
+        None,
+    )
+    .await;
+    assert_eq!(synced, 0, "the sync to the latest");
+    assert_eq!(amend(&first, 0, "amended after the sync", None).await, 0);
+    let after = reported(&first, false).await;
+    assert_eq!(after.revision, after.local_latest);
+    assert_eq!(
+        parent_of(&first, after.revision).await,
+        before.0.revision,
+        "the amend replaces the second instance's revision"
+    );
+}
+
+/// A forced amend on an instance whose revision another instance over the same store has committed
+/// on top of amends the revision the instance has current, and replaces the latest with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_amend_over_a_branch_another_instance_advanced_replaces_the_latest() {
+    let dir = TempDir::new("lore-amend-advanced-forced-");
+    let (first, _second) = advanced_by_another_instance(dir.path()).await;
+    let before = reported(&first, false).await;
+
+    let forced = lore::revision::amend(
+        LoreGlobalArgs {
+            force: 1,
+            ..globals_at(&first)
+        },
+        lore::revision::LoreRevisionAmendArgs {
+            message: "amended".into(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(forced, 0, "the forced amend");
+    let after = reported(&first, false).await;
+    assert_eq!(after.revision, after.local_latest);
+    assert_eq!(
+        parent_of(&first, after.revision).await,
+        parent_of(&first, before.revision).await,
+        "the amend replaces the revision the instance had current"
+    );
+}
+
+/// An amend on an instance whose branch has no local latest amends the revision the instance has
+/// current and records the amended revision as the latest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_amend_where_the_branch_has_no_local_latest_records_the_amended_revision() {
+    let root = TempDir::new("lore-amend-no-local-latest-");
+    instance_with_changes(root.path()).await;
+    let before = reported(root.path(), false).await;
+    without_the_local_latest(root.path(), before.branch).await;
+    assert_eq!(
+        reported(root.path(), false).await.local_latest,
+        Hash::default()
+    );
+
+    assert_eq!(amend(root.path(), 0, "amended", None).await, 0);
+    let after = reported(root.path(), false).await;
+    assert_eq!(after.revision, after.local_latest);
+    assert_eq!(
+        parent_of(root.path(), after.revision).await,
+        parent_of(root.path(), before.revision).await,
+        "the amend replaces the revision the instance had current"
+    );
 }
 
 /// The token [`cancel_at_the_committed_revision`] cancels.

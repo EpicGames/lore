@@ -6831,6 +6831,10 @@ pub type LoreRevisionAmendArgs = crate::revision::LoreRevisionAmendArgs;
 
 /// Amend the most recent revision with updated metadata.
 ///
+/// Where the branch's local latest is a revision other than the current revision, the call fails
+/// with `LORE_ERROR_CODE_BRANCH_ADVANCED` before it writes anything of its own, unless the global
+/// `force` argument is set, which replaces that latest with the amended revision.
+///
 /// A cancel stops the call before it loads the revision it amends, as `lore_cancel` describes, and
 /// the call completes with `LORE_ERROR_CODE_CANCELLED`. The call also stops while it waits for
 /// another call or process to let go of the instance or of one of its stores, and, where it first
@@ -6871,6 +6875,10 @@ pub extern "C" fn lore_revision_amend(
 }
 
 /// Asynchronous version of `lore_revision_amend`.
+///
+/// Where the branch's local latest is a revision other than the current revision, the call fails
+/// with `LORE_ERROR_CODE_BRANCH_ADVANCED` before it writes anything of its own, unless the global
+/// `force` argument is set, which replaces that latest with the amended revision.
 ///
 /// A cancel stops the call before it loads the revision it amends, as `lore_cancel` describes, and
 /// the call completes with `LORE_ERROR_CODE_CANCELLED`. The call also stops while it waits for

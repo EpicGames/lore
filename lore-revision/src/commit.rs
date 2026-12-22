@@ -791,11 +791,10 @@ async fn commit_staged_with_layers(
     // This is placed before expensive commit work (fragmenting, rehashing) so
     // the user gets a fast failure. The mutable store filesystem lock ensures
     // atomicity regardless of check placement.
-    let branch_latest =
-        observed_latest(branch::load_latest_local(repository.clone(), current_branch).await)?;
-    if !globals.force() && !branch_latest.is_zero() && branch_latest != current_revision {
-        return Err(BranchAdvanced::SYNC.into());
-    }
+    let branch_latest = latest_unless_advanced(
+        branch::load_latest_local(repository.clone(), current_branch).await,
+        current_revision,
+    )?;
 
     check_cancelled()?;
     let state_staged =
@@ -1209,12 +1208,10 @@ async fn commit_layer_only(
         "reading the branch the layer's revision records",
     )?
     .unwrap_or_default();
-    let layer_branch_latest = observed_latest(
+    latest_unless_advanced(
         branch::load_latest_local(layer_state.repository.clone(), layer_branch).await,
+        layer.current,
     )?;
-    if !globals.force() && !layer_branch_latest.is_zero() && layer_branch_latest != layer.current {
-        return Err(BranchAdvanced::SYNC.into());
-    }
 
     // Build metadata using the resolved (per-layer or fallback) message and
     // forward any custom metadata key/value/format args from the caller —
@@ -2315,6 +2312,22 @@ pub(crate) fn observed_latest(
         Err(error) if error.is_branch_not_found() => Ok(Hash::default()),
         Err(error) => Err(error).forward::<CommitError>("reading the branch's latest revision"),
     }
+}
+
+/// The latest of a branch a commit replaces, from `read`, as [`observed_latest`] answers it. Fails
+/// with `BranchAdvanced` where that latest is a revision other than `current`, the revision the
+/// caller builds on, unless the command is forced.
+///
+/// Takes the read rather than making it, so each caller awaits the read in its own future.
+pub(crate) fn latest_unless_advanced(
+    read: Result<Hash, branch::BranchError>,
+    current: Hash,
+) -> Result<Hash, CommitError> {
+    let latest = observed_latest(read)?;
+    if !execution_context().globals().force() && !latest.is_zero() && latest != current {
+        return Err(BranchAdvanced::SYNC.into());
+    }
+    Ok(latest)
 }
 
 /// Publish `signature` as `branch`'s tip and anchor it as the current revision.

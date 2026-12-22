@@ -1024,11 +1024,11 @@ async fn a_clone_cancelled_between_the_fragments_of_a_file_leaves_it_full_size_a
     );
 }
 
-/// Stores zero for each record of the local latest of the cloned branch in the instance at `root`:
-/// its latest, the latest's status and history, and its last sync, as a clone call whose task that
-/// stores the branch's records is cancelled at its read of the branch's latest on the remote leaves
-/// them.
-async fn without_the_local_latest(root: &Path, records: ServedRecords) {
+/// Stores zero for each record of the local latest of `branch` in the instance at `root`: its
+/// latest, the latest's status and history, and its last sync, as a clone call whose task that
+/// stores the cloned branch's records is cancelled at its read of the branch's latest on the remote
+/// leaves them.
+pub(super) async fn without_the_local_latest(root: &Path, branch: BranchId) {
     let execution = lore::call::setup_execution(globals_at(root), None);
     LORE_CONTEXT
         .scope(execution, async {
@@ -1045,7 +1045,7 @@ async fn without_the_local_latest(root: &Path, records: ServedRecords) {
                     instance.salt(),
                     function,
                     instance.id,
-                    records.branch,
+                    branch,
                 );
                 instance
                     .mutable_store
@@ -1073,7 +1073,7 @@ async fn an_instance_left_without_the_local_latest_of_the_cloned_branch_syncs_an
     let target = root.path().join("cloned");
     let (status, _events) = clone_with(&target, 0, false, &clone_args(&remote.url, None)).await;
     assert_eq!(status, 0, "the clone call");
-    without_the_local_latest(&target, records).await;
+    without_the_local_latest(&target, records.branch).await;
     let left = scanned(&target, &source_files()).await;
     assert_eq!(
         (left.branch, left.revision, left.local_latest),

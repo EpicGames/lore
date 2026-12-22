@@ -153,7 +153,7 @@ async fn sweep_runs(
 }
 
 /// Writes a few files under `root`, each holding `round`.
-fn write_files(root: &Path, round: &str) {
+pub(super) fn write_files(root: &Path, round: &str) {
     for index in 0..3 {
         let directory = root.join(format!("dir{index}"));
         std::fs::create_dir_all(&directory).expect("make a directory");
@@ -162,7 +162,7 @@ fn write_files(root: &Path, round: &str) {
 }
 
 /// An instance at `root` over the shared store at `store`, created offline, with two revisions.
-async fn shared_store_instance(root: &Path, store: &Path) {
+pub(super) async fn shared_store_instance(root: &Path, store: &Path) {
     let created = lore::repository::create(
         globals_at(root),
         LoreRepositoryCreateArgs {
@@ -780,7 +780,7 @@ async fn move_stops_before_its_first_change() {
 }
 
 /// The arguments of cloning an instance to `target`, copying where it can't share blocks.
-fn clone_args(target: &Path) -> LoreRepositoryInstanceCloneArgs {
+pub(super) fn clone_args(target: &Path) -> LoreRepositoryInstanceCloneArgs {
     LoreRepositoryInstanceCloneArgs {
         target_path: target.display().to_string().into(),
         allow_copy: 1,

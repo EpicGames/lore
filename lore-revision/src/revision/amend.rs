@@ -8,7 +8,7 @@ use crate::branch;
 use crate::commit::LoreRevisionCommitRevisionEventData;
 use crate::commit::clear_commit_intent;
 use crate::commit::complete_interrupted_commit;
-use crate::commit::observed_latest;
+use crate::commit::latest_unless_advanced;
 use crate::commit::store_branch_latest_and_make_current;
 use crate::errors::*;
 use crate::event;
@@ -84,6 +84,9 @@ pub struct AmendRevisionOptions {
 /// A commit of this instance cut short before its anchors reached disk is finished first
 /// ([`complete_interrupted_commit`]), so that the revision amended is the one it committed.
 ///
+/// Fails with `BranchAdvanced`, before it writes anything of its own, where the branch latest is a
+/// revision other than the current revision. A forced amend replaces that latest.
+///
 /// A cancel of the call stops it before it loads the current revision's state, before it writes
 /// anything of its own. From the commit intent of the amended revision to its end it takes no
 /// cancel.
@@ -99,6 +102,11 @@ pub(crate) async fn amend_revision(
     let (current_revision, current_branch) = crate::instance::load_current_anchor(&repository)
         .await
         .forward::<AmendRevisionError>("Failed to deserialize current revision anchor")?;
+    let branch_previous = latest_unless_advanced(
+        branch::load_latest_local(repository.clone(), current_branch).await,
+        current_revision,
+    )
+    .forward::<AmendRevisionError>("reading the branch latest")?;
 
     check_cancelled()?;
     let state_current = State::deserialize(repository.clone(), current_revision)
@@ -155,9 +163,6 @@ pub(crate) async fn amend_revision(
         .await
         .forward::<AmendRevisionError>("Failed to serialize revision state")?;
 
-    let branch_previous =
-        observed_latest(branch::load_latest_local(repository.clone(), current_branch).await)
-            .forward::<AmendRevisionError>("reading the branch latest")?;
     let _tail = no_cancel();
     store_branch_latest_and_make_current(
         repository.clone(),
