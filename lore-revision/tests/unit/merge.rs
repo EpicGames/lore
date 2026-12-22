@@ -257,12 +257,12 @@ async fn a_merge_with_a_non_utf8_byte_past_the_first_4_kib_conflicts() {
         prefix.extend_from_slice(format!("line {i}\n").as_bytes());
     }
     let mut base = prefix.clone();
-    base.extend_from_slice(b"caf\xe9\nend\n");
+    base.extend_from_slice(b"bad\xe9\nend\n");
     let mut mine = prefix.clone();
-    mine.extend_from_slice(b"caf\xe9\nend\n");
+    mine.extend_from_slice(b"bad\xe9\nend\n");
     mine[0] = b'L'; // edit the first line only
     let mut theirs = prefix;
-    theirs.extend_from_slice(b"caf\xe9\nEND\n");
+    theirs.extend_from_slice(b"bad\xe9\nEND\n");
     std::fs::write(dir.path().join("base"), &base).expect("write base");
     std::fs::write(dir.path().join("mine"), &mine).expect("write mine");
     std::fs::write(dir.path().join("theirs"), &theirs).expect("write theirs");
