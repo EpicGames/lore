@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
 use lore_revision::branch;
@@ -19,6 +18,7 @@ use lore_revision::state::State;
 
 use crate::helper::RepositoryContextCreationArgsExt;
 use crate::helper::in_memory;
+use crate::helper::in_place;
 use crate::helper::test_store_create;
 use crate::state::HoldingStore;
 
@@ -102,7 +102,7 @@ async fn commit_merge(
 #[tokio::test]
 async fn a_second_parent_is_an_invalid_argument_only_where_the_store_does_not_hold_it() {
     let (_, _, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let (store, repository, first, other) = two_lines().await;
 
         store.refuse(other);
@@ -125,8 +125,7 @@ async fn a_second_parent_is_an_invalid_argument_only_where_the_store_does_not_ho
         assert!(!refused.tree_mutated());
         assert_on(&repository, first).await;
     }))
-    .await
-    .expect("the test task");
+    .await;
 }
 
 /// A tree loaded from no revision takes no second parent, as a merge revision needs a first parent: the
@@ -134,7 +133,7 @@ async fn a_second_parent_is_an_invalid_argument_only_where_the_store_does_not_ho
 #[tokio::test]
 async fn a_tree_loaded_from_no_revision_takes_no_second_parent() {
     let (_, _, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let (_, repository, (first, branch), other) = two_lines().await;
 
         let refused = commit_merge(&repository, (Hash::default(), branch), other)
@@ -144,8 +143,7 @@ async fn a_tree_loaded_from_no_revision_takes_no_second_parent() {
         assert!(!refused.tree_mutated());
         assert_on(&repository, (first, branch)).await;
     }))
-    .await
-    .expect("the test task");
+    .await;
 }
 
 /// Asserts that the branch of `(revision, branch)` is still at `revision`: a refused commit moves

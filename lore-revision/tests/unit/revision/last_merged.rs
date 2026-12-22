@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Hash;
@@ -30,6 +29,7 @@ use crate::helper::in_memory::commit;
 use crate::helper::in_memory::file;
 use crate::helper::in_memory::revision_state;
 use crate::helper::in_memory::token;
+use crate::helper::in_place;
 use crate::helper::test_store_create;
 
 /// The deletions of a diff whose conflicts delete nothing, which the changes here are.
@@ -113,7 +113,7 @@ fn change_at(
 #[tokio::test]
 async fn the_last_merged_revision_is_found_past_a_merge_that_gives_the_file_another_node_id() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let target = branch_id();
         let source = branch_id();
@@ -216,8 +216,7 @@ async fn the_last_merged_revision_is_found_past_a_merge_that_gives_the_file_anot
             Some((merged_from_source, source_revision.revision_number()))
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// The source branch revision `old.txt` was added in, and its node there, on top of
@@ -248,7 +247,7 @@ async fn source_add(
 #[tokio::test]
 async fn a_file_the_target_adds_in_the_start_revision_has_no_last_merge() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let target = branch_id();
         let source = branch_id();
@@ -298,8 +297,7 @@ async fn a_file_the_target_adds_in_the_start_revision_has_no_last_merge() {
 
         assert_eq!(found, None);
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// The target branch adds `new.txt` at a node whose history still names a merge of another file
@@ -308,7 +306,7 @@ async fn a_file_the_target_adds_in_the_start_revision_has_no_last_merge() {
 #[tokio::test]
 async fn the_walk_stops_at_the_revision_the_target_added_the_file_in() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let target = branch_id();
         let source = branch_id();
@@ -369,8 +367,7 @@ async fn the_walk_stops_at_the_revision_the_target_added_the_file_in() {
 
         assert_eq!(found, None);
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// The remote side merges `shared.txt` from the source branch at another node ID than the merge
@@ -379,7 +376,7 @@ async fn the_walk_stops_at_the_revision_the_target_added_the_file_in() {
 #[tokio::test]
 async fn the_last_merged_revision_is_found_past_a_woven_merge_of_divergent_history() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let target = branch_id();
         let source = branch_id();
@@ -489,8 +486,7 @@ async fn the_last_merged_revision_is_found_past_a_woven_merge_of_divergent_histo
             Some((merged_from_source, source_revision.revision_number()))
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// Told that no merge in the repository joins the sides above the base, a conflict whose every
@@ -499,7 +495,7 @@ async fn the_last_merged_revision_is_found_past_a_woven_merge_of_divergent_histo
 #[tokio::test]
 async fn only_a_conflict_in_the_repository_the_base_search_read_stands_unwalked() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let linked = Arc::new(
             repository
@@ -524,6 +520,5 @@ async fn only_a_conflict_in_the_repository_the_base_search_read_stands_unwalked(
             "The linked repository's history may hold a merge"
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }

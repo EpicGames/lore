@@ -330,6 +330,10 @@ async fn test_example() {
 
 Only those crates can build an `ExecutionContext`, the type of the value `LORE_CONTEXT` carries in production, since `lore-revision` defines it.
 
+### A test awaits its body in its own task
+
+A `lore-revision` unit test awaits its body in its own task. Helpers that run a test's body, such as `in_execution` or `run` in `tests/unit/revision/instance.rs`, await it in the test's task too. The test or helper passes the scoped body to `in_place` in `tests/support/helper.rs` and awaits the future it returns. A production entry point spawns the body (see [Task spawning](tasks.md#server-crate-lore-server)). A test needs the scope but not a separate task, so it doesn't spawn the body. At every spawn, the compiler must prove that the body's whole future is `Send`. For the large futures of a merge, a branch switch or a commit, these proofs account for most of the cost of checking the crate's unit test binaries. `in_place` boxes the body to keep it out of the future that awaits it. With a large body, the awaiting future would otherwise exceed clippy's `large_futures` limit. A helper that runs a test's body doesn't require the body to be `Send` or `'static`. A test spawns its body and immediately awaits the handle only when it tests the spawn itself, such as whether a spawned task inherits the caller's execution context. Tasks that a body spawns to run beside it, such as racing operations or parallel cases, are still spawned (see [ADR-00070](../decisions/00070-a-test-awaits-its-body-in-its-own-task.md)).
+
 ### Test independence
 
 Tests MUST be independent and isolated. Avoid:
@@ -359,7 +363,7 @@ async fn test_with_isolated_state() {
 
 **Key files:**
 
-- `lore-revision/tests/support/helper.rs` — `test_store_create()`, `setup_test_execution()`.
+- `lore-revision/tests/support/helper.rs` — `test_store_create()`, `setup_test_execution()`, `in_place()`.
 - `lore-revision/tests/standalone/` — Tests that need a process of their own, each run in a process of its own.
 - `lore-integration-tests/` — Tests against real infrastructure, without mocking
 
@@ -743,7 +747,7 @@ Wall-clock benchmarks on a shared machine vary by more than the regressions wort
 1. **Target risk, not line count** — spend test effort on business logic; leave plumbing and trivial code with few or no tests.
 2. **Test every fix and every behavior change** with a test that fails without it (see [What a change tests](#what-a-change-tests)).
 3. **All Lore commands must have smoke tests** in `scripts/test/`.
-4. **Use `LORE_CONTEXT.scope()`** for every async Rust test in `lore-revision` or a crate that depends on it, of code that relies on its caller to set `LORE_CONTEXT`.
+4. **Use `LORE_CONTEXT.scope()`** for every async Rust test in `lore-revision` or a crate that depends on it, of code that relies on its caller to set `LORE_CONTEXT`. In `lore-revision`'s unit tests, pass the scoped body to `in_place` and await it in the test's own task. Don't spawn it. See [A test awaits its body in its own task](#a-test-awaits-its-body-in-its-own-task).
 5. **Keep tests independent** — Avoid `#[serial]` and test dependencies; use isolated fixtures.
 6. **Poll instead of sleeping** for async state; reserve fixed sleeps for time-based behavior or sub-20ms task startup.
 7. **Use the `new_lore_repo` fixture** for smoke tests, and `scratch_dir` for anything

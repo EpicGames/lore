@@ -36,124 +36,120 @@ async fn node_mark_dirty_propagates_to_parents() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create a file in a subdirectory and stage+commit it to get a tree with nodes
-            let subdir = path.join("src");
-            std::fs::create_dir_all(&subdir).expect("Create subdir failed");
-            let file_path = subdir.join("test.txt");
-            {
-                let mut f = std::fs::File::create(&file_path).expect("Create file failed");
-                f.write_all(b"hello").expect("Write failed");
-            }
+        // Create a file in a subdirectory and stage+commit it to get a tree with nodes
+        let subdir = path.join("src");
+        std::fs::create_dir_all(&subdir).expect("Create subdir failed");
+        let file_path = subdir.join("test.txt");
+        {
+            let mut f = std::fs::File::create(&file_path).expect("Create file failed");
+            f.write_all(b"hello").expect("Write failed");
+        }
 
-            // Stage the file
-            let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            // Commit to create a base revision with the file
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial commit".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Now load the current state and create a staged state from it
-            let (state_current, _, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-
-            // Find the file node
-            let file_link = state_current
-                .find_node_link(repository.clone(), "src/test.txt")
-                .await
-                .expect("Find node failed");
-
-            // Mark the file as dirty
-            state_current
-                .node_mark(
-                    &repository,
-                    file_link.node,
-                    Mark::dirty(
-                        NodeFlags::DirtyModify,
-                        Ext::Set(NodeExtFlags::NoFlags),
-                        true,
-                    ),
-                )
-                .await
-                .expect("node_mark failed");
-
-            // Verify the file node is dirty
-            let file_node = state_current
-                .node(repository.clone(), file_link.node)
-                .await
-                .expect("Get file node failed");
-            assert!(file_node.is_dirty(), "File node should be dirty");
-            assert!(
-                file_node.is_dirty_modify(),
-                "File node should be dirty modify"
-            );
-
-            // Verify parent directory is dirty (propagated)
-            let parent_id = file_node.parent;
-            let parent_node = state_current
-                .node(repository.clone(), parent_id)
-                .await
-                .expect("Get parent node failed");
-            assert!(
-                parent_node.is_dirty(),
-                "Parent directory should be dirty (propagated)"
-            );
-
-            // Parent should have base Dirty only (no action bits)
-            assert!(
-                !parent_node.is_dirty_modify(),
-                "Parent should not have modify action"
-            );
-
-            // node_has_dirty_children should return true for the parent
-            assert!(
-                state_current
-                    .node_has_dirty_children(repository.clone(), parent_id)
-                    .await
-                    .expect("node_has_dirty_children failed"),
-                "Parent should have dirty children"
-            );
-
-            // Root node doesn't get Dirty flag (loop exits before root, same as Staged)
-            // but root should have dirty children
-            assert!(
-                state_current
-                    .node_has_dirty_children(repository.clone(), ROOT_NODE)
-                    .await
-                    .expect("node_has_dirty_children on root failed"),
-                "Root should have dirty children"
-            );
-        }))
+        // Stage the file
+        let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            paths,
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        // Commit to create a base revision with the file
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial commit".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Now load the current state and create a staged state from it
+        let (state_current, _, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+
+        // Find the file node
+        let file_link = state_current
+            .find_node_link(repository.clone(), "src/test.txt")
+            .await
+            .expect("Find node failed");
+
+        // Mark the file as dirty
+        state_current
+            .node_mark(
+                &repository,
+                file_link.node,
+                Mark::dirty(
+                    NodeFlags::DirtyModify,
+                    Ext::Set(NodeExtFlags::NoFlags),
+                    true,
+                ),
+            )
+            .await
+            .expect("node_mark failed");
+
+        // Verify the file node is dirty
+        let file_node = state_current
+            .node(repository.clone(), file_link.node)
+            .await
+            .expect("Get file node failed");
+        assert!(file_node.is_dirty(), "File node should be dirty");
+        assert!(
+            file_node.is_dirty_modify(),
+            "File node should be dirty modify"
+        );
+
+        // Verify parent directory is dirty (propagated)
+        let parent_id = file_node.parent;
+        let parent_node = state_current
+            .node(repository.clone(), parent_id)
+            .await
+            .expect("Get parent node failed");
+        assert!(
+            parent_node.is_dirty(),
+            "Parent directory should be dirty (propagated)"
+        );
+
+        // Parent should have base Dirty only (no action bits)
+        assert!(
+            !parent_node.is_dirty_modify(),
+            "Parent should not have modify action"
+        );
+
+        // node_has_dirty_children should return true for the parent
+        assert!(
+            state_current
+                .node_has_dirty_children(repository.clone(), parent_id)
+                .await
+                .expect("node_has_dirty_children failed"),
+            "Parent should have dirty children"
+        );
+
+        // Root node doesn't get Dirty flag (loop exits before root, same as Staged)
+        // but root should have dirty children
+        assert!(
+            state_current
+                .node_has_dirty_children(repository.clone(), ROOT_NODE)
+                .await
+                .expect("node_has_dirty_children on root failed"),
+            "Root should have dirty children"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -162,117 +158,111 @@ async fn node_mark_dirty_early_out_on_already_dirty_parent() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create two files in same directory
-            let subdir = path.join("src");
-            std::fs::create_dir_all(&subdir).expect("Create subdir failed");
-            {
-                let mut f =
-                    std::fs::File::create(subdir.join("a.txt")).expect("Create file failed");
-                f.write_all(b"aaa").expect("Write failed");
-            }
-            {
-                let mut f =
-                    std::fs::File::create(subdir.join("b.txt")).expect("Create file failed");
-                f.write_all(b"bbb").expect("Write failed");
-            }
+        // Create two files in same directory
+        let subdir = path.join("src");
+        std::fs::create_dir_all(&subdir).expect("Create subdir failed");
+        {
+            let mut f = std::fs::File::create(subdir.join("a.txt")).expect("Create file failed");
+            f.write_all(b"aaa").expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(subdir.join("b.txt")).expect("Create file failed");
+            f.write_all(b"bbb").expect("Write failed");
+        }
 
-            // Stage and commit both files
-            let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial commit".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-
-            // Mark file a as dirty
-            let link_a = state
-                .find_node_link(repository.clone(), "src/a.txt")
-                .await
-                .expect("Find a.txt failed");
-            state
-                .node_mark(
-                    &repository,
-                    link_a.node,
-                    Mark::dirty(
-                        NodeFlags::DirtyModify,
-                        Ext::Set(NodeExtFlags::NoFlags),
-                        true,
-                    ),
-                )
-                .await
-                .expect("node_mark a failed");
-
-            // Mark file b as dirty — parent is already dirty, so early-out should fire
-            let link_b = state
-                .find_node_link(repository.clone(), "src/b.txt")
-                .await
-                .expect("Find b.txt failed");
-            state
-                .node_mark(
-                    &repository,
-                    link_b.node,
-                    Mark::dirty(
-                        NodeFlags::DirtyModify,
-                        Ext::Set(NodeExtFlags::NoFlags),
-                        false,
-                    ),
-                )
-                .await
-                .expect("node_mark b failed");
-
-            // Both should be dirty
-            let node_a = state
-                .node(repository.clone(), link_a.node)
-                .await
-                .expect("Get a failed");
-            let node_b = state
-                .node(repository.clone(), link_b.node)
-                .await
-                .expect("Get b failed");
-            assert!(node_a.is_dirty_modify());
-            assert!(node_b.is_dirty_modify());
-
-            // node_has_dirty_children should find both
-            let parent_id = node_a.parent;
-            assert!(
-                state
-                    .node_has_dirty_children(repository.clone(), parent_id)
-                    .await
-                    .expect("has_dirty_children failed")
-            );
-        }))
+        // Stage and commit both files
+        let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            paths,
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial commit".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+
+        // Mark file a as dirty
+        let link_a = state
+            .find_node_link(repository.clone(), "src/a.txt")
+            .await
+            .expect("Find a.txt failed");
+        state
+            .node_mark(
+                &repository,
+                link_a.node,
+                Mark::dirty(
+                    NodeFlags::DirtyModify,
+                    Ext::Set(NodeExtFlags::NoFlags),
+                    true,
+                ),
+            )
+            .await
+            .expect("node_mark a failed");
+
+        // Mark file b as dirty — parent is already dirty, so early-out should fire
+        let link_b = state
+            .find_node_link(repository.clone(), "src/b.txt")
+            .await
+            .expect("Find b.txt failed");
+        state
+            .node_mark(
+                &repository,
+                link_b.node,
+                Mark::dirty(
+                    NodeFlags::DirtyModify,
+                    Ext::Set(NodeExtFlags::NoFlags),
+                    false,
+                ),
+            )
+            .await
+            .expect("node_mark b failed");
+
+        // Both should be dirty
+        let node_a = state
+            .node(repository.clone(), link_a.node)
+            .await
+            .expect("Get a failed");
+        let node_b = state
+            .node(repository.clone(), link_b.node)
+            .await
+            .expect("Get b failed");
+        assert!(node_a.is_dirty_modify());
+        assert!(node_b.is_dirty_modify());
+
+        // node_has_dirty_children should find both
+        let parent_id = node_a.parent;
+        assert!(
+            state
+                .node_has_dirty_children(repository.clone(), parent_id)
+                .await
+                .expect("has_dirty_children failed")
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -281,61 +271,57 @@ async fn node_has_dirty_children_returns_false_when_clean() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create and commit a file
-            let file_path = path.join("clean.txt");
-            {
-                let mut f = std::fs::File::create(&file_path).expect("Create file failed");
-                f.write_all(b"clean").expect("Write failed");
-            }
+        // Create and commit a file
+        let file_path = path.join("clean.txt");
+        {
+            let mut f = std::fs::File::create(&file_path).expect("Create file failed");
+            f.write_all(b"clean").expect("Write failed");
+        }
 
-            let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-
-            // No dirty children on root (everything is clean)
-            assert!(
-                !state
-                    .node_has_dirty_children(repository.clone(), ROOT_NODE)
-                    .await
-                    .expect("has_dirty_children failed"),
-                "Clean state should have no dirty children"
-            );
-        }))
+        let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            paths,
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+
+        // No dirty children on root (everything is clean)
+        assert!(
+            !state
+                .node_has_dirty_children(repository.clone(), ROOT_NODE)
+                .await
+                .expect("has_dirty_children failed"),
+            "Clean state should have no dirty children"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -344,122 +330,116 @@ async fn dirty_and_staged_coexist_on_same_node() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create, stage, commit a file
-            let subdir = path.join("src");
-            std::fs::create_dir_all(&subdir).expect("Create subdir failed");
-            {
-                let mut f =
-                    std::fs::File::create(subdir.join("file.txt")).expect("Create file failed");
-                f.write_all(b"content").expect("Write failed");
-            }
+        // Create, stage, commit a file
+        let subdir = path.join("src");
+        std::fs::create_dir_all(&subdir).expect("Create subdir failed");
+        {
+            let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create file failed");
+            f.write_all(b"content").expect("Write failed");
+        }
 
-            let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Modify and re-stage the file (creates staged state)
-            {
-                let mut f =
-                    std::fs::File::create(subdir.join("file.txt")).expect("Create file failed");
-                f.write_all(b"modified").expect("Write failed");
-            }
-
-            let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Re-stage failed");
-
-            // Load staged state and mark the file as dirty too
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-
-            let file_link = state_staged
-                .find_node_link(repository.clone(), "src/file.txt")
-                .await
-                .expect("Find file failed");
-
-            // Verify it's staged
-            let node = state_staged
-                .node(repository.clone(), file_link.node)
-                .await
-                .expect("Get node failed");
-            assert!(node.is_staged(), "Node should be staged");
-
-            // Now mark it dirty (orthogonal — should coexist)
-            state_staged
-                .node_mark(
-                    &repository,
-                    file_link.node,
-                    Mark::dirty(
-                        NodeFlags::DirtyModify,
-                        Ext::Set(NodeExtFlags::NoFlags),
-                        true,
-                    ),
-                )
-                .await
-                .expect("node_mark failed");
-
-            let node = state_staged
-                .node(repository.clone(), file_link.node)
-                .await
-                .expect("Get node failed");
-            assert!(node.is_dirty(), "Node should be dirty");
-            assert!(node.is_staged(), "Node should still be staged");
-            assert!(node.is_dirty_or_staged(), "Node should be dirty or staged");
-
-            // Parent directory should have both Dirty and Staged
-            let parent_id = node.parent;
-            let parent = state_staged
-                .node(repository.clone(), parent_id)
-                .await
-                .expect("Get parent failed");
-            assert!(parent.is_dirty(), "Parent should be dirty");
-            assert!(parent.is_staged(), "Parent should be staged");
-        }))
+        let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            paths,
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Modify and re-stage the file (creates staged state)
+        {
+            let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create file failed");
+            f.write_all(b"modified").expect("Write failed");
+        }
+
+        let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            paths,
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Re-stage failed");
+
+        // Load staged state and mark the file as dirty too
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+
+        let file_link = state_staged
+            .find_node_link(repository.clone(), "src/file.txt")
+            .await
+            .expect("Find file failed");
+
+        // Verify it's staged
+        let node = state_staged
+            .node(repository.clone(), file_link.node)
+            .await
+            .expect("Get node failed");
+        assert!(node.is_staged(), "Node should be staged");
+
+        // Now mark it dirty (orthogonal — should coexist)
+        state_staged
+            .node_mark(
+                &repository,
+                file_link.node,
+                Mark::dirty(
+                    NodeFlags::DirtyModify,
+                    Ext::Set(NodeExtFlags::NoFlags),
+                    true,
+                ),
+            )
+            .await
+            .expect("node_mark failed");
+
+        let node = state_staged
+            .node(repository.clone(), file_link.node)
+            .await
+            .expect("Get node failed");
+        assert!(node.is_dirty(), "Node should be dirty");
+        assert!(node.is_staged(), "Node should still be staged");
+        assert!(node.is_dirty_or_staged(), "Node should be dirty or staged");
+
+        // Parent directory should have both Dirty and Staged
+        let parent_id = node.parent;
+        let parent = state_staged
+            .node(repository.clone(), parent_id)
+            .await
+            .expect("Get parent failed");
+        assert!(parent.is_dirty(), "Parent should be dirty");
+        assert!(parent.is_staged(), "Parent should be staged");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -468,103 +448,98 @@ async fn node_mark_dirty_replaces_previous_action() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create, stage, commit
-            {
-                let mut f =
-                    std::fs::File::create(path.join("test.txt")).expect("Create file failed");
-                f.write_all(b"data").expect("Write failed");
-            }
+        // Create, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("test.txt")).expect("Create file failed");
+            f.write_all(b"data").expect("Write failed");
+        }
 
-            let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-
-            let link = state
-                .find_node_link(repository.clone(), "test.txt")
-                .await
-                .expect("Find file failed");
-
-            // Mark as DirtyModify first
-            state
-                .node_mark(
-                    &repository,
-                    link.node,
-                    Mark::dirty(
-                        NodeFlags::DirtyModify,
-                        Ext::Set(NodeExtFlags::NoFlags),
-                        true,
-                    ),
-                )
-                .await
-                .expect("node_mark modify failed");
-
-            let node = state
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node failed");
-            assert!(node.is_dirty_modify(), "Should be dirty modify");
-            assert!(!node.is_dirty_delete(), "Should not be dirty delete");
-
-            // Now re-mark as DirtyDelete — action should replace
-            state
-                .node_mark(
-                    &repository,
-                    link.node,
-                    Mark::dirty(
-                        NodeFlags::DirtyDelete,
-                        Ext::Set(NodeExtFlags::NoFlags),
-                        true,
-                    ),
-                )
-                .await
-                .expect("node_mark delete failed");
-
-            let node = state
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node failed");
-            assert!(node.is_dirty_delete(), "Should be dirty delete now");
-            assert!(
-                !node.is_dirty_modify(),
-                "Modify should be replaced by delete"
-            );
-            assert!(node.is_dirty(), "Should still be dirty");
-        }))
+        let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            paths,
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        let (state, _, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+
+        let link = state
+            .find_node_link(repository.clone(), "test.txt")
+            .await
+            .expect("Find file failed");
+
+        // Mark as DirtyModify first
+        state
+            .node_mark(
+                &repository,
+                link.node,
+                Mark::dirty(
+                    NodeFlags::DirtyModify,
+                    Ext::Set(NodeExtFlags::NoFlags),
+                    true,
+                ),
+            )
+            .await
+            .expect("node_mark modify failed");
+
+        let node = state
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node failed");
+        assert!(node.is_dirty_modify(), "Should be dirty modify");
+        assert!(!node.is_dirty_delete(), "Should not be dirty delete");
+
+        // Now re-mark as DirtyDelete — action should replace
+        state
+            .node_mark(
+                &repository,
+                link.node,
+                Mark::dirty(
+                    NodeFlags::DirtyDelete,
+                    Ext::Set(NodeExtFlags::NoFlags),
+                    true,
+                ),
+            )
+            .await
+            .expect("node_mark delete failed");
+
+        let node = state
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node failed");
+        assert!(node.is_dirty_delete(), "Should be dirty delete now");
+        assert!(
+            !node.is_dirty_modify(),
+            "Modify should be replaced by delete"
+        );
+        assert!(node.is_dirty(), "Should still be dirty");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -573,102 +548,97 @@ async fn diff_reports_dirty_nodes_with_unchanged_content() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create, stage, commit a file
-            {
-                let mut f =
-                    std::fs::File::create(path.join("test.txt")).expect("Create file failed");
-                f.write_all(b"content").expect("Write failed");
-            }
+        // Create, stage, commit a file
+        {
+            let mut f = std::fs::File::create(path.join("test.txt")).expect("Create file failed");
+            f.write_all(b"content").expect("Write failed");
+        }
 
-            let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Load current state
-            let (state_current, _, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-
-            // Mark the file as dirty (content unchanged — just the flag)
-            let link = state_current
-                .find_node_link(repository.clone(), "test.txt")
-                .await
-                .expect("Find file failed");
-            state_current
-                .node_mark(
-                    &repository,
-                    link.node,
-                    Mark::dirty(
-                        NodeFlags::DirtyModify,
-                        Ext::Set(NodeExtFlags::NoFlags),
-                        true,
-                    ),
-                )
-                .await
-                .expect("node_mark failed");
-
-            // Diff current (clean) vs current-with-dirty-flag
-            // The dirty node has same content but the Dirty flag — diff should report it
-            let diff_repository = repository.clone();
-            let diff_state = state_current.clone();
-            let changes = lore_revision::state::ChangeStream::spawn(async move |changes| {
-                lore_revision::state::diff(
-                    diff_repository.clone(),
-                    diff_state.clone(), // from (also the "to" since we modified in-place)
-                    diff_repository,
-                    diff_state, // to (same state, but with dirty flag set)
-                    None,
-                    None, // graft_view: no grafting
-                    &changes,
-                    lore_revision::filter::FilterMode::Full,
-                )
-                .await
-            })
-            .collect()
-            .await
-            .expect("Diff failed");
-
-            // The dirty-flagged file should appear in the diff even though content is identical
-            assert!(
-                !changes.is_empty(),
-                "Diff should report dirty node even with unchanged content"
-            );
-
-            // The change should have the Dirty flag set
-            let change = &changes[0];
-            assert!(change.flags.is_dirty(), "Change should have Dirty flag set");
-        }))
+        let paths = LoreArray::from_vec(vec![LoreString::from(&path)]);
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            paths,
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Load current state
+        let (state_current, _, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+
+        // Mark the file as dirty (content unchanged — just the flag)
+        let link = state_current
+            .find_node_link(repository.clone(), "test.txt")
+            .await
+            .expect("Find file failed");
+        state_current
+            .node_mark(
+                &repository,
+                link.node,
+                Mark::dirty(
+                    NodeFlags::DirtyModify,
+                    Ext::Set(NodeExtFlags::NoFlags),
+                    true,
+                ),
+            )
+            .await
+            .expect("node_mark failed");
+
+        // Diff current (clean) vs current-with-dirty-flag
+        // The dirty node has same content but the Dirty flag — diff should report it
+        let diff_repository = repository.clone();
+        let diff_state = state_current.clone();
+        let changes = lore_revision::state::ChangeStream::spawn(async move |changes| {
+            lore_revision::state::diff(
+                diff_repository.clone(),
+                diff_state.clone(), // from (also the "to" since we modified in-place)
+                diff_repository,
+                diff_state, // to (same state, but with dirty flag set)
+                None,
+                None, // graft_view: no grafting
+                &changes,
+                lore_revision::filter::FilterMode::Full,
+            )
+            .await
+        })
+        .collect()
+        .await
+        .expect("Diff failed");
+
+        // The dirty-flagged file should appear in the diff even though content is identical
+        assert!(
+            !changes.is_empty(),
+            "Diff should report dirty node even with unchanged content"
+        );
+
+        // The change should have the Dirty flag set
+        let change = &changes[0];
+        assert!(change.flags.is_dirty(), "Change should have Dirty flag set");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -678,135 +648,129 @@ async fn dirty_classify_modify_add_delete_ignore() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create two files, stage, commit
-            {
-                let mut f =
-                    std::fs::File::create(path.join("existing.txt")).expect("Create failed");
-                f.write_all(b"original").expect("Write failed");
-            }
-            {
-                let mut f =
-                    std::fs::File::create(path.join("to_delete.txt")).expect("Create failed");
-                f.write_all(b"delete me").expect("Write failed");
-            }
+        // Create two files, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("existing.txt")).expect("Create failed");
+            f.write_all(b"original").expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(path.join("to_delete.txt")).expect("Create failed");
+            f.write_all(b"delete me").expect("Write failed");
+        }
 
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Set up filesystem:
-            // - existing.txt: still on disk, in revision -> Modify
-            // - to_delete.txt: removed from disk, in revision -> Delete
-            // - new_file.txt: on disk, not in revision -> Add
-            // - ghost.txt: not on disk, not in revision -> Ignore
-            std::fs::remove_file(path.join("to_delete.txt")).expect("Delete failed");
-            {
-                let mut f =
-                    std::fs::File::create(path.join("new_file.txt")).expect("Create failed");
-                f.write_all(b"new content").expect("Write failed");
-            }
-
-            // Call dirty() on all four paths
-            let paths = LoreArray::from_vec(vec![
-                LoreString::from(path.join("existing.txt").to_string_lossy().as_ref()),
-                LoreString::from(path.join("to_delete.txt").to_string_lossy().as_ref()),
-                LoreString::from(path.join("new_file.txt").to_string_lossy().as_ref()),
-                LoreString::from(path.join("ghost.txt").to_string_lossy().as_ref()),
-            ]);
-
-            file::dirty::dirty(repository.clone(), paths)
-                .await
-                .expect("Dirty failed");
-
-            // Verify the staged state
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state after dirty");
-
-            // existing.txt -> Dirty+Modify
-            let link = state_staged
-                .find_node_link(repository.clone(), "existing.txt")
-                .await
-                .expect("Find existing.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty_modify(), "existing.txt should be DirtyModify");
-
-            // to_delete.txt -> Dirty+Delete
-            let link = state_staged
-                .find_node_link(repository.clone(), "to_delete.txt")
-                .await
-                .expect("Find to_delete.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(
-                node.is_dirty_delete(),
-                "to_delete.txt should be DirtyDelete"
-            );
-
-            // new_file.txt -> Dirty+Add (node created)
-            let link = state_staged
-                .find_node_link(repository.clone(), "new_file.txt")
-                .await
-                .expect("Find new_file.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty_add(), "new_file.txt should be DirtyAdd");
-
-            // ghost.txt -> ignored, should NOT exist in staged tree
-            assert!(
-                state_staged
-                    .find_node_link(repository.clone(), "ghost.txt")
-                    .await
-                    .is_err(),
-                "ghost.txt should not exist in staged tree"
-            );
-
-            // Root should have dirty children
-            assert!(
-                state_staged
-                    .node_has_dirty_children(repository.clone(), ROOT_NODE)
-                    .await
-                    .expect("has_dirty_children"),
-                "Root should have dirty children"
-            );
-        }))
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Set up filesystem:
+        // - existing.txt: still on disk, in revision -> Modify
+        // - to_delete.txt: removed from disk, in revision -> Delete
+        // - new_file.txt: on disk, not in revision -> Add
+        // - ghost.txt: not on disk, not in revision -> Ignore
+        std::fs::remove_file(path.join("to_delete.txt")).expect("Delete failed");
+        {
+            let mut f = std::fs::File::create(path.join("new_file.txt")).expect("Create failed");
+            f.write_all(b"new content").expect("Write failed");
+        }
+
+        // Call dirty() on all four paths
+        let paths = LoreArray::from_vec(vec![
+            LoreString::from(path.join("existing.txt").to_string_lossy().as_ref()),
+            LoreString::from(path.join("to_delete.txt").to_string_lossy().as_ref()),
+            LoreString::from(path.join("new_file.txt").to_string_lossy().as_ref()),
+            LoreString::from(path.join("ghost.txt").to_string_lossy().as_ref()),
+        ]);
+
+        file::dirty::dirty(repository.clone(), paths)
+            .await
+            .expect("Dirty failed");
+
+        // Verify the staged state
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state after dirty");
+
+        // existing.txt -> Dirty+Modify
+        let link = state_staged
+            .find_node_link(repository.clone(), "existing.txt")
+            .await
+            .expect("Find existing.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty_modify(), "existing.txt should be DirtyModify");
+
+        // to_delete.txt -> Dirty+Delete
+        let link = state_staged
+            .find_node_link(repository.clone(), "to_delete.txt")
+            .await
+            .expect("Find to_delete.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(
+            node.is_dirty_delete(),
+            "to_delete.txt should be DirtyDelete"
+        );
+
+        // new_file.txt -> Dirty+Add (node created)
+        let link = state_staged
+            .find_node_link(repository.clone(), "new_file.txt")
+            .await
+            .expect("Find new_file.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty_add(), "new_file.txt should be DirtyAdd");
+
+        // ghost.txt -> ignored, should NOT exist in staged tree
+        assert!(
+            state_staged
+                .find_node_link(repository.clone(), "ghost.txt")
+                .await
+                .is_err(),
+            "ghost.txt should not exist in staged tree"
+        );
+
+        // Root should have dirty children
+        assert!(
+            state_staged
+                .node_has_dirty_children(repository.clone(), ROOT_NODE)
+                .await
+                .expect("has_dirty_children"),
+            "Root should have dirty children"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -816,106 +780,99 @@ async fn dirty_directory_recurse_marks_children() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create src/ with two files, stage, commit
-            let subdir = path.join("src");
-            std::fs::create_dir_all(&subdir).expect("Create subdir failed");
-            {
-                let mut f =
-                    std::fs::File::create(subdir.join("a.txt")).expect("Create file failed");
-                f.write_all(b"aaa").expect("Write failed");
-            }
-            {
-                let mut f =
-                    std::fs::File::create(subdir.join("b.txt")).expect("Create file failed");
-                f.write_all(b"bbb").expect("Write failed");
-            }
+        // Create src/ with two files, stage, commit
+        let subdir = path.join("src");
+        std::fs::create_dir_all(&subdir).expect("Create subdir failed");
+        {
+            let mut f = std::fs::File::create(subdir.join("a.txt")).expect("Create file failed");
+            f.write_all(b"aaa").expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(subdir.join("b.txt")).expect("Create file failed");
+            f.write_all(b"bbb").expect("Write failed");
+        }
 
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Add a new file, delete one existing, keep one (modify)
-            std::fs::remove_file(subdir.join("b.txt")).expect("Delete failed");
-            {
-                let mut f =
-                    std::fs::File::create(subdir.join("c.txt")).expect("Create file failed");
-                f.write_all(b"ccc").expect("Write failed");
-            }
-
-            // Call dirty on the directory
-            let paths =
-                LoreArray::from_vec(vec![LoreString::from(subdir.to_string_lossy().as_ref())]);
-            file::dirty::dirty(repository.clone(), paths)
-                .await
-                .expect("Dirty directory failed");
-
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-
-            // a.txt exists on disk + in revision -> Modify
-            let link = state_staged
-                .find_node_link(repository.clone(), "src/a.txt")
-                .await
-                .expect("Find a.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty_modify(), "a.txt should be DirtyModify");
-
-            // b.txt not on disk + in revision -> Delete
-            let link = state_staged
-                .find_node_link(repository.clone(), "src/b.txt")
-                .await
-                .expect("Find b.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty_delete(), "b.txt should be DirtyDelete");
-
-            // c.txt on disk + not in revision -> Add
-            let link = state_staged
-                .find_node_link(repository.clone(), "src/c.txt")
-                .await
-                .expect("Find c.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty_add(), "c.txt should be DirtyAdd");
-        }))
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Add a new file, delete one existing, keep one (modify)
+        std::fs::remove_file(subdir.join("b.txt")).expect("Delete failed");
+        {
+            let mut f = std::fs::File::create(subdir.join("c.txt")).expect("Create file failed");
+            f.write_all(b"ccc").expect("Write failed");
+        }
+
+        // Call dirty on the directory
+        let paths = LoreArray::from_vec(vec![LoreString::from(subdir.to_string_lossy().as_ref())]);
+        file::dirty::dirty(repository.clone(), paths)
+            .await
+            .expect("Dirty directory failed");
+
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+
+        // a.txt exists on disk + in revision -> Modify
+        let link = state_staged
+            .find_node_link(repository.clone(), "src/a.txt")
+            .await
+            .expect("Find a.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty_modify(), "a.txt should be DirtyModify");
+
+        // b.txt not on disk + in revision -> Delete
+        let link = state_staged
+            .find_node_link(repository.clone(), "src/b.txt")
+            .await
+            .expect("Find b.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty_delete(), "b.txt should be DirtyDelete");
+
+        // c.txt on disk + not in revision -> Add
+        let link = state_staged
+            .find_node_link(repository.clone(), "src/c.txt")
+            .await
+            .expect("Find c.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty_add(), "c.txt should be DirtyAdd");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -925,99 +882,96 @@ async fn dirty_reverted_add_removes_node() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create and commit a base file
-            {
-                let mut f = std::fs::File::create(path.join("base.txt")).expect("Create failed");
-                f.write_all(b"base").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Step 1: Create a new file and mark it dirty (Dirty+Add)
-            {
-                let mut f = std::fs::File::create(path.join("temp.txt")).expect("Create failed");
-                f.write_all(b"temporary").expect("Write failed");
-            }
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("temp.txt").to_string_lossy().as_ref(),
-                )]),
-            )
-            .await
-            .expect("First dirty failed");
-
-            // Verify the node exists as Dirty+Add
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-            let link = state_staged
-                .find_node_link(repository.clone(), "temp.txt")
-                .await
-                .expect("Find temp.txt after first dirty");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty_add(), "temp.txt should be DirtyAdd");
-
-            // Step 2: Delete the file from disk and call dirty again
-            std::fs::remove_file(path.join("temp.txt")).expect("Delete failed");
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("temp.txt").to_string_lossy().as_ref(),
-                )]),
-            )
-            .await
-            .expect("Second dirty failed");
-
-            // Verify the node is gone (reverted add should discard it)
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            // The staged state might still exist (base.txt was not dirty, but the
-            // state was modified). Check that temp.txt is no longer findable.
-            if let Some(state_staged) = state_staged {
-                assert!(
-                    state_staged
-                        .find_node_link(repository.clone(), "temp.txt")
-                        .await
-                        .is_err(),
-                    "temp.txt should not exist after reverted add"
-                );
-            }
-        }))
+        // Create and commit a base file
+        {
+            let mut f = std::fs::File::create(path.join("base.txt")).expect("Create failed");
+            f.write_all(b"base").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Step 1: Create a new file and mark it dirty (Dirty+Add)
+        {
+            let mut f = std::fs::File::create(path.join("temp.txt")).expect("Create failed");
+            f.write_all(b"temporary").expect("Write failed");
+        }
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("temp.txt").to_string_lossy().as_ref(),
+            )]),
+        )
+        .await
+        .expect("First dirty failed");
+
+        // Verify the node exists as Dirty+Add
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+        let link = state_staged
+            .find_node_link(repository.clone(), "temp.txt")
+            .await
+            .expect("Find temp.txt after first dirty");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty_add(), "temp.txt should be DirtyAdd");
+
+        // Step 2: Delete the file from disk and call dirty again
+        std::fs::remove_file(path.join("temp.txt")).expect("Delete failed");
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("temp.txt").to_string_lossy().as_ref(),
+            )]),
+        )
+        .await
+        .expect("Second dirty failed");
+
+        // Verify the node is gone (reverted add should discard it)
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        // The staged state might still exist (base.txt was not dirty, but the
+        // state was modified). Check that temp.txt is no longer findable.
+        if let Some(state_staged) = state_staged {
+            assert!(
+                state_staged
+                    .find_node_link(repository.clone(), "temp.txt")
+                    .await
+                    .is_err(),
+                "temp.txt should not exist after reverted add"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A tree written before the names were reserved can hold a node named for the repository's
@@ -1030,101 +984,97 @@ async fn dirty_ignores_a_path_through_a_planted_reserved_name() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let path = fixture.path.clone();
 
-            test_file_write(&path.join("base.txt"), b"base");
-            let state = test_commit_tree(&fixture, "Initial").await;
+        test_file_write(&path.join("base.txt"), b"base");
+        let state = test_commit_tree(&fixture, "Initial").await;
 
-            // Plant the node in a staged tree over the revision, as an older writer could.
-            let planted = state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    Node {
-                        name_hash: hash_string("xurc"),
-                        ..Default::default()
-                    },
-                    "xurc",
-                )
-                .await
-                .expect("adding the placeholder must succeed");
-            let block_index = NodeBlock::index(planted);
-            let block = state
-                .block_with_nametable(repository.clone(), block_index)
-                .await
-                .expect("the block must read back");
-            {
-                let mut writer = block.write_for_tests();
-                let node = writer.node(Node::index(planted));
-                let (offset, length) = (node.name_offset, node.name_length);
-                node.name_hash = hash_string(".URC");
-                let (offset, length) = writer
-                    .node_name_store_unchecked(b".URC", offset, length)
-                    .expect("the unchecked store must accept the name");
-                let node = writer.node(Node::index(planted));
-                node.name_offset = offset;
-                node.name_length = length;
-                writer.mark_dirty();
-            }
-            state.block_modified_for_tests(block, block_index);
-            state.set_parent_self(state.revision());
-            state.set_revision_number(0);
-            let token = repository
-                .try_write_token()
-                .expect("the fixture holds the write token");
-            let staged = state
-                .serialize(repository.clone(), token)
-                .await
-                .expect("serializing the planted tree must succeed");
-            lore_revision::instance::store_staged_anchor(&repository, staged)
-                .await
-                .expect("storing the staged anchor must succeed");
-
-            std::fs::create_dir(path.join(".URC")).expect("Create directory failed");
-            test_file_write(&path.join(".URC").join("planted.txt"), b"planted");
-
-            let signature = file::dirty::dirty(
+        // Plant the node in a staged tree over the revision, as an older writer could.
+        let planted = state
+            .node_add(
                 repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join(".URC").to_string_lossy().as_ref(),
-                )]),
+                ROOT_NODE,
+                Node {
+                    name_hash: hash_string("xurc"),
+                    ..Default::default()
+                },
+                "xurc",
             )
             .await
-            .expect("a dirty path through the planted node must be ignored, not fail");
-            assert_eq!(
-                signature, staged,
-                "ignoring the path must leave the staged tree as it was"
-            );
+            .expect("adding the placeholder must succeed");
+        let block_index = NodeBlock::index(planted);
+        let block = state
+            .block_with_nametable(repository.clone(), block_index)
+            .await
+            .expect("the block must read back");
+        {
+            let mut writer = block.write_for_tests();
+            let node = writer.node(Node::index(planted));
+            let (offset, length) = (node.name_offset, node.name_length);
+            node.name_hash = hash_string(".URC");
+            let (offset, length) = writer
+                .node_name_store_unchecked(b".URC", offset, length)
+                .expect("the unchecked store must accept the name");
+            let node = writer.node(Node::index(planted));
+            node.name_offset = offset;
+            node.name_length = length;
+            writer.mark_dirty();
+        }
+        state.block_modified_for_tests(block, block_index);
+        state.set_parent_self(state.revision());
+        state.set_revision_number(0);
+        let token = repository
+            .try_write_token()
+            .expect("the fixture holds the write token");
+        let staged = state
+            .serialize(repository.clone(), token)
+            .await
+            .expect("serializing the planted tree must succeed");
+        lore_revision::instance::store_staged_anchor(&repository, staged)
+            .await
+            .expect("storing the staged anchor must succeed");
 
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("the planted staged tree must remain");
-            let planted_hash = hash_string(".URC");
-            let (planted, _) = state_staged
-                .node_children_with_name_hash(repository.clone(), ROOT_NODE)
-                .await
-                .expect("the root's children must read")
-                .into_iter()
-                .find(|(_, name_hash)| *name_hash == planted_hash)
-                .expect("the planted node must still be in the tree");
-            let beneath = state_staged
-                .node_children(repository.clone(), planted)
-                .await
-                .expect("the planted node's children must read");
-            assert!(
-                beneath.is_empty(),
-                "nothing may be marked beneath the planted node, got {beneath:?}"
-            );
-        }))
+        std::fs::create_dir(path.join(".URC")).expect("Create directory failed");
+        test_file_write(&path.join(".URC").join("planted.txt"), b"planted");
+
+        let signature = file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join(".URC").to_string_lossy().as_ref(),
+            )]),
+        )
         .await
-        .expect("Test task failed");
+        .expect("a dirty path through the planted node must be ignored, not fail");
+        assert_eq!(
+            signature, staged,
+            "ignoring the path must leave the staged tree as it was"
+        );
+
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("the planted staged tree must remain");
+        let planted_hash = hash_string(".URC");
+        let (planted, _) = state_staged
+            .node_children_with_name_hash(repository.clone(), ROOT_NODE)
+            .await
+            .expect("the root's children must read")
+            .into_iter()
+            .find(|(_, name_hash)| *name_hash == planted_hash)
+            .expect("the planted node must still be in the tree");
+        let beneath = state_staged
+            .node_children(repository.clone(), planted)
+            .await
+            .expect("the planted node's children must read");
+        assert!(
+            beneath.is_empty(),
+            "nothing may be marked beneath the planted node, got {beneath:?}"
+        );
+    }))
+    .await;
 }
 
 /// Stages `target`, a path relative to the repository root, the way `lore stage` does.
@@ -1203,32 +1153,30 @@ async fn staging_a_removed_dirty_add_stages_nothing() {
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
         #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
-                test_file_write(&fixture.path.join("base.txt"), b"base");
-                test_commit_tree(&fixture, "Initial").await;
+        in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            test_file_write(&fixture.path.join("base.txt"), b"base");
+            test_commit_tree(&fixture, "Initial").await;
 
-                test_file_write(&fixture.path.join("temp.txt"), b"temporary");
-                dirty_paths(&fixture, &["temp.txt"]).await;
-                std::fs::remove_file(fixture.path.join("temp.txt")).expect("Delete failed");
+            test_file_write(&fixture.path.join("temp.txt"), b"temporary");
+            dirty_paths(&fixture, &["temp.txt"]).await;
+            std::fs::remove_file(fixture.path.join("temp.txt")).expect("Delete failed");
 
-                stage_target(&fixture, target, scan).await;
-                assert_nothing_recorded(&fixture, &["temp.txt"], case).await;
+            stage_target(&fixture, target, scan).await;
+            assert_nothing_recorded(&fixture, &["temp.txt"], case).await;
 
-                file::unstage::unstage(
-                    fixture.repository.clone(),
-                    &fixture.write_token,
-                    LoreArray::from_vec(vec![LoreString::from(&fixture.path)]),
-                    file::unstage::UnstageOptions::default(),
-                )
-                .await
-                .expect("Unstage failed");
-                assert_nothing_recorded(&fixture, &["temp.txt"], case).await;
-            }))
+            file::unstage::unstage(
+                fixture.repository.clone(),
+                &fixture.write_token,
+                LoreArray::from_vec(vec![LoreString::from(&fixture.path)]),
+                file::unstage::UnstageOptions::default(),
+            )
             .await
-            .expect("Test task failed");
+            .expect("Unstage failed");
+            assert_nothing_recorded(&fixture, &["temp.txt"], case).await;
+        }))
+        .await;
     }
 }
 
@@ -1246,23 +1194,21 @@ async fn staging_a_removed_dirty_add_drops_the_directory_created_for_it() {
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
         #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
-                test_file_write(&fixture.path.join("base.txt"), b"base");
-                test_commit_tree(&fixture, "Initial").await;
+        in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            test_file_write(&fixture.path.join("base.txt"), b"base");
+            test_commit_tree(&fixture, "Initial").await;
 
-                std::fs::create_dir(fixture.path.join("new")).expect("Create dir failed");
-                test_file_write(&fixture.path.join("new/temp.txt"), b"temporary");
-                dirty_paths(&fixture, &["new/temp.txt"]).await;
-                std::fs::remove_dir_all(fixture.path.join("new")).expect("Delete failed");
+            std::fs::create_dir(fixture.path.join("new")).expect("Create dir failed");
+            test_file_write(&fixture.path.join("new/temp.txt"), b"temporary");
+            dirty_paths(&fixture, &["new/temp.txt"]).await;
+            std::fs::remove_dir_all(fixture.path.join("new")).expect("Delete failed");
 
-                stage_target(&fixture, target, scan).await;
-                assert_nothing_recorded(&fixture, &["new", "new/temp.txt"], case).await;
-            }))
-            .await
-            .expect("Test task failed");
+            stage_target(&fixture, target, scan).await;
+            assert_nothing_recorded(&fixture, &["new", "new/temp.txt"], case).await;
+        }))
+        .await;
     }
 }
 
@@ -1275,54 +1221,51 @@ async fn staging_a_removed_dirty_add_still_stages_committed_deletes() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            std::fs::create_dir(fixture.path.join("dir")).expect("Create dir failed");
-            test_file_write(&fixture.path.join("dir/kept.txt"), b"kept");
-            test_file_write(&fixture.path.join("dir/gone.txt"), b"gone");
-            test_commit_tree(&fixture, "Initial").await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        std::fs::create_dir(fixture.path.join("dir")).expect("Create dir failed");
+        test_file_write(&fixture.path.join("dir/kept.txt"), b"kept");
+        test_file_write(&fixture.path.join("dir/gone.txt"), b"gone");
+        test_commit_tree(&fixture, "Initial").await;
 
-            test_file_write(&fixture.path.join("dir/temp.txt"), b"temporary");
-            dirty_paths(&fixture, &["dir/temp.txt"]).await;
-            std::fs::remove_file(fixture.path.join("dir/temp.txt")).expect("Delete failed");
-            std::fs::remove_file(fixture.path.join("dir/gone.txt")).expect("Delete failed");
-            dirty_paths(&fixture, &["dir/gone.txt"]).await;
+        test_file_write(&fixture.path.join("dir/temp.txt"), b"temporary");
+        dirty_paths(&fixture, &["dir/temp.txt"]).await;
+        std::fs::remove_file(fixture.path.join("dir/temp.txt")).expect("Delete failed");
+        std::fs::remove_file(fixture.path.join("dir/gone.txt")).expect("Delete failed");
+        dirty_paths(&fixture, &["dir/gone.txt"]).await;
 
-            stage_target(&fixture, "", false).await;
+        stage_target(&fixture, "", false).await;
 
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+        assert!(
+            state_staged
+                .find_node_link(repository.clone(), "dir/temp.txt")
                 .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-            assert!(
-                state_staged
-                    .find_node_link(repository.clone(), "dir/temp.txt")
-                    .await
-                    .is_err(),
-                "dir/temp.txt was never tracked and should be gone"
-            );
-            let gone = state_staged
-                .find_node(repository.clone(), "dir/gone.txt")
-                .await
-                .expect("dir/gone.txt is committed and stays until the commit");
-            assert!(
-                gone.is_staged_delete(),
-                "dir/gone.txt should be staged for delete"
-            );
-            let dir = state_staged
-                .find_node(repository.clone(), "dir")
-                .await
-                .expect("dir is committed and still holds kept.txt");
-            assert!(
-                !dir.is_staged_delete(),
-                "dir should not be staged for delete"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+                .is_err(),
+            "dir/temp.txt was never tracked and should be gone"
+        );
+        let gone = state_staged
+            .find_node(repository.clone(), "dir/gone.txt")
+            .await
+            .expect("dir/gone.txt is committed and stays until the commit");
+        assert!(
+            gone.is_staged_delete(),
+            "dir/gone.txt should be staged for delete"
+        );
+        let dir = state_staged
+            .find_node(repository.clone(), "dir")
+            .await
+            .expect("dir is committed and still holds kept.txt");
+        assert!(
+            !dir.is_staged_delete(),
+            "dir should not be staged for delete"
+        );
+    }))
+    .await;
 }
 
 /// Staging several files under a removed directory in one call stages a delete of only those
@@ -1334,66 +1277,63 @@ async fn staging_files_under_a_removed_ancestor_deletes_only_those_files() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            std::fs::create_dir_all(fixture.path.join("A/B/M")).expect("Create dir failed");
-            for file in [
-                "A/B/M/a1.txt",
-                "A/B/M/a2.txt",
-                "A/B/M/a3.txt",
-                "A/other.txt",
-            ] {
-                test_file_write(&fixture.path.join(file), file.as_bytes());
-            }
-            test_commit_tree(&fixture, "Initial").await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        std::fs::create_dir_all(fixture.path.join("A/B/M")).expect("Create dir failed");
+        for file in [
+            "A/B/M/a1.txt",
+            "A/B/M/a2.txt",
+            "A/B/M/a3.txt",
+            "A/other.txt",
+        ] {
+            test_file_write(&fixture.path.join(file), file.as_bytes());
+        }
+        test_commit_tree(&fixture, "Initial").await;
 
-            std::fs::remove_dir_all(fixture.path.join("A")).expect("Delete failed");
+        std::fs::remove_dir_all(fixture.path.join("A")).expect("Delete failed");
 
-            file::stage::stage(
-                repository.clone(),
-                &fixture.write_token,
-                LoreArray::from_vec(
-                    ["A/B/M/a1.txt", "A/B/M/a2.txt"]
-                        .iter()
-                        .map(|target| {
-                            LoreString::from(fixture.path.join(target).to_string_lossy().as_ref())
-                        })
-                        .collect(),
-                ),
-                StageOptions::default(),
-            )
-            .await
-            .expect("Stage failed");
-
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-            for (path, deleted) in [
-                ("A/B/M/a1.txt", true),
-                ("A/B/M/a2.txt", true),
-                ("A", false),
-                ("A/B", false),
-                ("A/B/M", false),
-                ("A/B/M/a3.txt", false),
-                ("A/other.txt", false),
-            ] {
-                let node = state_staged
-                    .find_node(repository.clone(), path)
-                    .await
-                    .unwrap_or_else(|_| panic!("{path} is committed and stays in the tree"));
-                assert_eq!(
-                    node.is_staged_delete(),
-                    deleted,
-                    "{path} staged for delete should be {deleted}"
-                );
-            }
-        }))
+        file::stage::stage(
+            repository.clone(),
+            &fixture.write_token,
+            LoreArray::from_vec(
+                ["A/B/M/a1.txt", "A/B/M/a2.txt"]
+                    .iter()
+                    .map(|target| {
+                        LoreString::from(fixture.path.join(target).to_string_lossy().as_ref())
+                    })
+                    .collect(),
+            ),
+            StageOptions::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+        for (path, deleted) in [
+            ("A/B/M/a1.txt", true),
+            ("A/B/M/a2.txt", true),
+            ("A", false),
+            ("A/B", false),
+            ("A/B/M", false),
+            ("A/B/M/a3.txt", false),
+            ("A/other.txt", false),
+        ] {
+            let node = state_staged
+                .find_node(repository.clone(), path)
+                .await
+                .unwrap_or_else(|_| panic!("{path} is committed and stays in the tree"));
+            assert_eq!(
+                node.is_staged_delete(),
+                deleted,
+                "{path} staged for delete should be {deleted}"
+            );
+        }
+    }))
+    .await;
 }
 
 /// The staged tree's children of the root that are named `name`.
@@ -1443,39 +1383,37 @@ async fn staging_a_removed_replacement_of_a_committed_file_keeps_only_its_delete
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
         #[allow(clippy::disallowed_methods)]
-        let (staged, unstaged) = runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
-                test_file_write(&fixture.path.join("item"), b"committed");
-                test_commit_tree(&fixture, "Initial").await;
+        let (staged, unstaged) = in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            test_file_write(&fixture.path.join("item"), b"committed");
+            test_commit_tree(&fixture, "Initial").await;
 
-                std::fs::remove_file(fixture.path.join("item")).expect("Delete failed");
-                std::fs::create_dir(fixture.path.join("item")).expect("Create dir failed");
-                test_file_write(&fixture.path.join("item/child.txt"), b"replacement");
-                stage_target(&fixture, "item", false).await;
-                assert_eq!(
-                    root_children_named(&fixture, "item").await.len(),
-                    2,
-                    "{case}: staging the replacement holds the file and the directory"
-                );
+            std::fs::remove_file(fixture.path.join("item")).expect("Delete failed");
+            std::fs::create_dir(fixture.path.join("item")).expect("Create dir failed");
+            test_file_write(&fixture.path.join("item/child.txt"), b"replacement");
+            stage_target(&fixture, "item", false).await;
+            assert_eq!(
+                root_children_named(&fixture, "item").await.len(),
+                2,
+                "{case}: staging the replacement holds the file and the directory"
+            );
 
-                std::fs::remove_dir_all(fixture.path.join("item")).expect("Delete failed");
-                stage_target(&fixture, target, scan).await;
-                let staged = root_children_named(&fixture, "item").await;
+            std::fs::remove_dir_all(fixture.path.join("item")).expect("Delete failed");
+            stage_target(&fixture, target, scan).await;
+            let staged = root_children_named(&fixture, "item").await;
 
-                file::unstage::unstage(
-                    fixture.repository.clone(),
-                    &fixture.write_token,
-                    LoreArray::from_vec(vec![LoreString::from(&fixture.path)]),
-                    file::unstage::UnstageOptions::default(),
-                )
-                .await
-                .expect("Unstage failed");
-                (staged, root_children_named(&fixture, "item").await)
-            }))
+            file::unstage::unstage(
+                fixture.repository.clone(),
+                &fixture.write_token,
+                LoreArray::from_vec(vec![LoreString::from(&fixture.path)]),
+                file::unstage::UnstageOptions::default(),
+            )
             .await
-            .expect("Test task failed");
+            .expect("Unstage failed");
+            (staged, root_children_named(&fixture, "item").await)
+        }))
+        .await;
 
         let flags = |nodes: &[Node]| nodes.iter().map(|node| node.flags).collect::<Vec<_>>();
         if !(staged.len() == 1 && staged[0].is_file() && staged[0].is_staged_delete()) {
@@ -1517,100 +1455,97 @@ async fn staging_a_removed_committed_file_stages_its_delete_whatever_staging_did
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
         #[allow(clippy::disallowed_methods)]
-        let outcome = runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
-                let repository = fixture.repository.clone();
-                let path = fixture.path.clone();
-                test_file_write(&path.join("Item.txt"), b"committed");
-                let committed = test_commit_tree(&fixture, "Initial").await;
-                let committed_id = committed
-                    .find_node_link(repository.clone(), "Item.txt")
-                    .await
-                    .expect("Item.txt is committed")
-                    .node;
+        let outcome = in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            let repository = fixture.repository.clone();
+            let path = fixture.path.clone();
+            test_file_write(&path.join("Item.txt"), b"committed");
+            let committed = test_commit_tree(&fixture, "Initial").await;
+            let committed_id = committed
+                .find_node_link(repository.clone(), "Item.txt")
+                .await
+                .expect("Item.txt is committed")
+                .node;
 
-                let staged_path = match case {
-                    "respelled" => {
-                        std::fs::rename(path.join("Item.txt"), path.join("item.txt"))
-                            .expect("Rename failed");
-                        file::stage::stage(
-                            repository.clone(),
-                            &fixture.write_token,
-                            LoreArray::from_vec(vec![LoreString::from(
-                                path.join("item.txt").to_string_lossy().as_ref(),
-                            )]),
-                            StageOptions {
-                                case_change: stage::StageCaseChange::Rename,
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .expect("Stage of the respelling failed");
-                        std::fs::remove_file(path.join("item.txt")).expect("Delete failed");
-                        stage_target(&fixture, "", true).await;
-                        "item.txt"
-                    }
-                    "deleted and added back" => {
-                        std::fs::remove_file(path.join("Item.txt")).expect("Delete failed");
-                        stage_target(&fixture, "Item.txt", false).await;
-                        test_file_write(&path.join("Item.txt"), b"added back");
-                        stage_target(&fixture, "Item.txt", false).await;
-                        std::fs::remove_file(path.join("Item.txt")).expect("Delete failed");
-                        stage_target(&fixture, "", false).await;
-                        "Item.txt"
-                    }
-                    _ => {
-                        // Two levels down, so the check that the new directory drops
-                        // cleanly descends past its first.
-                        std::fs::create_dir_all(path.join("new/sub")).expect("Create dir failed");
-                        test_file_write(&path.join("new/keep.txt"), b"new");
-                        stage_target(&fixture, "new", false).await;
-                        std::fs::rename(path.join("Item.txt"), path.join("new/sub/Item.txt"))
-                            .expect("Move failed");
-                        file::stage::stage_move(
-                            repository.clone(),
-                            &fixture.write_token,
-                            path.join("Item.txt").to_string_lossy().into_owned(),
-                            path.join("new/sub/Item.txt").to_string_lossy().into_owned(),
-                            StageOptions::default(),
-                        )
-                        .await
-                        .expect("Stage of the move failed");
-                        std::fs::remove_dir_all(path.join("new")).expect("Delete failed");
-                        stage_target(&fixture, "", false).await;
-                        "new/sub/Item.txt"
-                    }
-                };
-
-                let (_, state_staged, _) =
-                    State::deserialize_current_and_staged(repository.clone())
-                        .await
-                        .expect("Deserialize failed");
-                let Some(state_staged) = state_staged else {
-                    return Some(format!("{case}: nothing is staged"));
-                };
-                let Ok(link) = state_staged
-                    .find_node_link(repository.clone(), staged_path)
-                    .await
-                else {
-                    return Some(format!("{case}: the committed file was dropped"));
-                };
-                let node = state_staged
-                    .node(repository.clone(), link.node)
-                    .await
-                    .expect("Staged node");
-                (link.node != committed_id || !node.is_staged_delete()).then(|| {
-                    format!(
-                        "{case}: {staged_path} should be the committed node staged for \
-                             delete, node {} (committed {committed_id}) flags {:#x}",
-                        link.node, node.flags
+            let staged_path = match case {
+                "respelled" => {
+                    std::fs::rename(path.join("Item.txt"), path.join("item.txt"))
+                        .expect("Rename failed");
+                    file::stage::stage(
+                        repository.clone(),
+                        &fixture.write_token,
+                        LoreArray::from_vec(vec![LoreString::from(
+                            path.join("item.txt").to_string_lossy().as_ref(),
+                        )]),
+                        StageOptions {
+                            case_change: stage::StageCaseChange::Rename,
+                            ..Default::default()
+                        },
                     )
-                })
-            }))
-            .await
-            .expect("Test task failed");
+                    .await
+                    .expect("Stage of the respelling failed");
+                    std::fs::remove_file(path.join("item.txt")).expect("Delete failed");
+                    stage_target(&fixture, "", true).await;
+                    "item.txt"
+                }
+                "deleted and added back" => {
+                    std::fs::remove_file(path.join("Item.txt")).expect("Delete failed");
+                    stage_target(&fixture, "Item.txt", false).await;
+                    test_file_write(&path.join("Item.txt"), b"added back");
+                    stage_target(&fixture, "Item.txt", false).await;
+                    std::fs::remove_file(path.join("Item.txt")).expect("Delete failed");
+                    stage_target(&fixture, "", false).await;
+                    "Item.txt"
+                }
+                _ => {
+                    // Two levels down, so the check that the new directory drops
+                    // cleanly descends past its first.
+                    std::fs::create_dir_all(path.join("new/sub")).expect("Create dir failed");
+                    test_file_write(&path.join("new/keep.txt"), b"new");
+                    stage_target(&fixture, "new", false).await;
+                    std::fs::rename(path.join("Item.txt"), path.join("new/sub/Item.txt"))
+                        .expect("Move failed");
+                    file::stage::stage_move(
+                        repository.clone(),
+                        &fixture.write_token,
+                        path.join("Item.txt").to_string_lossy().into_owned(),
+                        path.join("new/sub/Item.txt").to_string_lossy().into_owned(),
+                        StageOptions::default(),
+                    )
+                    .await
+                    .expect("Stage of the move failed");
+                    std::fs::remove_dir_all(path.join("new")).expect("Delete failed");
+                    stage_target(&fixture, "", false).await;
+                    "new/sub/Item.txt"
+                }
+            };
+
+            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+                .await
+                .expect("Deserialize failed");
+            let Some(state_staged) = state_staged else {
+                return Some(format!("{case}: nothing is staged"));
+            };
+            let Ok(link) = state_staged
+                .find_node_link(repository.clone(), staged_path)
+                .await
+            else {
+                return Some(format!("{case}: the committed file was dropped"));
+            };
+            let node = state_staged
+                .node(repository.clone(), link.node)
+                .await
+                .expect("Staged node");
+            (link.node != committed_id || !node.is_staged_delete()).then(|| {
+                format!(
+                    "{case}: {staged_path} should be the committed node staged for \
+                             delete, node {} (committed {committed_id}) flags {:#x}",
+                    link.node, node.flags
+                )
+            })
+        }))
+        .await;
         failures.extend(outcome);
     }
     assert!(failures.is_empty(), "{failures:#?}");
@@ -1695,22 +1630,19 @@ async fn staging_a_removed_staged_add_clears_what_staging_it_propagated() {
             test_store_create().await.expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-        #[allow(clippy::disallowed_methods)]
-        let outcome = runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
-                write_path(&fixture, "dir/base", b"committed");
-                test_commit_tree(&fixture, "Initial").await;
+        let outcome = in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            write_path(&fixture, "dir/base", b"committed");
+            test_commit_tree(&fixture, "Initial").await;
 
-                write_path(&fixture, added, b"temporary");
-                stage_target(&fixture, added, false).await;
-                remove_path(&fixture.path, removed);
-                stage_target(&fixture, target, scan).await;
-                staged_marks_left(&fixture, case).await
-            }))
-            .await
-            .expect("Test task failed");
+            write_path(&fixture, added, b"temporary");
+            stage_target(&fixture, added, false).await;
+            remove_path(&fixture.path, removed);
+            stage_target(&fixture, target, scan).await;
+            staged_marks_left(&fixture, case).await
+        }))
+        .await;
         failures.extend(outcome);
     }
     assert!(failures.is_empty(), "{failures:#?}");
@@ -1724,22 +1656,18 @@ async fn marking_a_removed_staged_add_dirty_clears_what_staging_it_propagated() 
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    let failures = runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            write_path(&fixture, "dir/base", b"committed");
-            test_commit_tree(&fixture, "Initial").await;
+    let failures = in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        write_path(&fixture, "dir/base", b"committed");
+        test_commit_tree(&fixture, "Initial").await;
 
-            write_path(&fixture, "dir/temp", b"temporary");
-            stage_target(&fixture, "dir/temp", false).await;
-            remove_path(&fixture.path, "dir/temp");
-            dirty_paths(&fixture, &["dir/temp"]).await;
-            staged_marks_left(&fixture, "marked dirty").await
-        }))
-        .await
-        .expect("Test task failed");
+        write_path(&fixture, "dir/temp", b"temporary");
+        stage_target(&fixture, "dir/temp", false).await;
+        remove_path(&fixture.path, "dir/temp");
+        dirty_paths(&fixture, &["dir/temp"]).await;
+        staged_marks_left(&fixture, "marked dirty").await
+    }))
+    .await;
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
@@ -1761,53 +1689,49 @@ async fn staging_a_removed_staged_add_keeps_what_is_still_staged() {
             test_store_create().await.expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-        #[allow(clippy::disallowed_methods)]
-        let outcome = runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
-                let repository = fixture.repository.clone();
-                write_path(&fixture, "dir/base", b"committed");
-                test_commit_tree(&fixture, "Initial").await;
+        let outcome = in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            let repository = fixture.repository.clone();
+            write_path(&fixture, "dir/base", b"committed");
+            test_commit_tree(&fixture, "Initial").await;
 
-                if sibling {
-                    write_path(&fixture, "dir/base", b"modified");
-                    stage_target(&fixture, "dir/base", false).await;
-                }
-                write_path(&fixture, added, b"temporary");
-                stage_target(&fixture, added, false).await;
-                remove_path(&fixture.path, added);
-                stage_target(&fixture, "", false).await;
+            if sibling {
+                write_path(&fixture, "dir/base", b"modified");
+                stage_target(&fixture, "dir/base", false).await;
+            }
+            write_path(&fixture, added, b"temporary");
+            stage_target(&fixture, added, false).await;
+            remove_path(&fixture.path, added);
+            stage_target(&fixture, "", false).await;
 
-                let (_, state_staged, _) =
-                    State::deserialize_current_and_staged(repository.clone())
-                        .await
-                        .expect("Deserialize failed");
-                let state_staged = state_staged.expect("Should have staged state");
-                let mut failures = Vec::new();
-                if state_staged
-                    .find_node_link(repository.clone(), added)
+            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+                .await
+                .expect("Deserialize failed");
+            let state_staged = state_staged.expect("Should have staged state");
+            let mut failures = Vec::new();
+            if state_staged
+                .find_node_link(repository.clone(), added)
+                .await
+                .is_ok()
+            {
+                failures.push(format!("{case}: {added} should be dropped"));
+            }
+            for path in [still_staged, "dir"] {
+                let node = state_staged
+                    .find_node(repository.clone(), path)
                     .await
-                    .is_ok()
-                {
-                    failures.push(format!("{case}: {added} should be dropped"));
+                    .unwrap_or_else(|_| panic!("{case}: {path} should remain"));
+                if !node.is_staged() {
+                    failures.push(format!(
+                        "{case}: {path} should stay staged, flags {:#x}",
+                        node.flags
+                    ));
                 }
-                for path in [still_staged, "dir"] {
-                    let node = state_staged
-                        .find_node(repository.clone(), path)
-                        .await
-                        .unwrap_or_else(|_| panic!("{case}: {path} should remain"));
-                    if !node.is_staged() {
-                        failures.push(format!(
-                            "{case}: {path} should stay staged, flags {:#x}",
-                            node.flags
-                        ));
-                    }
-                }
-                failures
-            }))
-            .await
-            .expect("Test task failed");
+            }
+            failures
+        }))
+        .await;
         failures.extend(outcome);
     }
     assert!(failures.is_empty(), "{failures:#?}");
@@ -1821,58 +1745,55 @@ async fn staging_a_removed_file_fails_when_the_committed_tree_cannot_be_read() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store.clone(), mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            write_path(&fixture, "item.txt", b"committed");
-            let block_list = test_commit_tree(&fixture, "Initial")
-                .await
-                .tree(repository.clone())
-                .await
-                .expect("Committed tree")
-                .hash_node;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture =
+            test_repository_create(immutable_store.clone(), mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        write_path(&fixture, "item.txt", b"committed");
+        let block_list = test_commit_tree(&fixture, "Initial")
+            .await
+            .tree(repository.clone())
+            .await
+            .expect("Committed tree")
+            .hash_node;
 
-            remove_path(&fixture.path, "item.txt");
-            dirty_paths(&fixture, &["item.txt"]).await;
+        remove_path(&fixture.path, "item.txt");
+        dirty_paths(&fixture, &["item.txt"]).await;
 
-            let block_hashes = immutable::read(
-                repository.clone(),
-                Address::zero_context_hash(block_list),
-                None,
-                immutable::read_options_from_repository(&repository),
+        let block_hashes = immutable::read(
+            repository.clone(),
+            Address::zero_context_hash(block_list),
+            None,
+            immutable::read_options_from_repository(&repository),
+        )
+        .await
+        .expect("Committed block list");
+        let first_block = Hash::read_from_bytes(&block_hashes[..size_of::<Hash>()])
+            .expect("Committed block hash");
+        immutable_store
+            .obliterate(
+                repository.id,
+                Address::zero_context_hash(first_block),
+                Arc::default(),
             )
             .await
-            .expect("Committed block list");
-            let first_block = Hash::read_from_bytes(&block_hashes[..size_of::<Hash>()])
-                .expect("Committed block hash");
-            immutable_store
-                .obliterate(
-                    repository.id,
-                    Address::zero_context_hash(first_block),
-                    Arc::default(),
-                )
-                .await
-                .expect("Obliterate failed");
+            .expect("Obliterate failed");
 
-            let staged = file::stage::stage(
-                repository.clone(),
-                &fixture.write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    fixture.path.join("item.txt").to_string_lossy().as_ref(),
-                )]),
-                StageOptions::default(),
-            )
-            .await;
-            assert!(
-                staged.is_err(),
-                "staging must fail when the committed block cannot be read"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let staged = file::stage::stage(
+            repository.clone(),
+            &fixture.write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                fixture.path.join("item.txt").to_string_lossy().as_ref(),
+            )]),
+            StageOptions::default(),
+        )
+        .await;
+        assert!(
+            staged.is_err(),
+            "staging must fail when the committed block cannot be read"
+        );
+    }))
+    .await;
 }
 
 /// On a case-sensitive file system a removed add named in another spelling than the one on
@@ -1885,43 +1806,39 @@ async fn staging_a_removed_add_named_in_another_case_drops_only_that_file() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            write_path(&fixture, "base.txt", b"committed");
-            test_commit_tree(&fixture, "Initial").await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        write_path(&fixture, "base.txt", b"committed");
+        test_commit_tree(&fixture, "Initial").await;
 
-            write_path(&fixture, "Assets/a.txt", b"kept");
-            write_path(&fixture, "Assets/b.txt", b"removed");
-            stage_target(&fixture, "Assets", false).await;
-            remove_path(&fixture.path, "Assets/b.txt");
-            stage_target(&fixture, "assets/b.txt", false).await;
+        write_path(&fixture, "Assets/a.txt", b"kept");
+        write_path(&fixture, "Assets/b.txt", b"removed");
+        stage_target(&fixture, "Assets", false).await;
+        remove_path(&fixture.path, "Assets/b.txt");
+        stage_target(&fixture, "assets/b.txt", false).await;
 
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+        assert!(
+            state_staged
+                .find_node_link(repository.clone(), "Assets/b.txt")
                 .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-            assert!(
-                state_staged
-                    .find_node_link(repository.clone(), "Assets/b.txt")
-                    .await
-                    .is_err(),
-                "Assets/b.txt was never committed and should be dropped"
-            );
-            let kept = state_staged
-                .find_node(repository.clone(), "Assets/a.txt")
-                .await
-                .expect("Assets/a.txt is on disk and should stay");
-            assert!(
-                kept.is_staged_add(),
-                "Assets/a.txt should stay staged for add"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+                .is_err(),
+            "Assets/b.txt was never committed and should be dropped"
+        );
+        let kept = state_staged
+            .find_node(repository.clone(), "Assets/a.txt")
+            .await
+            .expect("Assets/a.txt is on disk and should stay");
+        assert!(
+            kept.is_staged_add(),
+            "Assets/a.txt should stay staged for add"
+        );
+    }))
+    .await;
 }
 
 /// Under `--case keep` a removed add below a directory that several marked paths share is
@@ -1932,54 +1849,50 @@ async fn staging_a_removed_dirty_add_below_a_shared_directory_drops_it_under_cas
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            write_path(&fixture, "dir/a.txt", b"committed");
-            test_commit_tree(&fixture, "Initial").await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        write_path(&fixture, "dir/a.txt", b"committed");
+        test_commit_tree(&fixture, "Initial").await;
 
-            write_path(&fixture, "dir/a.txt", b"modified");
-            write_path(&fixture, "dir/phantom.txt", b"temporary");
-            dirty_paths(&fixture, &["dir/a.txt", "dir/phantom.txt"]).await;
-            remove_path(&fixture.path, "dir/phantom.txt");
+        write_path(&fixture, "dir/a.txt", b"modified");
+        write_path(&fixture, "dir/phantom.txt", b"temporary");
+        dirty_paths(&fixture, &["dir/a.txt", "dir/phantom.txt"]).await;
+        remove_path(&fixture.path, "dir/phantom.txt");
 
-            file::stage::stage(
-                repository.clone(),
-                &fixture.write_token,
-                LoreArray::from_vec(vec![LoreString::from(&fixture.path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Keep,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-            assert!(
-                state_staged
-                    .find_node_link(repository.clone(), "dir/phantom.txt")
-                    .await
-                    .is_err(),
-                "dir/phantom.txt was never committed and should be dropped"
-            );
-            let modified = state_staged
-                .find_node(repository.clone(), "dir/a.txt")
-                .await
-                .expect("dir/a.txt is committed");
-            assert!(
-                modified.is_staged_modify(),
-                "dir/a.txt should be staged for modify"
-            );
-        }))
+        file::stage::stage(
+            repository.clone(),
+            &fixture.write_token,
+            LoreArray::from_vec(vec![LoreString::from(&fixture.path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Keep,
+                ..Default::default()
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+        assert!(
+            state_staged
+                .find_node_link(repository.clone(), "dir/phantom.txt")
+                .await
+                .is_err(),
+            "dir/phantom.txt was never committed and should be dropped"
+        );
+        let modified = state_staged
+            .find_node(repository.clone(), "dir/a.txt")
+            .await
+            .expect("dir/a.txt is committed");
+        assert!(
+            modified.is_staged_modify(),
+            "dir/a.txt should be staged for modify"
+        );
+    }))
+    .await;
 }
 
 /// A removed add named on its own is dropped even where the new directory holding it also
@@ -1991,51 +1904,48 @@ async fn staging_a_removed_add_beside_a_moved_committed_file_drops_the_add() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let path = fixture.path.clone();
-            write_path(&fixture, "Item.txt", b"committed");
-            test_commit_tree(&fixture, "Initial").await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let path = fixture.path.clone();
+        write_path(&fixture, "Item.txt", b"committed");
+        test_commit_tree(&fixture, "Initial").await;
 
-            write_path(&fixture, "new/keep.txt", b"new");
-            stage_target(&fixture, "new", false).await;
-            std::fs::rename(path.join("Item.txt"), path.join("new/Item.txt")).expect("Move failed");
-            file::stage::stage_move(
-                repository.clone(),
-                &fixture.write_token,
-                path.join("Item.txt").to_string_lossy().into_owned(),
-                path.join("new/Item.txt").to_string_lossy().into_owned(),
-                StageOptions::default(),
-            )
-            .await
-            .expect("Stage of the move failed");
-            remove_path(&fixture.path, "new");
-            stage_target(&fixture, "new/keep.txt", false).await;
-
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-            assert!(
-                state_staged
-                    .find_node_link(repository.clone(), "new/keep.txt")
-                    .await
-                    .is_err(),
-                "new/keep.txt was never committed and should be dropped"
-            );
-            assert!(
-                state_staged
-                    .find_node_link(repository.clone(), "new/Item.txt")
-                    .await
-                    .is_ok(),
-                "new/Item.txt is committed and keeps new in the staged tree"
-            );
-        }))
+        write_path(&fixture, "new/keep.txt", b"new");
+        stage_target(&fixture, "new", false).await;
+        std::fs::rename(path.join("Item.txt"), path.join("new/Item.txt")).expect("Move failed");
+        file::stage::stage_move(
+            repository.clone(),
+            &fixture.write_token,
+            path.join("Item.txt").to_string_lossy().into_owned(),
+            path.join("new/Item.txt").to_string_lossy().into_owned(),
+            StageOptions::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage of the move failed");
+        remove_path(&fixture.path, "new");
+        stage_target(&fixture, "new/keep.txt", false).await;
+
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+        assert!(
+            state_staged
+                .find_node_link(repository.clone(), "new/keep.txt")
+                .await
+                .is_err(),
+            "new/keep.txt was never committed and should be dropped"
+        );
+        assert!(
+            state_staged
+                .find_node_link(repository.clone(), "new/Item.txt")
+                .await
+                .is_ok(),
+            "new/Item.txt is committed and keeps new in the staged tree"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2045,112 +1955,108 @@ async fn dirty_move_relocates_node_and_propagates() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create src/file.txt and dest/ directory, stage, commit
-            let src_dir = path.join("src");
-            let dest_dir = path.join("dest");
-            std::fs::create_dir_all(&src_dir).expect("Create src failed");
-            std::fs::create_dir_all(&dest_dir).expect("Create dest failed");
-            {
-                let mut f = std::fs::File::create(src_dir.join("file.txt")).expect("Create failed");
-                f.write_all(b"content").expect("Write failed");
-            }
-            {
-                // Need a file in dest so the directory gets committed
-                let mut f =
-                    std::fs::File::create(dest_dir.join("other.txt")).expect("Create failed");
-                f.write_all(b"other").expect("Write failed");
-            }
+        // Create src/file.txt and dest/ directory, stage, commit
+        let src_dir = path.join("src");
+        let dest_dir = path.join("dest");
+        std::fs::create_dir_all(&src_dir).expect("Create src failed");
+        std::fs::create_dir_all(&dest_dir).expect("Create dest failed");
+        {
+            let mut f = std::fs::File::create(src_dir.join("file.txt")).expect("Create failed");
+            f.write_all(b"content").expect("Write failed");
+        }
+        {
+            // Need a file in dest so the directory gets committed
+            let mut f = std::fs::File::create(dest_dir.join("other.txt")).expect("Create failed");
+            f.write_all(b"other").expect("Write failed");
+        }
 
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Move the file on disk (simulate what the caller already did)
-            std::fs::rename(src_dir.join("file.txt"), dest_dir.join("file.txt"))
-                .expect("Rename failed");
-
-            // Call dirty_move (absolute paths since new_from_user_path resolves against CWD)
-            file::dirty::dirty_move(
-                repository.clone(),
-                src_dir.join("file.txt").to_string_lossy().to_string(),
-                dest_dir.join("file.txt").to_string_lossy().to_string(),
-            )
-            .await
-            .expect("Dirty move failed");
-
-            // Verify
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-
-            // File should be findable at new path
-            let link = state_staged
-                .find_node_link(repository.clone(), "dest/file.txt")
-                .await
-                .expect("Find dest/file.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty_move(), "Node should be DirtyMove");
-
-            // src directory should be dirty (child removed)
-            let src_link = state_staged
-                .find_node_link(repository.clone(), "src")
-                .await
-                .expect("Find src");
-            let src_node = state_staged
-                .node(repository.clone(), src_link.node)
-                .await
-                .expect("Get src node");
-            assert!(src_node.is_dirty(), "src dir should be dirty");
-
-            // dest directory should be dirty (child added)
-            let dest_link = state_staged
-                .find_node_link(repository.clone(), "dest")
-                .await
-                .expect("Find dest");
-            let dest_node = state_staged
-                .node(repository.clone(), dest_link.node)
-                .await
-                .expect("Get dest node");
-            assert!(dest_node.is_dirty(), "dest dir should be dirty");
-            assert!(
-                !dest_node.is_dirty_move() && !dest_node.is_staged(),
-                "dest dir takes the base Dirty bit alone, flags {:#x}",
-                dest_node.flags
-            );
-        }))
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Move the file on disk (simulate what the caller already did)
+        std::fs::rename(src_dir.join("file.txt"), dest_dir.join("file.txt"))
+            .expect("Rename failed");
+
+        // Call dirty_move (absolute paths since new_from_user_path resolves against CWD)
+        file::dirty::dirty_move(
+            repository.clone(),
+            src_dir.join("file.txt").to_string_lossy().to_string(),
+            dest_dir.join("file.txt").to_string_lossy().to_string(),
+        )
+        .await
+        .expect("Dirty move failed");
+
+        // Verify
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+
+        // File should be findable at new path
+        let link = state_staged
+            .find_node_link(repository.clone(), "dest/file.txt")
+            .await
+            .expect("Find dest/file.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty_move(), "Node should be DirtyMove");
+
+        // src directory should be dirty (child removed)
+        let src_link = state_staged
+            .find_node_link(repository.clone(), "src")
+            .await
+            .expect("Find src");
+        let src_node = state_staged
+            .node(repository.clone(), src_link.node)
+            .await
+            .expect("Get src node");
+        assert!(src_node.is_dirty(), "src dir should be dirty");
+
+        // dest directory should be dirty (child added)
+        let dest_link = state_staged
+            .find_node_link(repository.clone(), "dest")
+            .await
+            .expect("Find dest");
+        let dest_node = state_staged
+            .node(repository.clone(), dest_link.node)
+            .await
+            .expect("Get dest node");
+        assert!(dest_node.is_dirty(), "dest dir should be dirty");
+        assert!(
+            !dest_node.is_dirty_move() && !dest_node.is_staged(),
+            "dest dir takes the base Dirty bit alone, flags {:#x}",
+            dest_node.flags
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2159,84 +2065,79 @@ async fn dirty_copy_creates_destination_node() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create a file, stage, commit
-            {
-                let mut f =
-                    std::fs::File::create(path.join("original.txt")).expect("Create failed");
-                f.write_all(b"content").expect("Write failed");
-            }
+        // Create a file, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("original.txt")).expect("Create failed");
+            f.write_all(b"content").expect("Write failed");
+        }
 
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Call dirty_copy (absolute paths)
-            file::dirty::dirty_copy(
-                repository.clone(),
-                path.join("original.txt").to_string_lossy().to_string(),
-                path.join("copy.txt").to_string_lossy().to_string(),
-            )
-            .await
-            .expect("Dirty copy failed");
-
-            // Verify
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-
-            // Original should be unchanged (no dirty flag)
-            let link = state_staged
-                .find_node_link(repository.clone(), "original.txt")
-                .await
-                .expect("Find original.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(!node.is_dirty(), "Original should not be dirty");
-
-            // Copy should exist with DirtyCopy
-            let link = state_staged
-                .find_node_link(repository.clone(), "copy.txt")
-                .await
-                .expect("Find copy.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty_copy(), "Copy should be DirtyCopy");
-        }))
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Call dirty_copy (absolute paths)
+        file::dirty::dirty_copy(
+            repository.clone(),
+            path.join("original.txt").to_string_lossy().to_string(),
+            path.join("copy.txt").to_string_lossy().to_string(),
+        )
+        .await
+        .expect("Dirty copy failed");
+
+        // Verify
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+
+        // Original should be unchanged (no dirty flag)
+        let link = state_staged
+            .find_node_link(repository.clone(), "original.txt")
+            .await
+            .expect("Find original.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(!node.is_dirty(), "Original should not be dirty");
+
+        // Copy should exist with DirtyCopy
+        let link = state_staged
+            .find_node_link(repository.clone(), "copy.txt")
+            .await
+            .expect("Find copy.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty_copy(), "Copy should be DirtyCopy");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2245,115 +2146,111 @@ async fn staging_dirty_file_preserves_dirty_flag() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create a file, stage, commit
-            {
-                let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
-                f.write_all(b"original").expect("Write failed");
-            }
+        // Create a file, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
+            f.write_all(b"original").expect("Write failed");
+        }
 
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Modify the file and mark it dirty
-            {
-                let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
-                f.write_all(b"modified").expect("Write failed");
-            }
-
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("file.txt").to_string_lossy().as_ref(),
-                )]),
-            )
-            .await
-            .expect("Dirty failed");
-
-            // Verify it's dirty
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-            let link = state_staged
-                .find_node_link(repository.clone(), "file.txt")
-                .await
-                .expect("Find file.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(
-                node.is_dirty_modify(),
-                "Should be dirty modify before stage"
-            );
-            assert!(!node.is_staged(), "Should not be staged yet");
-
-            // Now stage the dirty file
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage of dirty file failed");
-
-            // Verify it's both dirty AND staged (orthogonal)
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-            let link = state_staged
-                .find_node_link(repository.clone(), "file.txt")
-                .await
-                .expect("Find file.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(
-                node.is_dirty(),
-                "Dirty flag should be preserved after stage"
-            );
-            assert!(node.is_staged(), "Should be staged after stage");
-        }))
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Modify the file and mark it dirty
+        {
+            let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
+            f.write_all(b"modified").expect("Write failed");
+        }
+
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("file.txt").to_string_lossy().as_ref(),
+            )]),
+        )
+        .await
+        .expect("Dirty failed");
+
+        // Verify it's dirty
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+        let link = state_staged
+            .find_node_link(repository.clone(), "file.txt")
+            .await
+            .expect("Find file.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(
+            node.is_dirty_modify(),
+            "Should be dirty modify before stage"
+        );
+        assert!(!node.is_staged(), "Should not be staged yet");
+
+        // Now stage the dirty file
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Stage of dirty file failed");
+
+        // Verify it's both dirty AND staged (orthogonal)
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+        let link = state_staged
+            .find_node_link(repository.clone(), "file.txt")
+            .await
+            .expect("Find file.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(
+            node.is_dirty(),
+            "Dirty flag should be preserved after stage"
+        );
+        assert!(node.is_staged(), "Should be staged after stage");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2362,98 +2259,94 @@ async fn unstage_dirty_staged_preserves_dirty_when_file_differs() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create file, stage, commit
-            {
-                let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
-                f.write_all(b"original").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Modify the file, mark dirty, then stage
-            {
-                let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
-                f.write_all(b"modified").expect("Write failed");
-            }
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("file.txt").to_string_lossy().as_ref(),
-                )]),
-            )
-            .await
-            .expect("Dirty failed");
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            // Now unstage — file still differs from current revision, so Dirty should remain
-            file::unstage::unstage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                file::unstage::UnstageOptions::default(),
-            )
-            .await
-            .expect("Unstage failed");
-
-            // Check: Dirty should be preserved (file still modified on disk)
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Anchor should be preserved (dirty remain)");
-            let link = state_staged
-                .find_node_link(repository.clone(), "file.txt")
-                .await
-                .expect("Find file.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty(), "Dirty should be preserved after unstage");
-            assert!(!node.is_staged(), "Staged should be cleared after unstage");
-        }))
+        // Create file, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
+            f.write_all(b"original").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Modify the file, mark dirty, then stage
+        {
+            let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
+            f.write_all(b"modified").expect("Write failed");
+        }
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("file.txt").to_string_lossy().as_ref(),
+            )]),
+        )
+        .await
+        .expect("Dirty failed");
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Stage failed");
+
+        // Now unstage — file still differs from current revision, so Dirty should remain
+        file::unstage::unstage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            file::unstage::UnstageOptions::default(),
+        )
+        .await
+        .expect("Unstage failed");
+
+        // Check: Dirty should be preserved (file still modified on disk)
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Anchor should be preserved (dirty remain)");
+        let link = state_staged
+            .find_node_link(repository.clone(), "file.txt")
+            .await
+            .expect("Find file.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty(), "Dirty should be preserved after unstage");
+        assert!(!node.is_staged(), "Staged should be cleared after unstage");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2462,107 +2355,103 @@ async fn unstage_preserves_anchor_when_dirty_nodes_remain() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create two files, stage, commit
-            {
-                let mut f = std::fs::File::create(path.join("staged.txt")).expect("Create failed");
-                f.write_all(b"staged").expect("Write failed");
-            }
-            {
-                let mut f = std::fs::File::create(path.join("dirty.txt")).expect("Create failed");
-                f.write_all(b"dirty_original").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Modify both files
-            {
-                let mut f = std::fs::File::create(path.join("staged.txt")).expect("Create failed");
-                f.write_all(b"staged_modified").expect("Write failed");
-            }
-            {
-                let mut f = std::fs::File::create(path.join("dirty.txt")).expect("Create failed");
-                f.write_all(b"dirty_modified").expect("Write failed");
-            }
-
-            // Mark dirty.txt as dirty (but don't stage it)
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("dirty.txt").to_string_lossy().as_ref(),
-                )]),
-            )
-            .await
-            .expect("Dirty failed");
-
-            // Stage only staged.txt
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("staged.txt").to_string_lossy().as_ref(),
-                )]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            // Unstage staged.txt — now no staged nodes remain, but dirty.txt is still dirty
-            file::unstage::unstage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("staged.txt").to_string_lossy().as_ref(),
-                )]),
-                file::unstage::UnstageOptions::default(),
-            )
-            .await
-            .expect("Unstage failed");
-
-            // Anchor should NOT be deleted — dirty.txt is still dirty
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            assert!(
-                state_staged.is_some(),
-                "Staged anchor should be preserved when dirty nodes remain"
-            );
-        }))
+        // Create two files, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("staged.txt")).expect("Create failed");
+            f.write_all(b"staged").expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(path.join("dirty.txt")).expect("Create failed");
+            f.write_all(b"dirty_original").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Modify both files
+        {
+            let mut f = std::fs::File::create(path.join("staged.txt")).expect("Create failed");
+            f.write_all(b"staged_modified").expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(path.join("dirty.txt")).expect("Create failed");
+            f.write_all(b"dirty_modified").expect("Write failed");
+        }
+
+        // Mark dirty.txt as dirty (but don't stage it)
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("dirty.txt").to_string_lossy().as_ref(),
+            )]),
+        )
+        .await
+        .expect("Dirty failed");
+
+        // Stage only staged.txt
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("staged.txt").to_string_lossy().as_ref(),
+            )]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Stage failed");
+
+        // Unstage staged.txt — now no staged nodes remain, but dirty.txt is still dirty
+        file::unstage::unstage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("staged.txt").to_string_lossy().as_ref(),
+            )]),
+            file::unstage::UnstageOptions::default(),
+        )
+        .await
+        .expect("Unstage failed");
+
+        // Anchor should NOT be deleted — dirty.txt is still dirty
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        assert!(
+            state_staged.is_some(),
+            "Staged anchor should be preserved when dirty nodes remain"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2571,126 +2460,122 @@ async fn unstage_clears_dirty_when_file_matches_revision() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create file in subdir, stage, commit
-            let subdir = path.join("src");
-            std::fs::create_dir_all(&subdir).expect("Create subdir failed");
-            {
-                let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
-                f.write_all(b"original").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Modify file, mark dirty, then stage it
-            {
-                let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
-                f.write_all(b"modified").expect("Write failed");
-            }
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    subdir.join("file.txt").to_string_lossy().as_ref(),
-                )]),
-            )
-            .await
-            .expect("Dirty failed");
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            // Revert the file back to original content on disk
-            {
-                let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
-                f.write_all(b"original").expect("Write failed");
-            }
-
-            // Unstage — file now matches current revision, so Dirty should be cleared
-            file::unstage::unstage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    subdir.join("file.txt").to_string_lossy().as_ref(),
-                )]),
-                file::unstage::UnstageOptions::default(),
-            )
-            .await
-            .expect("Unstage failed");
-
-            // Check: Dirty should be cleared (file matches revision)
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-
-            // If state_staged exists, the node should not be dirty
-            if let Some(state_staged) = state_staged
-                && let Ok(link) = state_staged
-                    .find_node_link(repository.clone(), "src/file.txt")
-                    .await
-            {
-                let node = state_staged
-                    .node(repository.clone(), link.node)
-                    .await
-                    .expect("Get node");
-                assert!(
-                    !node.is_dirty(),
-                    "Dirty should be cleared when file matches revision"
-                );
-                assert!(!node.is_staged(), "Staged should be cleared after unstage");
-
-                // Parent directory should also have Dirty cleared (no dirty children)
-                let parent_id = node.parent;
-                let parent = state_staged
-                    .node(repository.clone(), parent_id)
-                    .await
-                    .expect("Get parent");
-                assert!(
-                    !parent.is_dirty(),
-                    "Parent Dirty should be cleared (no dirty children)"
-                );
-            }
-            // If state_staged is None, the anchor was deleted — also correct
-        }))
+        // Create file in subdir, stage, commit
+        let subdir = path.join("src");
+        std::fs::create_dir_all(&subdir).expect("Create subdir failed");
+        {
+            let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
+            f.write_all(b"original").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Modify file, mark dirty, then stage it
+        {
+            let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
+            f.write_all(b"modified").expect("Write failed");
+        }
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                subdir.join("file.txt").to_string_lossy().as_ref(),
+            )]),
+        )
+        .await
+        .expect("Dirty failed");
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Stage failed");
+
+        // Revert the file back to original content on disk
+        {
+            let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
+            f.write_all(b"original").expect("Write failed");
+        }
+
+        // Unstage — file now matches current revision, so Dirty should be cleared
+        file::unstage::unstage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                subdir.join("file.txt").to_string_lossy().as_ref(),
+            )]),
+            file::unstage::UnstageOptions::default(),
+        )
+        .await
+        .expect("Unstage failed");
+
+        // Check: Dirty should be cleared (file matches revision)
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+
+        // If state_staged exists, the node should not be dirty
+        if let Some(state_staged) = state_staged
+            && let Ok(link) = state_staged
+                .find_node_link(repository.clone(), "src/file.txt")
+                .await
+        {
+            let node = state_staged
+                .node(repository.clone(), link.node)
+                .await
+                .expect("Get node");
+            assert!(
+                !node.is_dirty(),
+                "Dirty should be cleared when file matches revision"
+            );
+            assert!(!node.is_staged(), "Staged should be cleared after unstage");
+
+            // Parent directory should also have Dirty cleared (no dirty children)
+            let parent_id = node.parent;
+            let parent = state_staged
+                .node(repository.clone(), parent_id)
+                .await
+                .expect("Get parent");
+            assert!(
+                !parent.is_dirty(),
+                "Parent Dirty should be cleared (no dirty children)"
+            );
+        }
+        // If state_staged is None, the anchor was deleted — also correct
+    }))
+    .await;
 }
 
 /// An unstage of a file whose content went back to the committed one clears the directories
@@ -2703,109 +2588,106 @@ async fn unstage_of_a_reverted_file_keeps_its_parent_dirty_for_a_sibling() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
-            let stage_options = |scan| StageOptions {
-                case_change: stage::StageCaseChange::Error,
-                node_flags: NodeFlags::NoFlags,
-                file_id: None,
-                no_children: false,
-                scan,
-            };
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
+        let stage_options = |scan| StageOptions {
+            case_change: stage::StageCaseChange::Error,
+            node_flags: NodeFlags::NoFlags,
+            file_id: None,
+            no_children: false,
+            scan,
+        };
 
-            let subdir = path.join("src");
-            std::fs::create_dir_all(&subdir).expect("Create subdir failed");
-            std::fs::write(subdir.join("file.txt"), b"original").expect("Write failed");
-            std::fs::write(subdir.join("other.txt"), b"other").expect("Write failed");
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                stage_options(true),
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Both edited and marked dirty, file.txt alone staged, then reverted on disk.
-            std::fs::write(subdir.join("file.txt"), b"modified").expect("Write failed");
-            std::fs::write(subdir.join("other.txt"), b"other modified").expect("Write failed");
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![
-                    LoreString::from(subdir.join("file.txt").to_string_lossy().as_ref()),
-                    LoreString::from(subdir.join("other.txt").to_string_lossy().as_ref()),
-                ]),
-            )
-            .await
-            .expect("Dirty failed");
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    subdir.join("file.txt").to_string_lossy().as_ref(),
-                )]),
-                stage_options(false),
-            )
-            .await
-            .expect("Stage failed");
-            std::fs::write(subdir.join("file.txt"), b"original").expect("Write failed");
-
-            file::unstage::unstage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    subdir.join("file.txt").to_string_lossy().as_ref(),
-                )]),
-                file::unstage::UnstageOptions::default(),
-            )
-            .await
-            .expect("Unstage failed");
-
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Anchor should exist (other.txt still dirty)");
-            let link_file = state_staged
-                .find_node_link(repository.clone(), "src/file.txt")
-                .await
-                .expect("Find file.txt");
-            let node_file = state_staged
-                .node(repository.clone(), link_file.node)
-                .await
-                .expect("Get file.txt");
-            assert!(
-                !node_file.is_dirty() && !node_file.is_staged(),
-                "the reverted file ends clean"
-            );
-            let link_other = state_staged
-                .find_node_link(repository.clone(), "src/other.txt")
-                .await
-                .expect("Find other.txt");
-            let node_other = state_staged
-                .node(repository.clone(), link_other.node)
-                .await
-                .expect("Get other.txt");
-            assert!(node_other.is_dirty_modify(), "other.txt stays dirty");
-            let parent = state_staged
-                .node(repository.clone(), node_other.parent)
-                .await
-                .expect("Get parent");
-            assert!(parent.is_dirty(), "src stays dirty for other.txt");
-        }))
+        let subdir = path.join("src");
+        std::fs::create_dir_all(&subdir).expect("Create subdir failed");
+        std::fs::write(subdir.join("file.txt"), b"original").expect("Write failed");
+        std::fs::write(subdir.join("other.txt"), b"other").expect("Write failed");
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            stage_options(true),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Both edited and marked dirty, file.txt alone staged, then reverted on disk.
+        std::fs::write(subdir.join("file.txt"), b"modified").expect("Write failed");
+        std::fs::write(subdir.join("other.txt"), b"other modified").expect("Write failed");
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![
+                LoreString::from(subdir.join("file.txt").to_string_lossy().as_ref()),
+                LoreString::from(subdir.join("other.txt").to_string_lossy().as_ref()),
+            ]),
+        )
+        .await
+        .expect("Dirty failed");
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                subdir.join("file.txt").to_string_lossy().as_ref(),
+            )]),
+            stage_options(false),
+        )
+        .await
+        .expect("Stage failed");
+        std::fs::write(subdir.join("file.txt"), b"original").expect("Write failed");
+
+        file::unstage::unstage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                subdir.join("file.txt").to_string_lossy().as_ref(),
+            )]),
+            file::unstage::UnstageOptions::default(),
+        )
+        .await
+        .expect("Unstage failed");
+
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Anchor should exist (other.txt still dirty)");
+        let link_file = state_staged
+            .find_node_link(repository.clone(), "src/file.txt")
+            .await
+            .expect("Find file.txt");
+        let node_file = state_staged
+            .node(repository.clone(), link_file.node)
+            .await
+            .expect("Get file.txt");
+        assert!(
+            !node_file.is_dirty() && !node_file.is_staged(),
+            "the reverted file ends clean"
+        );
+        let link_other = state_staged
+            .find_node_link(repository.clone(), "src/other.txt")
+            .await
+            .expect("Find other.txt");
+        let node_other = state_staged
+            .node(repository.clone(), link_other.node)
+            .await
+            .expect("Get other.txt");
+        assert!(node_other.is_dirty_modify(), "other.txt stays dirty");
+        let parent = state_staged
+            .node(repository.clone(), node_other.parent)
+            .await
+            .expect("Get parent");
+        assert!(parent.is_dirty(), "src stays dirty for other.txt");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2814,106 +2696,101 @@ async fn reset_dirty_only_clears_dirty_with_parent_cleanup() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create file in subdir, stage, commit
-            let subdir = path.join("src");
-            std::fs::create_dir_all(&subdir).expect("Create subdir failed");
-            {
-                let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
-                f.write_all(b"original").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Modify file and mark dirty (different size to ensure detection)
-            {
-                let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
-                f.write_all(b"modified content that is longer")
-                    .expect("Write failed");
-            }
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    subdir.join("file.txt").to_string_lossy().as_ref(),
-                )]),
-            )
-            .await
-            .expect("Dirty failed");
-
-            // Verify dirty
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Should have staged state");
-            let link = state_staged
-                .find_node_link(repository.clone(), "src/file.txt")
-                .await
-                .expect("Find file");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(node.is_dirty_modify(), "Should be dirty before reset");
-
-            // Reset the file
-            file::reset::reset(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    subdir.join("file.txt").to_string_lossy().as_ref(),
-                )]),
-                LoreString::default(),
-                file::reset::ResetOptions {
-                    purge: false,
-                    single_node: false,
-                },
-            )
-            .await
-            .expect("Reset failed");
-
-            // Verify file content restored
-            let content =
-                std::fs::read_to_string(subdir.join("file.txt")).expect("Read file failed");
-            assert_eq!(content, "original", "File should be restored");
-
-            // Verify dirty cleared — anchor should be deleted since nothing remains
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            assert!(
-                state_staged.is_none(),
-                "Anchor should be deleted when no dirty or staged nodes remain"
-            );
-        }))
+        // Create file in subdir, stage, commit
+        let subdir = path.join("src");
+        std::fs::create_dir_all(&subdir).expect("Create subdir failed");
+        {
+            let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
+            f.write_all(b"original").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Modify file and mark dirty (different size to ensure detection)
+        {
+            let mut f = std::fs::File::create(subdir.join("file.txt")).expect("Create failed");
+            f.write_all(b"modified content that is longer")
+                .expect("Write failed");
+        }
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                subdir.join("file.txt").to_string_lossy().as_ref(),
+            )]),
+        )
+        .await
+        .expect("Dirty failed");
+
+        // Verify dirty
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Should have staged state");
+        let link = state_staged
+            .find_node_link(repository.clone(), "src/file.txt")
+            .await
+            .expect("Find file");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(node.is_dirty_modify(), "Should be dirty before reset");
+
+        // Reset the file
+        file::reset::reset(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                subdir.join("file.txt").to_string_lossy().as_ref(),
+            )]),
+            LoreString::default(),
+            file::reset::ResetOptions {
+                purge: false,
+                single_node: false,
+            },
+        )
+        .await
+        .expect("Reset failed");
+
+        // Verify file content restored
+        let content = std::fs::read_to_string(subdir.join("file.txt")).expect("Read file failed");
+        assert_eq!(content, "original", "File should be restored");
+
+        // Verify dirty cleared — anchor should be deleted since nothing remains
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        assert!(
+            state_staged.is_none(),
+            "Anchor should be deleted when no dirty or staged nodes remain"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -2922,147 +2799,143 @@ async fn reset_one_dirty_preserves_parent_dirty_for_other() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create two files in subdir, stage, commit
-            let subdir = path.join("src");
-            std::fs::create_dir_all(&subdir).expect("Create subdir failed");
-            {
-                let mut f = std::fs::File::create(subdir.join("a.txt")).expect("Create failed");
-                f.write_all(b"aaa").expect("Write failed");
-            }
-            {
-                let mut f = std::fs::File::create(subdir.join("b.txt")).expect("Create failed");
-                f.write_all(b"bbb").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Modify both files and mark both dirty
-            {
-                let mut f = std::fs::File::create(subdir.join("a.txt")).expect("Create failed");
-                f.write_all(b"aaa modified longer").expect("Write failed");
-            }
-            {
-                let mut f = std::fs::File::create(subdir.join("b.txt")).expect("Create failed");
-                f.write_all(b"bbb modified longer").expect("Write failed");
-            }
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![
-                    LoreString::from(subdir.join("a.txt").to_string_lossy().as_ref()),
-                    LoreString::from(subdir.join("b.txt").to_string_lossy().as_ref()),
-                ]),
-            )
-            .await
-            .expect("Dirty failed");
-
-            // Reset only a.txt
-            file::reset::reset(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    subdir.join("a.txt").to_string_lossy().as_ref(),
-                )]),
-                LoreString::default(),
-                file::reset::ResetOptions {
-                    purge: false,
-                    single_node: false,
-                },
-            )
-            .await
-            .expect("Reset a.txt failed");
-
-            // Verify: a.txt should not be dirty, b.txt should still be dirty
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Anchor should exist (b.txt still dirty)");
-
-            let link_a = state_staged
-                .find_node_link(repository.clone(), "src/a.txt")
-                .await
-                .expect("Find a.txt");
-            let node_a = state_staged
-                .node(repository.clone(), link_a.node)
-                .await
-                .expect("Get a");
-            assert!(!node_a.is_dirty(), "a.txt should not be dirty after reset");
-
-            let link_b = state_staged
-                .find_node_link(repository.clone(), "src/b.txt")
-                .await
-                .expect("Find b.txt");
-            let node_b = state_staged
-                .node(repository.clone(), link_b.node)
-                .await
-                .expect("Get b");
-            assert!(node_b.is_dirty_modify(), "b.txt should still be dirty");
-
-            // Parent dir should still be dirty (b.txt is still dirty)
-            let parent_id = node_b.parent;
-            let parent = state_staged
-                .node(repository.clone(), parent_id)
-                .await
-                .expect("Get parent");
-            assert!(
-                parent.is_dirty(),
-                "Parent should still be dirty (b.txt remains)"
-            );
-
-            // Now reset b.txt too
-            file::reset::reset(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    subdir.join("b.txt").to_string_lossy().as_ref(),
-                )]),
-                LoreString::default(),
-                file::reset::ResetOptions {
-                    purge: false,
-                    single_node: false,
-                },
-            )
-            .await
-            .expect("Reset b.txt failed");
-
-            // Now anchor should be deleted (nothing dirty or staged remains)
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            assert!(
-                state_staged.is_none(),
-                "Anchor should be deleted after all dirty cleared"
-            );
-        }))
+        // Create two files in subdir, stage, commit
+        let subdir = path.join("src");
+        std::fs::create_dir_all(&subdir).expect("Create subdir failed");
+        {
+            let mut f = std::fs::File::create(subdir.join("a.txt")).expect("Create failed");
+            f.write_all(b"aaa").expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(subdir.join("b.txt")).expect("Create failed");
+            f.write_all(b"bbb").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Modify both files and mark both dirty
+        {
+            let mut f = std::fs::File::create(subdir.join("a.txt")).expect("Create failed");
+            f.write_all(b"aaa modified longer").expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(subdir.join("b.txt")).expect("Create failed");
+            f.write_all(b"bbb modified longer").expect("Write failed");
+        }
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![
+                LoreString::from(subdir.join("a.txt").to_string_lossy().as_ref()),
+                LoreString::from(subdir.join("b.txt").to_string_lossy().as_ref()),
+            ]),
+        )
+        .await
+        .expect("Dirty failed");
+
+        // Reset only a.txt
+        file::reset::reset(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                subdir.join("a.txt").to_string_lossy().as_ref(),
+            )]),
+            LoreString::default(),
+            file::reset::ResetOptions {
+                purge: false,
+                single_node: false,
+            },
+        )
+        .await
+        .expect("Reset a.txt failed");
+
+        // Verify: a.txt should not be dirty, b.txt should still be dirty
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Anchor should exist (b.txt still dirty)");
+
+        let link_a = state_staged
+            .find_node_link(repository.clone(), "src/a.txt")
+            .await
+            .expect("Find a.txt");
+        let node_a = state_staged
+            .node(repository.clone(), link_a.node)
+            .await
+            .expect("Get a");
+        assert!(!node_a.is_dirty(), "a.txt should not be dirty after reset");
+
+        let link_b = state_staged
+            .find_node_link(repository.clone(), "src/b.txt")
+            .await
+            .expect("Find b.txt");
+        let node_b = state_staged
+            .node(repository.clone(), link_b.node)
+            .await
+            .expect("Get b");
+        assert!(node_b.is_dirty_modify(), "b.txt should still be dirty");
+
+        // Parent dir should still be dirty (b.txt is still dirty)
+        let parent_id = node_b.parent;
+        let parent = state_staged
+            .node(repository.clone(), parent_id)
+            .await
+            .expect("Get parent");
+        assert!(
+            parent.is_dirty(),
+            "Parent should still be dirty (b.txt remains)"
+        );
+
+        // Now reset b.txt too
+        file::reset::reset(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                subdir.join("b.txt").to_string_lossy().as_ref(),
+            )]),
+            LoreString::default(),
+            file::reset::ResetOptions {
+                purge: false,
+                single_node: false,
+            },
+        )
+        .await
+        .expect("Reset b.txt failed");
+
+        // Now anchor should be deleted (nothing dirty or staged remains)
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        assert!(
+            state_staged.is_none(),
+            "Anchor should be deleted after all dirty cleared"
+        );
+    }))
+    .await;
 }
 
 /// A reset of a dirty add discards its node and clears the directory it left only where
@@ -3074,102 +2947,99 @@ async fn reset_of_a_dirty_add_keeps_its_parent_dirty_for_a_sibling() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            let subdir = path.join("src");
-            std::fs::create_dir_all(&subdir).expect("Create subdir failed");
-            std::fs::write(subdir.join("a.txt"), b"aaa").expect("Write failed");
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // A modify and an add in one directory, both marked dirty.
-            std::fs::write(subdir.join("a.txt"), b"aaa modified longer").expect("Write failed");
-            std::fs::write(subdir.join("new.txt"), b"new").expect("Write failed");
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![
-                    LoreString::from(subdir.join("a.txt").to_string_lossy().as_ref()),
-                    LoreString::from(subdir.join("new.txt").to_string_lossy().as_ref()),
-                ]),
-            )
-            .await
-            .expect("Dirty failed");
-
-            file::reset::reset(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    subdir.join("new.txt").to_string_lossy().as_ref(),
-                )]),
-                LoreString::default(),
-                file::reset::ResetOptions {
-                    purge: false,
-                    single_node: false,
-                },
-            )
-            .await
-            .expect("Reset new.txt failed");
-
-            assert!(
-                subdir.join("new.txt").exists(),
-                "the reset of a dirty add keeps the file"
-            );
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged = state_staged.expect("Anchor should exist (a.txt still dirty)");
-            assert!(
-                state_staged
-                    .find_node_link(repository.clone(), "src/new.txt")
-                    .await
-                    .is_err_and(|error| error.is_node_not_found()),
-                "the dirty add's node is discarded"
-            );
-            let link_a = state_staged
-                .find_node_link(repository.clone(), "src/a.txt")
-                .await
-                .expect("Find a.txt");
-            let node_a = state_staged
-                .node(repository.clone(), link_a.node)
-                .await
-                .expect("Get a");
-            assert!(node_a.is_dirty_modify(), "a.txt should still be dirty");
-            let parent = state_staged
-                .node(repository.clone(), node_a.parent)
-                .await
-                .expect("Get parent");
-            assert!(
-                parent.is_dirty(),
-                "the directory the add left stays dirty for a.txt"
-            );
-        }))
+        let subdir = path.join("src");
+        std::fs::create_dir_all(&subdir).expect("Create subdir failed");
+        std::fs::write(subdir.join("a.txt"), b"aaa").expect("Write failed");
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // A modify and an add in one directory, both marked dirty.
+        std::fs::write(subdir.join("a.txt"), b"aaa modified longer").expect("Write failed");
+        std::fs::write(subdir.join("new.txt"), b"new").expect("Write failed");
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![
+                LoreString::from(subdir.join("a.txt").to_string_lossy().as_ref()),
+                LoreString::from(subdir.join("new.txt").to_string_lossy().as_ref()),
+            ]),
+        )
+        .await
+        .expect("Dirty failed");
+
+        file::reset::reset(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                subdir.join("new.txt").to_string_lossy().as_ref(),
+            )]),
+            LoreString::default(),
+            file::reset::ResetOptions {
+                purge: false,
+                single_node: false,
+            },
+        )
+        .await
+        .expect("Reset new.txt failed");
+
+        assert!(
+            subdir.join("new.txt").exists(),
+            "the reset of a dirty add keeps the file"
+        );
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Anchor should exist (a.txt still dirty)");
+        assert!(
+            state_staged
+                .find_node_link(repository.clone(), "src/new.txt")
+                .await
+                .is_err_and(|error| error.is_node_not_found()),
+            "the dirty add's node is discarded"
+        );
+        let link_a = state_staged
+            .find_node_link(repository.clone(), "src/a.txt")
+            .await
+            .expect("Find a.txt");
+        let node_a = state_staged
+            .node(repository.clone(), link_a.node)
+            .await
+            .expect("Get a");
+        assert!(node_a.is_dirty_modify(), "a.txt should still be dirty");
+        let parent = state_staged
+            .node(repository.clone(), node_a.parent)
+            .await
+            .expect("Get parent");
+        assert!(
+            parent.is_dirty(),
+            "the directory the add left stays dirty for a.txt"
+        );
+    }))
+    .await;
 }
 
 // Note: reset_staged_file_refuses test is in smoke tests (Task 17)
@@ -3183,81 +3053,77 @@ async fn reset_staged_file_refuses() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create file, stage, commit
-            {
-                let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
-                f.write_all(b"original").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Modify and stage
-            {
-                let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
-                f.write_all(b"staged content").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            // Reset should refuse (file is staged)
-            let result = file::reset::reset(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("file.txt").to_string_lossy().as_ref(),
-                )]),
-                LoreString::default(),
-                file::reset::ResetOptions {
-                    purge: false,
-                    single_node: false,
-                },
-            )
-            .await;
-
-            assert!(result.is_err(), "Reset should refuse staged file");
-        }))
+        // Create file, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
+            f.write_all(b"original").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Modify and stage
+        {
+            let mut f = std::fs::File::create(path.join("file.txt")).expect("Create failed");
+            f.write_all(b"staged content").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Stage failed");
+
+        // Reset should refuse (file is staged)
+        let result = file::reset::reset(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("file.txt").to_string_lossy().as_ref(),
+            )]),
+            LoreString::default(),
+            file::reset::ResetOptions {
+                purge: false,
+                single_node: false,
+            },
+        )
+        .await;
+
+        assert!(result.is_err(), "Reset should refuse staged file");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -3266,141 +3132,132 @@ async fn commit_clears_dirty_on_committed_preserves_dirty_only() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create two files, stage, commit
-            {
-                let mut f =
-                    std::fs::File::create(path.join("committed.txt")).expect("Create failed");
-                f.write_all(b"will be committed").expect("Write failed");
-            }
-            {
-                let mut f =
-                    std::fs::File::create(path.join("dirty_only.txt")).expect("Create failed");
-                f.write_all(b"will stay dirty").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Modify both files
-            {
-                let mut f =
-                    std::fs::File::create(path.join("committed.txt")).expect("Create failed");
-                f.write_all(b"committed modified longer")
-                    .expect("Write failed");
-            }
-            {
-                let mut f =
-                    std::fs::File::create(path.join("dirty_only.txt")).expect("Create failed");
-                f.write_all(b"dirty modified longer").expect("Write failed");
-            }
-
-            // Mark both as dirty
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![
-                    LoreString::from(path.join("committed.txt").to_string_lossy().as_ref()),
-                    LoreString::from(path.join("dirty_only.txt").to_string_lossy().as_ref()),
-                ]),
-            )
-            .await
-            .expect("Dirty failed");
-
-            // Stage only committed.txt (dirty_only.txt stays dirty-only)
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("committed.txt").to_string_lossy().as_ref(),
-                )]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage committed.txt failed");
-
-            // Commit — committed.txt should be committed, dirty_only.txt preserved
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Second commit".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            // Verify: anchor should exist with dirty_only.txt still dirty
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged =
-                state_staged.expect("Anchor should exist (dirty_only.txt still dirty)");
-
-            // committed.txt should not be dirty or staged
-            let link = state_staged
-                .find_node_link(repository.clone(), "committed.txt")
-                .await
-                .expect("Find committed.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(
-                !node.is_dirty(),
-                "committed.txt should not be dirty after commit"
-            );
-            assert!(
-                !node.is_staged(),
-                "committed.txt should not be staged after commit"
-            );
-
-            // dirty_only.txt should still be dirty
-            let link = state_staged
-                .find_node_link(repository.clone(), "dirty_only.txt")
-                .await
-                .expect("Find dirty_only.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(
-                node.is_dirty_modify(),
-                "dirty_only.txt should still be dirty after commit"
-            );
-            assert!(!node.is_staged(), "dirty_only.txt should not be staged");
-        }))
+        // Create two files, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("committed.txt")).expect("Create failed");
+            f.write_all(b"will be committed").expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(path.join("dirty_only.txt")).expect("Create failed");
+            f.write_all(b"will stay dirty").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Modify both files
+        {
+            let mut f = std::fs::File::create(path.join("committed.txt")).expect("Create failed");
+            f.write_all(b"committed modified longer")
+                .expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(path.join("dirty_only.txt")).expect("Create failed");
+            f.write_all(b"dirty modified longer").expect("Write failed");
+        }
+
+        // Mark both as dirty
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![
+                LoreString::from(path.join("committed.txt").to_string_lossy().as_ref()),
+                LoreString::from(path.join("dirty_only.txt").to_string_lossy().as_ref()),
+            ]),
+        )
+        .await
+        .expect("Dirty failed");
+
+        // Stage only committed.txt (dirty_only.txt stays dirty-only)
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("committed.txt").to_string_lossy().as_ref(),
+            )]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Stage committed.txt failed");
+
+        // Commit — committed.txt should be committed, dirty_only.txt preserved
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Second commit".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        // Verify: anchor should exist with dirty_only.txt still dirty
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged = state_staged.expect("Anchor should exist (dirty_only.txt still dirty)");
+
+        // committed.txt should not be dirty or staged
+        let link = state_staged
+            .find_node_link(repository.clone(), "committed.txt")
+            .await
+            .expect("Find committed.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(
+            !node.is_dirty(),
+            "committed.txt should not be dirty after commit"
+        );
+        assert!(
+            !node.is_staged(),
+            "committed.txt should not be staged after commit"
+        );
+
+        // dirty_only.txt should still be dirty
+        let link = state_staged
+            .find_node_link(repository.clone(), "dirty_only.txt")
+            .await
+            .expect("Find dirty_only.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(
+            node.is_dirty_modify(),
+            "dirty_only.txt should still be dirty after commit"
+        );
+        assert!(!node.is_staged(), "dirty_only.txt should not be staged");
+    }))
+    .await;
 }
 
 /// The same as above with the two files a directory down, which is what makes
@@ -3415,155 +3272,151 @@ async fn commit_preserves_a_dirty_only_file_under_a_staged_directory() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
-            std::fs::create_dir_all(path.join("nested")).expect("Create directory failed");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
+        std::fs::create_dir_all(path.join("nested")).expect("Create directory failed");
 
-            let committed = path.join("nested").join("committed.txt");
-            let dirty_only = path.join("nested").join("dirty_only.txt");
-            {
-                let mut f = std::fs::File::create(&committed).expect("Create failed");
-                f.write_all(b"will be committed").expect("Write failed");
-            }
-            {
-                let mut f = std::fs::File::create(&dirty_only).expect("Create failed");
-                f.write_all(b"will stay dirty").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            {
-                let mut f = std::fs::File::create(&committed).expect("Create failed");
-                f.write_all(b"committed modified longer")
-                    .expect("Write failed");
-            }
-            {
-                let mut f = std::fs::File::create(&dirty_only).expect("Create failed");
-                f.write_all(b"dirty modified longer").expect("Write failed");
-            }
-
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![
-                    LoreString::from(committed.to_string_lossy().as_ref()),
-                    LoreString::from(dirty_only.to_string_lossy().as_ref()),
-                ]),
-            )
-            .await
-            .expect("Dirty failed");
-
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(committed.to_string_lossy().as_ref())]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage nested/committed.txt failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Second commit".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let state_staged =
-                state_staged.expect("Anchor should exist (nested/dirty_only.txt still dirty)");
-
-            let link = state_staged
-                .find_node_link(repository.clone(), "nested/committed.txt")
-                .await
-                .expect("Find nested/committed.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(
-                !node.is_dirty(),
-                "nested/committed.txt should not be dirty after commit"
-            );
-            assert!(
-                !node.is_staged(),
-                "nested/committed.txt should not be staged after commit"
-            );
-
-            let link = state_staged
-                .find_node_link(repository.clone(), "nested/dirty_only.txt")
-                .await
-                .expect("Find nested/dirty_only.txt");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(
-                node.is_dirty_modify(),
-                "nested/dirty_only.txt should still be dirty after commit"
-            );
-            assert!(
-                !node.is_staged(),
-                "nested/dirty_only.txt should not be staged"
-            );
-
-            let link = state_staged
-                .find_node_link(repository.clone(), "nested")
-                .await
-                .expect("Find nested");
-            let node = state_staged
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(
-                node.is_dirty(),
-                "nested should stay dirty, carrying the dirty file below it"
-            );
-            assert_eq!(
-                node.action_bits(),
-                0,
-                "nested carries no action of its own, only the propagated flag"
-            );
-            assert!(
-                !node.is_staged(),
-                "nested should not be staged after commit"
-            );
-        }))
+        let committed = path.join("nested").join("committed.txt");
+        let dirty_only = path.join("nested").join("dirty_only.txt");
+        {
+            let mut f = std::fs::File::create(&committed).expect("Create failed");
+            f.write_all(b"will be committed").expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(&dirty_only).expect("Create failed");
+            f.write_all(b"will stay dirty").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        {
+            let mut f = std::fs::File::create(&committed).expect("Create failed");
+            f.write_all(b"committed modified longer")
+                .expect("Write failed");
+        }
+        {
+            let mut f = std::fs::File::create(&dirty_only).expect("Create failed");
+            f.write_all(b"dirty modified longer").expect("Write failed");
+        }
+
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![
+                LoreString::from(committed.to_string_lossy().as_ref()),
+                LoreString::from(dirty_only.to_string_lossy().as_ref()),
+            ]),
+        )
+        .await
+        .expect("Dirty failed");
+
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(committed.to_string_lossy().as_ref())]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Stage nested/committed.txt failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Second commit".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        let (_, state_staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let state_staged =
+            state_staged.expect("Anchor should exist (nested/dirty_only.txt still dirty)");
+
+        let link = state_staged
+            .find_node_link(repository.clone(), "nested/committed.txt")
+            .await
+            .expect("Find nested/committed.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(
+            !node.is_dirty(),
+            "nested/committed.txt should not be dirty after commit"
+        );
+        assert!(
+            !node.is_staged(),
+            "nested/committed.txt should not be staged after commit"
+        );
+
+        let link = state_staged
+            .find_node_link(repository.clone(), "nested/dirty_only.txt")
+            .await
+            .expect("Find nested/dirty_only.txt");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(
+            node.is_dirty_modify(),
+            "nested/dirty_only.txt should still be dirty after commit"
+        );
+        assert!(
+            !node.is_staged(),
+            "nested/dirty_only.txt should not be staged"
+        );
+
+        let link = state_staged
+            .find_node_link(repository.clone(), "nested")
+            .await
+            .expect("Find nested");
+        let node = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(
+            node.is_dirty(),
+            "nested should stay dirty, carrying the dirty file below it"
+        );
+        assert_eq!(
+            node.action_bits(),
+            0,
+            "nested carries no action of its own, only the propagated flag"
+        );
+        assert!(
+            !node.is_staged(),
+            "nested should not be staged after commit"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -3573,139 +3426,135 @@ async fn rebase_staged_state_carries_dirty_paths_without_touching_anchor() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create a file, stage, commit
-            {
-                let mut f = std::fs::File::create(path.join("carried.txt")).expect("Create failed");
-                f.write_all(b"original").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            let (current_revision, _) =
-                lore_revision::instance::load_current_anchor_boxed(&repository)
-                    .await
-                    .expect("Load current anchor failed");
-
-            // Modify and dirty the file so an anchored staged state exists
-            {
-                let mut f = std::fs::File::create(path.join("carried.txt")).expect("Create failed");
-                f.write_all(b"modified longer").expect("Write failed");
-            }
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("carried.txt").to_string_lossy().as_ref(),
-                )]),
-            )
-            .await
-            .expect("Dirty failed");
-
-            let staged_revision = lore_revision::instance::load_staged_revision(&repository)
-                .await
-                .expect("Load staged anchor failed")
-                .expect("Dirty should have anchored a staged state");
-            assert_ne!(
-                staged_revision, current_revision,
-                "Dirty should anchor a state distinct from current"
-            );
-
-            let rebased_revision = lore_revision::state::rebase_staged_state(
-                repository.clone(),
-                staged_revision,
-                current_revision,
-                false,
-            )
-            .await
-            .expect("Rebase failed")
-            .expect("Dirty paths should produce a rebased state");
-            assert_ne!(
-                rebased_revision, current_revision,
-                "Rebased state should carry the dirty path"
-            );
-
-            let anchored_revision = lore_revision::instance::load_staged_revision(&repository)
-                .await
-                .expect("Load staged anchor failed");
-            assert_eq!(
-                anchored_revision,
-                Some(staged_revision),
-                "Rebase should not touch the staged anchor"
-            );
-
-            let rebased_state = State::deserialize(repository.clone(), rebased_revision)
-                .await
-                .expect("Deserialize rebased state failed");
-            let link = rebased_state
-                .find_node_link(repository.clone(), "carried.txt")
-                .await
-                .expect("Find carried.txt");
-            let node = rebased_state
-                .node(repository.clone(), link.node)
-                .await
-                .expect("Get node");
-            assert!(
-                node.is_dirty_modify(),
-                "carried.txt should be dirty in the rebased state"
-            );
-
-            // Same size, so only the content tells it apart
-            std::fs::write(path.join("carried.txt"), b"ORIGINAL").expect("Write failed");
-            let rebased_revision = lore_revision::state::rebase_staged_state(
-                repository.clone(),
-                staged_revision,
-                current_revision,
-                false,
-            )
-            .await
-            .expect("Rebase failed");
-            assert!(
-                rebased_revision.is_some(),
-                "A file differing in content alone should stay dirty"
-            );
-
-            std::fs::write(path.join("carried.txt"), b"original").expect("Write failed");
-            let rebased_revision = lore_revision::state::rebase_staged_state(
-                repository.clone(),
-                staged_revision,
-                current_revision,
-                false,
-            )
-            .await
-            .expect("Rebase failed");
-            assert_eq!(
-                rebased_revision, None,
-                "A file holding the current content should leave nothing to stage"
-            );
-        }))
+        // Create a file, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("carried.txt")).expect("Create failed");
+            f.write_all(b"original").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        let (current_revision, _) = lore_revision::instance::load_current_anchor_boxed(&repository)
+            .await
+            .expect("Load current anchor failed");
+
+        // Modify and dirty the file so an anchored staged state exists
+        {
+            let mut f = std::fs::File::create(path.join("carried.txt")).expect("Create failed");
+            f.write_all(b"modified longer").expect("Write failed");
+        }
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("carried.txt").to_string_lossy().as_ref(),
+            )]),
+        )
+        .await
+        .expect("Dirty failed");
+
+        let staged_revision = lore_revision::instance::load_staged_revision(&repository)
+            .await
+            .expect("Load staged anchor failed")
+            .expect("Dirty should have anchored a staged state");
+        assert_ne!(
+            staged_revision, current_revision,
+            "Dirty should anchor a state distinct from current"
+        );
+
+        let rebased_revision = lore_revision::state::rebase_staged_state(
+            repository.clone(),
+            staged_revision,
+            current_revision,
+            false,
+        )
+        .await
+        .expect("Rebase failed")
+        .expect("Dirty paths should produce a rebased state");
+        assert_ne!(
+            rebased_revision, current_revision,
+            "Rebased state should carry the dirty path"
+        );
+
+        let anchored_revision = lore_revision::instance::load_staged_revision(&repository)
+            .await
+            .expect("Load staged anchor failed");
+        assert_eq!(
+            anchored_revision,
+            Some(staged_revision),
+            "Rebase should not touch the staged anchor"
+        );
+
+        let rebased_state = State::deserialize(repository.clone(), rebased_revision)
+            .await
+            .expect("Deserialize rebased state failed");
+        let link = rebased_state
+            .find_node_link(repository.clone(), "carried.txt")
+            .await
+            .expect("Find carried.txt");
+        let node = rebased_state
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Get node");
+        assert!(
+            node.is_dirty_modify(),
+            "carried.txt should be dirty in the rebased state"
+        );
+
+        // Same size, so only the content tells it apart
+        std::fs::write(path.join("carried.txt"), b"ORIGINAL").expect("Write failed");
+        let rebased_revision = lore_revision::state::rebase_staged_state(
+            repository.clone(),
+            staged_revision,
+            current_revision,
+            false,
+        )
+        .await
+        .expect("Rebase failed");
+        assert!(
+            rebased_revision.is_some(),
+            "A file differing in content alone should stay dirty"
+        );
+
+        std::fs::write(path.join("carried.txt"), b"original").expect("Write failed");
+        let rebased_revision = lore_revision::state::rebase_staged_state(
+            repository.clone(),
+            staged_revision,
+            current_revision,
+            false,
+        )
+        .await
+        .expect("Rebase failed");
+        assert_eq!(
+            rebased_revision, None,
+            "A file holding the current content should leave nothing to stage"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -3714,63 +3563,58 @@ async fn rebase_staged_state_returns_none_without_dirty_paths() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
 
-            // Create a file, stage, commit
-            {
-                let mut f = std::fs::File::create(path.join("clean.txt")).expect("Create failed");
-                f.write_all(b"original").expect("Write failed");
-            }
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            let (current_revision, _) =
-                lore_revision::instance::load_current_anchor_boxed(&repository)
-                    .await
-                    .expect("Load current anchor failed");
-
-            // The committed revision carries no dirty nodes
-            let rebased_revision = lore_revision::state::rebase_staged_state(
-                repository.clone(),
-                current_revision,
-                current_revision,
-                false,
-            )
-            .await
-            .expect("Rebase failed");
-            assert!(
-                rebased_revision.is_none(),
-                "A state without dirty paths has nothing to rebase"
-            );
-        }))
+        // Create a file, stage, commit
+        {
+            let mut f = std::fs::File::create(path.join("clean.txt")).expect("Create failed");
+            f.write_all(b"original").expect("Write failed");
+        }
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        let (current_revision, _) = lore_revision::instance::load_current_anchor_boxed(&repository)
+            .await
+            .expect("Load current anchor failed");
+
+        // The committed revision carries no dirty nodes
+        let rebased_revision = lore_revision::state::rebase_staged_state(
+            repository.clone(),
+            current_revision,
+            current_revision,
+            false,
+        )
+        .await
+        .expect("Rebase failed");
+        assert!(
+            rebased_revision.is_none(),
+            "A state without dirty paths has nothing to rebase"
+        );
+    }))
+    .await;
 }
 
 fn scan_status_options() -> lore_revision::repository::status::StatusOptions {
@@ -3792,49 +3636,46 @@ fn scan_status_options() -> lore_revision::repository::status::StatusOptions {
 async fn status_scan_of_untracked_files_creates_each_shared_new_directory_once() {
     const FILES: usize = 64;
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (repository, tempdir) = committed_repository("", &[]).await;
-            let root = tempdir.to_path_buf();
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (repository, tempdir) = committed_repository("", &[]).await;
+        let root = tempdir.to_path_buf();
 
-            let mut paths = Vec::new();
-            for directory in ["fresh/one", "fresh/two"] {
-                std::fs::create_dir_all(root.join(directory)).expect("Create directory failed");
-                for index in 0..FILES {
-                    let path = format!("{directory}/{index:03}.txt");
-                    test_file_write(root.join(&path).as_path(), b"new");
-                    paths.push(relative_path(&path));
-                }
+        let mut paths = Vec::new();
+        for directory in ["fresh/one", "fresh/two"] {
+            std::fs::create_dir_all(root.join(directory)).expect("Create directory failed");
+            for index in 0..FILES {
+                let path = format!("{directory}/{index:03}.txt");
+                test_file_write(root.join(&path).as_path(), b"new");
+                paths.push(relative_path(&path));
             }
+        }
 
-            lore_revision::repository::status::status_boxed(
-                repository.clone(),
-                Some(paths),
-                scan_status_options(),
-            )
-            .await
-            .expect("Status scan failed");
-
-            let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let staged = staged.expect("The scan persists the nodes it created");
-
-            let fresh = children_named(&repository, &staged, ROOT_NODE, "fresh").await;
-            assert_eq!(fresh.len(), 1, "one node for the shared directory");
-            for directory in ["one", "two"] {
-                let nodes = children_named(&repository, &staged, fresh[0], directory).await;
-                assert_eq!(nodes.len(), 1, "one node for fresh/{directory}");
-                for index in 0..FILES {
-                    let name = format!("{index:03}.txt");
-                    let files = children_named(&repository, &staged, nodes[0], &name).await;
-                    assert_eq!(files.len(), 1, "one node for fresh/{directory}/{name}");
-                }
-            }
-        }))
+        lore_revision::repository::status::status_boxed(
+            repository.clone(),
+            Some(paths),
+            scan_status_options(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Status scan failed");
+
+        let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let staged = staged.expect("The scan persists the nodes it created");
+
+        let fresh = children_named(&repository, &staged, ROOT_NODE, "fresh").await;
+        assert_eq!(fresh.len(), 1, "one node for the shared directory");
+        for directory in ["one", "two"] {
+            let nodes = children_named(&repository, &staged, fresh[0], directory).await;
+            assert_eq!(nodes.len(), 1, "one node for fresh/{directory}");
+            for index in 0..FILES {
+                let name = format!("{index:03}.txt");
+                let files = children_named(&repository, &staged, nodes[0], &name).await;
+                assert_eq!(files.len(), 1, "one node for fresh/{directory}/{name}");
+            }
+        }
+    }))
+    .await;
 }
 
 /// A scan creates no directory node above a path it does not scan. Two ignored files share a
@@ -3842,39 +3683,36 @@ async fn status_scan_of_untracked_files_creates_each_shared_new_directory_once()
 /// and so the staged state, as it was.
 #[tokio::test]
 async fn status_scan_creates_no_directory_shared_only_by_ignored_or_missing_paths() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (repository, tempdir) = committed_repository("*.tmp\n", &[]).await;
-            let root = tempdir.to_path_buf();
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (repository, tempdir) = committed_repository("*.tmp\n", &[]).await;
+        let root = tempdir.to_path_buf();
 
-            std::fs::create_dir_all(root.join("ignored")).expect("Create directory failed");
-            test_file_write(root.join("ignored/a.tmp").as_path(), b"ignored");
-            test_file_write(root.join("ignored/b.tmp").as_path(), b"ignored");
+        std::fs::create_dir_all(root.join("ignored")).expect("Create directory failed");
+        test_file_write(root.join("ignored/a.tmp").as_path(), b"ignored");
+        test_file_write(root.join("ignored/b.tmp").as_path(), b"ignored");
 
-            lore_revision::repository::status::status_boxed(
-                repository.clone(),
-                Some(vec![
-                    relative_path("ghost/a.txt"),
-                    relative_path("ghost/b.txt"),
-                    relative_path("ignored/a.tmp"),
-                    relative_path("ignored/b.tmp"),
-                ]),
-                scan_status_options(),
-            )
-            .await
-            .expect("Status scan failed");
-
-            let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            assert!(
-                staged.is_none(),
-                "the scan created a node for a directory it scanned nothing in"
-            );
-        }))
+        lore_revision::repository::status::status_boxed(
+            repository.clone(),
+            Some(vec![
+                relative_path("ghost/a.txt"),
+                relative_path("ghost/b.txt"),
+                relative_path("ignored/a.tmp"),
+                relative_path("ignored/b.tmp"),
+            ]),
+            scan_status_options(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Status scan failed");
+
+        let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        assert!(
+            staged.is_none(),
+            "the scan created a node for a directory it scanned nothing in"
+        );
+    }))
+    .await;
 }
 
 /// A status of a file a directory-only rule names reports it, and leaves out the directory the
@@ -4940,72 +4778,69 @@ async fn a_walk_handed_a_discard_queue_leaves_its_discards_to_the_caller() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            test_file_write(fixture.path.join("seed.txt").as_path(), b"seed");
-            test_commit_tree(&fixture, "Seed").await;
-            let (current, staged) = test_anchor_states(&repository).await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        test_file_write(fixture.path.join("seed.txt").as_path(), b"seed");
+        test_commit_tree(&fixture, "Seed").await;
+        let (current, staged) = test_anchor_states(&repository).await;
 
-            let added = fixture.path.join("added.txt");
-            test_file_write(added.as_path(), b"added");
-            test_scan(repository.clone(), staged.clone(), current.clone()).await;
-            assert!(holds(&repository, &staged, "added.txt").await);
-            std::fs::remove_file(&added).expect("Remove failed");
+        let added = fixture.path.join("added.txt");
+        test_file_write(added.as_path(), b"added");
+        test_scan(repository.clone(), staged.clone(), current.clone()).await;
+        assert!(holds(&repository, &staged, "added.txt").await);
+        std::fs::remove_file(&added).expect("Remove failed");
 
-            let operation =
-                lore_revision::fs::filesystem_provider::FilesystemProvider::begin_operation(
-                    repository.file_system().as_ref(),
-                )
-                .await
-                .expect("Failed to start filesystem operation");
-            let discards = Arc::new(lore_revision::state::WalkDiscards::default());
-            lore_revision::state::diff_filesystem_queuing(
-                operation.read_operation(),
-                lore_revision::fs::filesystem_provider::FilesystemDiffTree {
-                    repository: repository.clone(),
-                    state: staged.clone(),
-                },
-                lore_revision::fs::filesystem_provider::FilesystemDiffTree {
-                    repository: repository.clone(),
-                    state: current.clone(),
-                },
-                None,
-                lore_revision::filter::FilterMode::Full,
-                lore_revision::fs::filesystem_provider::FilesystemDiffIntent::MarkDirty,
-                Arc::new(Vec::new()),
-                Some(discards.clone()),
+        let operation =
+            lore_revision::fs::filesystem_provider::FilesystemProvider::begin_operation(
+                repository.file_system().as_ref(),
             )
             .await
-            .expect("Failed to diff filesystem")
-            .collect()
-            .await
-            .expect("Failed to diff filesystem");
-            operation
-                .finalize()
-                .await
-                .expect("Failed to finish filesystem operation");
-            assert!(
-                holds(&repository, &staged, "added.txt").await,
-                "the walk left the discard to its caller"
-            );
-            discards.apply().await.expect("Discarding failed");
-            assert!(!holds(&repository, &staged, "added.txt").await);
-
-            test_file_write(added.as_path(), b"added");
-            test_scan(repository.clone(), staged.clone(), current.clone()).await;
-            assert!(holds(&repository, &staged, "added.txt").await);
-            std::fs::remove_file(&added).expect("Remove failed");
-            test_scan(repository.clone(), staged.clone(), current.clone()).await;
-            assert!(
-                !holds(&repository, &staged, "added.txt").await,
-                "a walk handed no queue discards once it has drained"
-            );
-        }))
+            .expect("Failed to start filesystem operation");
+        let discards = Arc::new(lore_revision::state::WalkDiscards::default());
+        lore_revision::state::diff_filesystem_queuing(
+            operation.read_operation(),
+            lore_revision::fs::filesystem_provider::FilesystemDiffTree {
+                repository: repository.clone(),
+                state: staged.clone(),
+            },
+            lore_revision::fs::filesystem_provider::FilesystemDiffTree {
+                repository: repository.clone(),
+                state: current.clone(),
+            },
+            None,
+            lore_revision::filter::FilterMode::Full,
+            lore_revision::fs::filesystem_provider::FilesystemDiffIntent::MarkDirty,
+            Arc::new(Vec::new()),
+            Some(discards.clone()),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to diff filesystem")
+        .collect()
+        .await
+        .expect("Failed to diff filesystem");
+        operation
+            .finalize()
+            .await
+            .expect("Failed to finish filesystem operation");
+        assert!(
+            holds(&repository, &staged, "added.txt").await,
+            "the walk left the discard to its caller"
+        );
+        discards.apply().await.expect("Discarding failed");
+        assert!(!holds(&repository, &staged, "added.txt").await);
+
+        test_file_write(added.as_path(), b"added");
+        test_scan(repository.clone(), staged.clone(), current.clone()).await;
+        assert!(holds(&repository, &staged, "added.txt").await);
+        std::fs::remove_file(&added).expect("Remove failed");
+        test_scan(repository.clone(), staged.clone(), current.clone()).await;
+        assert!(
+            !holds(&repository, &staged, "added.txt").await,
+            "a walk handed no queue discards once it has drained"
+        );
+    }))
+    .await;
 }
 
 /// A marking walk adding a directory it finds new marks the directory above it before it emits
@@ -5017,69 +4852,65 @@ async fn a_walk_ended_at_a_new_directorys_emit_leaves_its_parent_dirty() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            std::fs::create_dir_all(fixture.path.join("t")).expect("Create failed");
-            test_file_write(fixture.path.join("t/seed.txt").as_path(), b"seed");
-            test_commit_tree(&fixture, "Seed").await;
-            let (current, staged) = test_anchor_states(&repository).await;
-            std::fs::create_dir_all(fixture.path.join("t/n")).expect("Create failed");
-            test_file_write(fixture.path.join("t/n/added.txt").as_path(), b"added");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        std::fs::create_dir_all(fixture.path.join("t")).expect("Create failed");
+        test_file_write(fixture.path.join("t/seed.txt").as_path(), b"seed");
+        test_commit_tree(&fixture, "Seed").await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        std::fs::create_dir_all(fixture.path.join("t/n")).expect("Create failed");
+        test_file_write(fixture.path.join("t/n/added.txt").as_path(), b"added");
 
-            let operation =
-                lore_revision::fs::filesystem_provider::FilesystemProvider::begin_operation(
-                    repository.file_system().as_ref(),
-                )
-                .await
-                .expect("Failed to start filesystem operation");
-            // Abandoned at once: the walk's first emit, the new directory's, finds no reader.
-            lore_revision::state::diff_filesystem(
-                operation.read_operation(),
-                lore_revision::fs::filesystem_provider::FilesystemDiffTree {
-                    repository: repository.clone(),
-                    state: staged.clone(),
-                },
-                lore_revision::fs::filesystem_provider::FilesystemDiffTree {
-                    repository: repository.clone(),
-                    state: current.clone(),
-                },
-                None,
-                lore_revision::filter::FilterMode::Full,
-                lore_revision::fs::filesystem_provider::FilesystemDiffIntent::MarkDirty,
-                Arc::new(Vec::new()),
+        let operation =
+            lore_revision::fs::filesystem_provider::FilesystemProvider::begin_operation(
+                repository.file_system().as_ref(),
             )
             .await
-            .expect("Failed to diff filesystem")
-            .abandon()
-            .await;
-            operation
-                .finalize()
-                .await
-                .expect("Failed to finish filesystem operation");
-
-            assert!(
-                holds(&repository, &staged, "t/n").await,
-                "the walk reached the add"
-            );
-            let t = staged
-                .find_node_link(repository.clone(), "t")
-                .await
-                .expect("t is held")
-                .node;
-            assert!(
-                staged
-                    .node(repository.clone(), t)
-                    .await
-                    .expect("t reads")
-                    .is_dirty()
-            );
-        }))
+            .expect("Failed to start filesystem operation");
+        // Abandoned at once: the walk's first emit, the new directory's, finds no reader.
+        lore_revision::state::diff_filesystem(
+            operation.read_operation(),
+            lore_revision::fs::filesystem_provider::FilesystemDiffTree {
+                repository: repository.clone(),
+                state: staged.clone(),
+            },
+            lore_revision::fs::filesystem_provider::FilesystemDiffTree {
+                repository: repository.clone(),
+                state: current.clone(),
+            },
+            None,
+            lore_revision::filter::FilterMode::Full,
+            lore_revision::fs::filesystem_provider::FilesystemDiffIntent::MarkDirty,
+            Arc::new(Vec::new()),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to diff filesystem")
+        .abandon()
+        .await;
+        operation
+            .finalize()
+            .await
+            .expect("Failed to finish filesystem operation");
+
+        assert!(
+            holds(&repository, &staged, "t/n").await,
+            "the walk reached the add"
+        );
+        let t = staged
+            .find_node_link(repository.clone(), "t")
+            .await
+            .expect("t is held")
+            .node;
+        assert!(
+            staged
+                .node(repository.clone(), t)
+                .await
+                .expect("t reads")
+                .is_dirty()
+        );
+    }))
+    .await;
 }
 
 /// Runs a status, scanning as `scan` asks, over a repository whose provider holds its state,
@@ -5135,26 +4966,23 @@ async fn status_over_an_exact_diff(scan: bool) -> (Option<u64>, usize) {
 /// the scan; asked for `--scan`, it emits one.
 #[tokio::test]
 async fn a_status_over_an_exact_diff_persists_its_marks_and_summarises_its_scan_when_asked() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (summary, marked) = status_over_an_exact_diff(false).await;
-            assert_eq!(
-                summary, None,
-                "A plain status emitted a summary of its scan"
-            );
-            assert_eq!(marked, 1, "A plain status marked no add");
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (summary, marked) = status_over_an_exact_diff(false).await;
+        assert_eq!(
+            summary, None,
+            "A plain status emitted a summary of its scan"
+        );
+        assert_eq!(marked, 1, "A plain status marked no add");
 
-            let (summary, marked) = status_over_an_exact_diff(true).await;
-            assert_eq!(
-                summary,
-                Some(1),
-                "A status asked to scan emitted no summary of its scan"
-            );
-            assert_eq!(marked, 1, "A status asked to scan marked no add");
-        }))
-        .await
-        .expect("Test task failed");
+        let (summary, marked) = status_over_an_exact_diff(true).await;
+        assert_eq!(
+            summary,
+            Some(1),
+            "A status asked to scan emitted no summary of its scan"
+        );
+        assert_eq!(marked, 1, "A status asked to scan marked no add");
+    }))
+    .await;
 }
 
 /// A status scan of many directories at once, with an add reverted in half of them and a
@@ -5165,76 +4993,74 @@ async fn a_parallel_status_scan_discards_reverted_adds_and_keeps_shared_marks() 
     const DIRECTORIES: usize = 32;
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let kept: Vec<String> = (0..DIRECTORIES)
-                .map(|index| format!("shared/d{index:02}/keep.txt"))
-                .collect();
-            let (repository, tempdir) = committed_repository("", &kept).await;
-            let root = tempdir.to_path_buf();
-            let directories: Vec<_> = (0..DIRECTORIES)
-                .map(|index| relative_path(&format!("shared/d{index:02}")))
-                .collect();
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let kept: Vec<String> = (0..DIRECTORIES)
+            .map(|index| format!("shared/d{index:02}/keep.txt"))
+            .collect();
+        let (repository, tempdir) = committed_repository("", &kept).await;
+        let root = tempdir.to_path_buf();
+        let directories: Vec<_> = (0..DIRECTORIES)
+            .map(|index| relative_path(&format!("shared/d{index:02}")))
+            .collect();
 
-            for index in (1..DIRECTORIES).step_by(2) {
-                let added = root.join(format!("shared/d{index:02}/added.txt"));
-                test_file_write(added.as_path(), b"added");
+        for index in (1..DIRECTORIES).step_by(2) {
+            let added = root.join(format!("shared/d{index:02}/added.txt"));
+            test_file_write(added.as_path(), b"added");
+        }
+        lore_revision::repository::status::status_boxed(
+            repository.clone(),
+            Some(directories.clone()),
+            scan_status_options(),
+        )
+        .await
+        .expect("Status scan failed");
+
+        for index in 0..DIRECTORIES {
+            if index % 2 == 1 {
+                std::fs::remove_file(root.join(format!("shared/d{index:02}/added.txt")))
+                    .expect("Remove failed");
+            } else {
+                let kept = root.join(format!("shared/d{index:02}/keep.txt"));
+                test_file_write(kept.as_path(), b"modified");
             }
-            lore_revision::repository::status::status_boxed(
-                repository.clone(),
-                Some(directories.clone()),
-                scan_status_options(),
-            )
-            .await
-            .expect("Status scan failed");
+        }
+        lore_revision::repository::status::status_boxed(
+            repository.clone(),
+            Some(directories),
+            scan_status_options(),
+        )
+        .await
+        .expect("Status scan failed");
 
-            for index in 0..DIRECTORIES {
-                if index % 2 == 1 {
-                    std::fs::remove_file(root.join(format!("shared/d{index:02}/added.txt")))
-                        .expect("Remove failed");
-                } else {
-                    let kept = root.join(format!("shared/d{index:02}/keep.txt"));
-                    test_file_write(kept.as_path(), b"modified");
-                }
-            }
-            lore_revision::repository::status::status_boxed(
-                repository.clone(),
-                Some(directories),
-                scan_status_options(),
-            )
+        let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
             .await
-            .expect("Status scan failed");
-
-            let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let staged = staged.expect("The scans persist what they marked");
-            let shared = children_named(&repository, &staged, ROOT_NODE, "shared").await;
-            assert_eq!(shared.len(), 1);
-            let shared_node = staged
-                .node(repository.clone(), shared[0])
+            .expect("Deserialize failed");
+        let staged = staged.expect("The scans persist what they marked");
+        let shared = children_named(&repository, &staged, ROOT_NODE, "shared").await;
+        assert_eq!(shared.len(), 1);
+        let shared_node = staged
+            .node(repository.clone(), shared[0])
+            .await
+            .expect("The node reads back");
+        assert!(shared_node.is_dirty(), "shared holds modified files");
+        for index in 0..DIRECTORIES {
+            let name = format!("d{index:02}");
+            let directory = children_named(&repository, &staged, shared[0], &name).await;
+            assert_eq!(directory.len(), 1);
+            let added = children_named(&repository, &staged, directory[0], "added.txt").await;
+            assert!(added.is_empty(), "the reverted add in {name} is discarded");
+            let node = staged
+                .node(repository.clone(), directory[0])
                 .await
                 .expect("The node reads back");
-            assert!(shared_node.is_dirty(), "shared holds modified files");
-            for index in 0..DIRECTORIES {
-                let name = format!("d{index:02}");
-                let directory = children_named(&repository, &staged, shared[0], &name).await;
-                assert_eq!(directory.len(), 1);
-                let added = children_named(&repository, &staged, directory[0], "added.txt").await;
-                assert!(added.is_empty(), "the reverted add in {name} is discarded");
-                let node = staged
-                    .node(repository.clone(), directory[0])
-                    .await
-                    .expect("The node reads back");
-                assert_eq!(
-                    node.is_dirty(),
-                    index % 2 == 0,
-                    "{name} is marked exactly when a file below it is"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+            assert_eq!(
+                node.is_dirty(),
+                index % 2 == 0,
+                "{name} is marked exactly when a file below it is"
+            );
+        }
+    }))
+    .await;
 }
 
 /// `base.txt` and `src/file.txt`, staged and committed: a revision for the tests of the
@@ -5314,46 +5140,43 @@ async fn dirty_reverted_add_of_a_directory_frees_its_subtree() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let path = fixture.path.clone();
-            initial_commit(&repository, &fixture.write_token, &path).await;
-            dirty_new_directory(&repository, &path).await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let path = fixture.path.clone();
+        initial_commit(&repository, &fixture.write_token, &path).await;
+        dirty_new_directory(&repository, &path).await;
 
-            std::fs::remove_dir_all(path.join("newdir")).expect("Remove newdir failed");
-            test_file_write(&path.join("base.txt"), b"base, edited");
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![
-                    LoreString::from(path.join("newdir").to_string_lossy().as_ref()),
-                    LoreString::from(path.join("base.txt").to_string_lossy().as_ref()),
-                ]),
-            )
-            .await
-            .expect("Second dirty failed");
-
-            let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let staged = staged.expect("the edit of base.txt keeps a staged State");
-            assert!(
-                staged
-                    .find_node_link(repository.clone(), "newdir")
-                    .await
-                    .is_err(),
-                "newdir is gone"
-            );
-            let leaked = test_leaked_slots(&staged, &repository).await;
-            assert!(
-                leaked.is_empty(),
-                "every slot of the subtree is freed: {leaked:?} leaked"
-            );
-        }))
+        std::fs::remove_dir_all(path.join("newdir")).expect("Remove newdir failed");
+        test_file_write(&path.join("base.txt"), b"base, edited");
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![
+                LoreString::from(path.join("newdir").to_string_lossy().as_ref()),
+                LoreString::from(path.join("base.txt").to_string_lossy().as_ref()),
+            ]),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Second dirty failed");
+
+        let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let staged = staged.expect("the edit of base.txt keeps a staged State");
+        assert!(
+            staged
+                .find_node_link(repository.clone(), "newdir")
+                .await
+                .is_err(),
+            "newdir is gone"
+        );
+        let leaked = test_leaked_slots(&staged, &repository).await;
+        assert!(
+            leaked.is_empty(),
+            "every slot of the subtree is freed: {leaked:?} leaked"
+        );
+    }))
+    .await;
 }
 
 /// A reset of a directory added through dirty drops it from the staged tree with its whole
@@ -5364,68 +5187,64 @@ async fn reset_of_a_dirty_added_directory_frees_its_subtree() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
-            initial_commit(&repository, write_token, &path).await;
-            dirty_new_directory(&repository, &path).await;
-            // A change the reset leaves, so the staged State stays.
-            test_file_write(
-                &path.join("src/file.txt"),
-                b"modified content that is longer",
-            );
-            file::dirty::dirty(
-                repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("src/file.txt").to_string_lossy().as_ref(),
-                )]),
-            )
-            .await
-            .expect("Dirty of src/file.txt failed");
-
-            file::reset::reset(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("newdir").to_string_lossy().as_ref(),
-                )]),
-                LoreString::default(),
-                file::reset::ResetOptions {
-                    purge: false,
-                    single_node: false,
-                },
-            )
-            .await
-            .expect("Reset failed");
-
-            assert!(
-                path.join("newdir/sub/deeper/c.txt").exists(),
-                "the files stay"
-            );
-            let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let staged = staged.expect("the edit of src/file.txt keeps a staged State");
-            assert!(
-                staged
-                    .find_node_link(repository.clone(), "newdir")
-                    .await
-                    .is_err(),
-                "newdir is gone from the staged tree"
-            );
-            let leaked = test_leaked_slots(&staged, &repository).await;
-            assert!(
-                leaked.is_empty(),
-                "every slot of the subtree is freed: {leaked:?} leaked"
-            );
-        }))
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
+        initial_commit(&repository, write_token, &path).await;
+        dirty_new_directory(&repository, &path).await;
+        // A change the reset leaves, so the staged State stays.
+        test_file_write(
+            &path.join("src/file.txt"),
+            b"modified content that is longer",
+        );
+        file::dirty::dirty(
+            repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("src/file.txt").to_string_lossy().as_ref(),
+            )]),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Dirty of src/file.txt failed");
+
+        file::reset::reset(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("newdir").to_string_lossy().as_ref(),
+            )]),
+            LoreString::default(),
+            file::reset::ResetOptions {
+                purge: false,
+                single_node: false,
+            },
+        )
+        .await
+        .expect("Reset failed");
+
+        assert!(
+            path.join("newdir/sub/deeper/c.txt").exists(),
+            "the files stay"
+        );
+        let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let staged = staged.expect("the edit of src/file.txt keeps a staged State");
+        assert!(
+            staged
+                .find_node_link(repository.clone(), "newdir")
+                .await
+                .is_err(),
+            "newdir is gone from the staged tree"
+        );
+        let leaked = test_leaked_slots(&staged, &repository).await;
+        assert!(
+            leaked.is_empty(),
+            "every slot of the subtree is freed: {leaked:?} leaked"
+        );
+    }))
+    .await;
 }
 
 /// A commit drops a directory added through dirty and never staged, with its whole subtree,
@@ -5438,88 +5257,84 @@ async fn commit_prunes_an_unstaged_added_directory_with_its_subtree() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
-            let path = fixture.path.clone();
-            initial_commit(&repository, write_token, &path).await;
-            dirty_new_directory(&repository, &path).await;
-            test_file_write(&path.join("base.txt"), b"base, edited");
-            file::stage::stage(
-                repository.clone(),
-                write_token,
-                LoreArray::from_vec(vec![LoreString::from(
-                    path.join("base.txt").to_string_lossy().as_ref(),
-                )]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: false,
-                },
-            )
-            .await
-            .expect("Stage of base.txt failed");
-            let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            let staged = staged.expect("a staged State");
-            let sub = staged
-                .find_node_link(repository.clone(), "newdir/sub")
-                .await
-                .expect("newdir/sub is in the staged tree")
-                .node;
-            let block = staged
-                .block(repository.clone(), NodeBlock::index(sub))
-                .await
-                .expect("the block of newdir/sub");
-            staged.node_edit_for_tests(&block, sub, Node::clear_dirty_flags);
-            let signature = staged
-                .serialize(repository.clone(), write_token)
-                .await
-                .expect("Serializing the staged tree failed");
-            lore_revision::instance::store_staged_anchor(&repository, signature)
-                .await
-                .expect("Storing the staged anchor failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                CommitOptions::new("Second".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            let (current, _, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .expect("Deserialize failed");
-            assert!(
-                current
-                    .find_node_link(repository.clone(), "newdir")
-                    .await
-                    .is_err(),
-                "the revision holds no newdir"
-            );
-            assert!(
-                current
-                    .find_node_link(repository.clone(), "base.txt")
-                    .await
-                    .is_ok(),
-                "and holds base.txt"
-            );
-            let leaked = test_leaked_slots(&current, &repository).await;
-            assert!(
-                leaked.is_empty(),
-                "every slot of the pruned subtree is freed: {leaked:?} leaked"
-            );
-        }))
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
+        let path = fixture.path.clone();
+        initial_commit(&repository, write_token, &path).await;
+        dirty_new_directory(&repository, &path).await;
+        test_file_write(&path.join("base.txt"), b"base, edited");
+        file::stage::stage(
+            repository.clone(),
+            write_token,
+            LoreArray::from_vec(vec![LoreString::from(
+                path.join("base.txt").to_string_lossy().as_ref(),
+            )]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: false,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage of base.txt failed");
+        let (_, staged, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let staged = staged.expect("a staged State");
+        let sub = staged
+            .find_node_link(repository.clone(), "newdir/sub")
+            .await
+            .expect("newdir/sub is in the staged tree")
+            .node;
+        let block = staged
+            .block(repository.clone(), NodeBlock::index(sub))
+            .await
+            .expect("the block of newdir/sub");
+        staged.node_edit_for_tests(&block, sub, Node::clear_dirty_flags);
+        let signature = staged
+            .serialize(repository.clone(), write_token)
+            .await
+            .expect("Serializing the staged tree failed");
+        lore_revision::instance::store_staged_anchor(&repository, signature)
+            .await
+            .expect("Storing the staged anchor failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            CommitOptions::new("Second".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        let (current, _, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Deserialize failed");
+        assert!(
+            current
+                .find_node_link(repository.clone(), "newdir")
+                .await
+                .is_err(),
+            "the revision holds no newdir"
+        );
+        assert!(
+            current
+                .find_node_link(repository.clone(), "base.txt")
+                .await
+                .is_ok(),
+            "and holds base.txt"
+        );
+        let leaked = test_leaked_slots(&current, &repository).await;
+        assert!(
+            leaked.is_empty(),
+            "every slot of the pruned subtree is freed: {leaked:?} leaked"
+        );
+    }))
+    .await;
 }
 
 /// What a status run over `paths` of `repository` reports, each change as the command line
@@ -5618,45 +5433,43 @@ async fn staged_walk(
 #[tokio::test]
 async fn status_lists_forced_and_dirty_changes_below_an_ignored_directory() {
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, _, tempdir) = ignoring_repository(
-                &["bin/edit.txt", "bin/gone.txt", "bin/dirty.txt"],
-                "bin/
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, _, tempdir) = ignoring_repository(
+            &["bin/edit.txt", "bin/gone.txt", "bin/dirty.txt"],
+            "bin/
 ",
-            )
-            .await;
-            let root = tempdir.to_path_buf();
-            test_file_write(root.join("bin/dirty.txt").as_path(), b"marked");
-            file::dirty::dirty(ruled.clone(), path_arguments(&root, &["bin/dirty.txt"]))
-                .await
-                .expect("Dirty failed");
-            test_file_write(root.join("bin/edit.txt").as_path(), b"edited");
-            std::fs::remove_file(root.join("bin/gone.txt")).expect("Remove failed");
-            stage_paths(&ruled, &root, &["bin/edit.txt", "bin/gone.txt"], true, true).await;
+        )
+        .await;
+        let root = tempdir.to_path_buf();
+        test_file_write(root.join("bin/dirty.txt").as_path(), b"marked");
+        file::dirty::dirty(ruled.clone(), path_arguments(&root, &["bin/dirty.txt"]))
+            .await
+            .expect("Dirty failed");
+        test_file_write(root.join("bin/edit.txt").as_path(), b"edited");
+        std::fs::remove_file(root.join("bin/gone.txt")).expect("Remove failed");
+        stage_paths(&ruled, &root, &["bin/edit.txt", "bin/gone.txt"], true, true).await;
 
-            let reported = vec![
-                ("D bin/gone.txt".to_string(), true),
-                ("M bin/dirty.txt".to_string(), false),
-                ("M bin/edit.txt".to_string(), true),
-            ];
-            for scan in [false, true] {
-                assert_eq!(
-                    status_reported(&ruled, None, scan).await,
-                    reported,
-                    "status with scan {scan}"
-                );
-            }
-            for (path, expected) in [("bin/dirty.txt", 1), ("bin/edit.txt", 2)] {
-                assert_eq!(
-                    status_reported(&ruled, Some(vec![relative_path(path)]), false).await,
-                    reported[expected..=expected],
-                    "status of {path}"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+        let reported = vec![
+            ("D bin/gone.txt".to_string(), true),
+            ("M bin/dirty.txt".to_string(), false),
+            ("M bin/edit.txt".to_string(), true),
+        ];
+        for scan in [false, true] {
+            assert_eq!(
+                status_reported(&ruled, None, scan).await,
+                reported,
+                "status with scan {scan}"
+            );
+        }
+        for (path, expected) in [("bin/dirty.txt", 1), ("bin/edit.txt", 2)] {
+            assert_eq!(
+                status_reported(&ruled, Some(vec![relative_path(path)]), false).await,
+                reported[expected..=expected],
+                "status of {path}"
+            );
+        }
+    }))
+    .await;
 }
 
 /// What a forced staging scan of a sparse tree finds past its view, with the action status
@@ -7498,56 +7311,53 @@ async fn a_commit_over_a_conflicted_merge_reads_no_merge_copy_it_removes() {
 /// status that does not scan.
 #[tokio::test]
 async fn rebase_staged_state_carries_a_dirty_tracked_file_an_ignore_rule_names() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, _, tempdir) = ignoring_repository(&["bin/edit.txt"], "bin/\n").await;
-            let root = tempdir.to_path_buf();
-            test_file_write(root.join("bin/edit.txt").as_path(), b"edited");
-            file::dirty::dirty(ruled.clone(), path_arguments(&root, &["bin/edit.txt"]))
-                .await
-                .expect("Dirty failed");
-            test_file_write(root.join("bin/new.txt").as_path(), b"new");
-            LORE_CONTEXT
-                .scope(
-                    forced_execution(),
-                    file::dirty::dirty(ruled.clone(), path_arguments(&root, &["bin/new.txt"])),
-                )
-                .await
-                .expect("Forced dirty failed");
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, _, tempdir) = ignoring_repository(&["bin/edit.txt"], "bin/\n").await;
+        let root = tempdir.to_path_buf();
+        test_file_write(root.join("bin/edit.txt").as_path(), b"edited");
+        file::dirty::dirty(ruled.clone(), path_arguments(&root, &["bin/edit.txt"]))
+            .await
+            .expect("Dirty failed");
+        test_file_write(root.join("bin/new.txt").as_path(), b"new");
+        LORE_CONTEXT
+            .scope(
+                forced_execution(),
+                file::dirty::dirty(ruled.clone(), path_arguments(&root, &["bin/new.txt"])),
+            )
+            .await
+            .expect("Forced dirty failed");
 
-            let (current, _) = lore_revision::instance::load_current_anchor_boxed(&ruled)
-                .await
-                .expect("Load current anchor failed");
-            let staged = lore_revision::instance::load_staged_revision(&ruled)
-                .await
-                .expect("Load staged anchor failed")
-                .expect("Dirty should have anchored a staged state");
+        let (current, _) = lore_revision::instance::load_current_anchor_boxed(&ruled)
+            .await
+            .expect("Load current anchor failed");
+        let staged = lore_revision::instance::load_staged_revision(&ruled)
+            .await
+            .expect("Load staged anchor failed")
+            .expect("Dirty should have anchored a staged state");
 
-            let rebased =
-                lore_revision::state::rebase_staged_state(ruled.clone(), staged, current, false)
-                    .await
-                    .expect("Rebase failed")
-                    .expect("The dirty tracked file should produce a rebased state");
-            let rebased = State::deserialize(ruled.clone(), rebased)
+        let rebased =
+            lore_revision::state::rebase_staged_state(ruled.clone(), staged, current, false)
                 .await
-                .expect("Deserialize rebased state failed");
-            let edit = rebased
-                .find_node(ruled.clone(), "bin/edit.txt")
-                .await
-                .expect("The rebased state holds bin/edit.txt");
-            assert!(
-                edit.is_dirty_modify(),
-                "bin/edit.txt should be dirty in the rebased state"
-            );
-            let new = rebased.find_node(ruled.clone(), "bin/new.txt").await.ok();
-            assert!(
-                new.is_none_or(|node| !node.is_dirty_add()),
-                "the untracked bin/new.txt was carried past the ignore rule: {new:?}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+                .expect("Rebase failed")
+                .expect("The dirty tracked file should produce a rebased state");
+        let rebased = State::deserialize(ruled.clone(), rebased)
+            .await
+            .expect("Deserialize rebased state failed");
+        let edit = rebased
+            .find_node(ruled.clone(), "bin/edit.txt")
+            .await
+            .expect("The rebased state holds bin/edit.txt");
+        assert!(
+            edit.is_dirty_modify(),
+            "bin/edit.txt should be dirty in the rebased state"
+        );
+        let new = rebased.find_node(ruled.clone(), "bin/new.txt").await.ok();
+        assert!(
+            new.is_none_or(|node| !node.is_dirty_add()),
+            "the untracked bin/new.txt was carried past the ignore rule: {new:?}"
+        );
+    }))
+    .await;
 }
 
 /// What a directory holds before `lore dirty move` moves it from `d` to `e`.
@@ -7620,22 +7430,19 @@ impl MovedDirectory {
 /// it that moves with it, as it reports each file below it, with or without a scan.
 #[tokio::test]
 async fn a_status_reports_a_dirty_moved_directory_as_a_move() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            for moved in MovedDirectory::ALL {
-                let (repository, _tempdir) = moved.dirty_moved().await;
-                for scan in [false, true] {
-                    assert_eq!(
-                        status_reported(&repository, None, scan).await,
-                        moved.reported(),
-                        "{moved:?}, scan {scan}"
-                    );
-                }
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        for moved in MovedDirectory::ALL {
+            let (repository, _tempdir) = moved.dirty_moved().await;
+            for scan in [false, true] {
+                assert_eq!(
+                    status_reported(&repository, None, scan).await,
+                    moved.reported(),
+                    "{moved:?}, scan {scan}"
+                );
             }
-        }))
-        .await
-        .expect("Test task failed");
+        }
+    }))
+    .await;
 }
 
 /// A status after a stage of the whole tree reports a directory `lore dirty move` moved, empty,
@@ -7643,23 +7450,20 @@ async fn a_status_reports_a_dirty_moved_directory_as_a_move() {
 /// with it, as a status reports a directory's move `lore stage move` staged.
 #[tokio::test]
 async fn a_status_reports_a_staged_dirty_moved_directory_as_a_staged_move() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            for moved in MovedDirectory::ALL {
-                let (repository, tempdir) = moved.dirty_moved().await;
-                stage_paths(&repository, &tempdir, &["."], false, false).await;
-                for scan in [false, true] {
-                    assert_eq!(
-                        status_reported(&repository, None, scan).await,
-                        [("V d -> e/".to_string(), true)],
-                        "{moved:?}, scan {scan}"
-                    );
-                }
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        for moved in MovedDirectory::ALL {
+            let (repository, tempdir) = moved.dirty_moved().await;
+            stage_paths(&repository, &tempdir, &["."], false, false).await;
+            for scan in [false, true] {
+                assert_eq!(
+                    status_reported(&repository, None, scan).await,
+                    [("V d -> e/".to_string(), true)],
+                    "{moved:?}, scan {scan}"
+                );
             }
-        }))
-        .await
-        .expect("Test task failed");
+        }
+    }))
+    .await;
 }
 
 /// A dirty copy into a directory the ignore file names marks a new node, which the tree does
@@ -7670,61 +7474,56 @@ async fn a_status_reports_a_staged_dirty_moved_directory_as_a_staged_move() {
 #[tokio::test]
 async fn a_dirty_copy_into_an_ignored_directory_stays_ignored_and_a_dirty_move_does_not() {
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, _, tempdir) = ignoring_repository(
-                &[
-                    "bin/keep.txt",
-                    "copied.txt",
-                    "moved.txt",
-                    "plain/keep.txt",
-                    "other.txt",
-                ],
-                "bin/\n",
-            )
-            .await;
-            let root = tempdir.to_path_buf();
-            std::fs::copy(root.join("copied.txt"), root.join("bin/copy.txt")).expect("Copy failed");
-            std::fs::rename(root.join("moved.txt"), root.join("bin/moved.txt"))
-                .expect("Move failed");
-            let at = |path: &str| root.join(path).to_string_lossy().into_owned();
-            std::fs::copy(root.join("copied.txt"), root.join("plain/copy.txt"))
-                .expect("Copy failed");
-            for to in ["bin/copy.txt", "plain/copy.txt"] {
-                file::dirty::dirty_copy(ruled.clone(), at("copied.txt"), at(to))
-                    .await
-                    .expect("Dirty copy failed");
-            }
-            file::dirty::dirty_move(ruled.clone(), at("moved.txt"), at("bin/moved.txt"))
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, _, tempdir) = ignoring_repository(
+            &[
+                "bin/keep.txt",
+                "copied.txt",
+                "moved.txt",
+                "plain/keep.txt",
+                "other.txt",
+            ],
+            "bin/\n",
+        )
+        .await;
+        let root = tempdir.to_path_buf();
+        std::fs::copy(root.join("copied.txt"), root.join("bin/copy.txt")).expect("Copy failed");
+        std::fs::rename(root.join("moved.txt"), root.join("bin/moved.txt")).expect("Move failed");
+        let at = |path: &str| root.join(path).to_string_lossy().into_owned();
+        std::fs::copy(root.join("copied.txt"), root.join("plain/copy.txt")).expect("Copy failed");
+        for to in ["bin/copy.txt", "plain/copy.txt"] {
+            file::dirty::dirty_copy(ruled.clone(), at("copied.txt"), at(to))
                 .await
-                .expect("Dirty move failed");
+                .expect("Dirty copy failed");
+        }
+        file::dirty::dirty_move(ruled.clone(), at("moved.txt"), at("bin/moved.txt"))
+            .await
+            .expect("Dirty move failed");
 
-            std::fs::rename(root.join("other.txt"), root.join("plain/other.txt"))
-                .expect("Move failed");
-            file::dirty::dirty_move(ruled.clone(), at("other.txt"), at("plain/other.txt"))
-                .await
-                .expect("Dirty move failed");
-            let reported = |staged: bool| {
-                vec![
-                    ("A plain/copy.txt".to_string(), staged),
-                    ("V moved.txt -> bin/moved.txt".to_string(), staged),
-                    ("V other.txt -> plain/other.txt".to_string(), staged),
-                ]
-            };
-            assert_eq!(
-                status_reported(&ruled, None, false).await,
-                reported(false),
-                "status reported the copy into the ignored directory, or missed a move"
-            );
-            stage_paths(&ruled, &root, &["."], false, false).await;
-            assert_eq!(
-                status_reported(&ruled, None, false).await,
-                reported(true),
-                "stage staged the copy into the ignored directory, or treated the moves apart"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        std::fs::rename(root.join("other.txt"), root.join("plain/other.txt")).expect("Move failed");
+        file::dirty::dirty_move(ruled.clone(), at("other.txt"), at("plain/other.txt"))
+            .await
+            .expect("Dirty move failed");
+        let reported = |staged: bool| {
+            vec![
+                ("A plain/copy.txt".to_string(), staged),
+                ("V moved.txt -> bin/moved.txt".to_string(), staged),
+                ("V other.txt -> plain/other.txt".to_string(), staged),
+            ]
+        };
+        assert_eq!(
+            status_reported(&ruled, None, false).await,
+            reported(false),
+            "status reported the copy into the ignored directory, or missed a move"
+        );
+        stage_paths(&ruled, &root, &["."], false, false).await;
+        assert_eq!(
+            status_reported(&ruled, None, false).await,
+            reported(true),
+            "stage staged the copy into the ignored directory, or treated the moves apart"
+        );
+    }))
+    .await;
 }
 
 /// A forced dirty mark of a new file below a new directory the ignore file names leaves both
@@ -7734,48 +7533,45 @@ async fn a_dirty_copy_into_an_ignored_directory_stays_ignored_and_a_dirty_move_d
 /// tree holds there too.
 #[tokio::test]
 async fn a_forced_dirty_add_below_a_new_ignored_directory_stays_ignored() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, _, tempdir) = ignoring_repository(&[], "build/\n").await;
-            let root = tempdir.to_path_buf();
-            for path in ["build/new.log", "plain/new.txt", "plain/other.txt"] {
-                std::fs::create_dir_all(root.join(path).parent().expect("A parent"))
-                    .expect("Create directory failed");
-                test_file_write(root.join(path).as_path(), path.as_bytes());
-            }
-            LORE_CONTEXT
-                .scope(
-                    forced_execution(),
-                    file::dirty::dirty(
-                        ruled.clone(),
-                        path_arguments(&root, &["build/new.log", "plain/new.txt"]),
-                    ),
-                )
-                .await
-                .expect("Forced dirty failed");
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, _, tempdir) = ignoring_repository(&[], "build/\n").await;
+        let root = tempdir.to_path_buf();
+        for path in ["build/new.log", "plain/new.txt", "plain/other.txt"] {
+            std::fs::create_dir_all(root.join(path).parent().expect("A parent"))
+                .expect("Create directory failed");
+            test_file_write(root.join(path).as_path(), path.as_bytes());
+        }
+        LORE_CONTEXT
+            .scope(
+                forced_execution(),
+                file::dirty::dirty(
+                    ruled.clone(),
+                    path_arguments(&root, &["build/new.log", "plain/new.txt"]),
+                ),
+            )
+            .await
+            .expect("Forced dirty failed");
 
-            assert_eq!(
-                status_reported(&ruled, None, false).await,
-                [
-                    ("A plain/".to_string(), false),
-                    ("A plain/new.txt".to_string(), false)
-                ],
-                "status reported the ignored directory or missed the marked file"
-            );
+        assert_eq!(
+            status_reported(&ruled, None, false).await,
+            [
+                ("A plain/".to_string(), false),
+                ("A plain/new.txt".to_string(), false)
+            ],
+            "status reported the ignored directory or missed the marked file"
+        );
 
-            stage_paths(&ruled, &root, &["."], false, false).await;
-            assert_eq!(
-                status_reported(&ruled, None, false).await,
-                [
-                    ("A plain/".to_string(), true),
-                    ("A plain/new.txt".to_string(), true)
-                ],
-                "stage staged the ignored directory or the unmarked file"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        stage_paths(&ruled, &root, &["."], false, false).await;
+        assert_eq!(
+            status_reported(&ruled, None, false).await,
+            [
+                ("A plain/".to_string(), true),
+                ("A plain/new.txt".to_string(), true)
+            ],
+            "stage staged the ignored directory or the unmarked file"
+        );
+    }))
+    .await;
 }
 
 /// A commit of another file carries a dirty mark on a committed file below a directory an
@@ -7783,46 +7579,43 @@ async fn a_forced_dirty_add_below_a_new_ignored_directory_stays_ignored() {
 /// commit.
 #[tokio::test]
 async fn a_commit_carries_a_dirty_tracked_file_an_ignore_rule_names() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, _, tempdir) =
-                ignoring_repository(&["bin/edit.txt", "keep.txt"], "bin/\n").await;
-            let root = tempdir.to_path_buf();
-            test_file_write(root.join("bin/edit.txt").as_path(), b"edited");
-            file::dirty::dirty(ruled.clone(), path_arguments(&root, &["bin/edit.txt"]))
-                .await
-                .expect("Dirty failed");
-            test_file_write(root.join("keep.txt").as_path(), b"changed");
-            stage_paths(&ruled, &root, &["keep.txt"], true, false).await;
-            commit::commit_boxed(
-                ruled.clone(),
-                ruled
-                    .try_write_token()
-                    .expect("The repository was opened for writing"),
-                CommitOptions::new("Commit keep.txt".to_string()),
-            )
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, _, tempdir) =
+            ignoring_repository(&["bin/edit.txt", "keep.txt"], "bin/\n").await;
+        let root = tempdir.to_path_buf();
+        test_file_write(root.join("bin/edit.txt").as_path(), b"edited");
+        file::dirty::dirty(ruled.clone(), path_arguments(&root, &["bin/edit.txt"]))
             .await
-            .expect("Commit failed");
-
-            let staged = lore_revision::instance::load_staged_revision(&ruled)
-                .await
-                .expect("Load staged anchor failed")
-                .expect("The commit should leave the dirty mark staged-anchored");
-            let staged = State::deserialize(ruled.clone(), staged)
-                .await
-                .expect("Deserialize staged state failed");
-            let edit = staged
-                .find_node(ruled.clone(), "bin/edit.txt")
-                .await
-                .expect("The staged state holds bin/edit.txt");
-            assert!(
-                edit.is_dirty_modify(),
-                "bin/edit.txt should stay dirty after the commit"
-            );
-        }))
+            .expect("Dirty failed");
+        test_file_write(root.join("keep.txt").as_path(), b"changed");
+        stage_paths(&ruled, &root, &["keep.txt"], true, false).await;
+        commit::commit_boxed(
+            ruled.clone(),
+            ruled
+                .try_write_token()
+                .expect("The repository was opened for writing"),
+            CommitOptions::new("Commit keep.txt".to_string()),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Commit failed");
+
+        let staged = lore_revision::instance::load_staged_revision(&ruled)
+            .await
+            .expect("Load staged anchor failed")
+            .expect("The commit should leave the dirty mark staged-anchored");
+        let staged = State::deserialize(ruled.clone(), staged)
+            .await
+            .expect("Deserialize staged state failed");
+        let edit = staged
+            .find_node(ruled.clone(), "bin/edit.txt")
+            .await
+            .expect("The staged state holds bin/edit.txt");
+        assert!(
+            edit.is_dirty_modify(),
+            "bin/edit.txt should stay dirty after the commit"
+        );
+    }))
+    .await;
 }
 
 /// A dirty mark of a tracked directory the ignore file names marks the tracked files below it,
@@ -7894,46 +7687,44 @@ async fn a_dirty_mark_and_a_stage_of_a_directory_the_ignore_file_names_take_what
 #[tokio::test]
 async fn status_lists_a_forced_add_and_moves_into_and_out_of_an_ignored_directory() {
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, _, tempdir) =
-                ignoring_repository(&["bin/out.txt", "src/into.txt"], "bin/\n").await;
-            let root = tempdir.to_path_buf();
-            test_file_write(root.join("bin/new.txt").as_path(), b"new");
-            stage_paths(&ruled, &root, &["bin/new.txt"], true, true).await;
-            for (from, to) in [
-                ("src/into.txt", "bin/into.txt"),
-                ("bin/out.txt", "src/out.txt"),
-            ] {
-                std::fs::rename(root.join(from), root.join(to)).expect("Rename failed");
-                LORE_CONTEXT
-                    .scope(
-                        forced_execution(),
-                        file::stage::stage_move(
-                            ruled.clone(),
-                            ruled
-                                .try_write_token()
-                                .expect("The repository was opened for writing"),
-                            root.join(from).to_string_lossy().into_owned(),
-                            root.join(to).to_string_lossy().into_owned(),
-                            StageOptions::default(),
-                        ),
-                    )
-                    .await
-                    .expect("Stage move failed");
-            }
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, _, tempdir) =
+            ignoring_repository(&["bin/out.txt", "src/into.txt"], "bin/\n").await;
+        let root = tempdir.to_path_buf();
+        test_file_write(root.join("bin/new.txt").as_path(), b"new");
+        stage_paths(&ruled, &root, &["bin/new.txt"], true, true).await;
+        for (from, to) in [
+            ("src/into.txt", "bin/into.txt"),
+            ("bin/out.txt", "src/out.txt"),
+        ] {
+            std::fs::rename(root.join(from), root.join(to)).expect("Rename failed");
+            LORE_CONTEXT
+                .scope(
+                    forced_execution(),
+                    file::stage::stage_move(
+                        ruled.clone(),
+                        ruled
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        root.join(from).to_string_lossy().into_owned(),
+                        root.join(to).to_string_lossy().into_owned(),
+                        StageOptions::default(),
+                    ),
+                )
+                .await
+                .expect("Stage move failed");
+        }
 
-            assert_eq!(
-                status_reported(&ruled, None, false).await,
-                vec![
-                    ("A bin/new.txt".to_string(), true),
-                    ("V bin/out.txt -> src/out.txt".to_string(), true),
-                    ("V src/into.txt -> bin/into.txt".to_string(), true),
-                ]
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            status_reported(&ruled, None, false).await,
+            vec![
+                ("A bin/new.txt".to_string(), true),
+                ("V bin/out.txt -> src/out.txt".to_string(), true),
+                ("V src/into.txt -> bin/into.txt".to_string(), true),
+            ]
+        );
+    }))
+    .await;
 }
 
 /// Status lists a forced delete of a directory an ignore rule names as it lists the delete
@@ -7941,112 +7732,107 @@ async fn status_lists_a_forced_add_and_moves_into_and_out_of_an_ignored_director
 #[tokio::test]
 async fn status_lists_a_forced_delete_of_an_ignored_directory() {
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, unruled, tempdir) =
-                ignoring_repository(&["gen/a.txt", "gen/b.txt"], "gen/\n").await;
-            let root = tempdir.to_path_buf();
-            std::fs::remove_dir_all(root.join("gen")).expect("Remove failed");
-            stage_paths(&ruled, &root, &["gen"], true, true).await;
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, unruled, tempdir) =
+            ignoring_repository(&["gen/a.txt", "gen/b.txt"], "gen/\n").await;
+        let root = tempdir.to_path_buf();
+        std::fs::remove_dir_all(root.join("gen")).expect("Remove failed");
+        stage_paths(&ruled, &root, &["gen"], true, true).await;
 
-            let reported = status_reported(&ruled, None, false).await;
-            assert_eq!(reported, status_reported(&unruled, None, false).await);
-            assert_eq!(reported, vec![("D gen/".to_string(), true)]);
-            assert_eq!(
-                staged_walk(&ruled, lore_revision::filter::FilterMode::TRACKED)
-                    .await
-                    .0,
-                vec![("D".to_string(), "gen".to_string())]
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let reported = status_reported(&ruled, None, false).await;
+        assert_eq!(reported, status_reported(&unruled, None, false).await);
+        assert_eq!(reported, vec![("D gen/".to_string(), true)]);
+        assert_eq!(
+            staged_walk(&ruled, lore_revision::filter::FilterMode::TRACKED)
+                .await
+                .0,
+            vec![("D".to_string(), "gen".to_string())]
+        );
+    }))
+    .await;
 }
 
 /// A merge stages a conflict on a path an ignore rule matches, and status lists it
 /// unresolved.
 #[tokio::test]
 async fn status_lists_a_merge_conflict_on_an_ignored_path() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, _, tempdir) = ignoring_repository(&["bin/conflict.txt"], "bin/\n").await;
-            let root = tempdir.to_path_buf();
-            let token = ruled
-                .try_write_token()
-                .expect("The repository was opened for writing");
-            let commit_edit = async |content: &[u8]| {
-                test_file_write(root.join("bin/conflict.txt").as_path(), content);
-                stage_paths(&ruled, &root, &["bin/conflict.txt"], true, true).await;
-                commit::commit_boxed(ruled.clone(), token, CommitOptions::new(String::new()))
-                    .await
-                    .expect("Commit failed");
-            };
-
-            let (base, main) = lore_revision::instance::load_current_anchor_boxed(&ruled)
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, _, tempdir) = ignoring_repository(&["bin/conflict.txt"], "bin/\n").await;
+        let root = tempdir.to_path_buf();
+        let token = ruled
+            .try_write_token()
+            .expect("The repository was opened for writing");
+        let commit_edit = async |content: &[u8]| {
+            test_file_write(root.join("bin/conflict.txt").as_path(), content);
+            stage_paths(&ruled, &root, &["bin/conflict.txt"], true, true).await;
+            commit::commit_boxed(ruled.clone(), token, CommitOptions::new(String::new()))
                 .await
-                .expect("Anchor load failed");
-            lore_revision::branch::create::create(
-                ruled.clone(),
-                token,
-                "feature".to_string(),
-                None,
-                String::new(),
-                None,
-                false,
-            )
+                .expect("Commit failed");
+        };
+
+        let (base, main) = lore_revision::instance::load_current_anchor_boxed(&ruled)
             .await
-            .expect("Branch create failed");
-            let (_, feature) = lore_revision::instance::load_current_anchor_boxed(&ruled)
-                .await
-                .expect("Anchor load failed");
-            commit_edit(b"feature").await;
-            lore_revision::instance::store_current_anchor_branch(&ruled, main)
-                .await
-                .expect("Anchor store failed");
-            lore_revision::instance::store_current_anchor(&ruled, base)
-                .await
-                .expect("Anchor store failed");
-            commit_edit(b"main").await;
-
-            let offline = Arc::new(
-                lore_revision::interface::ExecutionContext::new_client_with_user_id(
-                    lore_revision::interface::LoreGlobalArgs::default().set_offline(),
-                    lore_revision::relay::EventDispatcher::no_dispatch(),
-                    "test-user".to_string(),
-                ),
-            );
-            let merged = LORE_CONTEXT
-                .scope(
-                    offline,
-                    Box::pin(lore_revision::branch::merge::merge_start(
-                        ruled.clone(),
-                        token,
-                        feature,
-                        lore_revision::branch::merge::MergeStartOptions {
-                            message: String::new(),
-                            link_messages: std::collections::HashMap::new(),
-                            no_commit: false,
-                            scope: lore_revision::branch::merge::MergeScope::MainOnly,
-                            inherit_metadata: Default::default(),
-                            metadata: Default::default(),
-                        },
-                    )),
-                )
-                .await;
-
-            merged.expect("Merge failed");
-            let (_, staged, _) = State::deserialize_current_and_staged(ruled.clone())
-                .await
-                .expect("Deserialize failed");
-            assert!(staged.expect("The merge staged its result").is_conflict());
-            assert_eq!(
-                status_reported(&ruled, None, false).await,
-                vec![("M bin/conflict.txt!".to_string(), true)]
-            );
-        }))
+            .expect("Anchor load failed");
+        lore_revision::branch::create::create(
+            ruled.clone(),
+            token,
+            "feature".to_string(),
+            None,
+            String::new(),
+            None,
+            false,
+        )
         .await
-        .expect("Test task failed");
+        .expect("Branch create failed");
+        let (_, feature) = lore_revision::instance::load_current_anchor_boxed(&ruled)
+            .await
+            .expect("Anchor load failed");
+        commit_edit(b"feature").await;
+        lore_revision::instance::store_current_anchor_branch(&ruled, main)
+            .await
+            .expect("Anchor store failed");
+        lore_revision::instance::store_current_anchor(&ruled, base)
+            .await
+            .expect("Anchor store failed");
+        commit_edit(b"main").await;
+
+        let offline = Arc::new(
+            lore_revision::interface::ExecutionContext::new_client_with_user_id(
+                lore_revision::interface::LoreGlobalArgs::default().set_offline(),
+                lore_revision::relay::EventDispatcher::no_dispatch(),
+                "test-user".to_string(),
+            ),
+        );
+        let merged = LORE_CONTEXT
+            .scope(
+                offline,
+                Box::pin(lore_revision::branch::merge::merge_start(
+                    ruled.clone(),
+                    token,
+                    feature,
+                    lore_revision::branch::merge::MergeStartOptions {
+                        message: String::new(),
+                        link_messages: std::collections::HashMap::new(),
+                        no_commit: false,
+                        scope: lore_revision::branch::merge::MergeScope::MainOnly,
+                        inherit_metadata: Default::default(),
+                        metadata: Default::default(),
+                    },
+                )),
+            )
+            .await;
+
+        merged.expect("Merge failed");
+        let (_, staged, _) = State::deserialize_current_and_staged(ruled.clone())
+            .await
+            .expect("Deserialize failed");
+        assert!(staged.expect("The merge staged its result").is_conflict());
+        assert_eq!(
+            status_reported(&ruled, None, false).await,
+            vec![("M bin/conflict.txt!".to_string(), true)]
+        );
+    }))
+    .await;
 }
 
 /// The comparison status runs against the staged state enters a directory an ignore rule
@@ -8056,42 +7842,40 @@ async fn status_lists_a_merge_conflict_on_an_ignored_path() {
 #[tokio::test]
 async fn the_staged_comparison_enters_an_ignored_directory_only_along_its_changes() {
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, _, tempdir) = ignoring_repository(
-                &["gen/a/f.txt", "gen/b/f.txt", "gen/c/f.txt", "keep.txt"],
-                "gen/
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, _, tempdir) = ignoring_repository(
+            &["gen/a/f.txt", "gen/b/f.txt", "gen/c/f.txt", "keep.txt"],
+            "gen/
 ",
-            )
-            .await;
-            let root = tempdir.to_path_buf();
-            test_file_write(root.join("keep.txt").as_path(), b"edited");
-            stage_paths(&ruled, &root, &["keep.txt"], true, false).await;
-            std::fs::remove_dir_all(root.join("gen/a")).expect("Remove failed");
-            test_file_write(root.join("gen/b/f.txt").as_path(), b"edited");
-            file::dirty::dirty(
-                ruled.clone(),
-                path_arguments(&root, &["gen/a", "gen/b/f.txt"]),
-            )
-            .await
-            .expect("Dirty failed");
-
-            // A deleted directory is listed whole: its files are judged by their own flags in
-            // the current tree, which carries none, so the rule leaves them out of the list.
-            let (found, entered) =
-                staged_walk(&ruled, lore_revision::filter::FilterMode::TRACKED).await;
-            assert_eq!(
-                found,
-                [("D", "gen/a"), ("M", "gen/b/f.txt"), ("M", "keep.txt")]
-                    .map(|(action, path)| (action.to_string(), path.to_string()))
-                    .to_vec()
-            );
-            // The root, gen and gen/b: gen/a is listed as deleted without being entered, and
-            // gen/c holds nothing changed.
-            assert_eq!(entered, 3);
-        }))
+        )
+        .await;
+        let root = tempdir.to_path_buf();
+        test_file_write(root.join("keep.txt").as_path(), b"edited");
+        stage_paths(&ruled, &root, &["keep.txt"], true, false).await;
+        std::fs::remove_dir_all(root.join("gen/a")).expect("Remove failed");
+        test_file_write(root.join("gen/b/f.txt").as_path(), b"edited");
+        file::dirty::dirty(
+            ruled.clone(),
+            path_arguments(&root, &["gen/a", "gen/b/f.txt"]),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Dirty failed");
+
+        // A deleted directory is listed whole: its files are judged by their own flags in
+        // the current tree, which carries none, so the rule leaves them out of the list.
+        let (found, entered) =
+            staged_walk(&ruled, lore_revision::filter::FilterMode::TRACKED).await;
+        assert_eq!(
+            found,
+            [("D", "gen/a"), ("M", "gen/b/f.txt"), ("M", "keep.txt")]
+                .map(|(action, path)| (action.to_string(), path.to_string()))
+                .to_vec()
+        );
+        // The root, gen and gen/b: gen/a is listed as deleted without being entered, and
+        // gen/c holds nothing changed.
+        assert_eq!(entered, 3);
+    }))
+    .await;
 }
 
 /// Status lists a forced change of a file to a directory below a directory an ignore rule
@@ -8099,54 +7883,49 @@ async fn the_staged_comparison_enters_an_ignored_directory_only_along_its_change
 #[tokio::test]
 async fn status_lists_a_forced_type_change_below_an_ignored_directory() {
     #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, unruled, tempdir) = ignoring_repository(&["bin/thing"], "bin/\n").await;
-            let root = tempdir.to_path_buf();
-            std::fs::remove_file(root.join("bin/thing")).expect("Remove failed");
-            std::fs::create_dir_all(root.join("bin/thing")).expect("Create directory failed");
-            test_file_write(root.join("bin/thing/inner.txt").as_path(), b"inner");
-            stage_paths(&ruled, &root, &["bin/thing"], true, true).await;
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, unruled, tempdir) = ignoring_repository(&["bin/thing"], "bin/\n").await;
+        let root = tempdir.to_path_buf();
+        std::fs::remove_file(root.join("bin/thing")).expect("Remove failed");
+        std::fs::create_dir_all(root.join("bin/thing")).expect("Create directory failed");
+        test_file_write(root.join("bin/thing/inner.txt").as_path(), b"inner");
+        stage_paths(&ruled, &root, &["bin/thing"], true, true).await;
 
-            let reported = status_reported(&ruled, None, false).await;
-            assert_eq!(reported, status_reported(&unruled, None, false).await);
-            assert!(!reported.is_empty());
-        }))
-        .await
-        .expect("Test task failed");
+        let reported = status_reported(&ruled, None, false).await;
+        assert_eq!(reported, status_reported(&unruled, None, false).await);
+        assert!(!reported.is_empty());
+    }))
+    .await;
 }
 
 /// Unstaging a path takes back a staged change to it that an ignore rule matches, which
 /// status lists. The edit stays in the working tree, so the file is still listed, unstaged.
 #[tokio::test]
 async fn unstage_takes_back_a_staged_change_below_an_ignored_directory() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-            let (ruled, _, tempdir) = ignoring_repository(&["bin/sub/a.txt"], "bin/\n").await;
-            let root = tempdir.to_path_buf();
-            test_file_write(root.join("bin/sub/a.txt").as_path(), b"edited");
-            stage_paths(&ruled, &root, &["bin/sub/a.txt"], true, true).await;
-            assert_eq!(
-                status_reported(&ruled, None, false).await,
-                vec![("M bin/sub/a.txt".to_string(), true)]
-            );
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+        let (ruled, _, tempdir) = ignoring_repository(&["bin/sub/a.txt"], "bin/\n").await;
+        let root = tempdir.to_path_buf();
+        test_file_write(root.join("bin/sub/a.txt").as_path(), b"edited");
+        stage_paths(&ruled, &root, &["bin/sub/a.txt"], true, true).await;
+        assert_eq!(
+            status_reported(&ruled, None, false).await,
+            vec![("M bin/sub/a.txt".to_string(), true)]
+        );
 
-            file::unstage::unstage(
-                ruled.clone(),
-                ruled
-                    .try_write_token()
-                    .expect("The repository was opened for writing"),
-                path_arguments(&root, &["bin/sub/a.txt"]),
-                file::unstage::UnstageOptions::default(),
-            )
-            .await
-            .expect("Unstage failed");
-            assert_eq!(
-                status_reported(&ruled, None, false).await,
-                vec![("M bin/sub/a.txt".to_string(), false)]
-            );
-        }))
+        file::unstage::unstage(
+            ruled.clone(),
+            ruled
+                .try_write_token()
+                .expect("The repository was opened for writing"),
+            path_arguments(&root, &["bin/sub/a.txt"]),
+            file::unstage::UnstageOptions::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Unstage failed");
+        assert_eq!(
+            status_reported(&ruled, None, false).await,
+            vec![("M bin/sub/a.txt".to_string(), false)]
+        );
+    }))
+    .await;
 }

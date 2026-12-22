@@ -21,7 +21,6 @@ use lore_revision::interface::LoreString;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::LORE_CONTEXT;
 use lore_revision::lore::RepositoryId;
-use lore_revision::lore::runtime;
 use lore_revision::metadata;
 use lore_revision::metadata::Metadata;
 use lore_revision::metadata::MetadataEntries;
@@ -357,35 +356,33 @@ impl Fixture {
 async fn a_merge_does_not_inherit_the_source_revision_attribution() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let merged = Box::pin(merge_scenario(MetadataInherit::default())).await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let merged = Box::pin(merge_scenario(MetadataInherit::default())).await;
 
-            assert_eq!(
-                string_key(&merged, metadata::MESSAGE).as_deref(),
-                Some(MERGE_MESSAGE),
-                "the merge revision must carry its own metadata"
+        assert_eq!(
+            string_key(&merged, metadata::MESSAGE).as_deref(),
+            Some(MERGE_MESSAGE),
+            "the merge revision must carry its own metadata"
+        );
+        assert_eq!(
+            string_key(&merged, metadata::MERGED_BY).as_deref(),
+            Some(OPERATOR),
+            "a merge records the operator as merger"
+        );
+        assert_eq!(
+            string_key(&merged, metadata::CREATED_BY).as_deref(),
+            Some(OPERATOR),
+            "an uncarried created-by falls to the committer"
+        );
+        for (key, value) in SOURCE_KEYS {
+            assert_ne!(
+                string_key(&merged, key).as_deref(),
+                Some(value),
+                "{key} must not be carried by an inherit list that names nothing"
             );
-            assert_eq!(
-                string_key(&merged, metadata::MERGED_BY).as_deref(),
-                Some(OPERATOR),
-                "a merge records the operator as merger"
-            );
-            assert_eq!(
-                string_key(&merged, metadata::CREATED_BY).as_deref(),
-                Some(OPERATOR),
-                "an uncarried created-by falls to the committer"
-            );
-            for (key, value) in SOURCE_KEYS {
-                assert_ne!(
-                    string_key(&merged, key).as_deref(),
-                    Some(value),
-                    "{key} must not be carried by an inherit list that names nothing"
-                );
-            }
-        }))
-        .await
-        .expect("test task panicked");
+        }
+    }))
+    .await;
 }
 
 /// A named key reaches the merge revision. Everything unnamed is dropped,
@@ -394,31 +391,29 @@ async fn a_merge_does_not_inherit_the_source_revision_attribution() {
 async fn a_merge_carries_only_the_keys_the_caller_names() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let merged = Box::pin(merge_scenario(MetadataInherit::from_keys([
-                metadata::CHANGE_REQUEST,
-            ])))
-            .await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let merged = Box::pin(merge_scenario(MetadataInherit::from_keys([
+            metadata::CHANGE_REQUEST,
+        ])))
+        .await;
 
-            assert_eq!(
-                string_key(&merged, metadata::CHANGE_REQUEST).as_deref(),
-                Some("CR-1234"),
-                "a named key must reach the merge revision"
-            );
-            assert_eq!(
-                string_key(&merged, THIRD_PARTY),
-                None,
-                "an unnamed third-party key must not be carried"
-            );
-            assert_eq!(
-                string_key(&merged, metadata::REVIEWED_BY),
-                None,
-                "an unnamed lore key must not be carried either"
-            );
-        }))
-        .await
-        .expect("test task panicked");
+        assert_eq!(
+            string_key(&merged, metadata::CHANGE_REQUEST).as_deref(),
+            Some("CR-1234"),
+            "a named key must reach the merge revision"
+        );
+        assert_eq!(
+            string_key(&merged, THIRD_PARTY),
+            None,
+            "an unnamed third-party key must not be carried"
+        );
+        assert_eq!(
+            string_key(&merged, metadata::REVIEWED_BY),
+            None,
+            "an unnamed lore key must not be carried either"
+        );
+    }))
+    .await;
 }
 
 /// The sentinel carries keys lore does not know, and is still bounded by
@@ -427,33 +422,31 @@ async fn a_merge_carries_only_the_keys_the_caller_names() {
 async fn the_sentinel_carries_third_party_keys_but_never_attribution() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let merged = Box::pin(merge_scenario(MetadataInherit::All)).await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let merged = Box::pin(merge_scenario(MetadataInherit::All)).await;
 
-            assert_eq!(
-                string_key(&merged, THIRD_PARTY).as_deref(),
-                Some("green"),
-                "the sentinel must carry a third-party key"
-            );
-            assert_eq!(
-                string_key(&merged, metadata::CHANGE_REQUEST).as_deref(),
-                Some("CR-1234"),
-                "the sentinel must carry the change request"
-            );
-            assert_ne!(
-                string_key(&merged, metadata::MERGED_BY).as_deref(),
-                Some("source.merger"),
-                "the sentinel must not forward the source revision's merger"
-            );
-            assert_eq!(
-                string_key(&merged, metadata::FAST_FORWARD_MERGE),
-                None,
-                "the sentinel must not forward a claim about another revision"
-            );
-        }))
-        .await
-        .expect("test task panicked");
+        assert_eq!(
+            string_key(&merged, THIRD_PARTY).as_deref(),
+            Some("green"),
+            "the sentinel must carry a third-party key"
+        );
+        assert_eq!(
+            string_key(&merged, metadata::CHANGE_REQUEST).as_deref(),
+            Some("CR-1234"),
+            "the sentinel must carry the change request"
+        );
+        assert_ne!(
+            string_key(&merged, metadata::MERGED_BY).as_deref(),
+            Some("source.merger"),
+            "the sentinel must not forward the source revision's merger"
+        );
+        assert_eq!(
+            string_key(&merged, metadata::FAST_FORWARD_MERGE),
+            None,
+            "the sentinel must not forward a claim about another revision"
+        );
+    }))
+    .await;
 }
 
 /// `created-by` names the origin of the work rather than the operation, so
@@ -462,21 +455,19 @@ async fn the_sentinel_carries_third_party_keys_but_never_attribution() {
 async fn an_inherited_created_by_survives_the_commit() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let merged = Box::pin(merge_scenario(MetadataInherit::from_keys([
-                metadata::CREATED_BY,
-            ])))
-            .await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let merged = Box::pin(merge_scenario(MetadataInherit::from_keys([
+            metadata::CREATED_BY,
+        ])))
+        .await;
 
-            assert_eq!(
-                string_key(&merged, metadata::CREATED_BY).as_deref(),
-                Some("source.author"),
-                "a carried created-by must not be replaced by the committer"
-            );
-        }))
-        .await
-        .expect("test task panicked");
+        assert_eq!(
+            string_key(&merged, metadata::CREATED_BY).as_deref(),
+            Some("source.author"),
+            "a carried created-by must not be replaced by the committer"
+        );
+    }))
+    .await;
 }
 
 /// A cherry-pick reaches the same filter, and records `cherry-picked-from`
@@ -485,63 +476,61 @@ async fn an_inherited_created_by_survives_the_commit() {
 async fn a_cherry_pick_does_not_inherit_the_source_revision_attribution() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
 
-            fixture.write_file("base.txt", b"base\n");
-            let base_revision = fixture.stage_and_commit("base").await;
-            let main_branch = fixture.main_branch_id;
+        fixture.write_file("base.txt", b"base\n");
+        let base_revision = fixture.stage_and_commit("base").await;
+        let main_branch = fixture.main_branch_id;
 
-            let _feature_branch = fixture.create_branch("feature").await;
-            fixture.write_file("feature.txt", b"feature\n");
-            fixture.stage_all().await;
-            fixture.set_source_metadata().await;
-            let feature_revision = fixture.commit("feature work").await;
+        let _feature_branch = fixture.create_branch("feature").await;
+        fixture.write_file("feature.txt", b"feature\n");
+        fixture.stage_all().await;
+        fixture.set_source_metadata().await;
+        let feature_revision = fixture.commit("feature work").await;
 
-            fixture.switch_to(main_branch, base_revision).await;
-            fixture.delete_file("feature.txt");
+        fixture.switch_to(main_branch, base_revision).await;
+        fixture.delete_file("feature.txt");
 
-            let picked = lore_revision::revision::cherry_pick::cherry_pick_boxed(
-                fixture.repository.clone(),
-                &fixture.write_token,
-                feature_revision,
-                lore_revision::revision::cherry_pick::CherryPickOptions {
-                    message: "cherry-pick feature work".to_string(),
-                    no_commit: false,
-                    inherit_metadata: MetadataInherit::default(),
-                },
-            )
-            .await
-            .expect("cherry_pick failed");
-
-            let metadata = fixture.metadata_of(picked).await;
-
-            for (key, value) in SOURCE_KEYS {
-                assert_ne!(
-                    string_key(&metadata, key).as_deref(),
-                    Some(value),
-                    "{key} must not be carried onto a cherry-pick that names nothing"
-                );
-            }
-
-            assert_eq!(
-                string_key(&metadata, metadata::MERGED_BY),
-                None,
-                "a cherry-pick is not a merge and records no merger"
-            );
-
-            let picked_from = metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get_hash(metadata::CHERRY_PICKED_FROM).ok());
-            assert_eq!(
-                picked_from,
-                Some(feature_revision),
-                "the cherry-pick must record the revision it picked"
-            );
-        }))
+        let picked = lore_revision::revision::cherry_pick::cherry_pick_boxed(
+            fixture.repository.clone(),
+            &fixture.write_token,
+            feature_revision,
+            lore_revision::revision::cherry_pick::CherryPickOptions {
+                message: "cherry-pick feature work".to_string(),
+                no_commit: false,
+                inherit_metadata: MetadataInherit::default(),
+            },
+        )
         .await
-        .expect("test task panicked");
+        .expect("cherry_pick failed");
+
+        let metadata = fixture.metadata_of(picked).await;
+
+        for (key, value) in SOURCE_KEYS {
+            assert_ne!(
+                string_key(&metadata, key).as_deref(),
+                Some(value),
+                "{key} must not be carried onto a cherry-pick that names nothing"
+            );
+        }
+
+        assert_eq!(
+            string_key(&metadata, metadata::MERGED_BY),
+            None,
+            "a cherry-pick is not a merge and records no merger"
+        );
+
+        let picked_from = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get_hash(metadata::CHERRY_PICKED_FROM).ok());
+        assert_eq!(
+            picked_from,
+            Some(feature_revision),
+            "the cherry-pick must record the revision it picked"
+        );
+    }))
+    .await;
 }
 
 /// Origin values a restart must refuse: one of a hash's width under
@@ -642,18 +631,16 @@ impl Fixture {
 async fn a_cherry_pick_restart_reads_the_origin_the_cherry_pick_wrote() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
-            fixture.cherry_pick_in_progress().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
+        fixture.cherry_pick_in_progress().await;
 
-            fixture
-                .cherry_pick_restart()
-                .await
-                .expect("restart with the origin the cherry-pick wrote");
-        }))
-        .await
-        .expect("test task panicked");
+        fixture
+            .cherry_pick_restart()
+            .await
+            .expect("restart with the origin the cherry-pick wrote");
+    }))
+    .await;
 }
 
 /// Without a readable origin there is nothing to restart from, so the
@@ -662,43 +649,39 @@ async fn a_cherry_pick_restart_reads_the_origin_the_cherry_pick_wrote() {
 async fn a_cherry_pick_restart_refuses_an_unreadable_origin() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            for (value, format) in UNREADABLE_ORIGINS {
-                let fixture = Fixture::new().await;
-                fixture.cherry_pick_in_progress().await;
-                fixture
-                    .overwrite_staged_key(metadata::CHERRY_PICKED_FROM, value, format)
-                    .await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        for (value, format) in UNREADABLE_ORIGINS {
+            let fixture = Fixture::new().await;
+            fixture.cherry_pick_in_progress().await;
+            fixture
+                .overwrite_staged_key(metadata::CHERRY_PICKED_FROM, value, format)
+                .await;
 
-                let result = fixture.cherry_pick_restart().await;
+            let result = fixture.cherry_pick_restart().await;
 
-                assert!(
-                    result.as_ref().is_err_and(|err| err.is_internal()),
-                    "restart with {format:?} origin {value:?} must fail, got {result:?}"
-                );
-            }
-        }))
-        .await
-        .expect("test task panicked");
+            assert!(
+                result.as_ref().is_err_and(|err| err.is_internal()),
+                "restart with {format:?} origin {value:?} must fail, got {result:?}"
+            );
+        }
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn a_revert_restart_reads_the_origin_the_revert_wrote() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
-            fixture.revert_in_progress().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
+        fixture.revert_in_progress().await;
 
-            fixture
-                .revert_restart()
-                .await
-                .expect("restart with the origin the revert wrote");
-        }))
-        .await
-        .expect("test task panicked");
+        fixture
+            .revert_restart()
+            .await
+            .expect("restart with the origin the revert wrote");
+    }))
+    .await;
 }
 
 /// As [`a_cherry_pick_restart_refuses_an_unreadable_origin`], for revert.
@@ -706,25 +689,23 @@ async fn a_revert_restart_reads_the_origin_the_revert_wrote() {
 async fn a_revert_restart_refuses_an_unreadable_origin() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            for (value, format) in UNREADABLE_ORIGINS {
-                let fixture = Fixture::new().await;
-                fixture.revert_in_progress().await;
-                fixture
-                    .overwrite_staged_key(metadata::REVERTED_FROM, value, format)
-                    .await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        for (value, format) in UNREADABLE_ORIGINS {
+            let fixture = Fixture::new().await;
+            fixture.revert_in_progress().await;
+            fixture
+                .overwrite_staged_key(metadata::REVERTED_FROM, value, format)
+                .await;
 
-                let result = fixture.revert_restart().await;
+            let result = fixture.revert_restart().await;
 
-                assert!(
-                    result.as_ref().is_err_and(|err| err.is_internal()),
-                    "restart with {format:?} origin {value:?} must fail, got {result:?}"
-                );
-            }
-        }))
-        .await
-        .expect("test task panicked");
+            assert!(
+                result.as_ref().is_err_and(|err| err.is_internal()),
+                "restart with {format:?} origin {value:?} must fail, got {result:?}"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A merge that commits on its own sets the caller's entries on the merge revision, a merger
@@ -733,24 +714,22 @@ async fn a_revert_restart_refuses_an_unreadable_origin() {
 async fn a_merge_that_commits_sets_the_callers_metadata_over_the_merger() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
-            let feature_branch = fixture.feature_branch_off_main().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
+        let feature_branch = fixture.feature_branch_off_main().await;
 
-            let merged = fixture
-                .merge_start(
-                    feature_branch,
-                    MetadataInherit::default(),
-                    string_entries(&CALLER_KEYS),
-                    false,
-                )
-                .await;
+        let merged = fixture
+            .merge_start(
+                feature_branch,
+                MetadataInherit::default(),
+                string_entries(&CALLER_KEYS),
+                false,
+            )
+            .await;
 
-            assert_holds_caller_keys(&fixture.metadata_of(merged).await);
-        }))
-        .await
-        .expect("test task panicked");
+        assert_holds_caller_keys(&fixture.metadata_of(merged).await);
+    }))
+    .await;
 }
 
 /// A caller's entry replaces the value an inherit list carries under the same key.
@@ -758,30 +737,28 @@ async fn a_merge_that_commits_sets_the_callers_metadata_over_the_merger() {
 async fn a_callers_metadata_wins_over_an_inherited_key() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
-            let feature_branch = fixture.feature_branch_off_main().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
+        let feature_branch = fixture.feature_branch_off_main().await;
 
-            let merged = fixture
-                .merge_start(
-                    feature_branch,
-                    MetadataInherit::All,
-                    string_entries(&CALLER_KEYS),
-                    false,
-                )
-                .await;
+        let merged = fixture
+            .merge_start(
+                feature_branch,
+                MetadataInherit::All,
+                string_entries(&CALLER_KEYS),
+                false,
+            )
+            .await;
 
-            let merged = fixture.metadata_of(merged).await;
-            assert_holds_caller_keys(&merged);
-            assert_eq!(
-                string_key(&merged, metadata::REVIEWED_BY).as_deref(),
-                Some("source.reviewer"),
-                "a key the caller does not set is still carried"
-            );
-        }))
-        .await
-        .expect("test task panicked");
+        let merged = fixture.metadata_of(merged).await;
+        assert_holds_caller_keys(&merged);
+        assert_eq!(
+            string_key(&merged, metadata::REVIEWED_BY).as_deref(),
+            Some("source.reviewer"),
+            "a key the caller does not set is still carried"
+        );
+    }))
+    .await;
 }
 
 /// A merge staged without committing holds the caller's entries, and the commit that follows
@@ -790,38 +767,36 @@ async fn a_callers_metadata_wins_over_an_inherited_key() {
 async fn a_merge_staged_without_committing_keeps_the_callers_metadata_for_the_commit() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
-            let feature_branch = fixture.feature_branch_off_main().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
+        let feature_branch = fixture.feature_branch_off_main().await;
 
-            let [merger, change_request, checks] = CALLER_KEYS;
-            fixture
-                .merge_start(
-                    feature_branch,
-                    MetadataInherit::default(),
-                    string_entries(&[
-                        merger,
-                        change_request,
-                        checks,
-                        (metadata::COMMITTED_BY, "caller.committer"),
-                    ]),
-                    true,
-                )
-                .await;
-            let merged = fixture
-                .metadata_of(fixture.commit(MERGE_MESSAGE).await)
-                .await;
+        let [merger, change_request, checks] = CALLER_KEYS;
+        fixture
+            .merge_start(
+                feature_branch,
+                MetadataInherit::default(),
+                string_entries(&[
+                    merger,
+                    change_request,
+                    checks,
+                    (metadata::COMMITTED_BY, "caller.committer"),
+                ]),
+                true,
+            )
+            .await;
+        let merged = fixture
+            .metadata_of(fixture.commit(MERGE_MESSAGE).await)
+            .await;
 
-            assert_holds_caller_keys(&merged);
-            assert_eq!(
-                string_key(&merged, metadata::COMMITTED_BY).as_deref(),
-                Some(OPERATOR),
-                "the commit writes its own committer over the caller's"
-            );
-        }))
-        .await
-        .expect("test task panicked");
+        assert_holds_caller_keys(&merged);
+        assert_eq!(
+            string_key(&merged, metadata::COMMITTED_BY).as_deref(),
+            Some(OPERATOR),
+            "the commit writes its own committer over the caller's"
+        );
+    }))
+    .await;
 }
 
 /// A merge stopped by a conflict holds the caller's entries, and the commit after the conflict
@@ -832,48 +807,46 @@ async fn a_merge_stopped_by_a_conflict_keeps_the_callers_metadata_for_the_commit
 
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
-            fixture.write_file(FILE, b"base\n");
-            let base_revision = fixture.stage_and_commit("base").await;
-            let feature_branch = fixture.create_branch("feature").await;
-            fixture.write_file(FILE, b"feature\n");
-            fixture.stage_and_commit("feature change").await;
-            fixture
-                .switch_to(fixture.main_branch_id, base_revision)
-                .await;
-            fixture.write_file(FILE, b"main\n");
-            fixture.stage_and_commit("main change").await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
+        fixture.write_file(FILE, b"base\n");
+        let base_revision = fixture.stage_and_commit("base").await;
+        let feature_branch = fixture.create_branch("feature").await;
+        fixture.write_file(FILE, b"feature\n");
+        fixture.stage_and_commit("feature change").await;
+        fixture
+            .switch_to(fixture.main_branch_id, base_revision)
+            .await;
+        fixture.write_file(FILE, b"main\n");
+        fixture.stage_and_commit("main change").await;
 
-            let staged = fixture
-                .merge_start(
-                    feature_branch,
-                    MetadataInherit::default(),
-                    string_entries(&CALLER_KEYS),
-                    false,
-                )
-                .await;
-            assert!(
-                State::deserialize(fixture.repository.clone(), staged)
-                    .await
-                    .expect("the staged merge loads")
-                    .is_conflict(),
-                "the merge stops on the conflict"
-            );
-            branch::merge::merge_resolve_theirs(
-                fixture.repository.clone(),
-                &fixture.write_token,
-                LoreArray::from_vec(vec![LoreString::from(&fixture.repo_path.join(FILE))]),
+        let staged = fixture
+            .merge_start(
+                feature_branch,
+                MetadataInherit::default(),
+                string_entries(&CALLER_KEYS),
+                false,
             )
-            .await
-            .expect("merge_resolve_theirs failed");
-            let merged = fixture.commit(MERGE_MESSAGE).await;
-
-            assert_holds_caller_keys(&fixture.metadata_of(merged).await);
-        }))
+            .await;
+        assert!(
+            State::deserialize(fixture.repository.clone(), staged)
+                .await
+                .expect("the staged merge loads")
+                .is_conflict(),
+            "the merge stops on the conflict"
+        );
+        branch::merge::merge_resolve_theirs(
+            fixture.repository.clone(),
+            &fixture.write_token,
+            LoreArray::from_vec(vec![LoreString::from(&fixture.repo_path.join(FILE))]),
+        )
         .await
-        .expect("test task panicked");
+        .expect("merge_resolve_theirs failed");
+        let merged = fixture.commit(MERGE_MESSAGE).await;
+
+        assert_holds_caller_keys(&fixture.metadata_of(merged).await);
+    }))
+    .await;
 }
 
 /// A commit sets the caller's entries over the keys it writes itself.
@@ -881,36 +854,34 @@ async fn a_merge_stopped_by_a_conflict_keeps_the_callers_metadata_for_the_commit
 async fn a_commit_sets_the_callers_metadata_over_the_keys_it_writes() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
-            fixture.write_file("base.txt", b"base\n");
-            fixture.stage_all().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
+        fixture.write_file("base.txt", b"base\n");
+        fixture.stage_all().await;
 
-            let committed = commit::commit_with_metadata_boxed(
-                fixture.repository.clone(),
-                &fixture.write_token,
-                CommitOptions::new("base".to_string()),
-                string_entries(&[
-                    (metadata::COMMITTED_BY, "caller.committer"),
-                    (THIRD_PARTY, "caller-checks"),
-                ]),
-            )
-            .await
-            .expect("Failed to commit revision");
-
-            let committed = fixture.metadata_of(committed).await;
-            assert_eq!(
-                string_key(&committed, metadata::COMMITTED_BY).as_deref(),
-                Some("caller.committer")
-            );
-            assert_eq!(
-                string_key(&committed, THIRD_PARTY).as_deref(),
-                Some("caller-checks")
-            );
-        }))
+        let committed = commit::commit_with_metadata_boxed(
+            fixture.repository.clone(),
+            &fixture.write_token,
+            CommitOptions::new("base".to_string()),
+            string_entries(&[
+                (metadata::COMMITTED_BY, "caller.committer"),
+                (THIRD_PARTY, "caller-checks"),
+            ]),
+        )
         .await
-        .expect("test task panicked");
+        .expect("Failed to commit revision");
+
+        let committed = fixture.metadata_of(committed).await;
+        assert_eq!(
+            string_key(&committed, metadata::COMMITTED_BY).as_deref(),
+            Some("caller.committer")
+        );
+        assert_eq!(
+            string_key(&committed, THIRD_PARTY).as_deref(),
+            Some("caller-checks")
+        );
+    }))
+    .await;
 }
 
 /// A merge whose metadata the caller's entries take over the size limit is refused as `Oversized`
@@ -922,51 +893,49 @@ async fn a_merge_with_metadata_over_the_size_limit_is_refused_before_it_writes()
 
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
-            let feature_branch = fixture.feature_branch_off_main().await;
-            let staged = instance::load_staged_revision(&fixture.repository)
-                .await
-                .expect("the staged anchor loads");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
+        let feature_branch = fixture.feature_branch_off_main().await;
+        let staged = instance::load_staged_revision(&fixture.repository)
+            .await
+            .expect("the staged anchor loads");
 
-            let value = "v".repeat(VALUE_SIZE);
-            let keys: Vec<String> = (0..=metadata::METADATA_MAX_SIZE / VALUE_SIZE)
-                .map(|index| format!("caller-{index}"))
-                .collect();
-            let pairs: Vec<(&str, &str)> = keys
-                .iter()
-                .map(|key| (key.as_str(), value.as_str()))
-                .collect();
-            for scope in [
-                branch::merge::MergeScope::MainOnly,
-                branch::merge::MergeScope::All,
-            ] {
-                let refused = fixture
-                    .try_merge_start(
-                        feature_branch,
-                        MetadataInherit::default(),
-                        string_entries(&pairs),
-                        (false, scope.clone()),
-                    )
-                    .await;
+        let value = "v".repeat(VALUE_SIZE);
+        let keys: Vec<String> = (0..=metadata::METADATA_MAX_SIZE / VALUE_SIZE)
+            .map(|index| format!("caller-{index}"))
+            .collect();
+        let pairs: Vec<(&str, &str)> = keys
+            .iter()
+            .map(|key| (key.as_str(), value.as_str()))
+            .collect();
+        for scope in [
+            branch::merge::MergeScope::MainOnly,
+            branch::merge::MergeScope::All,
+        ] {
+            let refused = fixture
+                .try_merge_start(
+                    feature_branch,
+                    MetadataInherit::default(),
+                    string_entries(&pairs),
+                    (false, scope.clone()),
+                )
+                .await;
 
-                assert!(
-                    refused.as_ref().is_err_and(|err| err.is_oversized()),
-                    "{scope:?}: {refused:?}"
-                );
-                assert_eq!(
-                    instance::load_staged_revision(&fixture.repository)
-                        .await
-                        .expect("the staged anchor loads"),
-                    staged,
-                    "{scope:?}"
-                );
-                assert!(!fixture.repo_path.join("feature.txt").exists(), "{scope:?}");
-            }
-        }))
-        .await
-        .expect("test task panicked");
+            assert!(
+                refused.as_ref().is_err_and(|err| err.is_oversized()),
+                "{scope:?}: {refused:?}"
+            );
+            assert_eq!(
+                instance::load_staged_revision(&fixture.repository)
+                    .await
+                    .expect("the staged anchor loads"),
+                staged,
+                "{scope:?}"
+            );
+            assert!(!fixture.repo_path.join("feature.txt").exists(), "{scope:?}");
+        }
+    }))
+    .await;
 }
 
 /// The longest value of the key `caller` that the metadata of a merge revision staged on `branch`
@@ -1002,52 +971,50 @@ fn longest_staged_value(branch: BranchId) -> usize {
 async fn a_merge_whose_commit_takes_its_metadata_over_the_size_limit_is_refused_before_it_writes() {
     let execution = offline_execution().await;
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = Fixture::new().await;
-            let feature_branch = fixture.feature_branch_off_main().await;
-            let staged = instance::load_staged_revision(&fixture.repository)
-                .await
-                .expect("the staged anchor loads");
-            let value = "v".repeat(longest_staged_value(fixture.main_branch_id));
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = Fixture::new().await;
+        let feature_branch = fixture.feature_branch_off_main().await;
+        let staged = instance::load_staged_revision(&fixture.repository)
+            .await
+            .expect("the staged anchor loads");
+        let value = "v".repeat(longest_staged_value(fixture.main_branch_id));
 
-            for scope in [
-                branch::merge::MergeScope::MainOnly,
-                branch::merge::MergeScope::All,
-            ] {
-                let refused = fixture
-                    .try_merge_start(
-                        feature_branch,
-                        MetadataInherit::default(),
-                        string_entries(&[("caller", &value)]),
-                        (false, scope.clone()),
-                    )
-                    .await;
-
-                assert!(
-                    refused.as_ref().is_err_and(|err| err.is_oversized()),
-                    "{scope:?}: {refused:?}"
-                );
-                assert_eq!(
-                    instance::load_staged_revision(&fixture.repository)
-                        .await
-                        .expect("the staged anchor loads"),
-                    staged,
-                    "{scope:?}"
-                );
-                assert!(!fixture.repo_path.join("feature.txt").exists(), "{scope:?}");
-            }
-
-            fixture
-                .merge_start(
+        for scope in [
+            branch::merge::MergeScope::MainOnly,
+            branch::merge::MergeScope::All,
+        ] {
+            let refused = fixture
+                .try_merge_start(
                     feature_branch,
                     MetadataInherit::default(),
                     string_entries(&[("caller", &value)]),
-                    true,
+                    (false, scope.clone()),
                 )
                 .await;
-            assert!(fixture.repo_path.join("feature.txt").exists());
-        }))
-        .await
-        .expect("test task panicked");
+
+            assert!(
+                refused.as_ref().is_err_and(|err| err.is_oversized()),
+                "{scope:?}: {refused:?}"
+            );
+            assert_eq!(
+                instance::load_staged_revision(&fixture.repository)
+                    .await
+                    .expect("the staged anchor loads"),
+                staged,
+                "{scope:?}"
+            );
+            assert!(!fixture.repo_path.join("feature.txt").exists(), "{scope:?}");
+        }
+
+        fixture
+            .merge_start(
+                feature_branch,
+                MetadataInherit::default(),
+                string_entries(&[("caller", &value)]),
+                true,
+            )
+            .await;
+        assert!(fixture.repo_path.join("feature.txt").exists());
+    }))
+    .await;
 }

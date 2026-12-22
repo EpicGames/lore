@@ -97,35 +97,31 @@ async fn a_sync_writes_new_content_and_keeps_a_local_executable_bit() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (instance, second) = a_chmodded_working_tree(immutable_store, mutable_store).await;
-            let script = instance.path.join(SCRIPT);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (instance, second) = a_chmodded_working_tree(immutable_store, mutable_store).await;
+        let script = instance.path.join(SCRIPT);
 
-            sync_to(&instance, second, false).await;
+        sync_to(&instance, second, false).await;
 
-            assert_eq!(
-                fs::read(script.as_path()).expect("The synced file must be readable"),
-                SECOND,
-                "the sync has to carry the content the revision it lands on holds"
-            );
-            assert!(
-                working_executable(script.as_path()),
-                "the bit the user set has to survive the write"
-            );
+        assert_eq!(
+            fs::read(script.as_path()).expect("The synced file must be readable"),
+            SECOND,
+            "the sync has to carry the content the revision it lands on holds"
+        );
+        assert!(
+            working_executable(script.as_path()),
+            "the bit the user set has to survive the write"
+        );
 
-            let (current, staged) = test_anchor_states(&instance.repository).await;
-            let scanned =
-                test_reported(&test_scan(instance.repository.clone(), staged, current).await);
-            assert!(
-                scanned.contains(&("M".to_string(), SCRIPT.to_string())),
-                "the bit has to stand as a local modification against the revision synced \
+        let (current, staged) = test_anchor_states(&instance.repository).await;
+        let scanned = test_reported(&test_scan(instance.repository.clone(), staged, current).await);
+        assert!(
+            scanned.contains(&("M".to_string(), SCRIPT.to_string())),
+            "the bit has to stand as a local modification against the revision synced \
                      to, reported {scanned:?}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+    }))
+    .await;
 }
 
 /// A reset discards local modifications, which the executable bit is one of: the file is left
@@ -136,26 +132,23 @@ async fn a_reset_sync_discards_a_local_executable_bit() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (instance, second) = a_chmodded_working_tree(immutable_store, mutable_store).await;
-            let script = instance.path.join(SCRIPT);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (instance, second) = a_chmodded_working_tree(immutable_store, mutable_store).await;
+        let script = instance.path.join(SCRIPT);
 
-            sync_to(&instance, second, true).await;
+        sync_to(&instance, second, true).await;
 
-            assert_eq!(
-                fs::read(script.as_path()).expect("The synced file must be readable"),
-                SECOND,
-                "a reset carries the content the revision it lands on holds"
-            );
-            assert!(
-                !working_executable(script.as_path()),
-                "a reset leaves the mode the revision names, the local bit with it"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fs::read(script.as_path()).expect("The synced file must be readable"),
+            SECOND,
+            "a reset carries the content the revision it lands on holds"
+        );
+        assert!(
+            !working_executable(script.as_path()),
+            "a reset leaves the mode the revision names, the local bit with it"
+        );
+    }))
+    .await;
 }
 
 /// A path that is a file in one revision and a directory in the next. A reset sync back to the
@@ -170,47 +163,44 @@ async fn a_reset_sync_turns_a_directory_back_into_a_file() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            let entry = instance.path.join(ENTRY);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        let entry = instance.path.join(ENTRY);
 
-            test_file_write(entry.as_path(), CONTENT);
-            let as_file = test_commit_tree(&instance, "Entry is a file")
-                .await
-                .revision();
+        test_file_write(entry.as_path(), CONTENT);
+        let as_file = test_commit_tree(&instance, "Entry is a file")
+            .await
+            .revision();
 
-            fs::remove_file(entry.as_path()).expect("Failed to remove the file");
-            fs::create_dir_all(entry.join("sub")).expect("Failed to create the directory");
-            test_file_write(entry.join("inner").as_path(), b"inner");
-            test_file_write(entry.join("sub").join("deep").as_path(), b"deep");
-            let as_directory = test_commit_tree(&instance, "Entry is a directory")
-                .await
-                .revision();
+        fs::remove_file(entry.as_path()).expect("Failed to remove the file");
+        fs::create_dir_all(entry.join("sub")).expect("Failed to create the directory");
+        test_file_write(entry.join("inner").as_path(), b"inner");
+        test_file_write(entry.join("sub").join("deep").as_path(), b"deep");
+        let as_directory = test_commit_tree(&instance, "Entry is a directory")
+            .await
+            .revision();
 
-            sync_to(&instance, as_file, true).await;
-            assert_eq!(
-                fs::read(entry.as_path()).expect("The entry must be a readable file"),
-                CONTENT,
-                "a reset sync has to replace the directory with the file the revision holds"
-            );
+        sync_to(&instance, as_file, true).await;
+        assert_eq!(
+            fs::read(entry.as_path()).expect("The entry must be a readable file"),
+            CONTENT,
+            "a reset sync has to replace the directory with the file the revision holds"
+        );
 
-            sync_to(&instance, as_directory, true).await;
-            assert_eq!(
-                fs::read(entry.join("sub").join("deep").as_path())
-                    .expect("The nested file must be readable"),
-                b"deep",
-                "a reset sync forward has to bring the directory and its content back"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        sync_to(&instance, as_directory, true).await;
+        assert_eq!(
+            fs::read(entry.join("sub").join("deep").as_path())
+                .expect("The nested file must be readable"),
+            b"deep",
+            "a reset sync forward has to bring the directory and its content back"
+        );
+    }))
+    .await;
 }
 
 /// The directory that replaced the file is the root of a nested repository: the walk never
@@ -226,49 +216,46 @@ async fn a_reset_sync_leaves_a_nested_repository_that_replaced_a_file_alone() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            let entry = instance.path.join(ENTRY);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        let entry = instance.path.join(ENTRY);
 
-            test_file_write(entry.as_path(), b"entry as a file");
-            let as_file = test_commit_tree(&instance, "Entry is a file")
-                .await
-                .revision();
+        test_file_write(entry.as_path(), b"entry as a file");
+        let as_file = test_commit_tree(&instance, "Entry is a file")
+            .await
+            .revision();
 
-            fs::remove_file(entry.as_path()).expect("Failed to remove the file");
-            fs::create_dir_all(entry.join(".lore")).expect("Failed to mark a nested repository");
-            test_file_write(entry.join("work").as_path(), b"another repository's work");
+        fs::remove_file(entry.as_path()).expect("Failed to remove the file");
+        fs::create_dir_all(entry.join(".lore")).expect("Failed to mark a nested repository");
+        test_file_write(entry.join("work").as_path(), b"another repository's work");
 
-            let result = sync::sync_boxed(
-                instance.repository.clone(),
-                &instance.write_token,
-                SyncOptions {
-                    revision: Some(as_file.to_string()),
-                    reset: true,
-                    ..Default::default()
-                },
-            )
-            .await;
-            assert!(
-                result.is_err(),
-                "a nested repository in the way has to fail the sync rather than be emptied"
-            );
-            assert_eq!(
-                fs::read(entry.join("work").as_path())
-                    .expect("The nested repository's file must still be there"),
-                b"another repository's work",
-                "a reset sync must not delete another repository's working files"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let result = sync::sync_boxed(
+            instance.repository.clone(),
+            &instance.write_token,
+            SyncOptions {
+                revision: Some(as_file.to_string()),
+                reset: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a nested repository in the way has to fail the sync rather than be emptied"
+        );
+        assert_eq!(
+            fs::read(entry.join("work").as_path())
+                .expect("The nested repository's file must still be there"),
+            b"another repository's work",
+            "a reset sync must not delete another repository's working files"
+        );
+    }))
+    .await;
 }
 
 /// A reset sync to another revision carries its change to a committed file an ignore rule
@@ -281,83 +268,80 @@ async fn a_reset_sync_carries_a_revision_over_ignored_committed_files() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            let path = |relative: &str| instance.path.join(relative);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        let path = |relative: &str| instance.path.join(relative);
 
-            fs::create_dir_all(path("saved/old")).expect("Failed to create the directories");
-            for relative in [
-                "cache.tmp",
-                "gone.tmp",
-                "swap.tmp",
-                "saved/config.ini",
-                "saved/old/a.ini",
-            ] {
-                test_file_write(&path(relative), b"committed");
-            }
-            let first = test_commit_tree(&instance, "Committed").await.revision();
-            test_file_write(&path("cache.tmp"), b"incoming");
-            fs::remove_file(path("gone.tmp")).expect("Failed to delete the file");
-            fs::remove_dir_all(path("saved/old")).expect("Failed to delete the directory");
-            let second = test_commit_tree(&instance, "Changed and deleted")
-                .await
-                .revision();
-
-            sync_to(&instance, first, false).await;
-            test_file_write(&path("cache.tmp"), b"local");
-            fs::remove_file(path("saved/config.ini")).expect("Failed to delete the file");
-            fs::remove_file(path("swap.tmp")).expect("Failed to delete the file");
-            fs::create_dir_all(path("swap.tmp")).expect("Failed to create the directory");
-            test_file_write(&path("swap.tmp/out.bin"), b"output");
-            for relative in ["build.tmp", "notes.txt", "saved/old/run.log"] {
-                test_file_write(&path(relative), b"untracked");
-            }
-
-            let ignoring = test_filter_context(
-                &instance,
-                instance.repository.immutable_store(),
-                instance.repository.mutable_store.clone(),
-                &["*.tmp", "saved/"],
-                &[],
-            );
-            sync::sync_boxed(
-                ignoring,
-                &instance.write_token,
-                SyncOptions {
-                    revision: Some(second.to_string()),
-                    reset: true,
-                    ..Default::default()
-                },
-            )
+        fs::create_dir_all(path("saved/old")).expect("Failed to create the directories");
+        for relative in [
+            "cache.tmp",
+            "gone.tmp",
+            "swap.tmp",
+            "saved/config.ini",
+            "saved/old/a.ini",
+        ] {
+            test_file_write(&path(relative), b"committed");
+        }
+        let first = test_commit_tree(&instance, "Committed").await.revision();
+        test_file_write(&path("cache.tmp"), b"incoming");
+        fs::remove_file(path("gone.tmp")).expect("Failed to delete the file");
+        fs::remove_dir_all(path("saved/old")).expect("Failed to delete the directory");
+        let second = test_commit_tree(&instance, "Changed and deleted")
             .await
-            .expect("Failed to reset the working tree");
+            .revision();
 
-            for (relative, expected) in [
-                ("cache.tmp", Some(&b"incoming"[..])),
-                ("saved/config.ini", Some(&b"committed"[..])),
-                ("swap.tmp", Some(&b"committed"[..])),
-                ("build.tmp", Some(&b"untracked"[..])),
-                ("notes.txt", Some(&b"untracked"[..])),
-                ("saved/old/run.log", Some(&b"untracked"[..])),
-                ("gone.tmp", None),
-                ("saved/old/a.ini", None),
-            ] {
-                assert_eq!(
-                    fs::read(path(relative)).ok().as_deref(),
-                    expected,
-                    "{relative} after the reset"
-                );
-            }
-        }))
+        sync_to(&instance, first, false).await;
+        test_file_write(&path("cache.tmp"), b"local");
+        fs::remove_file(path("saved/config.ini")).expect("Failed to delete the file");
+        fs::remove_file(path("swap.tmp")).expect("Failed to delete the file");
+        fs::create_dir_all(path("swap.tmp")).expect("Failed to create the directory");
+        test_file_write(&path("swap.tmp/out.bin"), b"output");
+        for relative in ["build.tmp", "notes.txt", "saved/old/run.log"] {
+            test_file_write(&path(relative), b"untracked");
+        }
+
+        let ignoring = test_filter_context(
+            &instance,
+            instance.repository.immutable_store(),
+            instance.repository.mutable_store.clone(),
+            &["*.tmp", "saved/"],
+            &[],
+        );
+        sync::sync_boxed(
+            ignoring,
+            &instance.write_token,
+            SyncOptions {
+                revision: Some(second.to_string()),
+                reset: true,
+                ..Default::default()
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to reset the working tree");
+
+        for (relative, expected) in [
+            ("cache.tmp", Some(&b"incoming"[..])),
+            ("saved/config.ini", Some(&b"committed"[..])),
+            ("swap.tmp", Some(&b"committed"[..])),
+            ("build.tmp", Some(&b"untracked"[..])),
+            ("notes.txt", Some(&b"untracked"[..])),
+            ("saved/old/run.log", Some(&b"untracked"[..])),
+            ("gone.tmp", None),
+            ("saved/old/a.ini", None),
+        ] {
+            assert_eq!(
+                fs::read(path(relative)).ok().as_deref(),
+                expected,
+                "{relative} after the reset"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A reset sync counts an entry tracked only where the current revision holds one of the
@@ -370,58 +354,55 @@ async fn a_reset_sync_counts_an_entry_tracked_only_as_the_kind_the_revision_hold
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            let path = |relative: &str| instance.path.join(relative);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        let path = |relative: &str| instance.path.join(relative);
 
-            fs::create_dir_all(path("cache")).expect("Failed to create the directory");
-            for relative in ["cache/a.bin", "old", "dir"] {
-                test_file_write(&path(relative), b"committed");
-            }
-            let first = test_commit_tree(&instance, "Committed").await.revision();
-            fs::remove_dir_all(path("cache")).expect("Failed to delete the directory");
-            fs::remove_file(path("old")).expect("Failed to delete the file");
-            fs::remove_file(path("dir")).expect("Failed to delete the file");
-            fs::create_dir_all(path("dir")).expect("Failed to create the directory");
-            test_file_write(&path("dir/keep.ini"), b"incoming");
-            let second = test_commit_tree(&instance, "Deleted and replaced")
-                .await
-                .revision();
+        fs::create_dir_all(path("cache")).expect("Failed to create the directory");
+        for relative in ["cache/a.bin", "old", "dir"] {
+            test_file_write(&path(relative), b"committed");
+        }
+        let first = test_commit_tree(&instance, "Committed").await.revision();
+        fs::remove_dir_all(path("cache")).expect("Failed to delete the directory");
+        fs::remove_file(path("old")).expect("Failed to delete the file");
+        fs::remove_file(path("dir")).expect("Failed to delete the file");
+        fs::create_dir_all(path("dir")).expect("Failed to create the directory");
+        test_file_write(&path("dir/keep.ini"), b"incoming");
+        let second = test_commit_tree(&instance, "Deleted and replaced")
+            .await
+            .revision();
 
-            sync_to(&instance, first, false).await;
-            fs::remove_dir_all(path("cache")).expect("Failed to delete the directory");
-            test_file_write(&path("cache"), b"untracked");
-            fs::remove_file(path("old")).expect("Failed to delete the file");
-            fs::create_dir_all(path("old")).expect("Failed to create the directory");
-            test_file_write(&path("old/old"), b"untracked");
-            fs::remove_file(path("dir")).expect("Failed to delete the file");
-            fs::create_dir_all(path("dir")).expect("Failed to create the directory");
-            test_file_write(&path("dir/dir"), b"untracked");
+        sync_to(&instance, first, false).await;
+        fs::remove_dir_all(path("cache")).expect("Failed to delete the directory");
+        test_file_write(&path("cache"), b"untracked");
+        fs::remove_file(path("old")).expect("Failed to delete the file");
+        fs::create_dir_all(path("old")).expect("Failed to create the directory");
+        test_file_write(&path("old/old"), b"untracked");
+        fs::remove_file(path("dir")).expect("Failed to delete the file");
+        fs::create_dir_all(path("dir")).expect("Failed to create the directory");
+        test_file_write(&path("dir/dir"), b"untracked");
 
-            sync_to(&instance, second, true).await;
+        sync_to(&instance, second, true).await;
 
-            for (relative, expected) in [
-                ("cache", &b"untracked"[..]),
-                ("old/old", b"untracked"),
-                ("dir/dir", b"untracked"),
-                ("dir/keep.ini", b"incoming"),
-            ] {
-                assert_eq!(
-                    fs::read(path(relative)).ok().as_deref(),
-                    Some(expected),
-                    "{relative} after the reset"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+        for (relative, expected) in [
+            ("cache", &b"untracked"[..]),
+            ("old/old", b"untracked"),
+            ("dir/dir", b"untracked"),
+            ("dir/keep.ini", b"incoming"),
+        ] {
+            assert_eq!(
+                fs::read(path(relative)).ok().as_deref(),
+                Some(expected),
+                "{relative} after the reset"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A reset sync to a revision that lacks a committed file deletes the entry spelled as the
@@ -434,47 +415,44 @@ async fn a_reset_sync_deletes_only_the_spelling_the_current_revision_tracks() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            let path = |relative: &str| instance.path.join(relative);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        let path = |relative: &str| instance.path.join(relative);
 
-            test_file_write(&path("keep.txt"), b"committed");
-            let first = test_commit_tree(&instance, "First").await.revision();
-            for relative in ["Foo", "Bar", "Baz"] {
-                test_file_write(&path(relative), b"committed");
-            }
-            test_commit_tree(&instance, "Second").await;
-            test_file_write(&path("foo"), b"untracked");
-            fs::rename(path("Bar"), path("bar")).expect("Failed to rename the file");
-            fs::rename(path("Baz"), path("baz")).expect("Failed to rename the file");
-            test_file_write(&path("BAZ"), b"untracked");
+        test_file_write(&path("keep.txt"), b"committed");
+        let first = test_commit_tree(&instance, "First").await.revision();
+        for relative in ["Foo", "Bar", "Baz"] {
+            test_file_write(&path(relative), b"committed");
+        }
+        test_commit_tree(&instance, "Second").await;
+        test_file_write(&path("foo"), b"untracked");
+        fs::rename(path("Bar"), path("bar")).expect("Failed to rename the file");
+        fs::rename(path("Baz"), path("baz")).expect("Failed to rename the file");
+        test_file_write(&path("BAZ"), b"untracked");
 
-            sync_to(&instance, first, true).await;
+        sync_to(&instance, first, true).await;
 
-            for (relative, expected) in [
-                ("keep.txt", Some(&b"committed"[..])),
-                ("foo", Some(&b"untracked"[..])),
-                ("Foo", None),
-                ("bar", None),
-                ("baz", Some(&b"committed"[..])),
-                ("BAZ", Some(&b"untracked"[..])),
-            ] {
-                assert_eq!(
-                    fs::read(path(relative)).ok().as_deref(),
-                    expected,
-                    "{relative} after the reset"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+        for (relative, expected) in [
+            ("keep.txt", Some(&b"committed"[..])),
+            ("foo", Some(&b"untracked"[..])),
+            ("Foo", None),
+            ("bar", None),
+            ("baz", Some(&b"committed"[..])),
+            ("BAZ", Some(&b"untracked"[..])),
+        ] {
+            assert_eq!(
+                fs::read(path(relative)).ok().as_deref(),
+                expected,
+                "{relative} after the reset"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A reset sync over a tracked directory the working tree holds under its own spelling and
@@ -488,40 +466,37 @@ async fn a_reset_sync_leaves_another_spelling_of_a_tracked_directory_untracked()
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            if case_insensitive(&instance.path) {
-                return;
-            }
-            let path = |relative: &str| instance.path.join(relative);
-            fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
-            test_file_write(&path("Docs/a.txt"), b"committed");
-            let first = test_commit_tree(&instance, "First").await.revision();
-            test_file_write(&path("Docs/a.txt"), b"changed");
-            fs::create_dir_all(path("docs")).expect("Failed to create the directory");
-            test_file_write(&path("docs/a.txt"), b"user");
-            test_file_write(&path("docs/u.txt"), b"untracked");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        if case_insensitive(&instance.path) {
+            return;
+        }
+        let path = |relative: &str| instance.path.join(relative);
+        fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+        test_file_write(&path("Docs/a.txt"), b"committed");
+        let first = test_commit_tree(&instance, "First").await.revision();
+        test_file_write(&path("Docs/a.txt"), b"changed");
+        fs::create_dir_all(path("docs")).expect("Failed to create the directory");
+        test_file_write(&path("docs/a.txt"), b"user");
+        test_file_write(&path("docs/u.txt"), b"untracked");
 
-            sync_to(&instance, first, true).await;
+        sync_to(&instance, first, true).await;
 
-            let expected = std::collections::BTreeMap::from([
-                ("Docs".to_string(), None),
-                ("Docs/a.txt".to_string(), Some(b"committed".to_vec())),
-                ("docs".to_string(), None),
-                ("docs/a.txt".to_string(), Some(b"user".to_vec())),
-                ("docs/u.txt".to_string(), Some(b"untracked".to_vec())),
-            ]);
-            assert_eq!(working_tree(instance.path.as_path()), expected);
-        }))
-        .await
-        .expect("Test task failed");
+        let expected = std::collections::BTreeMap::from([
+            ("Docs".to_string(), None),
+            ("Docs/a.txt".to_string(), Some(b"committed".to_vec())),
+            ("docs".to_string(), None),
+            ("docs/a.txt".to_string(), Some(b"user".to_vec())),
+            ("docs/u.txt".to_string(), Some(b"untracked".to_vec())),
+        ]);
+        assert_eq!(working_tree(instance.path.as_path()), expected);
+    }))
+    .await;
 }
 
 /// A provider that holds its state in a `State` refuses a sync restricted to a dependency set,
@@ -531,48 +506,44 @@ async fn a_provider_holding_its_state_refuses_a_dependency_set() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            )
-            .await;
-            let script = instance.path.join(SCRIPT);
-            test_file_write(script.as_path(), FIRST);
-            let first = test_commit_tree(&instance, "First").await.revision();
-            test_file_write(script.as_path(), SECOND);
-            let second = test_commit_tree(&instance, "Second").await.revision();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        )
+        .await;
+        let script = instance.path.join(SCRIPT);
+        test_file_write(script.as_path(), FIRST);
+        let first = test_commit_tree(&instance, "First").await.revision();
+        test_file_write(script.as_path(), SECOND);
+        let second = test_commit_tree(&instance, "Second").await.revision();
 
-            let (holding, _) = test_holding_context(&instance.repository);
-            let result = sync::sync_boxed(
-                holding,
-                &instance.write_token,
-                SyncOptions {
-                    revision: Some(first.to_string()),
-                    root_files: vec![SCRIPT.to_string()],
-                    ..Default::default()
-                },
-            )
-            .await;
+        let (holding, _) = test_holding_context(&instance.repository);
+        let result = sync::sync_boxed(
+            holding,
+            &instance.write_token,
+            SyncOptions {
+                revision: Some(first.to_string()),
+                root_files: vec![SCRIPT.to_string()],
+                ..Default::default()
+            },
+        )
+        .await;
 
-            assert!(
-                matches!(result, Err(sync::SyncError::InvalidArguments(_))),
-                "the sync is refused, got {result:?}"
-            );
-            let (current, _) =
-                lore_revision::instance::load_current_anchor_boxed(&instance.repository)
-                    .await
-                    .expect("Failed to load current anchor");
-            assert_eq!(
-                current, second,
-                "the instance stays at the revision it stood on"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(
+            matches!(result, Err(sync::SyncError::InvalidArguments(_))),
+            "the sync is refused, got {result:?}"
+        );
+        let (current, _) = lore_revision::instance::load_current_anchor_boxed(&instance.repository)
+            .await
+            .expect("Failed to load current anchor");
+        assert_eq!(
+            current, second,
+            "the instance stays at the revision it stood on"
+        );
+    }))
+    .await;
 }
 
 /// The directory the case tests delete, and the file in it a revision renames in case alone.
@@ -646,73 +617,69 @@ async fn a_merge_deletes_a_directory_holding_a_case_variant_of_its_file() {
     let offline =
         test_execution_with(lore_revision::interface::LoreGlobalArgs::default().set_offline());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(offline, async move {
-            let instance = Box::pin(local_repository()).await;
-            let (first, second) = Box::pin(commit_a_rename_in_case_alone(&instance)).await;
-            let directory = instance.path.join(PLUGIN);
+    in_place(LORE_CONTEXT.scope(offline, async move {
+        let instance = Box::pin(local_repository()).await;
+        let (first, second) = Box::pin(commit_a_rename_in_case_alone(&instance)).await;
+        let directory = instance.path.join(PLUGIN);
 
-            branch::create::create(
-                instance.repository.clone(),
-                &instance.write_token,
-                "feature".to_string(),
-                None,
-                String::new(),
-                None,
-                false,
-            )
-            .await
-            .expect("Failed to create the branch");
-            let (_, feature) =
-                lore_revision::instance::load_current_anchor_boxed(&instance.repository)
-                    .await
-                    .expect("Failed to load the current anchor");
-            fs::remove_dir_all(directory.as_path()).expect("Failed to remove the directory");
-            test_commit_tree(&instance, "Delete the directory").await;
-
-            sync_to(&instance, first, false).await;
-            sync_to(&instance, second, false).await;
-            fs::rename(
-                directory.join(BUILD_RULES_RENAMED),
-                directory.join(BUILD_RULES),
-            )
-            .expect("Failed to spell the file in another case");
-            let unrelated = instance.path.join("unrelated.txt");
-            test_file_write(unrelated.as_path(), b"main moves on");
-            file::stage::stage(
-                instance.repository.clone(),
-                &instance.write_token,
-                LoreArray::from_vec(vec![LoreString::from(&unrelated)]),
-                StageOptions::default(),
-            )
-            .await
-            .expect("Failed to stage the unrelated file");
-            test_commit(&instance, "Main moves on").await;
-
-            Box::pin(branch::merge::merge_start(
-                instance.repository.clone(),
-                &instance.write_token,
-                feature,
-                branch::merge::MergeStartOptions {
-                    message: "merge feature into main".to_string(),
-                    link_messages: std::collections::HashMap::new(),
-                    no_commit: true,
-                    scope: branch::merge::MergeScope::MainOnly,
-                    inherit_metadata: lore_revision::metadata::MetadataInherit::default(),
-                    metadata: Default::default(),
-                },
-            ))
-            .await
-            .expect("The merge has to take the directory");
-
-            assert!(
-                !directory.exists(),
-                "the merge has to delete the directory with the file it holds"
-            );
-        }))
+        branch::create::create(
+            instance.repository.clone(),
+            &instance.write_token,
+            "feature".to_string(),
+            None,
+            String::new(),
+            None,
+            false,
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to create the branch");
+        let (_, feature) = lore_revision::instance::load_current_anchor_boxed(&instance.repository)
+            .await
+            .expect("Failed to load the current anchor");
+        fs::remove_dir_all(directory.as_path()).expect("Failed to remove the directory");
+        test_commit_tree(&instance, "Delete the directory").await;
+
+        sync_to(&instance, first, false).await;
+        sync_to(&instance, second, false).await;
+        fs::rename(
+            directory.join(BUILD_RULES_RENAMED),
+            directory.join(BUILD_RULES),
+        )
+        .expect("Failed to spell the file in another case");
+        let unrelated = instance.path.join("unrelated.txt");
+        test_file_write(unrelated.as_path(), b"main moves on");
+        file::stage::stage(
+            instance.repository.clone(),
+            &instance.write_token,
+            LoreArray::from_vec(vec![LoreString::from(&unrelated)]),
+            StageOptions::default(),
+        )
+        .await
+        .expect("Failed to stage the unrelated file");
+        test_commit(&instance, "Main moves on").await;
+
+        Box::pin(branch::merge::merge_start(
+            instance.repository.clone(),
+            &instance.write_token,
+            feature,
+            branch::merge::MergeStartOptions {
+                message: "merge feature into main".to_string(),
+                link_messages: std::collections::HashMap::new(),
+                no_commit: true,
+                scope: branch::merge::MergeScope::MainOnly,
+                inherit_metadata: lore_revision::metadata::MetadataInherit::default(),
+                metadata: Default::default(),
+            },
+        ))
+        .await
+        .expect("The merge has to take the directory");
+
+        assert!(
+            !directory.exists(),
+            "the merge has to delete the directory with the file it holds"
+        );
+    }))
+    .await;
 }
 
 /// The file a revision moves out of [`PLUGIN`] as it deletes the directory, the spelling the
@@ -785,39 +752,36 @@ async fn a_deleted_directory_takes_a_case_variant_of_a_file_moved_out_of_it() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let content: &[u8] = b"rules";
-            let edited: &[u8] = b"rules, edited";
-            for (carried, variant) in [(content, content), (edited, content), (edited, edited)] {
-                let instance = test_repository_create(
-                    immutable_store.clone(),
-                    mutable_store.clone(),
-                    RepositoryId::from(uuid::Uuid::now_v7()),
-                )
-                .await;
-                let second = Box::pin(a_move_out_of_a_deleted_directory(
-                    &instance, content, carried, variant,
-                ))
-                .await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let content: &[u8] = b"rules";
+        let edited: &[u8] = b"rules, edited";
+        for (carried, variant) in [(content, content), (edited, content), (edited, edited)] {
+            let instance = test_repository_create(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                RepositoryId::from(uuid::Uuid::now_v7()),
+            )
+            .await;
+            let second = Box::pin(a_move_out_of_a_deleted_directory(
+                &instance, content, carried, variant,
+            ))
+            .await;
 
-                sync_to(&instance, second, false).await;
+            sync_to(&instance, second, false).await;
 
-                assert_eq!(
-                    fs::read(instance.path.join(SHARED).join(RULES)).expect("The moved file"),
-                    carried
-                );
-                assert!(
-                    !instance.path.join(PLUGIN).exists(),
-                    "A variant holding {} goes, the move carrying {}",
-                    String::from_utf8_lossy(variant),
-                    String::from_utf8_lossy(carried)
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+            assert_eq!(
+                fs::read(instance.path.join(SHARED).join(RULES)).expect("The moved file"),
+                carried
+            );
+            assert!(
+                !instance.path.join(PLUGIN).exists(),
+                "A variant holding {} goes, the move carrying {}",
+                String::from_utf8_lossy(variant),
+                String::from_utf8_lossy(carried)
+            );
+        }
+    }))
+    .await;
 }
 
 /// Syncs a working tree holding `variant` as [`RULES_VARIANT`] in a directory nested in
@@ -878,33 +842,30 @@ async fn a_deleted_directory_takes_a_nested_case_variant_holding_its_file() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            for (variant, goes) in [(&b"rules"[..], true), (&b"mine!"[..], false)] {
-                let instance = test_repository_create(
-                    immutable_store.clone(),
-                    mutable_store.clone(),
-                    RepositoryId::from(uuid::Uuid::now_v7()),
-                )
-                .await;
-                let (variant_left, directory_left, result) =
-                    Box::pin(sync_over_a_nested_case_variant(&instance, variant)).await;
-                let content = String::from_utf8_lossy(variant);
-                if goes {
-                    result.expect("A variant holding the file's content is no local work");
-                } else {
-                    assert!(
-                        result.is_err_and(|err| err.is_local_modifications()),
-                        "A variant holding {content} is local work"
-                    );
-                }
-                assert_eq!(variant_left, !goes, "The variant holding {content}");
-                assert_eq!(directory_left, !goes, "The directory over the variant");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        for (variant, goes) in [(&b"rules"[..], true), (&b"mine!"[..], false)] {
+            let instance = test_repository_create(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                RepositoryId::from(uuid::Uuid::now_v7()),
+            )
+            .await;
+            let (variant_left, directory_left, result) =
+                Box::pin(sync_over_a_nested_case_variant(&instance, variant)).await;
+            let content = String::from_utf8_lossy(variant);
+            if goes {
+                result.expect("A variant holding the file's content is no local work");
+            } else {
+                assert!(
+                    result.is_err_and(|err| err.is_local_modifications()),
+                    "A variant holding {content} is local work"
+                );
             }
-        }))
-        .await
-        .expect("Test task failed");
+            assert_eq!(variant_left, !goes, "The variant holding {content}");
+            assert_eq!(directory_left, !goes, "The directory over the variant");
+        }
+    }))
+    .await;
 }
 
 /// A forced sync keeps a case variant of a file the revision moves out of a directory it
@@ -915,38 +876,34 @@ async fn a_forced_sync_keeps_an_edited_case_variant_of_a_file_moved_out_of_a_del
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            )
-            .await;
-            let content = b"rules";
-            let edited = b"mine!";
-            let second = Box::pin(a_move_out_of_a_deleted_directory(
-                &instance, content, content, edited,
-            ))
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        )
+        .await;
+        let content = b"rules";
+        let edited = b"mine!";
+        let second = Box::pin(a_move_out_of_a_deleted_directory(
+            &instance, content, content, edited,
+        ))
+        .await;
+
+        LORE_CONTEXT
+            .scope(forced_execution(), sync_to(&instance, second, false))
             .await;
 
-            LORE_CONTEXT
-                .scope(forced_execution(), sync_to(&instance, second, false))
-                .await;
-
-            assert_eq!(
-                fs::read(instance.path.join(SHARED).join(RULES)).expect("The moved file"),
-                content
-            );
-            assert_eq!(
-                fs::read(instance.path.join(PLUGIN).join(RULES_VARIANT))
-                    .expect("The edited variant"),
-                edited
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fs::read(instance.path.join(SHARED).join(RULES)).expect("The moved file"),
+            content
+        );
+        assert_eq!(
+            fs::read(instance.path.join(PLUGIN).join(RULES_VARIANT)).expect("The edited variant"),
+            edited
+        );
+    }))
+    .await;
 }
 
 /// The content the second revision of [`a_rename_in_case_alone`] gives the file it renames.
@@ -1000,30 +957,27 @@ async fn a_sync_moves_the_file_a_working_tree_holds_spelled_in_another_case() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            let second = Box::pin(a_rename_in_case_alone(&instance)).await;
-            let docs = instance.path.join("Docs");
-            fs::rename(docs.join("guide.txt"), docs.join("Guide.txt"))
-                .expect("Failed to spell the file in another case");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        let second = Box::pin(a_rename_in_case_alone(&instance)).await;
+        let docs = instance.path.join("Docs");
+        fs::rename(docs.join("guide.txt"), docs.join("Guide.txt"))
+            .expect("Failed to spell the file in another case");
 
-            sync_to(&instance, second, false).await;
+        sync_to(&instance, second, false).await;
 
-            assert_eq!(
-                working_tree(docs.as_path()),
-                [("GUIDE.txt".to_string(), Some(GUIDE_2.to_vec()))].into()
-            );
-            assert_scan_is_clean(&instance).await;
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            working_tree(docs.as_path()),
+            [("GUIDE.txt".to_string(), Some(GUIDE_2.to_vec()))].into()
+        );
+        assert_scan_is_clean(&instance).await;
+    }))
+    .await;
 }
 
 /// A sync of a move leaves in place a file the working tree holds the source in under another
@@ -1035,44 +989,41 @@ async fn a_sync_leaves_an_edited_or_ambiguous_spelling_of_a_moved_file_in_place(
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            for (spellings, content) in [
-                (&["Guide.txt"][..], &b"mine!"[..]),
-                (&["Guide.txt", "gUIDE.txt"], b"guide"),
-            ] {
-                let instance = Box::pin(test_repository_create(
-                    immutable_store.clone(),
-                    mutable_store.clone(),
-                    RepositoryId::from(uuid::Uuid::now_v7()),
-                ))
-                .await;
-                let second = Box::pin(a_rename_in_case_alone(&instance)).await;
-                let docs = instance.path.join("Docs");
-                fs::remove_file(docs.join("guide.txt")).expect("Failed to remove the file");
-                for spelling in spellings {
-                    test_file_write(docs.join(spelling).as_path(), content);
-                }
-
-                LORE_CONTEXT
-                    .scope(forced_execution(), sync_to(&instance, second, false))
-                    .await;
-
-                let mut expected: std::collections::BTreeMap<_, _> = spellings
-                    .iter()
-                    .map(|spelling| (spelling.to_string(), Some(content.to_vec())))
-                    .collect();
-                expected.insert("GUIDE.txt".to_string(), Some(GUIDE_2.to_vec()));
-                assert_eq!(
-                    working_tree(docs.as_path()),
-                    expected,
-                    "holding {spellings:?}"
-                );
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        for (spellings, content) in [
+            (&["Guide.txt"][..], &b"mine!"[..]),
+            (&["Guide.txt", "gUIDE.txt"], b"guide"),
+        ] {
+            let instance = Box::pin(test_repository_create(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                RepositoryId::from(uuid::Uuid::now_v7()),
+            ))
+            .await;
+            let second = Box::pin(a_rename_in_case_alone(&instance)).await;
+            let docs = instance.path.join("Docs");
+            fs::remove_file(docs.join("guide.txt")).expect("Failed to remove the file");
+            for spelling in spellings {
+                test_file_write(docs.join(spelling).as_path(), content);
             }
-        }))
-        .await
-        .expect("Test task failed");
+
+            LORE_CONTEXT
+                .scope(forced_execution(), sync_to(&instance, second, false))
+                .await;
+
+            let mut expected: std::collections::BTreeMap<_, _> = spellings
+                .iter()
+                .map(|spelling| (spelling.to_string(), Some(content.to_vec())))
+                .collect();
+            expected.insert("GUIDE.txt".to_string(), Some(GUIDE_2.to_vec()));
+            assert_eq!(
+                working_tree(docs.as_path()),
+                expected,
+                "holding {spellings:?}"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A sync of a directory's rename in case alone renames the directory the working tree holds
@@ -1082,39 +1033,36 @@ async fn a_sync_moves_the_directory_a_working_tree_holds_spelled_in_another_case
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            let path = |relative: &str| instance.path.join(relative);
-            fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
-            test_file_write(path("Docs/a.txt").as_path(), b"a");
-            let first = test_commit_tree(&instance, "First").await.revision();
-            fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename the directory");
-            let second = commit_case_renames(&instance, "Second").await;
-            sync_to(&instance, first, false).await;
-            fs::rename(path("Docs"), path("docs.tmp")).expect("Failed to rename the directory");
-            fs::rename(path("docs.tmp"), path("docs")).expect("Failed to rename the directory");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        let path = |relative: &str| instance.path.join(relative);
+        fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+        test_file_write(path("Docs/a.txt").as_path(), b"a");
+        let first = test_commit_tree(&instance, "First").await.revision();
+        fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename the directory");
+        let second = commit_case_renames(&instance, "Second").await;
+        sync_to(&instance, first, false).await;
+        fs::rename(path("Docs"), path("docs.tmp")).expect("Failed to rename the directory");
+        fs::rename(path("docs.tmp"), path("docs")).expect("Failed to rename the directory");
 
-            sync_to(&instance, second, false).await;
+        sync_to(&instance, second, false).await;
 
-            assert_eq!(
-                working_tree(instance.path.as_path()),
-                [
-                    ("DOCS".to_string(), None),
-                    ("DOCS/a.txt".to_string(), Some(b"a".to_vec())),
-                ]
-                .into()
-            );
-            assert_scan_is_clean(&instance).await;
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            working_tree(instance.path.as_path()),
+            [
+                ("DOCS".to_string(), None),
+                ("DOCS/a.txt".to_string(), Some(b"a".to_vec())),
+            ]
+            .into()
+        );
+        assert_scan_is_clean(&instance).await;
+    }))
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1126,155 +1074,152 @@ async fn sync_explicit_revision() {
     let temp_path = tempdir.to_path_buf();
     let path = temp_path.clone();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                Context::from(uuid::Uuid::now_v7()),
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to create repository");
-
-            let file_path = path.as_path().join("test.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4])
-                    .expect("Failed to write test file");
-            }
-
-            let _signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Failed to stage file");
-
-            let options = CommitOptions {
-                message: String::new(),
-                link_messages: std::collections::HashMap::new(),
-                link: None,
-                layer_messages: std::collections::HashMap::new(),
-                layer: None,
-            };
-            let first_signature = commit::commit_boxed(repository.clone(), &write_token, options)
-                .await
-                .expect("Failed to commit revision");
-
-            let other_file_path = path.as_path().join("second.test.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(other_file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4])
-                    .expect("Failed to write test file");
-            }
-
-            let _signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Failed to stage file");
-
-            let options = CommitOptions {
-                message: String::new(),
-                link_messages: std::collections::HashMap::new(),
-                link: None,
-                layer_messages: std::collections::HashMap::new(),
-                layer: None,
-            };
-            let second_signature = commit::commit_boxed(repository.clone(), &write_token, options)
-                .await
-                .expect("Failed to commit revision");
-
-            // Sync back to first revision
-            sync::sync_boxed(
-                repository.clone(),
-                &write_token,
-                SyncOptions {
-                    revision: Some(first_signature.to_string()),
-                    filter_mode: lore_revision::filter::FilterMode::Full,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to sync back to first revision");
-
-            // Verify file added in first revision is still there
-            assert!(
-                fs::metadata(file_path.as_path())
-                    .expect("Failed to find first file as expected")
-                    .is_file()
-            );
-
-            // Verify file added in second revision is gone
-            fs::metadata(other_file_path.as_path()).expect_err(
-                "File added in second revision was not removed as expected after sync back",
-            );
-
-            // Sync forward to second revision
-            sync::sync_boxed(
-                repository.clone(),
-                &write_token,
-                SyncOptions {
-                    revision: Some(second_signature.to_string()),
-                    filter_mode: lore_revision::filter::FilterMode::Full,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to sync forward to second revision");
-
-            // Verify file added in first revision is still there
-            assert!(
-                fs::metadata(file_path.as_path())
-                    .expect("Failed to find first file as expected")
-                    .is_file()
-            );
-
-            // Verify file added in second revision is restored
-            assert!(
-                fs::metadata(other_file_path.as_path())
-                    .expect("Failed to find first file as expected")
-                    .is_file()
-            );
-        }))
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to create repository");
+
+        let file_path = path.as_path().join("test.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4])
+                .expect("Failed to write test file");
+        }
+
+        let _signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Failed to stage file");
+
+        let options = CommitOptions {
+            message: String::new(),
+            link_messages: std::collections::HashMap::new(),
+            link: None,
+            layer_messages: std::collections::HashMap::new(),
+            layer: None,
+        };
+        let first_signature = commit::commit_boxed(repository.clone(), &write_token, options)
+            .await
+            .expect("Failed to commit revision");
+
+        let other_file_path = path.as_path().join("second.test.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(other_file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4])
+                .expect("Failed to write test file");
+        }
+
+        let _signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Failed to stage file");
+
+        let options = CommitOptions {
+            message: String::new(),
+            link_messages: std::collections::HashMap::new(),
+            link: None,
+            layer_messages: std::collections::HashMap::new(),
+            layer: None,
+        };
+        let second_signature = commit::commit_boxed(repository.clone(), &write_token, options)
+            .await
+            .expect("Failed to commit revision");
+
+        // Sync back to first revision
+        sync::sync_boxed(
+            repository.clone(),
+            &write_token,
+            SyncOptions {
+                revision: Some(first_signature.to_string()),
+                filter_mode: lore_revision::filter::FilterMode::Full,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Failed to sync back to first revision");
+
+        // Verify file added in first revision is still there
+        assert!(
+            fs::metadata(file_path.as_path())
+                .expect("Failed to find first file as expected")
+                .is_file()
+        );
+
+        // Verify file added in second revision is gone
+        fs::metadata(other_file_path.as_path()).expect_err(
+            "File added in second revision was not removed as expected after sync back",
+        );
+
+        // Sync forward to second revision
+        sync::sync_boxed(
+            repository.clone(),
+            &write_token,
+            SyncOptions {
+                revision: Some(second_signature.to_string()),
+                filter_mode: lore_revision::filter::FilterMode::Full,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Failed to sync forward to second revision");
+
+        // Verify file added in first revision is still there
+        assert!(
+            fs::metadata(file_path.as_path())
+                .expect("Failed to find first file as expected")
+                .is_file()
+        );
+
+        // Verify file added in second revision is restored
+        assert!(
+            fs::metadata(other_file_path.as_path())
+                .expect("Failed to find first file as expected")
+                .is_file()
+        );
+    }))
+    .await;
 }
 
 /// The node a scan recorded for an untracked file leaves the staged tree once an ignore rule
@@ -1284,46 +1229,43 @@ async fn a_scanned_untracked_entry_drops_out_once_ignored() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = test_repository_create(
-                immutable_store.clone(),
-                mutable_store.clone(),
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            )
-            .await;
-            test_file_write(instance.path.join("seed.txt").as_path(), b"seed");
-            test_commit_tree(&instance, "First").await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = test_repository_create(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        )
+        .await;
+        test_file_write(instance.path.join("seed.txt").as_path(), b"seed");
+        test_commit_tree(&instance, "First").await;
 
-            test_file_write(instance.path.join("built.log").as_path(), b"log");
+        test_file_write(instance.path.join("built.log").as_path(), b"log");
 
-            let (current, staged) = test_anchor_states(&instance.repository).await;
-            test_scan(instance.repository.clone(), staged.clone(), current.clone()).await;
-            assert!(
-                !children_named(&instance.repository, &staged, ROOT_NODE, "built.log")
-                    .await
-                    .is_empty(),
-                "the scan records the untracked file"
-            );
+        let (current, staged) = test_anchor_states(&instance.repository).await;
+        test_scan(instance.repository.clone(), staged.clone(), current.clone()).await;
+        assert!(
+            !children_named(&instance.repository, &staged, ROOT_NODE, "built.log")
+                .await
+                .is_empty(),
+            "the scan records the untracked file"
+        );
 
-            let ignoring = test_filter_context(
-                &instance,
-                immutable_store,
-                mutable_store,
-                &["built.log"],
-                &[],
-            );
-            test_scan(ignoring, staged.clone(), current).await;
-            assert!(
-                children_named(&instance.repository, &staged, ROOT_NODE, "built.log")
-                    .await
-                    .is_empty(),
-                "its node leaves the staged tree once the file is ignored"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let ignoring = test_filter_context(
+            &instance,
+            immutable_store,
+            mutable_store,
+            &["built.log"],
+            &[],
+        );
+        test_scan(ignoring, staged.clone(), current).await;
+        assert!(
+            children_named(&instance.repository, &staged, ROOT_NODE, "built.log")
+                .await
+                .is_empty(),
+            "its node leaves the staged tree once the file is ignored"
+        );
+    }))
+    .await;
 }
 
 const MOVED: &str = "moved.txt";
@@ -1337,85 +1279,82 @@ async fn a_deleted_directory_goes_with_a_nested_directory_a_file_is_moved_out_of
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            )
-            .await;
-            let directory = instance.path.join(PLUGIN);
-            let nested = directory.join("Sub");
-            let elsewhere = instance.path.join(ELSEWHERE);
-            fs::create_dir_all(nested.as_path()).expect("Failed to create the directory");
-            test_file_write(nested.join(MOVED).as_path(), MOVED_CONTENT);
-            let first = test_commit_tree(&instance, "First").await.revision();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        )
+        .await;
+        let directory = instance.path.join(PLUGIN);
+        let nested = directory.join("Sub");
+        let elsewhere = instance.path.join(ELSEWHERE);
+        fs::create_dir_all(nested.as_path()).expect("Failed to create the directory");
+        test_file_write(nested.join(MOVED).as_path(), MOVED_CONTENT);
+        let first = test_commit_tree(&instance, "First").await.revision();
 
-            fs::create_dir_all(elsewhere.as_path()).expect("Failed to create the destination");
-            fs::rename(nested.join(MOVED), elsewhere.join(MOVED)).expect("Failed to move the file");
-            file::stage::stage_move(
-                instance.repository.clone(),
-                &instance.write_token,
-                nested.join(MOVED).to_string_lossy().into_owned(),
-                elsewhere.join(MOVED).to_string_lossy().into_owned(),
-                StageOptions {
-                    scan: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to stage the move");
-            fs::remove_dir_all(directory.as_path()).expect("Failed to remove the directory");
-            file::stage::stage(
-                instance.repository.clone(),
-                &instance.write_token,
-                LoreArray::from_vec(vec![LoreString::from(&directory)]),
-                StageOptions {
-                    scan: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to stage the directory delete");
-            let second = test_commit(&instance, "Second").await.revision();
-            sync_to(&instance, first, false).await;
-
-            let (changes, _) = lore_revision::state::diff_collect_subtrees(
-                instance.repository.clone(),
-                lore_revision::state::State::deserialize(instance.repository.clone(), first)
-                    .await
-                    .expect("The first revision"),
-                instance.repository.clone(),
-                lore_revision::state::State::deserialize(instance.repository.clone(), second)
-                    .await
-                    .expect("The second revision"),
-                lore_revision::state::diff::DiffFlags::empty(),
-                lore_revision::filter::FilterMode::Full,
-            )
-            .await
-            .expect("The diff listing subtrees");
-            assert!(
-                changes
-                    .iter()
-                    .any(|change| change.action == lore_revision::change::FileAction::Move),
-                "The file moves out of the deleted directory: {changes:?}"
-            );
-
-            sync_to(&instance, second, false).await;
-
-            assert_eq!(
-                fs::read(elsewhere.join(MOVED)).expect("The moved file"),
-                MOVED_CONTENT
-            );
-            assert!(
-                !directory.exists(),
-                "The directory goes with the one nested in it"
-            );
-        }))
+        fs::create_dir_all(elsewhere.as_path()).expect("Failed to create the destination");
+        fs::rename(nested.join(MOVED), elsewhere.join(MOVED)).expect("Failed to move the file");
+        file::stage::stage_move(
+            instance.repository.clone(),
+            &instance.write_token,
+            nested.join(MOVED).to_string_lossy().into_owned(),
+            elsewhere.join(MOVED).to_string_lossy().into_owned(),
+            StageOptions {
+                scan: true,
+                ..Default::default()
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage the move");
+        fs::remove_dir_all(directory.as_path()).expect("Failed to remove the directory");
+        file::stage::stage(
+            instance.repository.clone(),
+            &instance.write_token,
+            LoreArray::from_vec(vec![LoreString::from(&directory)]),
+            StageOptions {
+                scan: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Failed to stage the directory delete");
+        let second = test_commit(&instance, "Second").await.revision();
+        sync_to(&instance, first, false).await;
+
+        let (changes, _) = lore_revision::state::diff_collect_subtrees(
+            instance.repository.clone(),
+            lore_revision::state::State::deserialize(instance.repository.clone(), first)
+                .await
+                .expect("The first revision"),
+            instance.repository.clone(),
+            lore_revision::state::State::deserialize(instance.repository.clone(), second)
+                .await
+                .expect("The second revision"),
+            lore_revision::state::diff::DiffFlags::empty(),
+            lore_revision::filter::FilterMode::Full,
+        )
+        .await
+        .expect("The diff listing subtrees");
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.action == lore_revision::change::FileAction::Move),
+            "The file moves out of the deleted directory: {changes:?}"
+        );
+
+        sync_to(&instance, second, false).await;
+
+        assert_eq!(
+            fs::read(elsewhere.join(MOVED)).expect("The moved file"),
+            MOVED_CONTENT
+        );
+        assert!(
+            !directory.exists(),
+            "The directory goes with the one nested in it"
+        );
+    }))
+    .await;
 }
 
 /// What stands in the way of a case-only rename a sync applies, at the path the revision puts
@@ -1477,105 +1416,102 @@ async fn assert_a_case_rename_synced_onto_an_untracked_file_as(
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            if case_insensitive(&instance.path) {
-                return;
-            }
-            let path = |relative: &str| instance.path.join(relative);
-            fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
-            for name in ["a.txt", "b.txt", "c.txt"] {
-                test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
-            }
-            let first = test_commit_tree(&instance, "First").await.revision();
-            let (renamed, spelled) = if directory {
-                ("DOCS", ["DOCS/a.txt", "DOCS/b.txt", "DOCS/c.txt"])
-            } else {
-                ("Docs/B.txt", ["Docs/a.txt", "Docs/B.txt", "Docs/c.txt"])
-            };
-            let old = if directory { "Docs" } else { "Docs/b.txt" };
-            fs::rename(path(old), path(renamed)).expect("Failed to rename in case");
-            test_file_write(path(spelled[1]).as_path(), b_content);
-            let second = commit_case_renames(&instance, "Second").await;
-            sync_to(&instance, first, false).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        if case_insensitive(&instance.path) {
+            return;
+        }
+        let path = |relative: &str| instance.path.join(relative);
+        fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
+        }
+        let first = test_commit_tree(&instance, "First").await.revision();
+        let (renamed, spelled) = if directory {
+            ("DOCS", ["DOCS/a.txt", "DOCS/b.txt", "DOCS/c.txt"])
+        } else {
+            ("Docs/B.txt", ["Docs/a.txt", "Docs/B.txt", "Docs/c.txt"])
+        };
+        let old = if directory { "Docs" } else { "Docs/b.txt" };
+        fs::rename(path(old), path(renamed)).expect("Failed to rename in case");
+        test_file_write(path(spelled[1]).as_path(), b_content);
+        let second = commit_case_renames(&instance, "Second").await;
+        sync_to(&instance, first, false).await;
 
-            let new_directory = if directory { "DOCS" } else { "Docs" };
-            fs::create_dir_all(path(new_directory)).expect("Failed to create the directory");
-            match in_the_way {
-                InTheWay::Differing => test_file_write(path(spelled[1]).as_path(), b"local b"),
-                InTheWay::Identical => test_file_write(path(spelled[1]).as_path(), b"b.txt"),
-                InTheWay::Incoming => test_file_write(path(spelled[1]).as_path(), b_content),
-                InTheWay::Directory => {
-                    fs::create_dir_all(path(spelled[1])).expect("Failed to create the directory");
-                    test_file_write(path(&format!("{}/x.txt", spelled[1])).as_path(), b"x");
-                }
+        let new_directory = if directory { "DOCS" } else { "Docs" };
+        fs::create_dir_all(path(new_directory)).expect("Failed to create the directory");
+        match in_the_way {
+            InTheWay::Differing => test_file_write(path(spelled[1]).as_path(), b"local b"),
+            InTheWay::Identical => test_file_write(path(spelled[1]).as_path(), b"b.txt"),
+            InTheWay::Incoming => test_file_write(path(spelled[1]).as_path(), b_content),
+            InTheWay::Directory => {
+                fs::create_dir_all(path(spelled[1])).expect("Failed to create the directory");
+                test_file_write(path(&format!("{}/x.txt", spelled[1])).as_path(), b"x");
             }
-            let untracked = format!("{new_directory}/untracked.txt");
-            test_file_write(path(&untracked).as_path(), b"untracked");
-            let before = working_tree(instance.path.as_path());
+        }
+        let untracked = format!("{new_directory}/untracked.txt");
+        test_file_write(path(&untracked).as_path(), b"untracked");
+        let before = working_tree(instance.path.as_path());
 
-            let sync = sync::sync_boxed(
-                instance.repository.clone(),
-                &instance.write_token,
-                SyncOptions {
-                    revision: Some(second.to_string()),
-                    ..Default::default()
-                },
-            );
-            let synced = if forced || dry_run {
-                let execution = test_execution_with(lore_revision::interface::LoreGlobalArgs {
-                    force: u8::from(forced),
-                    dry_run: u8::from(dry_run),
-                    ..Default::default()
-                });
-                LORE_CONTEXT.scope(execution, sync).await
-            } else {
-                sync.await
-            };
+        let sync = sync::sync_boxed(
+            instance.repository.clone(),
+            &instance.write_token,
+            SyncOptions {
+                revision: Some(second.to_string()),
+                ..Default::default()
+            },
+        );
+        let synced = if forced || dry_run {
+            let execution = test_execution_with(lore_revision::interface::LoreGlobalArgs {
+                force: u8::from(forced),
+                dry_run: u8::from(dry_run),
+                ..Default::default()
+            });
+            LORE_CONTEXT.scope(execution, sync).await
+        } else {
+            sync.await
+        };
 
-            let after = working_tree(instance.path.as_path());
-            if !forced && matches!(in_the_way, InTheWay::Differing | InTheWay::Directory) {
-                assert!(
-                    synced
-                        .as_ref()
-                        .is_err_and(|err| err.is_local_modifications()),
-                    "the sync must fail for local modifications: {synced:?}, {after:?}"
-                );
-                assert_eq!(after, before, "the failed sync changed the working tree");
-                return;
-            }
+        let after = working_tree(instance.path.as_path());
+        if !forced && matches!(in_the_way, InTheWay::Differing | InTheWay::Directory) {
             assert!(
-                synced.is_ok(),
-                "the sync must succeed: {synced:?}, {after:?}"
+                synced
+                    .as_ref()
+                    .is_err_and(|err| err.is_local_modifications()),
+                "the sync must fail for local modifications: {synced:?}, {after:?}"
             );
-            if dry_run {
-                assert_eq!(after, before, "the dry run changed the working tree");
-                return;
-            }
-            let mut expected = std::collections::BTreeMap::new();
-            for directory in ["Docs", new_directory] {
-                expected.insert(directory.to_string(), None);
-            }
-            for (file, content) in spelled.iter().zip([&b"a.txt"[..], b_content, b"c.txt"]) {
-                expected.insert((*file).to_string(), Some(content.to_vec()));
-            }
-            if in_the_way != InTheWay::Directory {
-                expected.insert(untracked, Some(b"untracked".to_vec()));
-            }
-            if directory {
-                expected.remove("Docs");
-            }
-            assert_eq!(after, expected);
-        }))
-        .await
-        .expect("Test task failed");
+            assert_eq!(after, before, "the failed sync changed the working tree");
+            return;
+        }
+        assert!(
+            synced.is_ok(),
+            "the sync must succeed: {synced:?}, {after:?}"
+        );
+        if dry_run {
+            assert_eq!(after, before, "the dry run changed the working tree");
+            return;
+        }
+        let mut expected = std::collections::BTreeMap::new();
+        for directory in ["Docs", new_directory] {
+            expected.insert(directory.to_string(), None);
+        }
+        for (file, content) in spelled.iter().zip([&b"a.txt"[..], b_content, b"c.txt"]) {
+            expected.insert((*file).to_string(), Some(content.to_vec()));
+        }
+        if in_the_way != InTheWay::Directory {
+            expected.insert(untracked, Some(b"untracked".to_vec()));
+        }
+        if directory {
+            expected.remove("Docs");
+        }
+        assert_eq!(after, expected);
+    }))
+    .await;
 }
 
 /// Commits a revision holding `Docs/a.txt`, `Docs/b.txt` and `Docs/c.txt` and one renaming the
@@ -1591,80 +1527,77 @@ async fn a_sync_of_a_directory_case_rename_onto_a_name_that_is_not_text_keeps_it
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                use std::os::unix::ffi::OsStrExt;
-                let instance = Box::pin(test_repository_create(
-                    immutable_store,
-                    mutable_store,
-                    RepositoryId::from(uuid::Uuid::now_v7()),
-                ))
-                .await;
-                if case_insensitive(&instance.path) {
-                    return;
-                }
-                let path = |relative: &str| instance.path.join(relative);
-                fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
-                for name in ["a.txt", "b.txt", "c.txt"] {
-                    test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
-                }
-                let first = test_commit_tree(&instance, "First").await.revision();
-                fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
-                let second = commit_case_renames(&instance, "Second").await;
-                sync_to(&instance, first, false).await;
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            use std::os::unix::ffi::OsStrExt;
+            let instance = Box::pin(test_repository_create(
+                immutable_store,
+                mutable_store,
+                RepositoryId::from(uuid::Uuid::now_v7()),
+            ))
+            .await;
+            if case_insensitive(&instance.path) {
+                return;
+            }
+            let path = |relative: &str| instance.path.join(relative);
+            fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
+            }
+            let first = test_commit_tree(&instance, "First").await.revision();
+            fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
+            let second = commit_case_renames(&instance, "Second").await;
+            sync_to(&instance, first, false).await;
 
-                fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
-                test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
-                let untextual = path("DOCS").join(std::ffi::OsStr::from_bytes(b"bin\xff"));
-                if fs::write(&untextual, b"bytes").is_err() {
-                    return;
-                }
+            fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
+            test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
+            let untextual = path("DOCS").join(std::ffi::OsStr::from_bytes(b"bin\xff"));
+            if fs::write(&untextual, b"bytes").is_err() {
+                return;
+            }
 
-                let sync = sync::sync_boxed(
-                    instance.repository.clone(),
-                    &instance.write_token,
-                    SyncOptions {
-                        revision: Some(second.to_string()),
-                        ..Default::default()
-                    },
-                );
-                let synced = if forced {
-                    let execution = test_execution_with(lore_revision::interface::LoreGlobalArgs {
-                        force: 1,
-                        ..Default::default()
-                    });
-                    LORE_CONTEXT.scope(execution, sync).await
-                } else {
-                    sync.await
-                };
+            let sync = sync::sync_boxed(
+                instance.repository.clone(),
+                &instance.write_token,
+                SyncOptions {
+                    revision: Some(second.to_string()),
+                    ..Default::default()
+                },
+            );
+            let synced = if forced {
+                let execution = test_execution_with(lore_revision::interface::LoreGlobalArgs {
+                    force: 1,
+                    ..Default::default()
+                });
+                LORE_CONTEXT.scope(execution, sync).await
+            } else {
+                sync.await
+            };
 
-                let after = working_tree(instance.path.as_path());
-                assert!(
-                    synced.is_ok(),
-                    "forced {forced}: the sync must succeed: {synced:?}, {after:?}"
-                );
-                let mut expected = std::collections::BTreeMap::new();
-                expected.insert("DOCS".to_string(), None);
-                for name in ["a.txt", "b.txt", "c.txt"] {
-                    expected.insert(format!("DOCS/{name}"), Some(name.as_bytes().to_vec()));
-                }
-                expected.insert(
-                    "DOCS/untracked.txt".to_string(),
-                    Some(b"untracked".to_vec()),
-                );
-                expected.insert(
-                    untextual
-                        .strip_prefix(&instance.path)
-                        .expect("below the instance")
-                        .to_string_lossy()
-                        .into_owned(),
-                    Some(b"bytes".to_vec()),
-                );
-                assert_eq!(after, expected, "forced {forced}");
-            }))
-            .await
-            .expect("Test task failed");
+            let after = working_tree(instance.path.as_path());
+            assert!(
+                synced.is_ok(),
+                "forced {forced}: the sync must succeed: {synced:?}, {after:?}"
+            );
+            let mut expected = std::collections::BTreeMap::new();
+            expected.insert("DOCS".to_string(), None);
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                expected.insert(format!("DOCS/{name}"), Some(name.as_bytes().to_vec()));
+            }
+            expected.insert(
+                "DOCS/untracked.txt".to_string(),
+                Some(b"untracked".to_vec()),
+            );
+            expected.insert(
+                untextual
+                    .strip_prefix(&instance.path)
+                    .expect("below the instance")
+                    .to_string_lossy()
+                    .into_owned(),
+                Some(b"bytes".to_vec()),
+            );
+            assert_eq!(after, expected, "forced {forced}");
+        }))
+        .await;
     }
 }
 
@@ -1774,62 +1707,59 @@ async fn a_sync_of_a_directory_case_rename_moves_a_local_edit_over_the_revisions
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            if case_insensitive(&instance.path) {
-                return;
-            }
-            let path = |relative: &str| instance.path.join(relative);
-            fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
-            for name in ["a.txt", "b.txt", "c.txt"] {
-                test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
-            }
-            let first = test_commit_tree(&instance, "First").await.revision();
-            fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
-            let second = commit_case_renames(&instance, "Second").await;
-            sync_to(&instance, first, false).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        if case_insensitive(&instance.path) {
+            return;
+        }
+        let path = |relative: &str| instance.path.join(relative);
+        fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
+        }
+        let first = test_commit_tree(&instance, "First").await.revision();
+        fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
+        let second = commit_case_renames(&instance, "Second").await;
+        sync_to(&instance, first, false).await;
 
-            test_file_write(path("Docs/b.txt").as_path(), b"local edit");
-            fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
-            test_file_write(path("DOCS/b.txt").as_path(), b"b.txt");
-            test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
+        test_file_write(path("Docs/b.txt").as_path(), b"local edit");
+        fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
+        test_file_write(path("DOCS/b.txt").as_path(), b"b.txt");
+        test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
 
-            let synced = sync::sync_boxed(
-                instance.repository.clone(),
-                &instance.write_token,
-                SyncOptions {
-                    revision: Some(second.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await;
+        let synced = sync::sync_boxed(
+            instance.repository.clone(),
+            &instance.write_token,
+            SyncOptions {
+                revision: Some(second.to_string()),
+                ..Default::default()
+            },
+        )
+        .await;
 
-            let after = working_tree(instance.path.as_path());
-            assert!(
-                synced.is_ok(),
-                "the sync must succeed: {synced:?}, {after:?}"
-            );
-            let mut expected = std::collections::BTreeMap::new();
-            expected.insert("DOCS".to_string(), None);
-            for (file, content) in [
-                ("DOCS/a.txt", &b"a.txt"[..]),
-                ("DOCS/b.txt", b"local edit"),
-                ("DOCS/c.txt", b"c.txt"),
-                ("DOCS/untracked.txt", b"untracked"),
-            ] {
-                expected.insert(file.to_string(), Some(content.to_vec()));
-            }
-            assert_eq!(after, expected);
-        }))
-        .await
-        .expect("Test task failed");
+        let after = working_tree(instance.path.as_path());
+        assert!(
+            synced.is_ok(),
+            "the sync must succeed: {synced:?}, {after:?}"
+        );
+        let mut expected = std::collections::BTreeMap::new();
+        expected.insert("DOCS".to_string(), None);
+        for (file, content) in [
+            ("DOCS/a.txt", &b"a.txt"[..]),
+            ("DOCS/b.txt", b"local edit"),
+            ("DOCS/c.txt", b"c.txt"),
+            ("DOCS/untracked.txt", b"untracked"),
+        ] {
+            expected.insert(file.to_string(), Some(content.to_vec()));
+        }
+        assert_eq!(after, expected);
+    }))
+    .await;
 }
 
 /// A sync with `forward_changes` of a revision that renames the directory `Docs` in case alone
@@ -1842,66 +1772,63 @@ async fn a_sync_forwarding_changes_leaves_a_directory_case_rename_onto_a_differi
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let instance = Box::pin(test_repository_create(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-            ))
-            .await;
-            if case_insensitive(&instance.path) {
-                return;
-            }
-            let path = |relative: &str| instance.path.join(relative);
-            fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
-            for name in ["a.txt", "b.txt", "c.txt"] {
-                test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
-            }
-            let first = test_commit_tree(&instance, "First").await.revision();
-            fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
-            let second = commit_case_renames(&instance, "Second").await;
-            sync_to(&instance, first, false).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let instance = Box::pin(test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        ))
+        .await;
+        if case_insensitive(&instance.path) {
+            return;
+        }
+        let path = |relative: &str| instance.path.join(relative);
+        fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
+        }
+        let first = test_commit_tree(&instance, "First").await.revision();
+        fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
+        let second = commit_case_renames(&instance, "Second").await;
+        sync_to(&instance, first, false).await;
 
-            fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
-            test_file_write(path("DOCS/b.txt").as_path(), b"local b");
-            test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
-            let before = working_tree(instance.path.as_path());
+        fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
+        test_file_write(path("DOCS/b.txt").as_path(), b"local b");
+        test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
+        let before = working_tree(instance.path.as_path());
 
-            let synced = sync::sync_boxed(
-                instance.repository.clone(),
-                &instance.write_token,
-                SyncOptions {
-                    revision: Some(second.to_string()),
-                    forward_changes: true,
-                    ..Default::default()
-                },
-            )
-            .await;
+        let synced = sync::sync_boxed(
+            instance.repository.clone(),
+            &instance.write_token,
+            SyncOptions {
+                revision: Some(second.to_string()),
+                forward_changes: true,
+                ..Default::default()
+            },
+        )
+        .await;
 
-            let after = working_tree(instance.path.as_path());
-            assert!(
-                synced.is_ok(),
-                "the sync must succeed: {synced:?}, {after:?}"
-            );
-            assert_eq!(after, before);
-            let mut expected = std::collections::BTreeMap::new();
-            expected.insert("Docs".to_string(), None);
-            expected.insert("DOCS".to_string(), None);
-            for (file, content) in [
-                ("Docs/a.txt", &b"a.txt"[..]),
-                ("Docs/b.txt", b"b.txt"),
-                ("Docs/c.txt", b"c.txt"),
-                ("DOCS/b.txt", b"local b"),
-                ("DOCS/untracked.txt", b"untracked"),
-            ] {
-                expected.insert(file.to_string(), Some(content.to_vec()));
-            }
-            assert_eq!(after, expected);
-        }))
-        .await
-        .expect("Test task failed");
+        let after = working_tree(instance.path.as_path());
+        assert!(
+            synced.is_ok(),
+            "the sync must succeed: {synced:?}, {after:?}"
+        );
+        assert_eq!(after, before);
+        let mut expected = std::collections::BTreeMap::new();
+        expected.insert("Docs".to_string(), None);
+        expected.insert("DOCS".to_string(), None);
+        for (file, content) in [
+            ("Docs/a.txt", &b"a.txt"[..]),
+            ("Docs/b.txt", b"b.txt"),
+            ("Docs/c.txt", b"c.txt"),
+            ("DOCS/b.txt", b"local b"),
+            ("DOCS/untracked.txt", b"untracked"),
+        ] {
+            expected.insert(file.to_string(), Some(content.to_vec()));
+        }
+        assert_eq!(after, expected);
+    }))
+    .await;
 }
 
 /// A merge of a branch that renames the directory `Docs` in case alone to `DOCS`, into a
@@ -1916,114 +1843,111 @@ async fn a_merge_of_a_directory_case_rename_onto_an_untracked_directory_checks_i
     let offline =
         test_execution_with(lore_revision::interface::LoreGlobalArgs::default().set_offline());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(offline, async move {
-            for in_the_way in [InTheWay::Differing, InTheWay::Identical] {
-                let instance = Box::pin(local_repository()).await;
-                if case_insensitive(&instance.path) {
-                    return;
-                }
-                let path = |relative: &str| instance.path.join(relative);
-                fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
-                for name in ["a.txt", "b.txt", "c.txt"] {
-                    test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
-                }
-                let first = test_commit_tree(&instance, "First").await.revision();
-                let (_, main) =
-                    lore_revision::instance::load_current_anchor_boxed(&instance.repository)
-                        .await
-                        .expect("Failed to load the current anchor");
-                branch::create::create(
-                    instance.repository.clone(),
-                    &instance.write_token,
-                    "feature".to_string(),
-                    None,
-                    String::new(),
-                    None,
-                    false,
-                )
-                .await
-                .expect("Failed to create the branch");
-                let (_, feature) =
-                    lore_revision::instance::load_current_anchor_boxed(&instance.repository)
-                        .await
-                        .expect("Failed to load the current anchor");
-                fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
-                commit_case_renames(&instance, "Rename in case").await;
-
-                sync_to(&instance, first, false).await;
-                lore_revision::instance::store_current_anchor_branch(&instance.repository, main)
-                    .await
-                    .expect("Failed to store the anchor branch");
-                lore_revision::instance::store_current_anchor(&instance.repository, first)
-                    .await
-                    .expect("Failed to store the anchor revision");
-                test_file_write(path("unrelated.txt").as_path(), b"main moves on");
-                file::stage::stage(
-                    instance.repository.clone(),
-                    &instance.write_token,
-                    LoreArray::from_vec(vec![LoreString::from(&path("unrelated.txt"))]),
-                    StageOptions::default(),
-                )
-                .await
-                .expect("Failed to stage the unrelated file");
-                test_commit(&instance, "Main moves on").await;
-                fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
-                let content: &[u8] = if in_the_way == InTheWay::Identical {
-                    b"b.txt"
-                } else {
-                    b"local b"
-                };
-                test_file_write(path("DOCS/b.txt").as_path(), content);
-                test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
-                let before = working_tree(instance.path.as_path());
-
-                let merged = Box::pin(branch::merge::merge_start(
-                    instance.repository.clone(),
-                    &instance.write_token,
-                    feature,
-                    branch::merge::MergeStartOptions {
-                        message: "merge feature into main".to_string(),
-                        link_messages: std::collections::HashMap::new(),
-                        no_commit: true,
-                        scope: branch::merge::MergeScope::MainOnly,
-                        inherit_metadata: lore_revision::metadata::MetadataInherit::default(),
-                        metadata: Default::default(),
-                    },
-                ))
-                .await;
-
-                let after = working_tree(instance.path.as_path());
-                if in_the_way == InTheWay::Differing {
-                    assert!(
-                        merged
-                            .as_ref()
-                            .is_err_and(|err| err.is_local_modifications()),
-                        "the merge must fail for local modifications: {merged:?}, {after:?}"
-                    );
-                    assert_eq!(after, before, "the failed merge changed the working tree");
-                    continue;
-                }
-                assert!(
-                    merged.is_ok(),
-                    "the merge must succeed: {merged:?}, {after:?}"
-                );
-                let mut expected = std::collections::BTreeMap::new();
-                expected.insert("DOCS".to_string(), None);
-                for name in ["a.txt", "b.txt", "c.txt"] {
-                    expected.insert(format!("DOCS/{name}"), Some(name.as_bytes().to_vec()));
-                }
-                expected.insert(
-                    "DOCS/untracked.txt".to_string(),
-                    Some(b"untracked".to_vec()),
-                );
-                expected.insert("unrelated.txt".to_string(), Some(b"main moves on".to_vec()));
-                assert_eq!(after, expected);
+    in_place(LORE_CONTEXT.scope(offline, async move {
+        for in_the_way in [InTheWay::Differing, InTheWay::Identical] {
+            let instance = Box::pin(local_repository()).await;
+            if case_insensitive(&instance.path) {
+                return;
             }
-        }))
-        .await
-        .expect("Test task failed");
+            let path = |relative: &str| instance.path.join(relative);
+            fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
+            }
+            let first = test_commit_tree(&instance, "First").await.revision();
+            let (_, main) =
+                lore_revision::instance::load_current_anchor_boxed(&instance.repository)
+                    .await
+                    .expect("Failed to load the current anchor");
+            branch::create::create(
+                instance.repository.clone(),
+                &instance.write_token,
+                "feature".to_string(),
+                None,
+                String::new(),
+                None,
+                false,
+            )
+            .await
+            .expect("Failed to create the branch");
+            let (_, feature) =
+                lore_revision::instance::load_current_anchor_boxed(&instance.repository)
+                    .await
+                    .expect("Failed to load the current anchor");
+            fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
+            commit_case_renames(&instance, "Rename in case").await;
+
+            sync_to(&instance, first, false).await;
+            lore_revision::instance::store_current_anchor_branch(&instance.repository, main)
+                .await
+                .expect("Failed to store the anchor branch");
+            lore_revision::instance::store_current_anchor(&instance.repository, first)
+                .await
+                .expect("Failed to store the anchor revision");
+            test_file_write(path("unrelated.txt").as_path(), b"main moves on");
+            file::stage::stage(
+                instance.repository.clone(),
+                &instance.write_token,
+                LoreArray::from_vec(vec![LoreString::from(&path("unrelated.txt"))]),
+                StageOptions::default(),
+            )
+            .await
+            .expect("Failed to stage the unrelated file");
+            test_commit(&instance, "Main moves on").await;
+            fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
+            let content: &[u8] = if in_the_way == InTheWay::Identical {
+                b"b.txt"
+            } else {
+                b"local b"
+            };
+            test_file_write(path("DOCS/b.txt").as_path(), content);
+            test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
+            let before = working_tree(instance.path.as_path());
+
+            let merged = Box::pin(branch::merge::merge_start(
+                instance.repository.clone(),
+                &instance.write_token,
+                feature,
+                branch::merge::MergeStartOptions {
+                    message: "merge feature into main".to_string(),
+                    link_messages: std::collections::HashMap::new(),
+                    no_commit: true,
+                    scope: branch::merge::MergeScope::MainOnly,
+                    inherit_metadata: lore_revision::metadata::MetadataInherit::default(),
+                    metadata: Default::default(),
+                },
+            ))
+            .await;
+
+            let after = working_tree(instance.path.as_path());
+            if in_the_way == InTheWay::Differing {
+                assert!(
+                    merged
+                        .as_ref()
+                        .is_err_and(|err| err.is_local_modifications()),
+                    "the merge must fail for local modifications: {merged:?}, {after:?}"
+                );
+                assert_eq!(after, before, "the failed merge changed the working tree");
+                continue;
+            }
+            assert!(
+                merged.is_ok(),
+                "the merge must succeed: {merged:?}, {after:?}"
+            );
+            let mut expected = std::collections::BTreeMap::new();
+            expected.insert("DOCS".to_string(), None);
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                expected.insert(format!("DOCS/{name}"), Some(name.as_bytes().to_vec()));
+            }
+            expected.insert(
+                "DOCS/untracked.txt".to_string(),
+                Some(b"untracked".to_vec()),
+            );
+            expected.insert("unrelated.txt".to_string(), Some(b"main moves on".to_vec()));
+            assert_eq!(after, expected);
+        }
+    }))
+    .await;
 }
 
 /// A dry run of each sync of a rename in case alone onto an untracked entry, of a directory

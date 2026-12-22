@@ -12,7 +12,6 @@ use std::time::Instant;
 
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::commit;
@@ -83,8 +82,7 @@ async fn parallel_reads_with_concurrent_writes() {
     let execution = setup_test_execution();
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
                 let SeededRepo {
                     repository,
                     sig1,
@@ -169,9 +167,7 @@ async fn parallel_reads_with_concurrent_writes() {
                 eprintln!(
                     "stress configuration: reader_tasks={STRESS_READER_TASKS} reads_per_task={STRESS_READS_PER_TASK} writer_tasks={STRESS_WRITER_TASKS} writes_per_task={STRESS_WRITES_PER_TASK}",
                 );
-            }))
-            .await
-            .expect("Test task failed");
+            })).await;
 }
 
 /// Realistic observational test modelling the desktop Lore client's
@@ -197,8 +193,7 @@ async fn desktop_client_burst_pattern() {
     let execution = setup_test_execution();
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
                 let SeededRepo {
                     repository,
                     sig1,
@@ -290,9 +285,7 @@ async fn desktop_client_burst_pattern() {
                 eprintln!(
                     "burst configuration: phase1={BURST_READER_TASKS}r×{BURST_READS_PER_TASK} phase2={BURST_REFRESH_READER_TASKS}r×{BURST_REFRESH_READS_PER_TASK} + 1 stage+commit"
                 );
-            }))
-            .await
-            .expect("Test task failed");
+            })).await;
 }
 
 // Race-repro configuration. A wide working-directory delta (many files)
@@ -333,119 +326,116 @@ async fn status_scan_survives_concurrent_branch_switch_delete() {
     let execution = setup_test_execution();
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let SeededRepo {
-                repository,
-                sig2,
-                path,
-                _tempdir,
-                ..
-            } = Box::pin(setup_seeded_repo(repository_id)).await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let SeededRepo {
+            repository,
+            sig2,
+            path,
+            _tempdir,
+            ..
+        } = Box::pin(setup_seeded_repo(repository_id)).await;
 
-            // Commit a large set of extra files on top of sig2. `sig_full`
-            // contains them; `sig2` does not. Switching the anchor
-            // sig_full → sig2 realizes a delete of all RACE_EXTRA_FILES from
-            // the working directory; sig2 → sig_full restores them. Both
-            // revisions are on the default branch, so `branch_switch`
-            // accepts either via its `signature` option.
-            let sig_full = commit_n_files(&repository, &path, "race", RACE_EXTRA_FILES, 0x33).await;
+        // Commit a large set of extra files on top of sig2. `sig_full`
+        // contains them; `sig2` does not. Switching the anchor
+        // sig_full → sig2 realizes a delete of all RACE_EXTRA_FILES from
+        // the working directory; sig2 → sig_full restores them. Both
+        // revisions are on the default branch, so `branch_switch`
+        // accepts either via its `signature` option.
+        let sig_full = commit_n_files(&repository, &path, "race", RACE_EXTRA_FILES, 0x33).await;
 
-            // Read-only status context (see the doc comment): shares the
-            // flock, holds no write token.
-            let status_repo =
-                repository::load_and_connect(path.as_path(), RepositoryAccess::ReadOnly)
+        // Read-only status context (see the doc comment): shares the
+        // flock, holds no write token.
+        let status_repo = repository::load_and_connect(path.as_path(), RepositoryAccess::ReadOnly)
+            .await
+            .expect("read-only status context");
+
+        let main_branch = branch::DEFAULT_DEFAULT_NAME.to_string();
+        let done = Arc::new(AtomicBool::new(false));
+
+        // Switcher: alternate the working directory between the
+        // file-rich and file-poor revisions, deleting/restoring
+        // RACE_EXTRA_FILES on each switch.
+        let mut switcher: JoinSet<()> = JoinSet::new();
+        {
+            let repo = repository.clone();
+            let main_branch = main_branch.clone();
+            let done = done.clone();
+            lore_spawn!(switcher, async move {
+                let token = repo
+                    .try_write_token()
+                    .expect("switcher requires write-mode repository context");
+                for i in 0..RACE_SWITCH_ITERS {
+                    let signature = if i % 2 == 0 { sig2 } else { sig_full };
+                    Box::pin(repository::branch_switch(
+                        repo.clone(),
+                        token,
+                        main_branch.clone(),
+                        repository::BranchSwitchOptions {
+                            signature: Some(signature.to_string()),
+                            local: true,
+                            ..Default::default()
+                        },
+                    ))
                     .await
-                    .expect("read-only status context");
+                    .expect("branch switch");
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+        }
 
-            let main_branch = branch::DEFAULT_DEFAULT_NAME.to_string();
-            let done = Arc::new(AtomicBool::new(false));
-
-            // Switcher: alternate the working directory between the
-            // file-rich and file-poor revisions, deleting/restoring
-            // RACE_EXTRA_FILES on each switch.
-            let mut switcher: JoinSet<()> = JoinSet::new();
-            {
-                let repo = repository.clone();
-                let main_branch = main_branch.clone();
-                let done = done.clone();
-                lore_spawn!(switcher, async move {
-                    let token = repo
-                        .try_write_token()
-                        .expect("switcher requires write-mode repository context");
-                    for i in 0..RACE_SWITCH_ITERS {
-                        let signature = if i % 2 == 0 { sig2 } else { sig_full };
-                        Box::pin(repository::branch_switch(
-                            repo.clone(),
-                            token,
-                            main_branch.clone(),
-                            repository::BranchSwitchOptions {
-                                signature: Some(signature.to_string()),
-                                local: true,
-                                ..Default::default()
-                            },
-                        ))
-                        .await
-                        .expect("branch switch");
+        // Scanners: hammer `status --scan` for as long as the switcher
+        // runs, collecting any errors instead of unwrapping inline.
+        let mut scanners: JoinSet<Vec<String>> = JoinSet::new();
+        for _ in 0..RACE_SCANNER_TASKS {
+            let repo = status_repo.clone();
+            let done = done.clone();
+            lore_spawn!(scanners, async move {
+                let mut errors: Vec<String> = Vec::new();
+                let mut scans = 0usize;
+                while !done.load(Ordering::Relaxed) && scans < RACE_MAX_SCANS_PER_TASK {
+                    scans += 1;
+                    let res = repository::status::status_boxed(
+                        repo.clone(),
+                        None,
+                        repository::status::StatusOptions {
+                            staged: false,
+                            scan: true,
+                            check_dirty: false,
+                            reset: false,
+                            sync_point: false,
+                            revision_only: false,
+                            count: false,
+                        },
+                    )
+                    .await;
+                    if let Err(err) = res {
+                        errors.push(format!("{err:?}"));
                     }
-                    done.store(true, Ordering::Relaxed);
-                });
-            }
+                }
+                errors
+            });
+        }
 
-            // Scanners: hammer `status --scan` for as long as the switcher
-            // runs, collecting any errors instead of unwrapping inline.
-            let mut scanners: JoinSet<Vec<String>> = JoinSet::new();
-            for _ in 0..RACE_SCANNER_TASKS {
-                let repo = status_repo.clone();
-                let done = done.clone();
-                lore_spawn!(scanners, async move {
-                    let mut errors: Vec<String> = Vec::new();
-                    let mut scans = 0usize;
-                    while !done.load(Ordering::Relaxed) && scans < RACE_MAX_SCANS_PER_TASK {
-                        scans += 1;
-                        let res = repository::status::status_boxed(
-                            repo.clone(),
-                            None,
-                            repository::status::StatusOptions {
-                                staged: false,
-                                scan: true,
-                                check_dirty: false,
-                                reset: false,
-                                sync_point: false,
-                                revision_only: false,
-                                count: false,
-                            },
-                        )
-                        .await;
-                        if let Err(err) = res {
-                            errors.push(format!("{err:?}"));
-                        }
-                    }
-                    errors
-                });
-            }
+        switcher
+            .join_next()
+            .await
+            .expect("switcher panicked")
+            .expect("switcher task");
 
-            switcher
-                .join_next()
-                .await
-                .expect("switcher panicked")
-                .expect("switcher task");
+        let mut all_errors: Vec<String> = Vec::new();
+        while let Some(joined) = scanners.join_next().await {
+            all_errors.extend(joined.expect("scanner task panicked"));
+        }
 
-            let mut all_errors: Vec<String> = Vec::new();
-            while let Some(joined) = scanners.join_next().await {
-                all_errors.extend(joined.expect("scanner task panicked"));
-            }
-
-            assert!(
-                all_errors.is_empty(),
-                "status --scan must not error during a concurrent branch switch \
+        assert!(
+            all_errors.is_empty(),
+            "status --scan must not error during a concurrent branch switch \
                      delete; got {} error(s), first: {}",
-                all_errors.len(),
-                all_errors.first().map_or("", String::as_str),
-            );
-        }))
-        .await
-        .expect("Test task failed");
+            all_errors.len(),
+            all_errors.first().map_or("", String::as_str),
+        );
+    }))
+    .await;
 }
 
 /// Setup state shared by both tests: a fresh on-disk repository with

@@ -14,7 +14,6 @@
 #![allow(clippy::disallowed_methods)] // Test fixture writes; not subject to repository write-token discipline.
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_revision::commit;
 use lore_revision::commit::CommitOptions;
 use lore_revision::file;
@@ -36,74 +35,71 @@ async fn nested_repository_is_not_indexed() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let path = fixture.path.as_path();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let path = fixture.path.as_path();
 
-            // A tracked file in the parent so the scan has real work to do.
-            test_file_write(path.join("parent_file.txt").as_path(), &[0, 1, 2, 3]);
+        // A tracked file in the parent so the scan has real work to do.
+        test_file_write(path.join("parent_file.txt").as_path(), &[0, 1, 2, 3]);
 
-            // A nested repository: a child directory with its own `.lore/`
-            // control directory and content that belongs to it, not the parent.
-            std::fs::create_dir_all(path.join("nested").join(DOT_LORE).as_path())
-                .expect("Create nested/.lore directory failed");
-            test_file_write(path.join("nested").join("inner.txt").as_path(), &[9, 9, 9]);
+        // A nested repository: a child directory with its own `.lore/`
+        // control directory and content that belongs to it, not the parent.
+        std::fs::create_dir_all(path.join("nested").join(DOT_LORE).as_path())
+            .expect("Create nested/.lore directory failed");
+        test_file_write(path.join("nested").join("inner.txt").as_path(), &[9, 9, 9]);
 
-            // A second nested repository below an untracked directory, so the
-            // boundary is reached through the parent's recursion into a new
-            // subtree rather than from the root listing.
-            let deep = path.join("outer").join("deep");
-            std::fs::create_dir_all(deep.join(DOT_LORE).as_path())
-                .expect("Create outer/deep/.lore directory failed");
-            test_file_write(deep.join("inner.txt").as_path(), &[8, 8, 8]);
-            test_file_write(
-                path.join("outer").join("outer_file.txt").as_path(),
-                &[5, 5, 5],
-            );
+        // A second nested repository below an untracked directory, so the
+        // boundary is reached through the parent's recursion into a new
+        // subtree rather than from the root listing.
+        let deep = path.join("outer").join("deep");
+        std::fs::create_dir_all(deep.join(DOT_LORE).as_path())
+            .expect("Create outer/deep/.lore directory failed");
+        test_file_write(deep.join("inner.txt").as_path(), &[8, 8, 8]);
+        test_file_write(
+            path.join("outer").join("outer_file.txt").as_path(),
+            &[5, 5, 5],
+        );
 
-            let (state_current, state_staged) = test_anchor_states(&repository).await;
-            let changes = test_scan(repository.clone(), state_staged, state_current).await;
-            let reported = || {
-                changes
-                    .iter()
-                    .map(|c| c.path().as_str().to_string())
-                    .collect::<Vec<_>>()
-            };
+        let (state_current, state_staged) = test_anchor_states(&repository).await;
+        let changes = test_scan(repository.clone(), state_staged, state_current).await;
+        let reported = || {
+            changes
+                .iter()
+                .map(|c| c.path().as_str().to_string())
+                .collect::<Vec<_>>()
+        };
 
-            assert!(
-                changes
-                    .iter()
-                    .any(|c| c.path().as_str() == "parent_file.txt"),
-                "expected the parent's own file to be indexed, found: {:?}",
-                reported()
-            );
-            assert!(
-                changes
-                    .iter()
-                    .all(|c| !c.path().as_str().starts_with("nested")),
-                "nested repository contents must not be indexed, found: {:?}",
-                reported()
-            );
-            assert!(
-                changes
-                    .iter()
-                    .any(|c| c.path().as_str() == "outer/outer_file.txt"),
-                "expected a new directory's own file to be indexed, found: {:?}",
-                reported()
-            );
-            assert!(
-                changes
-                    .iter()
-                    .all(|c| !c.path().as_str().starts_with("outer/deep")),
-                "a nested repository below a new directory must not be indexed, found: {:?}",
-                reported()
-            );
-        }))
-        .await
-        .expect("Test task panicked");
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path().as_str() == "parent_file.txt"),
+            "expected the parent's own file to be indexed, found: {:?}",
+            reported()
+        );
+        assert!(
+            changes
+                .iter()
+                .all(|c| !c.path().as_str().starts_with("nested")),
+            "nested repository contents must not be indexed, found: {:?}",
+            reported()
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path().as_str() == "outer/outer_file.txt"),
+            "expected a new directory's own file to be indexed, found: {:?}",
+            reported()
+        );
+        assert!(
+            changes
+                .iter()
+                .all(|c| !c.path().as_str().starts_with("outer/deep")),
+            "a nested repository below a new directory must not be indexed, found: {:?}",
+            reported()
+        );
+    }))
+    .await;
 }
 
 /// A directory already staged as a normal dirty-add that then becomes a
@@ -116,72 +112,68 @@ async fn staged_directory_becoming_nested_repository_is_discarded() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let path = fixture.path.as_path();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let path = fixture.path.as_path();
 
-            // A plain child directory with content: the first scan stages
-            // it as an ordinary dirty-add subtree.
-            std::fs::create_dir(path.join("nested").as_path())
-                .expect("Create nested directory failed");
-            test_file_write(path.join("nested").join("inner.txt").as_path(), &[9, 9, 9]);
+        // A plain child directory with content: the first scan stages
+        // it as an ordinary dirty-add subtree.
+        std::fs::create_dir(path.join("nested").as_path()).expect("Create nested directory failed");
+        test_file_write(path.join("nested").join("inner.txt").as_path(), &[9, 9, 9]);
 
-            let (state_current, state_staged) = test_anchor_states(&repository).await;
-            let changes = test_scan(
-                repository.clone(),
-                state_staged.clone(),
-                state_current.clone(),
-            )
-            .await;
-            assert!(
-                changes
-                    .iter()
-                    .any(|c| c.path().as_str().starts_with("nested")),
-                "expected the plain directory to be indexed by the first scan"
-            );
+        let (state_current, state_staged) = test_anchor_states(&repository).await;
+        let changes = test_scan(
+            repository.clone(),
+            state_staged.clone(),
+            state_current.clone(),
+        )
+        .await;
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path().as_str().starts_with("nested")),
+            "expected the plain directory to be indexed by the first scan"
+        );
 
-            let inner_node_id = state_staged
-                .find_node_link(repository.clone(), "nested/inner.txt")
-                .await
-                .expect("Failed to resolve the staged child node")
-                .node;
+        let inner_node_id = state_staged
+            .find_node_link(repository.clone(), "nested/inner.txt")
+            .await
+            .expect("Failed to resolve the staged child node")
+            .node;
 
-            // The directory becomes a nested repository root — as when
-            // `lore repository create` runs inside a staged directory.
-            std::fs::create_dir(path.join("nested").join(DOT_LORE).as_path())
-                .expect("Create nested/.lore directory failed");
+        // The directory becomes a nested repository root — as when
+        // `lore repository create` runs inside a staged directory.
+        std::fs::create_dir(path.join("nested").join(DOT_LORE).as_path())
+            .expect("Create nested/.lore directory failed");
 
-            // The rescan discards the stale staged entry instead of
-            // continuing to index the nested repository's contents.
-            let changes = test_scan(repository.clone(), state_staged.clone(), state_current).await;
-            assert!(
-                changes
-                    .iter()
-                    .all(|c| !c.path().as_str().starts_with("nested")),
-                "zombie entry for a staged directory turned nested repository must be \
+        // The rescan discards the stale staged entry instead of
+        // continuing to index the nested repository's contents.
+        let changes = test_scan(repository.clone(), state_staged.clone(), state_current).await;
+        assert!(
+            changes
+                .iter()
+                .all(|c| !c.path().as_str().starts_with("nested")),
+            "zombie entry for a staged directory turned nested repository must be \
                      discarded, found: {:?}",
-                changes
-                    .iter()
-                    .map(|c| c.path().as_str().to_string())
-                    .collect::<Vec<_>>()
-            );
+            changes
+                .iter()
+                .map(|c| c.path().as_str().to_string())
+                .collect::<Vec<_>>()
+        );
 
-            // The staged subtree goes with the entry: a child left allocated
-            // is unreachable from the root, so no scan result reveals it.
-            let inner_node = state_staged
-                .node(repository.clone(), inner_node_id)
-                .await
-                .expect("Failed to read the child node");
-            assert!(
-                inner_node.is_discarded(),
-                "child node {inner_node_id} of the discarded zombie entry must be discarded too"
-            );
-        }))
-        .await
-        .expect("Test task panicked");
+        // The staged subtree goes with the entry: a child left allocated
+        // is unreachable from the root, so no scan result reveals it.
+        let inner_node = state_staged
+            .node(repository.clone(), inner_node_id)
+            .await
+            .expect("Failed to read the child node");
+        assert!(
+            inner_node.is_discarded(),
+            "child node {inner_node_id} of the discarded zombie entry must be discarded too"
+        );
+    }))
+    .await;
 }
 
 /// A directory already committed into the parent tree keeps being tracked,
@@ -195,71 +187,67 @@ async fn committed_directory_becoming_nested_repository_stays_tracked() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let path = fixture.path.clone();
 
-            // A plain directory with a file, staged and committed into the
-            // parent tree — so it is present in state_current, not just
-            // state_staged.
-            std::fs::create_dir(path.join("nested").as_path())
-                .expect("Create nested directory failed");
-            test_file_write(path.join("nested").join("inner.txt").as_path(), &[1, 2, 3]);
+        // A plain directory with a file, staged and committed into the
+        // parent tree — so it is present in state_current, not just
+        // state_staged.
+        std::fs::create_dir(path.join("nested").as_path()).expect("Create nested directory failed");
+        test_file_write(path.join("nested").join("inner.txt").as_path(), &[1, 2, 3]);
 
-            file::stage::stage(
-                repository.clone(),
-                &fixture.write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage failed");
-
-            commit::commit_boxed(
-                repository.clone(),
-                &fixture.write_token,
-                CommitOptions::new("Commit nested directory".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            let (state_current, state_staged) = test_anchor_states(&repository).await;
-
-            // The already-committed directory becomes a nested repository
-            // root, as when `lore repository create` runs inside it.
-            std::fs::create_dir(path.join("nested").join(DOT_LORE).as_path())
-                .expect("Create nested/.lore directory failed");
-
-            // Modify the already-tracked file so an "unmodified, no diff"
-            // scan result can't be mistaken for the boundary having
-            // silently swallowed it: if the parent still descends into
-            // and indexes `nested/`, this modification must surface.
-            test_file_write(path.join("nested").join("inner.txt").as_path(), &[4, 5, 6]);
-
-            let changes = test_scan(repository.clone(), state_staged, state_current).await;
-            assert!(
-                changes
-                    .iter()
-                    .any(|c| c.path().as_str() == "nested/inner.txt"),
-                "a directory committed before becoming a nested repository root \
-                     must stay tracked, with its contents still indexed, found: {:?}",
-                changes
-                    .iter()
-                    .map(|c| c.path().as_str().to_string())
-                    .collect::<Vec<_>>()
-            );
-        }))
+        file::stage::stage(
+            repository.clone(),
+            &fixture.write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task panicked");
+        .expect("Stage failed");
+
+        commit::commit_boxed(
+            repository.clone(),
+            &fixture.write_token,
+            CommitOptions::new("Commit nested directory".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        let (state_current, state_staged) = test_anchor_states(&repository).await;
+
+        // The already-committed directory becomes a nested repository
+        // root, as when `lore repository create` runs inside it.
+        std::fs::create_dir(path.join("nested").join(DOT_LORE).as_path())
+            .expect("Create nested/.lore directory failed");
+
+        // Modify the already-tracked file so an "unmodified, no diff"
+        // scan result can't be mistaken for the boundary having
+        // silently swallowed it: if the parent still descends into
+        // and indexes `nested/`, this modification must surface.
+        test_file_write(path.join("nested").join("inner.txt").as_path(), &[4, 5, 6]);
+
+        let changes = test_scan(repository.clone(), state_staged, state_current).await;
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.path().as_str() == "nested/inner.txt"),
+            "a directory committed before becoming a nested repository root \
+                     must stay tracked, with its contents still indexed, found: {:?}",
+            changes
+                .iter()
+                .map(|c| c.path().as_str().to_string())
+                .collect::<Vec<_>>()
+        );
+    }))
+    .await;
 }
 
 /// Stages `target` into `fixture`'s repository, walking the file system.
@@ -294,28 +282,25 @@ async fn staging_a_nested_repository_by_name_is_refused() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let path = fixture.path.clone();
 
-            std::fs::create_dir_all(path.join("nested").join(DOT_LORE).as_path())
-                .expect("Create nested/.lore directory failed");
-            test_file_write(path.join("nested").join("inner.txt").as_path(), &[9, 9, 9]);
+        std::fs::create_dir_all(path.join("nested").join(DOT_LORE).as_path())
+            .expect("Create nested/.lore directory failed");
+        test_file_write(path.join("nested").join("inner.txt").as_path(), &[9, 9, 9]);
 
-            stage_target(&fixture, path.join("nested").as_path())
-                .await
-                .expect_err("naming a nested repository root is refused");
+        stage_target(&fixture, path.join("nested").as_path())
+            .await
+            .expect_err("naming a nested repository root is refused");
 
-            // Reached as an ancestor of the target rather than as the target:
-            // the file named belongs to the nested repository just the same.
-            stage_target(&fixture, path.join("nested").join("inner.txt").as_path())
-                .await
-                .expect_err("naming a file inside a nested repository is refused");
-        }))
-        .await
-        .expect("Test task panicked");
+        // Reached as an ancestor of the target rather than as the target:
+        // the file named belongs to the nested repository just the same.
+        stage_target(&fixture, path.join("nested").join("inner.txt").as_path())
+            .await
+            .expect_err("naming a file inside a nested repository is refused");
+    }))
+    .await;
 }
 
 /// The refusal covers never-committed entries alone: a directory already in
@@ -327,36 +312,32 @@ async fn staging_a_committed_directory_turned_nested_by_name_is_allowed() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let path = fixture.path.clone();
 
-            std::fs::create_dir(path.join("nested").as_path())
-                .expect("Create nested directory failed");
-            test_file_write(path.join("nested").join("inner.txt").as_path(), &[1, 2, 3]);
+        std::fs::create_dir(path.join("nested").as_path()).expect("Create nested directory failed");
+        test_file_write(path.join("nested").join("inner.txt").as_path(), &[1, 2, 3]);
 
-            stage_target(&fixture, path.as_path())
-                .await
-                .expect("staging the plain directory succeeds");
-
-            commit::commit_boxed(
-                fixture.repository.clone(),
-                &fixture.write_token,
-                CommitOptions::new("Commit nested directory".to_string()),
-            )
+        stage_target(&fixture, path.as_path())
             .await
-            .expect("Commit failed");
+            .expect("staging the plain directory succeeds");
 
-            std::fs::create_dir(path.join("nested").join(DOT_LORE).as_path())
-                .expect("Create nested/.lore directory failed");
-            test_file_write(path.join("nested").join("inner.txt").as_path(), &[4, 5, 6]);
-
-            stage_target(&fixture, path.join("nested").as_path())
-                .await
-                .expect("a directory committed before becoming nested stays stageable");
-        }))
+        commit::commit_boxed(
+            fixture.repository.clone(),
+            &fixture.write_token,
+            CommitOptions::new("Commit nested directory".to_string()),
+        )
         .await
-        .expect("Test task panicked");
+        .expect("Commit failed");
+
+        std::fs::create_dir(path.join("nested").join(DOT_LORE).as_path())
+            .expect("Create nested/.lore directory failed");
+        test_file_write(path.join("nested").join("inner.txt").as_path(), &[4, 5, 6]);
+
+        stage_target(&fixture, path.join("nested").as_path())
+            .await
+            .expect("a directory committed before becoming nested stays stageable");
+    }))
+    .await;
 }

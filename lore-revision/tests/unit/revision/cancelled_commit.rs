@@ -3,8 +3,6 @@
 //! A commit stopped at each place it takes a cancel, where it finishes a commit cut short first,
 //! and where it commits a merge, swept as [`crate::commit::cancel_tests`] sweeps a commit.
 
-use std::sync::Arc;
-
 use lore_base::types::Hash;
 use lore_revision::revision::amend::AmendRevisionError;
 use lore_revision::revision::amend::AmendRevisionOptions;
@@ -36,16 +34,10 @@ const TREE: [&str; 3] = ["a.txt", "b.txt", "dir/c.txt"];
 /// Runs `test` on an instance of [`run`] holding [`TREE`], answering the outcome it answers.
 async fn outcome_on<F, Fut>(name: &str, test: F) -> Outcome
 where
-    F: FnOnce(Instance) -> Fut + Send + 'static,
-    Fut: Future<Output = Outcome> + Send,
+    F: FnOnce(Instance) -> Fut,
+    Fut: Future<Output = Outcome>,
 {
-    let answered = Arc::new(parking_lot::Mutex::new(None));
-    let answer = answered.clone();
-    run(name, &TREE, move |instance| async move {
-        *answer.lock() = Some(test(instance).await);
-    })
-    .await;
-    answered.lock().take().expect("the test answers")
+    run(name, &TREE, test).await
 }
 
 /// A commit of this instance cut short before its anchors reached disk, then a commit with nothing

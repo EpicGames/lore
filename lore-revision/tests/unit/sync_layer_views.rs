@@ -23,7 +23,6 @@ use std::sync::atomic::Ordering;
 
 use lore_base::error::Cancelled;
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::BranchPoint;
 use lore_base::types::Hash;
 use lore_revision::branch;
@@ -863,41 +862,39 @@ async fn a_mount_entering_the_view_is_materialized() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.set_view(&[EXCLUDE_MOUNT]);
-            let wide = fixture.view_file(WIDE_VIEW, &[]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.set_view(&[EXCLUDE_MOUNT]);
+        let wide = fixture.view_file(WIDE_VIEW, &[]);
 
-            fixture
-                .sync(SyncOptions {
-                    view: Some(wide),
-                    ..Default::default()
-                })
-                .await
-                .expect("Failed to widen the view over the mount");
+        fixture
+            .sync(SyncOptions {
+                view: Some(wide),
+                ..Default::default()
+            })
+            .await
+            .expect("Failed to widen the view over the mount");
 
-            assert_eq!(
-                (
-                    fixture.working_file(MOUNTED_KEPT).as_deref(),
-                    fixture.working_file(MOUNTED_DROPPED).as_deref(),
-                ),
-                (Some(KEPT_CONTENT), Some(DROPPED_CONTENT)),
-                "the mount's content is written under the path the layer is mounted at"
-            );
-            assert_eq!(
-                fixture.layer().await.current,
-                fixture.layer_revision,
-                "the layer is carried to the view alone, at the revision it holds"
-            );
-            assert_eq!(
-                fixture.stored_view().as_deref(),
-                Some(""),
-                "the view the tree now stands under is published as the instance's own"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (
+                fixture.working_file(MOUNTED_KEPT).as_deref(),
+                fixture.working_file(MOUNTED_DROPPED).as_deref(),
+            ),
+            (Some(KEPT_CONTENT), Some(DROPPED_CONTENT)),
+            "the mount's content is written under the path the layer is mounted at"
+        );
+        assert_eq!(
+            fixture.layer().await.current,
+            fixture.layer_revision,
+            "the layer is carried to the view alone, at the revision it holds"
+        );
+        assert_eq!(
+            fixture.stored_view().as_deref(),
+            Some(""),
+            "the view the tree now stands under is published as the instance's own"
+        );
+    }))
+    .await;
 }
 
 /// A provider that holds its state in a `State` refuses a sync carrying the mount, before the
@@ -907,39 +904,37 @@ async fn a_provider_holding_its_state_refuses_a_sync_carrying_a_layer() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.materialize_mount();
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_MOUNT]);
-            let view = fixture.stored_view();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.materialize_mount();
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_MOUNT]);
+        let view = fixture.stored_view();
 
-            let (holding, _) = test_holding_context(&fixture.reopened());
-            let result = sync::sync_boxed(
-                holding,
-                &fixture.instance.write_token,
-                SyncOptions {
-                    view: Some(narrow),
-                    ..Default::default()
-                },
-            )
-            .await;
+        let (holding, _) = test_holding_context(&fixture.reopened());
+        let result = sync::sync_boxed(
+            holding,
+            &fixture.instance.write_token,
+            SyncOptions {
+                view: Some(narrow),
+                ..Default::default()
+            },
+        )
+        .await;
 
-            assert!(
-                matches!(result, Err(SyncError::InvalidArguments(_))),
-                "the sync is refused, got {result:?}"
-            );
-            assert_eq!(
-                (
-                    fixture.working_file(MOUNTED_DROPPED).as_deref(),
-                    fixture.stored_view()
-                ),
-                (Some(DROPPED_CONTENT), view),
-                "the mount and the view stay as they were"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(
+            matches!(result, Err(SyncError::InvalidArguments(_))),
+            "the sync is refused, got {result:?}"
+        );
+        assert_eq!(
+            (
+                fixture.working_file(MOUNTED_DROPPED).as_deref(),
+                fixture.stored_view()
+            ),
+            (Some(DROPPED_CONTENT), view),
+            "the mount and the view stay as they were"
+        );
+    }))
+    .await;
 }
 
 /// A mount leaving the view has its content removed, and nothing outside the mount with it.
@@ -951,44 +946,42 @@ async fn a_mount_leaving_the_view_is_removed() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.materialize_mount();
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_MOUNT]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.materialize_mount();
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_MOUNT]);
 
-            fixture
-                .sync(SyncOptions {
-                    view: Some(narrow),
-                    ..Default::default()
-                })
-                .await
-                .expect("Failed to narrow the view past the mount");
+        fixture
+            .sync(SyncOptions {
+                view: Some(narrow),
+                ..Default::default()
+            })
+            .await
+            .expect("Failed to narrow the view past the mount");
 
-            assert_eq!(
-                (
-                    fixture.working_file(MOUNTED_KEPT),
-                    fixture.working_file(MOUNTED_DROPPED),
-                    fixture.working(MOUNTED_DROPPED_DIRECTORY).exists(),
-                    fixture.working(MOUNT).is_dir(),
-                ),
-                (None, None, false, true),
-                "the mount's content leaves the working tree with the view that admitted it, and \
+        assert_eq!(
+            (
+                fixture.working_file(MOUNTED_KEPT),
+                fixture.working_file(MOUNTED_DROPPED),
+                fixture.working(MOUNTED_DROPPED_DIRECTORY).exists(),
+                fixture.working(MOUNT).is_dir(),
+            ),
+            (None, None, false, true),
+            "the mount's content leaves the working tree with the view that admitted it, and \
                      the mount directory stays"
-            );
-            assert_eq!(
-                fixture.working_file(OWN).as_deref(),
-                Some(OWN_CONTENT),
-                "the instance's own tree is left as it stands"
-            );
-            assert_eq!(
-                fixture.layer().await.current,
-                fixture.layer_revision,
-                "the layer is carried to the view alone, at the revision it holds"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+        assert_eq!(
+            fixture.working_file(OWN).as_deref(),
+            Some(OWN_CONTENT),
+            "the instance's own tree is left as it stands"
+        );
+        assert_eq!(
+            fixture.layer().await.current,
+            fixture.layer_revision,
+            "the layer is carried to the view alone, at the revision it holds"
+        );
+    }))
+    .await;
 }
 
 /// A narrowing to a view whose re-inclusion opens with a wildcard, so a walk enters each
@@ -999,32 +992,30 @@ async fn a_narrowing_removes_the_excluded_directories_it_empties_in_the_mount() 
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.materialize_mount();
-            let narrow = fixture.view_file(NARROW_VIEW, &["/*", "!*/drop/absent.txt"]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.materialize_mount();
+        let narrow = fixture.view_file(NARROW_VIEW, &["/*", "!*/drop/absent.txt"]);
 
-            fixture
-                .sync(SyncOptions {
-                    view: Some(narrow),
-                    ..Default::default()
-                })
-                .await
-                .expect("Failed to narrow the view inside the mount");
+        fixture
+            .sync(SyncOptions {
+                view: Some(narrow),
+                ..Default::default()
+            })
+            .await
+            .expect("Failed to narrow the view inside the mount");
 
-            assert_eq!(
-                (
-                    fixture.working_file(MOUNTED_KEPT),
-                    fixture.working(MOUNTED_DROPPED_DIRECTORY).exists(),
-                    fixture.working(MOUNT).is_dir(),
-                ),
-                (None, false, true),
-                "the emptied directory leaves the mount, and the mount directory stays"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (
+                fixture.working_file(MOUNTED_KEPT),
+                fixture.working(MOUNTED_DROPPED_DIRECTORY).exists(),
+                fixture.working(MOUNT).is_dir(),
+            ),
+            (None, false, true),
+            "the emptied directory leaves the mount, and the mount directory stays"
+        );
+    }))
+    .await;
 }
 
 /// A narrowing inside the mount to a view whose re-inclusion opens with a wildcard counts the
@@ -1035,32 +1026,30 @@ async fn a_narrowing_counts_the_directory_it_removes_in_the_mount_as_a_delete() 
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.materialize_mount();
-            let narrow =
-                fixture.view_file(NARROW_VIEW, &["/*", "!*/kept.txt", "!*/drop/Saved/Config/"]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.materialize_mount();
+        let narrow =
+            fixture.view_file(NARROW_VIEW, &["/*", "!*/kept.txt", "!*/drop/Saved/Config/"]);
 
-            let deletes = fixture
-                .sync_counting_deletes(SyncOptions {
-                    view: Some(narrow),
-                    ..Default::default()
-                })
-                .await;
+        let deletes = fixture
+            .sync_counting_deletes(SyncOptions {
+                view: Some(narrow),
+                ..Default::default()
+            })
+            .await;
 
-            assert_eq!(
-                (
-                    fixture.working(MOUNTED_DROPPED_DIRECTORY).exists(),
-                    fixture.working(MOUNTED_KEPT).is_file(),
-                    deletes,
-                ),
-                (false, true, (2, 2)),
-                "the file and the directory it empties are both counted, done and in total"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (
+                fixture.working(MOUNTED_DROPPED_DIRECTORY).exists(),
+                fixture.working(MOUNTED_KEPT).is_file(),
+                deletes,
+            ),
+            (false, true, (2, 2)),
+            "the file and the directory it empties are both counted, done and in total"
+        );
+    }))
+    .await;
 }
 
 /// A view moving below the mount is applied inside it: the subtree the new view drops leaves and
@@ -1073,32 +1062,30 @@ async fn a_view_moving_below_the_mount_is_applied_inside_it() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.materialize_mount();
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_MOUNTED_DIRECTORY]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.materialize_mount();
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_MOUNTED_DIRECTORY]);
 
-            fixture
-                .sync(SyncOptions {
-                    view: Some(narrow),
-                    ..Default::default()
-                })
-                .await
-                .expect("Failed to narrow the view below the mount");
+        fixture
+            .sync(SyncOptions {
+                view: Some(narrow),
+                ..Default::default()
+            })
+            .await
+            .expect("Failed to narrow the view below the mount");
 
-            assert_eq!(
-                (
-                    fixture.working_file(MOUNTED_KEPT).as_deref(),
-                    fixture.working_file(MOUNTED_DROPPED),
-                    fixture.working(MOUNTED_DROPPED_DIRECTORY).exists(),
-                ),
-                (Some(KEPT_CONTENT), None, false),
-                "the subtree the view drops leaves the mount and the rest of it stays"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (
+                fixture.working_file(MOUNTED_KEPT).as_deref(),
+                fixture.working_file(MOUNTED_DROPPED),
+                fixture.working(MOUNTED_DROPPED_DIRECTORY).exists(),
+            ),
+            (Some(KEPT_CONTENT), None, false),
+            "the subtree the view drops leaves the mount and the rest of it stays"
+        );
+    }))
+    .await;
 }
 
 /// A layer holding staged content blocks a view change, which would otherwise delete the files
@@ -1109,38 +1096,36 @@ async fn a_staged_layer_blocks_a_view_change() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let staged = fixture.stage_in_source().await;
-            fixture.write_layer_config(staged).await;
-            fixture.materialize_mount();
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_MOUNT]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let staged = fixture.stage_in_source().await;
+        fixture.write_layer_config(staged).await;
+        fixture.materialize_mount();
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_MOUNT]);
 
-            let error = fixture
-                .sync(SyncOptions {
-                    view: Some(narrow),
-                    ..Default::default()
-                })
-                .await
-                .expect_err("A view change does not discard a layer's staged content");
+        let error = fixture
+            .sync(SyncOptions {
+                view: Some(narrow),
+                ..Default::default()
+            })
+            .await
+            .expect_err("A view change does not discard a layer's staged content");
 
-            assert!(
-                error.is_invalid_arguments(),
-                "the refusal names the staged layer: {error}"
-            );
-            assert_eq!(
-                (
-                    fixture.working_file(MOUNTED_KEPT).as_deref(),
-                    fixture.working_file(MOUNTED_DROPPED).as_deref(),
-                    fixture.stored_view(),
-                ),
-                (Some(KEPT_CONTENT), Some(DROPPED_CONTENT), None),
-                "the refusal leaves the mount and the instance's view as they stand"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(
+            error.is_invalid_arguments(),
+            "the refusal names the staged layer: {error}"
+        );
+        assert_eq!(
+            (
+                fixture.working_file(MOUNTED_KEPT).as_deref(),
+                fixture.working_file(MOUNTED_DROPPED).as_deref(),
+                fixture.stored_view(),
+            ),
+            (Some(KEPT_CONTENT), Some(DROPPED_CONTENT), None),
+            "the refusal leaves the mount and the instance's view as they stand"
+        );
+    }))
+    .await;
 }
 
 /// A reset naming a dirty move of the instance's own and a path the layer holds staged is
@@ -1151,53 +1136,51 @@ async fn a_reset_refused_in_a_layer_leaves_a_dirty_move_of_the_instance() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let staged = fixture.stage_in_source().await;
-            fixture.write_layer_config(staged).await;
-            fixture.materialize_mount();
-            std::fs::rename(fixture.working(OWN), fixture.working("moved.txt"))
-                .expect("Failed to move");
-            lore_revision::file::dirty::dirty_move(
-                fixture.instance.repository.clone(),
-                fixture.working(OWN).to_string_lossy().into_owned(),
-                fixture.working("moved.txt").to_string_lossy().into_owned(),
-            )
-            .await
-            .expect("Dirty move failed");
-            lore_revision::file::dirty::dirty_move(
-                fixture.instance.repository.clone(),
-                fixture.working(MOUNTED_KEPT).to_string_lossy().into_owned(),
-                fixture
-                    .working("mount/renamed.txt")
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-            .await
-            .expect_err("A move inside the layer is refused");
-            let anchor = fixture.staged_anchor().await;
-
-            let staged_in_mount = format!("{MOUNT}/{SOURCE_STAGED}");
-            let reset = fixture
-                .try_reset(&["moved.txt", &staged_in_mount], None, false)
-                .await;
-            assert!(
-                reset.as_ref().is_err_and(|err| err.is_invalid_arguments()),
-                "a reset of a path the layer holds staged is refused, got {reset:?}"
-            );
-            assert_eq!(
-                (
-                    fixture.working_file(OWN),
-                    fixture.working_file("moved.txt").as_deref(),
-                    fixture.staged_anchor().await,
-                ),
-                (None, Some(OWN_CONTENT), anchor),
-                "the refused reset leaves the move as it was"
-            );
-        }))
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let staged = fixture.stage_in_source().await;
+        fixture.write_layer_config(staged).await;
+        fixture.materialize_mount();
+        std::fs::rename(fixture.working(OWN), fixture.working("moved.txt"))
+            .expect("Failed to move");
+        lore_revision::file::dirty::dirty_move(
+            fixture.instance.repository.clone(),
+            fixture.working(OWN).to_string_lossy().into_owned(),
+            fixture.working("moved.txt").to_string_lossy().into_owned(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Dirty move failed");
+        lore_revision::file::dirty::dirty_move(
+            fixture.instance.repository.clone(),
+            fixture.working(MOUNTED_KEPT).to_string_lossy().into_owned(),
+            fixture
+                .working("mount/renamed.txt")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .await
+        .expect_err("A move inside the layer is refused");
+        let anchor = fixture.staged_anchor().await;
+
+        let staged_in_mount = format!("{MOUNT}/{SOURCE_STAGED}");
+        let reset = fixture
+            .try_reset(&["moved.txt", &staged_in_mount], None, false)
+            .await;
+        assert!(
+            reset.as_ref().is_err_and(|err| err.is_invalid_arguments()),
+            "a reset of a path the layer holds staged is refused, got {reset:?}"
+        );
+        assert_eq!(
+            (
+                fixture.working_file(OWN),
+                fixture.working_file("moved.txt").as_deref(),
+                fixture.staged_anchor().await,
+            ),
+            (None, Some(OWN_CONTENT), anchor),
+            "the refused reset leaves the move as it was"
+        );
+    }))
+    .await;
 }
 
 /// The same layer does not block a sync that leaves its mount where it stands. A sync carrying
@@ -1211,35 +1194,33 @@ async fn a_staged_layer_does_not_block_a_sync_that_leaves_the_mount_alone() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let first_revision = fixture.second_revision().await;
-            let staged = fixture.stage_in_source().await;
-            fixture.write_layer_config(staged).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let first_revision = fixture.second_revision().await;
+        let staged = fixture.stage_in_source().await;
+        fixture.write_layer_config(staged).await;
 
-            fixture
-                .sync(SyncOptions {
-                    revision: Some(first_revision.to_string()),
-                    ..Default::default()
-                })
-                .await
-                .expect("Failed to carry the instance's own tree between revisions");
+        fixture
+            .sync(SyncOptions {
+                revision: Some(first_revision.to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("Failed to carry the instance's own tree between revisions");
 
-            assert_eq!(
-                fixture.working_file(SECOND),
-                None,
-                "the instance's own tree is carried to the revision the sync resolved"
-            );
-            let layer = fixture.layer().await;
-            assert_eq!(
-                (layer.current, layer.staged),
-                (fixture.layer_revision, staged),
-                "the layer is left as it stands, staged pin included"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.working_file(SECOND),
+            None,
+            "the instance's own tree is carried to the revision the sync resolved"
+        );
+        let layer = fixture.layer().await;
+        assert_eq!(
+            (layer.current, layer.staged),
+            (fixture.layer_revision, staged),
+            "the layer is left as it stands, staged pin included"
+        );
+    }))
+    .await;
 }
 
 /// Purges `named` in an instance mounting the layer at [`MOUNT_BELOW_UNTRACKED`], with an
@@ -1250,54 +1231,48 @@ async fn assert_a_purge_around_a_mount_below_an_untracked_directory(named: &'sta
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let kept = format!("{MOUNT_BELOW_UNTRACKED}/{SOURCE_KEPT}");
-            let untracked = ["a", "a/b", MOUNT_BELOW_UNTRACKED]
-                .map(|directory| format!("{directory}/{UNTRACKED}"));
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_BELOW_UNTRACKED,
-                None,
-            )
-            .await;
-            fixture.materialize_mount();
-            for path in &untracked {
-                test_file_write(fixture.working(path).as_path(), UNTRACKED_CONTENT);
-            }
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let kept = format!("{MOUNT_BELOW_UNTRACKED}/{SOURCE_KEPT}");
+        let untracked =
+            ["a", "a/b", MOUNT_BELOW_UNTRACKED].map(|directory| format!("{directory}/{UNTRACKED}"));
+        let fixture =
+            Fixture::create_mounted_at(immutable_store, mutable_store, MOUNT_BELOW_UNTRACKED, None)
+                .await;
+        fixture.materialize_mount();
+        for path in &untracked {
+            test_file_write(fixture.working(path).as_path(), UNTRACKED_CONTENT);
+        }
 
-            let purged = fixture.reset_purging(&[named], None).await;
-            let mut around = if named.is_empty() {
-                Vec::new()
-            } else {
-                untracked[..2].to_vec()
-            };
-            around.sort();
+        let purged = fixture.reset_purging(&[named], None).await;
+        let mut around = if named.is_empty() {
+            Vec::new()
+        } else {
+            untracked[..2].to_vec()
+        };
+        around.sort();
 
-            let untracked_left: Vec<&String> = untracked
-                .iter()
-                .filter(|path| fixture.working(path).exists())
-                .collect();
-            assert_eq!(
-                (untracked_left, fixture.working_file(&kept).as_deref()),
-                (Vec::<&String>::new(), Some(KEPT_CONTENT)),
-                "a purge of {named:?} deletes the untracked files on the way to the mount and \
+        let untracked_left: Vec<&String> = untracked
+            .iter()
+            .filter(|path| fixture.working(path).exists())
+            .collect();
+        assert_eq!(
+            (untracked_left, fixture.working_file(&kept).as_deref()),
+            (Vec::<&String>::new(), Some(KEPT_CONTENT)),
+            "a purge of {named:?} deletes the untracked files on the way to the mount and \
                      inside it, and keeps the layer's file"
-            );
-            assert_eq!(
-                purged,
-                Purged {
-                    deleted: around,
-                    deletes: (0, untracked.len() as u64),
-                    written: 0,
-                },
-                "a purge of {named:?} deletes the untracked files alone: no directory on the \
+        );
+        assert_eq!(
+            purged,
+            Purged {
+                deleted: around,
+                deletes: (0, untracked.len() as u64),
+                written: 0,
+            },
+            "a purge of {named:?} deletes the untracked files alone: no directory on the \
                      way to the mount, and no file the layer holds, which it would write back"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+    }))
+    .await;
 }
 
 /// A purge of the root deletes the untracked files on the way to a mount two levels below an
@@ -1321,38 +1296,36 @@ async fn a_last_merged_purge_leaves_the_mount_and_purges_the_rest() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.materialize_mount();
-            let default_branch = fixture.branch_off(&[SECOND]).await;
-            test_file_write(fixture.working(UNTRACKED).as_path(), UNTRACKED_CONTENT);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.materialize_mount();
+        let default_branch = fixture.branch_off(&[SECOND]).await;
+        test_file_write(fixture.working(UNTRACKED).as_path(), UNTRACKED_CONTENT);
 
-            let purged = fixture.reset_purging(&[""], Some(default_branch)).await;
+        let purged = fixture.reset_purging(&[""], Some(default_branch)).await;
 
-            assert_eq!(
-                (
-                    fixture.working(UNTRACKED).exists(),
-                    fixture.working(SECOND).exists(),
-                    fixture.working_file(MOUNTED_KEPT).as_deref(),
-                    fixture.working_file(MOUNTED_DROPPED).as_deref(),
-                ),
-                (false, false, Some(KEPT_CONTENT), Some(DROPPED_CONTENT)),
-                "the purge deletes the untracked file and the file the branch point lacks, and \
+        assert_eq!(
+            (
+                fixture.working(UNTRACKED).exists(),
+                fixture.working(SECOND).exists(),
+                fixture.working_file(MOUNTED_KEPT).as_deref(),
+                fixture.working_file(MOUNTED_DROPPED).as_deref(),
+            ),
+            (false, false, Some(KEPT_CONTENT), Some(DROPPED_CONTENT)),
+            "the purge deletes the untracked file and the file the branch point lacks, and \
                      leaves the mount's content"
-            );
-            assert_eq!(
-                purged,
-                Purged {
-                    deleted: Vec::new(),
-                    deletes: (0, 2),
-                    written: 0,
-                },
-                "the purge deletes those two files alone, and no directory"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+        assert_eq!(
+            purged,
+            Purged {
+                deleted: Vec::new(),
+                deletes: (0, 2),
+                written: 0,
+            },
+            "the purge deletes those two files alone, and no directory"
+        );
+    }))
+    .await;
 }
 
 /// A purge to the point the root was last merged from a branch walks no layer, so it leaves a
@@ -1362,35 +1335,33 @@ async fn a_last_merged_purge_leaves_a_file_at_the_mount_path() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let default_branch = fixture.branch_off(&[SECOND]).await;
-            test_file_write(fixture.working(MOUNT).as_path(), UNTRACKED_CONTENT);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let default_branch = fixture.branch_off(&[SECOND]).await;
+        test_file_write(fixture.working(MOUNT).as_path(), UNTRACKED_CONTENT);
 
-            let purged = fixture.reset_purging(&[""], Some(default_branch)).await;
+        let purged = fixture.reset_purging(&[""], Some(default_branch)).await;
 
-            assert_eq!(
-                (
-                    fixture.working_file(MOUNT).as_deref(),
-                    fixture.working(SECOND).exists(),
-                ),
-                (Some(UNTRACKED_CONTENT), false),
-                "the purge deletes the file the branch point lacks and leaves the file at \
+        assert_eq!(
+            (
+                fixture.working_file(MOUNT).as_deref(),
+                fixture.working(SECOND).exists(),
+            ),
+            (Some(UNTRACKED_CONTENT), false),
+            "the purge deletes the file the branch point lacks and leaves the file at \
                      the mount path"
-            );
-            assert_eq!(
-                purged,
-                Purged {
-                    deleted: Vec::new(),
-                    deletes: (0, 1),
-                    written: 0,
-                },
-                "the purge deletes the one file the branch point lacks alone"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+        assert_eq!(
+            purged,
+            Purged {
+                deleted: Vec::new(),
+                deletes: (0, 1),
+                written: 0,
+            },
+            "the purge deletes the one file the branch point lacks alone"
+        );
+    }))
+    .await;
 }
 
 /// A reset to the point the root was last merged from a branch walks no layer, and the
@@ -1401,43 +1372,41 @@ async fn a_last_merged_reset_keeps_the_layer_spelling_below_the_mount() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT,
-                Some(OWN_BELOW_MOUNT),
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT,
+            Some(OWN_BELOW_MOUNT),
+        )
+        .await;
+        fixture.materialize_mount();
+        let default_branch = fixture.branch_off(&[SECOND]).await;
+
+        fixture
+            .reset_reporting(&[""], Some(default_branch), false)
             .await;
-            fixture.materialize_mount();
-            let default_branch = fixture.branch_off(&[SECOND]).await;
 
-            fixture
-                .reset_reporting(&[""], Some(default_branch), false)
-                .await;
-
-            let names: Vec<String> = std::fs::read_dir(fixture.working(MOUNT))
-                .expect("Failed to list the mount")
-                .map(|entry| {
-                    entry
-                        .expect("Failed to read an entry of the mount")
-                        .file_name()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .collect();
-            assert!(
-                names.iter().any(|name| name == SOURCE_KEPT),
-                "the reset renamed the layer's entry, leaving {names:?}"
-            );
-            assert_eq!(
-                fixture.working_file(MOUNTED_KEPT).as_deref(),
-                Some(KEPT_CONTENT)
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let names: Vec<String> = std::fs::read_dir(fixture.working(MOUNT))
+            .expect("Failed to list the mount")
+            .map(|entry| {
+                entry
+                    .expect("Failed to read an entry of the mount")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            names.iter().any(|name| name == SOURCE_KEPT),
+            "the reset renamed the layer's entry, leaving {names:?}"
+        );
+        assert_eq!(
+            fixture.working_file(MOUNTED_KEPT).as_deref(),
+            Some(KEPT_CONTENT)
+        );
+    }))
+    .await;
 }
 
 /// Resets the root, purging where `purge` says so, where a file stands at the mount path, and
@@ -1446,34 +1415,32 @@ async fn assert_a_reset_puts_the_layer_back_where_a_file_stands_at_the_mount_pat
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            test_file_write(fixture.working(MOUNT).as_path(), UNTRACKED_CONTENT);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        test_file_write(fixture.working(MOUNT).as_path(), UNTRACKED_CONTENT);
 
-            let reset = fixture.reset_reporting(&[""], None, purge).await;
+        let reset = fixture.reset_reporting(&[""], None, purge).await;
 
-            assert_eq!(
-                (
-                    fixture.working_file(MOUNTED_KEPT).as_deref(),
-                    fixture.working_file(MOUNTED_DROPPED).as_deref(),
-                ),
-                (Some(KEPT_CONTENT), Some(DROPPED_CONTENT)),
-                "purge {purge}: the reset puts the layer's files back at the mount path"
-            );
-            assert_eq!(
-                reset,
-                Purged {
-                    deleted: vec![MOUNT.to_string()],
-                    deletes: (0, 1),
-                    written: 2,
-                },
-                "purge {purge}: the layer's walk deletes the file at the mount path and \
+        assert_eq!(
+            (
+                fixture.working_file(MOUNTED_KEPT).as_deref(),
+                fixture.working_file(MOUNTED_DROPPED).as_deref(),
+            ),
+            (Some(KEPT_CONTENT), Some(DROPPED_CONTENT)),
+            "purge {purge}: the reset puts the layer's files back at the mount path"
+        );
+        assert_eq!(
+            reset,
+            Purged {
+                deleted: vec![MOUNT.to_string()],
+                deletes: (0, 1),
+                written: 2,
+            },
+            "purge {purge}: the layer's walk deletes the file at the mount path and \
                      writes the layer's two files"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+    }))
+    .await;
 }
 
 /// A purge of the root walks the layer, which puts its content back where a file stands at the
@@ -1498,48 +1465,46 @@ async fn assert_a_purge_of_paths_in_a_mount(last_merged: bool) {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let untracked = format!("{MOUNT}/{UNTRACKED}");
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.materialize_mount();
-            let default_branch = fixture.branch_off(&[SECOND]).await;
-            test_file_write(fixture.working(&untracked).as_path(), UNTRACKED_CONTENT);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let untracked = format!("{MOUNT}/{UNTRACKED}");
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.materialize_mount();
+        let default_branch = fixture.branch_off(&[SECOND]).await;
+        test_file_write(fixture.working(&untracked).as_path(), UNTRACKED_CONTENT);
 
-            let purged = fixture
-                .reset_purging(
-                    &[MOUNTED_KEPT, &untracked],
-                    last_merged.then_some(default_branch),
-                )
-                .await;
+        let purged = fixture
+            .reset_purging(
+                &[MOUNTED_KEPT, &untracked],
+                last_merged.then_some(default_branch),
+            )
+            .await;
 
-            assert_eq!(
-                (
-                    fixture.working_file(MOUNTED_KEPT).as_deref(),
-                    fixture.working(&untracked).exists(),
-                ),
-                (Some(KEPT_CONTENT), last_merged),
-                "last merged {last_merged}: the purge keeps the layer's file, and the \
+        assert_eq!(
+            (
+                fixture.working_file(MOUNTED_KEPT).as_deref(),
+                fixture.working(&untracked).exists(),
+            ),
+            (Some(KEPT_CONTENT), last_merged),
+            "last merged {last_merged}: the purge keeps the layer's file, and the \
                      untracked file only where it walks no layer"
-            );
-            let deleted = if last_merged {
-                Vec::new()
-            } else {
-                vec![untracked.clone()]
-            };
-            assert_eq!(
-                purged,
-                Purged {
-                    deletes: (0, deleted.len() as u64),
-                    deleted,
-                    written: 0,
-                },
-                "last merged {last_merged}: the purge deletes the untracked file alone, where \
+        );
+        let deleted = if last_merged {
+            Vec::new()
+        } else {
+            vec![untracked.clone()]
+        };
+        assert_eq!(
+            purged,
+            Purged {
+                deletes: (0, deleted.len() as u64),
+                deleted,
+                written: 0,
+            },
+            "last merged {last_merged}: the purge deletes the untracked file alone, where \
                      it deletes anything, and leaves the layer's file in place"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+    }))
+    .await;
 }
 
 /// A purge to the point the paths were last merged from a branch walks no layer, so naming a
@@ -1564,46 +1529,44 @@ async fn assert_a_last_merged_reset_of_a_directory_holding_a_mount(purge: bool) 
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let edited = format!("{MOUNT_IN_BRANCH_DIRECTORY}/{SOURCE_KEPT}");
-            let dropped = format!("{MOUNT_IN_BRANCH_DIRECTORY}/{SOURCE_DROPPED}");
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
-            .await;
-            fixture.materialize_mount();
-            let default_branch = fixture.branch_off(&[BRANCH_FILE]).await;
-            test_file_write(fixture.working(&edited).as_path(), EDITED_CONTENT);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let edited = format!("{MOUNT_IN_BRANCH_DIRECTORY}/{SOURCE_KEPT}");
+        let dropped = format!("{MOUNT_IN_BRANCH_DIRECTORY}/{SOURCE_DROPPED}");
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture.materialize_mount();
+        let default_branch = fixture.branch_off(&[BRANCH_FILE]).await;
+        test_file_write(fixture.working(&edited).as_path(), EDITED_CONTENT);
 
-            let reset = fixture
-                .reset_reporting(&[BRANCH_DIRECTORY], Some(default_branch), purge)
-                .await;
-            assert_eq!(
-                (
-                    fixture.working(BRANCH_FILE).exists(),
-                    fixture.working_file(&edited).as_deref(),
-                    fixture.working_file(&dropped).as_deref(),
-                ),
-                (false, Some(EDITED_CONTENT), Some(DROPPED_CONTENT)),
-                "purge {purge}: the reset deletes the branch's file and leaves the mount's \
+        let reset = fixture
+            .reset_reporting(&[BRANCH_DIRECTORY], Some(default_branch), purge)
+            .await;
+        assert_eq!(
+            (
+                fixture.working(BRANCH_FILE).exists(),
+                fixture.working_file(&edited).as_deref(),
+                fixture.working_file(&dropped).as_deref(),
+            ),
+            (false, Some(EDITED_CONTENT), Some(DROPPED_CONTENT)),
+            "purge {purge}: the reset deletes the branch's file and leaves the mount's \
                      content, the local edit included"
-            );
-            assert_eq!(
-                reset,
-                Purged {
-                    deleted: vec![BRANCH_FILE.to_string()],
-                    deletes: (0, 1),
-                    written: 0,
-                },
-                "purge {purge}: the reset deletes the branch's file alone"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+        assert_eq!(
+            reset,
+            Purged {
+                deleted: vec![BRANCH_FILE.to_string()],
+                deletes: (0, 1),
+                written: 0,
+            },
+            "purge {purge}: the reset deletes the branch's file alone"
+        );
+    }))
+    .await;
 }
 
 /// A reset to the point a directory was last merged from a branch that predates it deletes the
@@ -1636,27 +1599,25 @@ async fn a_last_merged_reset_refuses_a_file_in_place_of_a_directory_holding_a_mo
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+        let default_branch = fixture.branch_off(&[SECOND]).await;
+
+        let reset = fixture
+            .try_reset(&[BRANCH_DIRECTORY], Some(default_branch), false)
             .await;
-            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
-            let default_branch = fixture.branch_off(&[SECOND]).await;
 
-            let reset = fixture
-                .try_reset(&[BRANCH_DIRECTORY], Some(default_branch), false)
-                .await;
-
-            assert_refused(&reset, "last merged");
-            fixture.assert_mount_left("last merged");
-        }))
-        .await
-        .expect("Test task failed");
+        assert_refused(&reset, "last merged");
+        fixture.assert_mount_left("last merged");
+    }))
+    .await;
 }
 
 /// A reset of [`BRANCH_DIRECTORY`] to the revision the instance is on, which holds a file
@@ -1668,41 +1629,39 @@ async fn a_reset_refuses_a_file_in_place_of_a_mount_before_it_changes_the_marks(
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
-            .await;
-            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
-            Fixture::assert_marked(
-                fixture.scan_and_store().await,
-                &[
-                    (BRANCH_DIRECTORY, FileAction::Delete),
-                    (BRANCH_DIRECTORY, FileAction::Add),
-                ],
-            );
-            let anchor = fixture.staged_anchor().await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+        Fixture::assert_marked(
+            fixture.scan_and_store().await,
+            &[
+                (BRANCH_DIRECTORY, FileAction::Delete),
+                (BRANCH_DIRECTORY, FileAction::Add),
+            ],
+        );
+        let anchor = fixture.staged_anchor().await;
 
-            let reset = fixture.try_reset(&[BRANCH_DIRECTORY], None, false).await;
+        let reset = fixture.try_reset(&[BRANCH_DIRECTORY], None, false).await;
 
-            assert_refused(&reset, "marked");
-            fixture.assert_mount_left("marked");
-            assert_eq!(
-                (
-                    fixture.working(BRANCH_DIRECTORY).is_dir(),
-                    fixture.staged_anchor().await,
-                ),
-                (true, anchor),
-                "the refused reset leaves the directory, and the staged marks as the scan \
+        assert_refused(&reset, "marked");
+        fixture.assert_mount_left("marked");
+        assert_eq!(
+            (
+                fixture.working(BRANCH_DIRECTORY).is_dir(),
+                fixture.staged_anchor().await,
+            ),
+            (true, anchor),
+            "the refused reset leaves the directory, and the staged marks as the scan \
                      stored them"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+    }))
+    .await;
 }
 
 /// A reset naming a file in place of a directory holding a mount, then a directory of files the
@@ -1713,39 +1672,37 @@ async fn a_reset_refusing_a_file_in_place_of_a_mount_hands_over_nothing_after_it
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        let beside = fixture.commit_beside(4).await;
+        fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+        let edited = [beside[0].as_str(), beside[1].as_str()];
+        fixture.edit(&edited);
+        Fixture::assert_marked(
+            fixture.scan_and_store().await,
+            &[
+                (BRANCH_DIRECTORY, FileAction::Delete),
+                (BRANCH_DIRECTORY, FileAction::Add),
+                (edited[0], FileAction::Keep),
+                (edited[1], FileAction::Keep),
+            ],
+        );
+
+        let reset = fixture
+            .try_reset(&[BRANCH_DIRECTORY, BESIDE], None, false)
             .await;
-            let beside = fixture.commit_beside(4).await;
-            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
-            let edited = [beside[0].as_str(), beside[1].as_str()];
-            fixture.edit(&edited);
-            Fixture::assert_marked(
-                fixture.scan_and_store().await,
-                &[
-                    (BRANCH_DIRECTORY, FileAction::Delete),
-                    (BRANCH_DIRECTORY, FileAction::Add),
-                    (edited[0], FileAction::Keep),
-                    (edited[1], FileAction::Keep),
-                ],
-            );
 
-            let reset = fixture
-                .try_reset(&[BRANCH_DIRECTORY, BESIDE], None, false)
-                .await;
-
-            assert_refused(&reset, "files after it");
-            fixture.assert_edited(&edited, "files after it");
-            fixture.assert_mount_left("files after it");
-        }))
-        .await
-        .expect("Test task failed");
+        assert_refused(&reset, "files after it");
+        fixture.assert_edited(&edited, "files after it");
+        fixture.assert_mount_left("files after it");
+    }))
+    .await;
 }
 
 /// A reset of the root, which holds a file at [`BRANCH_DIRECTORY`] in place of a directory
@@ -1756,43 +1713,41 @@ async fn a_reset_of_the_root_refuses_a_file_over_a_mount_before_it_walks_anythin
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
-            .await;
-            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
-            let beside = fixture.commit_beside(1).await;
-            let edited = [OWN, beside[0].as_str()];
-            fixture.edit(&edited);
-            Fixture::assert_marked(
-                fixture.scan_and_store().await,
-                &[
-                    (BRANCH_DIRECTORY, FileAction::Delete),
-                    (BRANCH_DIRECTORY, FileAction::Add),
-                    (edited[0], FileAction::Keep),
-                    (edited[1], FileAction::Keep),
-                ],
-            );
-            let anchor = fixture.staged_anchor().await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+        let beside = fixture.commit_beside(1).await;
+        let edited = [OWN, beside[0].as_str()];
+        fixture.edit(&edited);
+        Fixture::assert_marked(
+            fixture.scan_and_store().await,
+            &[
+                (BRANCH_DIRECTORY, FileAction::Delete),
+                (BRANCH_DIRECTORY, FileAction::Add),
+                (edited[0], FileAction::Keep),
+                (edited[1], FileAction::Keep),
+            ],
+        );
+        let anchor = fixture.staged_anchor().await;
 
-            let reset = fixture.try_reset(&[""], None, false).await;
+        let reset = fixture.try_reset(&[""], None, false).await;
 
-            assert_refused(&reset, "root");
-            fixture.assert_edited(&edited, "root");
-            fixture.assert_mount_left("root");
-            assert_eq!(
-                fixture.staged_anchor().await,
-                anchor,
-                "the refused reset leaves the staged marks as the scan stored them"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_refused(&reset, "root");
+        fixture.assert_edited(&edited, "root");
+        fixture.assert_mount_left("root");
+        assert_eq!(
+            fixture.staged_anchor().await,
+            anchor,
+            "the refused reset leaves the staged marks as the scan stored them"
+        );
+    }))
+    .await;
 }
 
 /// A reset of [`ANCESTOR`], which holds a file below it in place of a directory holding a
@@ -1803,43 +1758,36 @@ async fn a_reset_of_an_ancestor_refuses_a_file_over_a_mount_before_it_changes_th
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_BELOW_ANCESTOR,
-                None,
-            )
-            .await;
-            std::fs::create_dir_all(fixture.working(ANCESTOR))
-                .expect("Failed to create the directory");
-            fixture.commit_added(&[BESIDE_BELOW_ANCESTOR]).await;
-            fixture.mount_in_place_of_a_file(FILE_BELOW_ANCESTOR).await;
-            fixture.edit(&[BESIDE_BELOW_ANCESTOR]);
-            Fixture::assert_marked(
-                fixture.scan_and_store().await,
-                &[
-                    (FILE_BELOW_ANCESTOR, FileAction::Delete),
-                    (FILE_BELOW_ANCESTOR, FileAction::Add),
-                    (BESIDE_BELOW_ANCESTOR, FileAction::Keep),
-                ],
-            );
-            let anchor = fixture.staged_anchor().await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture =
+            Fixture::create_mounted_at(immutable_store, mutable_store, MOUNT_BELOW_ANCESTOR, None)
+                .await;
+        std::fs::create_dir_all(fixture.working(ANCESTOR)).expect("Failed to create the directory");
+        fixture.commit_added(&[BESIDE_BELOW_ANCESTOR]).await;
+        fixture.mount_in_place_of_a_file(FILE_BELOW_ANCESTOR).await;
+        fixture.edit(&[BESIDE_BELOW_ANCESTOR]);
+        Fixture::assert_marked(
+            fixture.scan_and_store().await,
+            &[
+                (FILE_BELOW_ANCESTOR, FileAction::Delete),
+                (FILE_BELOW_ANCESTOR, FileAction::Add),
+                (BESIDE_BELOW_ANCESTOR, FileAction::Keep),
+            ],
+        );
+        let anchor = fixture.staged_anchor().await;
 
-            let reset = fixture.try_reset(&[ANCESTOR], None, false).await;
+        let reset = fixture.try_reset(&[ANCESTOR], None, false).await;
 
-            assert_refused(&reset, "ancestor");
-            fixture.assert_edited(&[BESIDE_BELOW_ANCESTOR], "ancestor");
-            fixture.assert_mount_left("ancestor");
-            assert_eq!(
-                fixture.staged_anchor().await,
-                anchor,
-                "the refused reset leaves the staged marks as the scan stored them"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_refused(&reset, "ancestor");
+        fixture.assert_edited(&[BESIDE_BELOW_ANCESTOR], "ancestor");
+        fixture.assert_mount_left("ancestor");
+        assert_eq!(
+            fixture.staged_anchor().await,
+            anchor,
+            "the refused reset leaves the staged marks as the scan stored them"
+        );
+    }))
+    .await;
 }
 
 /// A reset of [`ANCESTOR`], which holds a file below it in place of a directory holding a
@@ -1850,36 +1798,30 @@ async fn a_reset_refusing_a_file_over_a_mount_keeps_a_staged_link_below_the_path
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let linked = format!("{ANCESTOR}/lib");
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_BELOW_ANCESTOR,
-                None,
-            )
-            .await;
-            fixture.mount_in_place_of_a_file(FILE_BELOW_ANCESTOR).await;
-            let repository = fixture.reopened();
-            mount_intermediate_at(
-                &repository,
-                &linked,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-                true,
-            )
-            .await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let linked = format!("{ANCESTOR}/lib");
+        let fixture =
+            Fixture::create_mounted_at(immutable_store, mutable_store, MOUNT_BELOW_ANCESTOR, None)
+                .await;
+        fixture.mount_in_place_of_a_file(FILE_BELOW_ANCESTOR).await;
+        let repository = fixture.reopened();
+        mount_intermediate_at(
+            &repository,
+            &linked,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            true,
+        )
+        .await;
 
-            let reset = fixture.try_reset(&[ANCESTOR], None, false).await;
+        let reset = fixture.try_reset(&[ANCESTOR], None, false).await;
 
-            assert_refused(&reset, "staged link");
-            assert!(
-                holds(&repository, &next_tree(&repository).await, &linked).await,
-                "the refused reset keeps the link staged at {linked}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_refused(&reset, "staged link");
+        assert!(
+            holds(&repository, &next_tree(&repository).await, &linked).await,
+            "the refused reset keeps the link staged at {linked}"
+        );
+    }))
+    .await;
 }
 
 /// A reset of a directory whose revision holds a file at the mount path itself, where the
@@ -1889,26 +1831,24 @@ async fn a_reset_refuses_a_file_at_the_mount_path() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture
+            .mount_in_place_of_a_file(MOUNT_IN_BRANCH_DIRECTORY)
             .await;
-            fixture
-                .mount_in_place_of_a_file(MOUNT_IN_BRANCH_DIRECTORY)
-                .await;
 
-            let reset = fixture.try_reset(&[BRANCH_DIRECTORY], None, false).await;
+        let reset = fixture.try_reset(&[BRANCH_DIRECTORY], None, false).await;
 
-            assert_refused(&reset, "at the mount path");
-            fixture.assert_mount_left("at the mount path");
-        }))
-        .await
-        .expect("Test task failed");
+        assert_refused(&reset, "at the mount path");
+        fixture.assert_mount_left("at the mount path");
+    }))
+    .await;
 }
 
 /// A reset of [`LINK`], where the instance commits a link whose tree holds the file
@@ -1919,29 +1859,26 @@ async fn a_reset_refuses_a_file_over_a_mount_through_a_link() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture =
-                Fixture::create_mounted_at(immutable_store, mutable_store, MOUNT_IN_LINK, None)
-                    .await;
-            mount_intermediate_at(
-                &fixture.reopened(),
-                LINK,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-                true,
-            )
-            .await;
-            test_commit(&fixture.instance, "Link").await;
-            fixture.materialize_edited_mount();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture =
+            Fixture::create_mounted_at(immutable_store, mutable_store, MOUNT_IN_LINK, None).await;
+        mount_intermediate_at(
+            &fixture.reopened(),
+            LINK,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            true,
+        )
+        .await;
+        test_commit(&fixture.instance, "Link").await;
+        fixture.materialize_edited_mount();
 
-            for named in [LINK, ""] {
-                let reset = fixture.try_reset(&[named], None, false).await;
-                assert_refused(&reset, &format!("{named:?} through the link"));
-            }
-            fixture.assert_mount_left("through the link");
-        }))
-        .await
-        .expect("Test task failed");
+        for named in [LINK, ""] {
+            let reset = fixture.try_reset(&[named], None, false).await;
+            assert_refused(&reset, &format!("{named:?} through the link"));
+        }
+        fixture.assert_mount_left("through the link");
+    }))
+    .await;
 }
 
 /// Resets [`BRANCH_DIRECTORY`] to the point it was last merged from a branch, which holds a file
@@ -1952,31 +1889,29 @@ async fn assert_a_reset_lets_a_file_the_view_excludes_through(purge: bool) {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+        let default_branch = fixture.branch_off(&[SECOND]).await;
+        fixture.set_view(&["/tools", "!/tools/sdk/"]);
+
+        let reset = fixture
+            .try_reset(&[BRANCH_DIRECTORY], Some(default_branch), purge)
             .await;
-            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
-            let default_branch = fixture.branch_off(&[SECOND]).await;
-            fixture.set_view(&["/tools", "!/tools/sdk/"]);
 
-            let reset = fixture
-                .try_reset(&[BRANCH_DIRECTORY], Some(default_branch), purge)
-                .await;
-
-            assert!(
-                reset.is_ok(),
-                "purge {purge}: the reset lets the excluded file through, got {reset:?}"
-            );
-            fixture.assert_mount_left(&format!("purge {purge}"));
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(
+            reset.is_ok(),
+            "purge {purge}: the reset lets the excluded file through, got {reset:?}"
+        );
+        fixture.assert_mount_left(&format!("purge {purge}"));
+    }))
+    .await;
 }
 
 /// A reset lets a file the view excludes through, over a mount the view keeps.
@@ -1998,33 +1933,31 @@ async fn a_single_node_reset_refuses_a_file_over_a_mount() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+
+        let reset = fixture
+            .try_reset_with(
+                &[BRANCH_DIRECTORY],
                 None,
+                ResetOptions {
+                    single_node: true,
+                    ..Default::default()
+                },
             )
             .await;
-            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
 
-            let reset = fixture
-                .try_reset_with(
-                    &[BRANCH_DIRECTORY],
-                    None,
-                    ResetOptions {
-                        single_node: true,
-                        ..Default::default()
-                    },
-                )
-                .await;
-
-            assert_refused(&reset, "single node");
-            fixture.assert_mount_left("single node");
-        }))
-        .await
-        .expect("Test task failed");
+        assert_refused(&reset, "single node");
+        fixture.assert_mount_left("single node");
+    }))
+    .await;
 }
 
 /// A single node reset of a directory above a file in place of a directory holding a mount
@@ -2034,36 +1967,30 @@ async fn a_single_node_reset_of_a_directory_above_a_file_over_a_mount_refuses_no
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_BELOW_ANCESTOR,
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture =
+            Fixture::create_mounted_at(immutable_store, mutable_store, MOUNT_BELOW_ANCESTOR, None)
+                .await;
+        fixture.mount_in_place_of_a_file(FILE_BELOW_ANCESTOR).await;
+
+        let reset = fixture
+            .try_reset_with(
+                &[ANCESTOR],
                 None,
+                ResetOptions {
+                    single_node: true,
+                    ..Default::default()
+                },
             )
             .await;
-            fixture.mount_in_place_of_a_file(FILE_BELOW_ANCESTOR).await;
 
-            let reset = fixture
-                .try_reset_with(
-                    &[ANCESTOR],
-                    None,
-                    ResetOptions {
-                        single_node: true,
-                        ..Default::default()
-                    },
-                )
-                .await;
-
-            assert!(
-                reset.is_ok(),
-                "the single node reset of the directory refuses nothing, got {reset:?}"
-            );
-            fixture.assert_mount_left("single node directory");
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(
+            reset.is_ok(),
+            "the single node reset of the directory refuses nothing, got {reset:?}"
+        );
+        fixture.assert_mount_left("single node directory");
+    }))
+    .await;
 }
 
 /// A reset of the layer's mount, where the layer's revision holds the file [`SOURCE_INNER`] and
@@ -2074,34 +2001,32 @@ async fn a_reset_of_a_layer_refuses_a_file_over_a_nested_layer_mount() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let nested = format!("{NESTED_MOUNT}/{SOURCE_KEPT}");
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            test_file_write(
-                fixture.source.path.join(SOURCE_INNER).as_path(),
-                SECOND_CONTENT,
-            );
-            let current = test_commit_tree(&fixture.source, "Inner").await.revision();
-            fixture
-                .write_layer_config_nesting(current, NESTED_MOUNT)
-                .await;
-            fixture.materialize_mount();
-            std::fs::create_dir_all(fixture.working(NESTED_MOUNT))
-                .expect("Failed to create the nested mount");
-            test_file_write(fixture.working(&nested).as_path(), EDITED_CONTENT);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let nested = format!("{NESTED_MOUNT}/{SOURCE_KEPT}");
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        test_file_write(
+            fixture.source.path.join(SOURCE_INNER).as_path(),
+            SECOND_CONTENT,
+        );
+        let current = test_commit_tree(&fixture.source, "Inner").await.revision();
+        fixture
+            .write_layer_config_nesting(current, NESTED_MOUNT)
+            .await;
+        fixture.materialize_mount();
+        std::fs::create_dir_all(fixture.working(NESTED_MOUNT))
+            .expect("Failed to create the nested mount");
+        test_file_write(fixture.working(&nested).as_path(), EDITED_CONTENT);
 
-            let reset = fixture.try_reset(&[MOUNT], None, false).await;
+        let reset = fixture.try_reset(&[MOUNT], None, false).await;
 
-            assert_refused(&reset, "nested layer");
-            assert_eq!(
-                fixture.working_file(&nested).as_deref(),
-                Some(EDITED_CONTENT),
-                "the refused reset leaves the nested layer's file"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_refused(&reset, "nested layer");
+        assert_eq!(
+            fixture.working_file(&nested).as_deref(),
+            Some(EDITED_CONTENT),
+            "the refused reset leaves the nested layer's file"
+        );
+    }))
+    .await;
 }
 
 /// A reset naming [`BRANCH_DIRECTORY`] in another case, which the walk resolves to the
@@ -2111,26 +2036,24 @@ async fn a_reset_naming_a_file_over_a_mount_in_another_case_refuses_it() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+
+        let reset = fixture
+            .try_reset(&[&BRANCH_DIRECTORY.to_uppercase()], None, false)
             .await;
-            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
 
-            let reset = fixture
-                .try_reset(&[&BRANCH_DIRECTORY.to_uppercase()], None, false)
-                .await;
-
-            assert_refused(&reset, "another case");
-            fixture.assert_mount_left("another case");
-        }))
-        .await
-        .expect("Test task failed");
+        assert_refused(&reset, "another case");
+        fixture.assert_mount_left("another case");
+    }))
+    .await;
 }
 
 /// Resets a directory beside [`BRANCH_DIRECTORY`] first, with a file in it edited and marked,
@@ -2142,37 +2065,35 @@ async fn assert_a_reset_refusing_its_second_path_resets_neither(last_merged: boo
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        let beside = fixture.commit_beside(1).await;
+        fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+        let default_branch = fixture.branch_off(&[SECOND]).await;
+        let edited = [beside[0].as_str()];
+        fixture.edit(&edited);
+        fixture.scan_and_store().await;
+
+        let reset = fixture
+            .try_reset(
+                &[BESIDE, BRANCH_DIRECTORY],
+                last_merged.then_some(default_branch),
+                false,
             )
             .await;
-            let beside = fixture.commit_beside(1).await;
-            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
-            let default_branch = fixture.branch_off(&[SECOND]).await;
-            let edited = [beside[0].as_str()];
-            fixture.edit(&edited);
-            fixture.scan_and_store().await;
 
-            let reset = fixture
-                .try_reset(
-                    &[BESIDE, BRANCH_DIRECTORY],
-                    last_merged.then_some(default_branch),
-                    false,
-                )
-                .await;
-
-            let context = format!("last merged {last_merged}");
-            assert_refused(&reset, &context);
-            fixture.assert_edited(&edited, &context);
-            fixture.assert_mount_left(&context);
-        }))
-        .await
-        .expect("Test task failed");
+        let context = format!("last merged {last_merged}");
+        assert_refused(&reset, &context);
+        fixture.assert_edited(&edited, &context);
+        fixture.assert_mount_left(&context);
+    }))
+    .await;
 }
 
 /// A reset refusing the second path it names resets neither.
@@ -2196,42 +2117,39 @@ async fn a_reset_puts_a_file_back_where_the_mount_below_is_absent() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let untracked = format!("{BRANCH_DIRECTORY}/{UNTRACKED}");
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let untracked = format!("{BRANCH_DIRECTORY}/{UNTRACKED}");
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture
+            .commit_added_without_the_layer(&[BRANCH_DIRECTORY])
             .await;
-            fixture
-                .commit_added_without_the_layer(&[BRANCH_DIRECTORY])
-                .await;
-            let default_branch = fixture.branch_off(&[SECOND]).await;
-            std::fs::remove_file(fixture.working(BRANCH_DIRECTORY))
-                .expect("Failed to delete the file");
-            std::fs::create_dir_all(fixture.working(BRANCH_DIRECTORY))
-                .expect("Failed to create the directory");
-            test_file_write(fixture.working(&untracked).as_path(), UNTRACKED_CONTENT);
+        let default_branch = fixture.branch_off(&[SECOND]).await;
+        std::fs::remove_file(fixture.working(BRANCH_DIRECTORY)).expect("Failed to delete the file");
+        std::fs::create_dir_all(fixture.working(BRANCH_DIRECTORY))
+            .expect("Failed to create the directory");
+        test_file_write(fixture.working(&untracked).as_path(), UNTRACKED_CONTENT);
 
-            let reset = fixture
-                .try_reset(&[BRANCH_DIRECTORY], Some(default_branch), false)
-                .await;
+        let reset = fixture
+            .try_reset(&[BRANCH_DIRECTORY], Some(default_branch), false)
+            .await;
 
-            assert!(
-                reset.is_ok(),
-                "the reset refuses nothing where the mount is absent, got {reset:?}"
-            );
-            assert_eq!(
-                fixture.working_file(BRANCH_DIRECTORY).as_deref(),
-                Some(SECOND_CONTENT),
-                "the reset puts the file back in place of the directory"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(
+            reset.is_ok(),
+            "the reset refuses nothing where the mount is absent, got {reset:?}"
+        );
+        assert_eq!(
+            fixture.working_file(BRANCH_DIRECTORY).as_deref(),
+            Some(SECOND_CONTENT),
+            "the reset puts the file back in place of the directory"
+        );
+    }))
+    .await;
 }
 
 /// A commit of the layer alone whose read of the layer's branch latest fails, here with
@@ -2270,55 +2188,53 @@ async fn assert_a_failed_latest_read_stops_the_layer_commit(
         None,
     );
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.stage_in_layer().await;
-            let layer = fixture.layer().await;
-            let source = fixture.source.repository.clone();
-            let layer_branch = State::deserialize(source.clone(), layer.current)
-                .await
-                .expect("Failed to load the layer's revision")
-                .branch(source.clone())
-                .await;
-            let (_, instance_branch) =
-                lore_revision::instance::load_current_anchor_boxed(&fixture.instance.repository)
-                    .await
-                    .expect("Failed to load current anchor");
-            let branch = read(layer_branch, instance_branch);
-            let latest = branch::load_latest(source.clone(), branch)
-                .await
-                .expect("Failed to read the layer repository's branch latest");
-            let (key, _) = branch::mutable_key(source.salt(), branch::LATEST, source.id, branch);
-            *cancelled.lock().expect("the watched key") = Some(key);
-
-            let committed = commit::commit_boxed(
-                fixture.instance.repository.clone(),
-                &fixture.instance.write_token,
-                CommitOptions {
-                    layer: Some(fixture.mount.to_string()),
-                    ..CommitOptions::new(String::from("Layer"))
-                },
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.stage_in_layer().await;
+        let layer = fixture.layer().await;
+        let source = fixture.source.repository.clone();
+        let layer_branch = State::deserialize(source.clone(), layer.current)
+            .await
+            .expect("Failed to load the layer's revision")
+            .branch(source.clone())
             .await;
-            *cancelled.lock().expect("the watched key") = None;
+        let (_, instance_branch) =
+            lore_revision::instance::load_current_anchor_boxed(&fixture.instance.repository)
+                .await
+                .expect("Failed to load current anchor");
+        let branch = read(layer_branch, instance_branch);
+        let latest = branch::load_latest(source.clone(), branch)
+            .await
+            .expect("Failed to read the layer repository's branch latest");
+        let (key, _) = branch::mutable_key(source.salt(), branch::LATEST, source.id, branch);
+        *cancelled.lock().expect("the watched key") = Some(key);
 
-            let error = committed.expect_err("The read of the branch latest fails");
-            assert!(error.is_cancelled(), "{error}");
-            assert_eq!(
-                branch::load_latest(source.clone(), branch)
-                    .await
-                    .expect("Failed to read the layer repository's branch latest"),
-                latest
-            );
-            let pinned = fixture.layer().await;
-            assert_eq!(
-                (pinned.current, pinned.staged),
-                (layer.current, layer.staged)
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let committed = commit::commit_boxed(
+            fixture.instance.repository.clone(),
+            &fixture.instance.write_token,
+            CommitOptions {
+                layer: Some(fixture.mount.to_string()),
+                ..CommitOptions::new(String::from("Layer"))
+            },
+        )
+        .await;
+        *cancelled.lock().expect("the watched key") = None;
+
+        let error = committed.expect_err("The read of the branch latest fails");
+        assert!(error.is_cancelled(), "{error}");
+        assert_eq!(
+            branch::load_latest(source.clone(), branch)
+                .await
+                .expect("Failed to read the layer repository's branch latest"),
+            latest
+        );
+        let pinned = fixture.layer().await;
+        assert_eq!(
+            (pinned.current, pinned.staged),
+            (layer.current, layer.staged)
+        );
+    }))
+    .await;
 }
 
 /// A sweep of a sync carrying a mount into view stops it at each check before the records that
@@ -2424,37 +2340,35 @@ async fn assert_a_cancelled_recorded_branch_read_stops_the_layer_commit(
             Ok(())
         });
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.stage_in_layer().await;
-            let before = layer_records(&fixture).await;
-            let metadata = State::deserialize(fixture.source.repository.clone(), before.0)
-                .await
-                .expect("Failed to load the layer's revision")
-                .metadata_hash();
-            *cancelled.lock().expect("the watched blob") = Some(metadata);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.stage_in_layer().await;
+        let before = layer_records(&fixture).await;
+        let metadata = State::deserialize(fixture.source.repository.clone(), before.0)
+            .await
+            .expect("Failed to load the layer's revision")
+            .metadata_hash();
+        *cancelled.lock().expect("the watched blob") = Some(metadata);
 
-            let instance = &fixture.instance.repository;
-            let strict = Arc::new(
-                instance
-                    .to_filter_context(instance.filter.clone())
-                    .strict_local_reads(),
-            );
-            let committed = commit::commit_boxed(
-                strict,
-                &fixture.instance.write_token,
-                options(fixture.mount),
-            )
-            .await;
-            *cancelled.lock().expect("the watched blob") = None;
+        let instance = &fixture.instance.repository;
+        let strict = Arc::new(
+            instance
+                .to_filter_context(instance.filter.clone())
+                .strict_local_reads(),
+        );
+        let committed = commit::commit_boxed(
+            strict,
+            &fixture.instance.write_token,
+            options(fixture.mount),
+        )
+        .await;
+        *cancelled.lock().expect("the watched blob") = None;
 
-            let error = committed.expect_err("The read of the layer's branch fails");
-            assert!(error.is_cancelled(), "{error}");
-            assert_eq!(layer_records(&fixture).await, before);
-        }))
-        .await
-        .expect("Test task failed");
+        let error = committed.expect_err("The read of the layer's branch fails");
+        assert!(error.is_cancelled(), "{error}");
+        assert_eq!(layer_records(&fixture).await, before);
+    }))
+    .await;
 }
 
 /// The layer's pin, current and staged, and the layer repository's latest of the instance's
@@ -2624,39 +2538,37 @@ impl LayeredRecords {
 async fn commit_with_a_staged_layer_stopped_at(stop: usize, layered: Layered) -> Outcome {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.stage_in_layer().await;
-            let ahead = layered.stage_beside(&fixture).await;
-            let layers: Vec<_> = ahead
-                .iter()
-                .chain([&fixture.source])
-                .map(|layer| layer.repository.clone())
-                .collect();
-            let before = LayeredRecords::of(&fixture, &layers, &[]).await;
-            let commit = commit::commit_boxed(
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.stage_in_layer().await;
+        let ahead = layered.stage_beside(&fixture).await;
+        let layers: Vec<_> = ahead
+            .iter()
+            .chain([&fixture.source])
+            .map(|layer| layer.repository.clone())
+            .collect();
+        let before = LayeredRecords::of(&fixture, &layers, &[]).await;
+        let commit = commit::commit_boxed(
+            fixture.instance.repository.clone(),
+            &fixture.instance.write_token,
+            layered.options(fixture.mount),
+        );
+
+        let outcome = outcome(stop, swept(stop, commit).await);
+        if outcome == Outcome::Cancelled {
+            assert_eq!(LayeredRecords::of(&fixture, &layers, &[]).await, before);
+            commit::commit_boxed(
                 fixture.instance.repository.clone(),
                 &fixture.instance.write_token,
                 layered.options(fixture.mount),
-            );
-
-            let outcome = outcome(stop, swept(stop, commit).await);
-            if outcome == Outcome::Cancelled {
-                assert_eq!(LayeredRecords::of(&fixture, &layers, &[]).await, before);
-                commit::commit_boxed(
-                    fixture.instance.repository.clone(),
-                    &fixture.instance.write_token,
-                    layered.options(fixture.mount),
-                )
-                .await
-                .expect("The commit made again");
-            }
-            layered.assert_committed(&before, &LayeredRecords::of(&fixture, &layers, &[]).await);
-            outcome
-        }))
-        .await
-        .expect("Test task failed")
+            )
+            .await
+            .expect("The commit made again");
+        }
+        layered.assert_committed(&before, &LayeredRecords::of(&fixture, &layers, &[]).await);
+        outcome
+    }))
+    .await
 }
 
 /// A commit of the instance with a staged layer stops at each check before the commit intent of
@@ -2822,54 +2734,52 @@ async fn a_commit_of_two_staged_layers_alone_stops_only_before_the_first_layers_
 async fn a_failed_clear_of_an_empty_layers_staged_record_moves_the_linked_branch_back() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let linked = RepositoryId::from(uuid::Uuid::now_v7());
-            fixture.stage_link_edit_in_layer(linked).await;
-            let layered = Layered::BehindAnEmptyLayer;
-            let first = layered
-                .stage_beside(&fixture)
-                .await
-                .expect("A layer ahead of the fixture's");
-            let layers = [first.repository.clone(), fixture.source.repository.clone()];
-            let before = LayeredRecords::of(&fixture, &layers, &[linked]).await;
-            let unwritable = lore_revision::util::config::temp_path(
-                &layer::layer_config_path(&fixture.instance.repository).expect("Layer config path"),
-            );
-            std::fs::create_dir(&unwritable).expect("Create directory failed");
-
-            let error = commit::commit_boxed(
-                fixture.instance.repository.clone(),
-                &fixture.instance.write_token,
-                layered.options(fixture.mount),
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        fixture.stage_link_edit_in_layer(linked).await;
+        let layered = Layered::BehindAnEmptyLayer;
+        let first = layered
+            .stage_beside(&fixture)
             .await
-            .expect_err("The layer set cannot be written");
-            assert!(error.is_internal(), "{error}");
-            assert_eq!(
-                LayeredRecords::of(&fixture, &layers, &[linked]).await,
-                before
-            );
+            .expect("A layer ahead of the fixture's");
+        let layers = [first.repository.clone(), fixture.source.repository.clone()];
+        let before = LayeredRecords::of(&fixture, &layers, &[linked]).await;
+        let unwritable = lore_revision::util::config::temp_path(
+            &layer::layer_config_path(&fixture.instance.repository).expect("Layer config path"),
+        );
+        std::fs::create_dir(&unwritable).expect("Create directory failed");
 
-            std::fs::remove_dir(&unwritable).expect("Remove directory failed");
-            commit::commit_boxed(
-                fixture.instance.repository.clone(),
-                &fixture.instance.write_token,
-                layered.options(fixture.mount),
-            )
-            .await
-            .expect("The commit made again");
-            let after = LayeredRecords::of(&fixture, &layers, &[linked]).await;
-            layered.assert_committed(&before, &after);
-            assert_ne!(
-                after.instance.linked(),
-                before.instance.linked(),
-                "the linked branch moved"
-            );
-        }))
+        let error = commit::commit_boxed(
+            fixture.instance.repository.clone(),
+            &fixture.instance.write_token,
+            layered.options(fixture.mount),
+        )
         .await
-        .expect("Test task failed");
+        .expect_err("The layer set cannot be written");
+        assert!(error.is_internal(), "{error}");
+        assert_eq!(
+            LayeredRecords::of(&fixture, &layers, &[linked]).await,
+            before
+        );
+
+        std::fs::remove_dir(&unwritable).expect("Remove directory failed");
+        commit::commit_boxed(
+            fixture.instance.repository.clone(),
+            &fixture.instance.write_token,
+            layered.options(fixture.mount),
+        )
+        .await
+        .expect("The commit made again");
+        let after = LayeredRecords::of(&fixture, &layers, &[linked]).await;
+        layered.assert_committed(&before, &after);
+        assert_ne!(
+            after.instance.linked(),
+            before.instance.linked(),
+            "the linked branch moved"
+        );
+    }))
+    .await;
 }
 
 /// What the layer repository's latest of the instance's branch holds before a layer commit.
@@ -2887,48 +2797,46 @@ enum PriorLatest {
 async fn assert_a_layer_commit_over(prior: PriorLatest) {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let remote = matches!(prior, PriorLatest::NoneHereButOnTheRemote)
-                .then(|| Hash::from([0x7e; 32]));
-            let fixture = Fixture::create_answering(immutable_store, mutable_store, remote).await;
-            let latest = match prior {
-                PriorLatest::NoneHereButOnTheRemote => Hash::default(),
-                PriorLatest::MovedByAnotherWriter => Hash::from([0x3c; 32]),
-            };
-            let (_, branch) =
-                lore_revision::instance::load_current_anchor_boxed(&fixture.instance.repository)
-                    .await
-                    .expect("Failed to load current anchor");
-            branch::store_latest(
-                fixture.source.repository.clone(),
-                branch,
-                fixture.layer_revision,
-                latest,
-                BranchLatestStatus::Convergent,
-            )
-            .await
-            .expect("Failed to set the layer repository's latest");
-            fixture.stage_in_layer().await;
-
-            commit::commit_boxed(
-                fixture.instance.repository.clone(),
-                &fixture.instance.write_token,
-                CommitOptions::new(String::from("Layered")),
-            )
-            .await
-            .expect("The commit succeeds");
-
-            let (current, staged, stored) = layer_records(&fixture).await;
-            assert_eq!(staged, Hash::default());
-            assert_eq!(stored, Some(current), "the layer's revision is the latest");
-            let committed = State::deserialize(fixture.source.repository.clone(), current)
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let remote =
+            matches!(prior, PriorLatest::NoneHereButOnTheRemote).then(|| Hash::from([0x7e; 32]));
+        let fixture = Fixture::create_answering(immutable_store, mutable_store, remote).await;
+        let latest = match prior {
+            PriorLatest::NoneHereButOnTheRemote => Hash::default(),
+            PriorLatest::MovedByAnotherWriter => Hash::from([0x3c; 32]),
+        };
+        let (_, branch) =
+            lore_revision::instance::load_current_anchor_boxed(&fixture.instance.repository)
                 .await
-                .expect("Failed to load the layer's revision");
-            assert_eq!(committed.parent_self(), fixture.layer_revision);
-        }))
+                .expect("Failed to load current anchor");
+        branch::store_latest(
+            fixture.source.repository.clone(),
+            branch,
+            fixture.layer_revision,
+            latest,
+            BranchLatestStatus::Convergent,
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to set the layer repository's latest");
+        fixture.stage_in_layer().await;
+
+        commit::commit_boxed(
+            fixture.instance.repository.clone(),
+            &fixture.instance.write_token,
+            CommitOptions::new(String::from("Layered")),
+        )
+        .await
+        .expect("The commit succeeds");
+
+        let (current, staged, stored) = layer_records(&fixture).await;
+        assert_eq!(staged, Hash::default());
+        assert_eq!(stored, Some(current), "the layer's revision is the latest");
+        let committed = State::deserialize(fixture.source.repository.clone(), current)
+            .await
+            .expect("Failed to load the layer's revision");
+        assert_eq!(committed.parent_self(), fixture.layer_revision);
+    }))
+    .await;
 }
 
 /// A commit with a staged layer whose repository holds no local latest of the instance's branch,
@@ -2959,112 +2867,108 @@ async fn a_reset_cancelled_before_it_looks_at_a_later_mount_fails_as_cancelled()
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_mounted_at(
-                immutable_store,
-                mutable_store,
-                MOUNT_IN_BRANCH_DIRECTORY,
-                None,
-            )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_mounted_at(
+            immutable_store,
+            mutable_store,
+            MOUNT_IN_BRANCH_DIRECTORY,
+            None,
+        )
+        .await;
+        fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
+        let layer = fixture.mounted_layer(fixture.layer_revision, Hash::default());
+        fixture
+            .save_layers(vec![
+                Layer {
+                    target_path: MOUNT.to_string(),
+                    ..layer.clone()
+                },
+                layer,
+            ])
             .await;
-            fixture.mount_in_place_of_a_file(BRANCH_DIRECTORY).await;
-            let layer = fixture.mounted_layer(fixture.layer_revision, Hash::default());
-            fixture
-                .save_layers(vec![
-                    Layer {
-                        target_path: MOUNT.to_string(),
-                        ..layer.clone()
-                    },
-                    layer,
-                ])
-                .await;
-            let reset_in_call = |call: lore_revision::runtime::Cancellation| {
-                LORE_CONTEXT.scope(
-                    cancellable_test_execution(call),
-                    reset::reset(
-                        fixture.reopened(),
-                        &fixture.instance.write_token,
-                        LoreArray::from_vec(vec![LoreString::from(
-                            &fixture.working(BRANCH_DIRECTORY),
-                        )]),
-                        LoreString::default(),
-                        ResetOptions::default(),
-                    ),
-                )
-            };
-            let in_the_reset = |site: &&'static std::panic::Location<'static>| {
-                std::path::Path::new(site.file())
-                    .ends_with(std::path::Path::new("src").join("file").join("reset.rs"))
-            };
+        let reset_in_call = |call: lore_revision::runtime::Cancellation| {
+            LORE_CONTEXT.scope(
+                cancellable_test_execution(call),
+                reset::reset(
+                    fixture.reopened(),
+                    &fixture.instance.write_token,
+                    LoreArray::from_vec(vec![LoreString::from(&fixture.working(BRANCH_DIRECTORY))]),
+                    LoreString::default(),
+                    ResetOptions::default(),
+                ),
+            )
+        };
+        let in_the_reset = |site: &&'static std::panic::Location<'static>| {
+            std::path::Path::new(site.file())
+                .ends_with(std::path::Path::new("src").join("file").join("reset.rs"))
+        };
 
-            let call = lore_revision::runtime::Cancellation::new();
-            let counting = test_util::start_sweep(&call, 0);
-            let counted = reset_in_call(call).await;
-            test_util::end_sweep(&counting);
-            assert!(
-                counted.as_ref().is_err_and(ResetError::is_not_supported),
-                "the reset refuses the file in place of the mount, got {counted:?}"
-            );
-            let sites = counting.sites();
-            let own: Vec<_> = sites.iter().copied().filter(in_the_reset).collect();
-            let checked_at = |site| own.iter().filter(|&&at| at == site).count();
-            let mut per_site: Vec<_> = own.iter().map(|&site| (checked_at(site), site)).collect();
-            per_site.sort_unstable_by_key(|&(count, site)| (count, site.line()));
-            per_site.dedup();
-            let counts: Vec<_> = per_site.iter().map(|&(count, _)| count).collect();
-            assert_eq!(
-                counts,
-                [1, 1, 2, 4],
-                "the reset checks once before the layer's states and once before the file over the \
+        let call = lore_revision::runtime::Cancellation::new();
+        let counting = test_util::start_sweep(&call, 0);
+        let counted = reset_in_call(call).await;
+        test_util::end_sweep(&counting);
+        assert!(
+            counted.as_ref().is_err_and(ResetError::is_not_supported),
+            "the reset refuses the file in place of the mount, got {counted:?}"
+        );
+        let sites = counting.sites();
+        let own: Vec<_> = sites.iter().copied().filter(in_the_reset).collect();
+        let checked_at = |site| own.iter().filter(|&&at| at == site).count();
+        let mut per_site: Vec<_> = own.iter().map(|&site| (checked_at(site), site)).collect();
+        per_site.sort_unstable_by_key(|&(count, site)| (count, site.line()));
+        per_site.dedup();
+        let counts: Vec<_> = per_site.iter().map(|&(count, _)| count).collect();
+        assert_eq!(
+            counts,
+            [1, 1, 2, 4],
+            "the reset checks once before the layer's states and once before the file over the \
                  mount, before the node it reads on the way down to a mount for each path, and \
                  before each mount for each path: {own:?}"
-            );
-            let mounts = per_site[3].1;
-            let later_mount = sites
-                .iter()
-                .enumerate()
-                .filter(|(_, site)| **site == mounts)
-                .nth(1)
-                .map(|(at, _)| at + 1)
-                .expect("the reset checks before the later mount");
+        );
+        let mounts = per_site[3].1;
+        let later_mount = sites
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| **site == mounts)
+            .nth(1)
+            .map(|(at, _)| at + 1)
+            .expect("the reset checks before the later mount");
 
+        let call = lore_revision::runtime::Cancellation::new();
+        let stopping = test_util::start_sweep(&call, later_mount);
+        let stopped = reset_in_call(call).await;
+        test_util::end_sweep(&stopping);
+
+        assert!(
+            matches!(stopped, Err(ResetError::Cancelled(_))),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            stopping.sites(),
+            sites[..later_mount],
+            "the reset checks nothing once stopped"
+        );
+        assert!(fixture.working(BRANCH_DIRECTORY).is_dir());
+        fixture.assert_mount_left("cancelled before the later mount");
+
+        for &(_, site) in &per_site {
             let call = lore_revision::runtime::Cancellation::new();
-            let stopping = test_util::start_sweep(&call, later_mount);
+            let stopping = test_util::start_sweep_at(&call, site);
             let stopped = reset_in_call(call).await;
             test_util::end_sweep(&stopping);
 
             assert!(
                 matches!(stopped, Err(ResetError::Cancelled(_))),
-                "{stopped:?}"
+                "stopped at {site}: {stopped:?}"
             );
             assert_eq!(
-                stopping.sites(),
-                sites[..later_mount],
-                "the reset checks nothing once stopped"
+                stopping.sites().last().copied(),
+                Some(site),
+                "the reset checks nothing once stopped at {site}"
             );
             assert!(fixture.working(BRANCH_DIRECTORY).is_dir());
-            fixture.assert_mount_left("cancelled before the later mount");
-
-            for &(_, site) in &per_site {
-                let call = lore_revision::runtime::Cancellation::new();
-                let stopping = test_util::start_sweep_at(&call, site);
-                let stopped = reset_in_call(call).await;
-                test_util::end_sweep(&stopping);
-
-                assert!(
-                    matches!(stopped, Err(ResetError::Cancelled(_))),
-                    "stopped at {site}: {stopped:?}"
-                );
-                assert_eq!(
-                    stopping.sites().last().copied(),
-                    Some(site),
-                    "the reset checks nothing once stopped at {site}"
-                );
-                assert!(fixture.working(BRANCH_DIRECTORY).is_dir());
-                fixture.assert_mount_left(&format!("cancelled at {site}"));
-            }
-        }))
-        .await
-        .expect("Test task failed");
+            fixture.assert_mount_left(&format!("cancelled at {site}"));
+        }
+    }))
+    .await;
 }

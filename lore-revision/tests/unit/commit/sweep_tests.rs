@@ -7,7 +7,6 @@
 //! slot's block takes as it loads; the C API commit's is one taken this session in its State in
 //! memory.
 
-use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
 use lore_revision::commit;
@@ -18,6 +17,7 @@ use lore_revision::node::ROOT_NODE;
 use lore_revision::state::State;
 
 use crate::helper::in_memory;
+use crate::helper::in_place;
 use crate::helper::stage_paths;
 use crate::helper::test_file_write;
 use crate::helper::test_repository_create;
@@ -32,7 +32,7 @@ use crate::stage::sweep_tests::staged_with_a_leaked_slot;
 async fn a_commit_frees_a_slot_left_in_flight_before_it_saves() {
     let (immutable, mutable, execution) =
         test_store_create().await.expect("Failed to create stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let instance =
             test_repository_create(immutable, mutable, RepositoryId::from(uuid::Uuid::now_v7()))
                 .await;
@@ -54,8 +54,7 @@ async fn a_commit_frees_a_slot_left_in_flight_before_it_saves() {
             "the commit freed slot {leaked} before it saved"
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// A C API commit of a State in memory holding a slot a dropped add left in flight this
@@ -64,7 +63,7 @@ async fn a_commit_frees_a_slot_left_in_flight_before_it_saves() {
 async fn a_c_api_commit_frees_a_slot_left_in_flight_before_it_saves() {
     let (immutable, mutable, execution) =
         test_store_create().await.expect("Failed to create stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let branch = in_memory::branch_id();
         let state = State::new();
@@ -110,6 +109,5 @@ async fn a_c_api_commit_frees_a_slot_left_in_flight_before_it_saves() {
             "the revision holds slot {leaked} freed"
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }

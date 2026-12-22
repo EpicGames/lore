@@ -73,6 +73,7 @@ use crate::helper::committed_repository;
 use crate::helper::create_branch_on_instance;
 use crate::helper::forced_execution;
 use crate::helper::in_memory;
+use crate::helper::in_place;
 use crate::helper::recorded;
 use crate::helper::setup_test_execution;
 use crate::helper::stage_paths;
@@ -7016,7 +7017,7 @@ async fn a_cascade_starts_at_the_newest_pin_on_one_line() {
     let (immutable, mutable, execution) = crate::helper::test_store_create()
         .await
         .expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let base = commit_line(&repository, "base", Hash::default(), 1).await[0];
         let line = commit_line(&repository, "line", base.0, 2).await;
@@ -7054,8 +7055,7 @@ async fn a_cascade_starts_at_the_newest_pin_on_one_line() {
             .expect("a spent budget proves neither");
         assert_eq!(exhausted.start().pin, tip.0);
     }))
-    .await
-    .expect("the test task");
+    .await;
 }
 
 /// A repository is repinned after every repository it links, and a link cycle is cut.

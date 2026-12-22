@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_revision::branch;
@@ -29,12 +28,13 @@ use crate::helper::*;
 ///
 /// Creates a temporary repository, begins a filesystem operation, runs the test,
 /// then finalizes and cleans up. The test closure receives:
+/// - `repository`: The repository
 /// - `operation`: The filesystem operation handle
 /// - `repo_path`: Path to the repository root
 async fn run_fs_test<F, Fut>(test_fn: F)
 where
-    F: FnOnce(Arc<RepositoryContext>, Arc<InstanceOperationImpl>, PathBuf) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send,
+    F: FnOnce(Arc<RepositoryContext>, Arc<InstanceOperationImpl>, PathBuf) -> Fut,
+    Fut: Future<Output = ()>,
 {
     let (_immutable_store, _mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
@@ -43,35 +43,32 @@ where
     let temp_path = tempdir.to_path_buf();
     let path = temp_path.clone();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                Context::from(uuid::Uuid::now_v7()),
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to create repository");
-
-            let fs_provider = repository.file_system();
-            let operation = fs_provider
-                .begin_operation()
-                .await
-                .expect("begin_operation should succeed");
-
-            test_fn(repository.clone(), operation.clone(), path.clone()).await;
-
-            operation.finalize().await.expect("finalize should succeed");
-        }))
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to create repository");
+
+        let fs_provider = repository.file_system();
+        let operation = fs_provider
+            .begin_operation()
+            .await
+            .expect("begin_operation should succeed");
+
+        test_fn(repository.clone(), operation.clone(), path.clone()).await;
+
+        operation.finalize().await.expect("finalize should succeed");
+    }))
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -83,44 +80,41 @@ async fn filesystem_provider_begin_operation_finalize() {
     let temp_path = tempdir.to_path_buf();
     let path = temp_path.clone();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                Context::from(uuid::Uuid::now_v7()),
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to create repository");
-
-            // Test begin_operation returns a valid operation
-            let fs_provider = repository.file_system();
-            let operation = fs_provider
-                .begin_operation()
-                .await
-                .expect("begin_operation should succeed");
-
-            let result = operation.finalize().await;
-            assert!(result.is_ok(), "finalize should succeed");
-
-            // Test begin_operation again (should work after finalize)
-            let operation2 = fs_provider
-                .begin_operation()
-                .await
-                .expect("second begin_operation should succeed");
-
-            let result = operation2.finalize().await;
-            assert!(result.is_ok(), "finalize should succeed");
-        }))
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to create repository");
+
+        // Test begin_operation returns a valid operation
+        let fs_provider = repository.file_system();
+        let operation = fs_provider
+            .begin_operation()
+            .await
+            .expect("begin_operation should succeed");
+
+        let result = operation.finalize().await;
+        assert!(result.is_ok(), "finalize should succeed");
+
+        // Test begin_operation again (should work after finalize)
+        let operation2 = fs_provider
+            .begin_operation()
+            .await
+            .expect("second begin_operation should succeed");
+
+        let result = operation2.finalize().await;
+        assert!(result.is_ok(), "finalize should succeed");
+    }))
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

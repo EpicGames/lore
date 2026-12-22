@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use lore_base::error::NotFound;
 use lore_base::error::SlowDown;
-use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
@@ -52,6 +51,7 @@ use crate::helper::in_memory::modify;
 use crate::helper::in_memory::revision_state;
 use crate::helper::in_memory::token;
 use crate::helper::in_memory::weave_as_divergent_merge;
+use crate::helper::in_place;
 use crate::helper::test_store_create;
 use crate::state::HoldingStore;
 
@@ -187,7 +187,7 @@ async fn walk_through_failures(repository: &Arc<RepositoryContext>, revision: Ha
 #[tokio::test]
 async fn a_walk_attributes_each_entry_to_its_last_change() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let (first, second) = commit_a_change(&repository).await;
 
@@ -213,8 +213,7 @@ async fn a_walk_attributes_each_entry_to_its_last_change() {
         assert_eq!(shallow.len(), 1);
         assert_eq!(shallow["a"], (repository.id, second));
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// An entry under a link is attributed in the linked repository, to the linked revision. The link
@@ -222,7 +221,7 @@ async fn a_walk_attributes_each_entry_to_its_last_change() {
 #[tokio::test]
 async fn a_walk_attributes_an_entry_under_a_link_in_the_linked_repository() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
 
         let target_id: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
@@ -256,8 +255,7 @@ async fn a_walk_attributes_an_entry_under_a_link_in_the_linked_repository() {
         assert_eq!(entries["vendor"], (repository.id, revision));
         assert_eq!(entries["vendor/inner.bin"], (target_id, target_revision));
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// The repository each entry of `walk` is in, by path, as its spans place it, the entries before
@@ -283,7 +281,7 @@ fn repositories(walk: &TreeWalk, requested: RepositoryId) -> HashMap<String, Rep
 #[tokio::test]
 async fn a_walk_places_each_entry_in_its_repository() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
 
         let inner_id: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
@@ -349,8 +347,7 @@ async fn a_walk_places_each_entry_in_its_repository() {
             HashMap::from([("vendor/sub/s.bin".to_string(), target_id)])
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// The merge a sync stages for divergent history, with the remote latest as first parent and the
@@ -359,7 +356,7 @@ async fn a_walk_places_each_entry_in_its_repository() {
 #[tokio::test]
 async fn a_walk_attributes_a_divergent_sync_merge_by_path() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let main = branch_id();
         let remote = branch_id();
@@ -445,8 +442,7 @@ async fn a_walk_attributes_a_divergent_sync_merge_by_path() {
         assert_eq!(entries["early.txt"], (repository.id, sync_merge));
         assert_eq!(entries["remote.txt"], (repository.id, sync_merge));
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// The revisions of a merge of branch `side` into branch `ahead`, on an instance holding
@@ -595,7 +591,7 @@ async fn a_walk_attributes_an_entry_changed_only_on_the_merged_branch_to_the_mer
 #[tokio::test]
 async fn a_walk_attributes_alike_from_either_side_of_the_delta() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let main = branch_id();
         let names = ["w0", "w1", "w2", "w3", "w4", "w5"];
@@ -657,8 +653,7 @@ async fn a_walk_attributes_alike_from_either_side_of_the_delta() {
             );
         }
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// A walk below a path, plain or below a link, attributes each entry as the walk of the whole tree
@@ -666,7 +661,7 @@ async fn a_walk_attributes_alike_from_either_side_of_the_delta() {
 #[tokio::test]
 async fn a_walk_below_a_path_attributes_as_the_whole_walk() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
 
         let target_id: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
@@ -713,8 +708,7 @@ async fn a_walk_below_a_path_attributes_as_the_whole_walk() {
             }
         }
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// A directory is attributed to a deletion below it, and the entries the deletion leaves keep
@@ -854,7 +848,7 @@ fn refusing_repository(
 #[tokio::test]
 async fn a_delta_that_fails_to_read_leaves_the_entries_unattributed() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let (store, repository) = refusing_repository(immutable, mutable);
         let (_, second) = commit_a_change(&repository).await;
         let tree = revision_state(&repository, second)
@@ -872,8 +866,7 @@ async fn a_delta_that_fails_to_read_leaves_the_entries_unattributed() {
         assert_eq!(walk.attribution_failures.count, 1);
         assert!(walk.attribution_failures.error.is_some());
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// File history that fails to read leaves the entries it would attribute unattributed, and is read
@@ -881,7 +874,7 @@ async fn a_delta_that_fails_to_read_leaves_the_entries_unattributed() {
 #[tokio::test]
 async fn file_history_that_fails_to_read_leaves_its_entries_unattributed() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let (store, repository) = refusing_repository(immutable, mutable);
         let (_, second) = commit_a_change(&repository).await;
         let tree = revision_state(&repository, second)
@@ -904,8 +897,7 @@ async fn file_history_that_fails_to_read_leaves_its_entries_unattributed() {
             (RepositoryId::default(), Hash::default())
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// A linked subtree whose walk fails part-way leaves the entries it listed from the linked revision
@@ -913,7 +905,7 @@ async fn file_history_that_fails_to_read_leaves_its_entries_unattributed() {
 #[tokio::test]
 async fn a_linked_subtree_that_fails_part_way_leaves_its_entries_unattributed() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let (store, repository) = refusing_repository(immutable, mutable);
 
         let target_id: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
@@ -974,8 +966,7 @@ async fn a_linked_subtree_that_fails_part_way_leaves_its_entries_unattributed() 
             assert_eq!(*named, (RepositoryId::default(), Hash::default()), "{path}");
         }
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// A linked subtree that fails is skipped, and counted where the walk attributes, unless the store

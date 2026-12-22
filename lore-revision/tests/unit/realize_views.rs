@@ -19,7 +19,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreEvent;
@@ -264,27 +263,25 @@ async fn a_file_the_target_view_drops_leaves_the_working_tree() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            fixture
-                .realize(fixture.view(&[]), fixture.view(&[EXCLUDE_STEADY]))
-                .await;
+        fixture
+            .realize(fixture.view(&[]), fixture.view(&[EXCLUDE_STEADY]))
+            .await;
 
-            assert_eq!(
-                fixture.working_file(STEADY),
-                None,
-                "a file only the current view admits is what a narrowing removes"
-            );
-            assert_eq!(
-                fixture.working_file(RENAMED).as_deref(),
-                Some(CONTENT),
-                "the rest of the revision is realized as it always was"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.working_file(STEADY),
+            None,
+            "a file only the current view admits is what a narrowing removes"
+        );
+        assert_eq!(
+            fixture.working_file(RENAMED).as_deref(),
+            Some(CONTENT),
+            "the rest of the revision is realized as it always was"
+        );
+    }))
+    .await;
 }
 
 /// A move whose source the target view drops is carried by the rename all the same: the source
@@ -295,32 +292,30 @@ async fn a_move_whose_source_the_target_view_drops_is_carried_by_the_rename() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            let written = fixture
-                .realize(fixture.view(&[]), fixture.view(&[EXCLUDE_MOVED]))
-                .await;
+        let written = fixture
+            .realize(fixture.view(&[]), fixture.view(&[EXCLUDE_MOVED]))
+            .await;
 
-            assert_eq!(
-                fixture.working_file(RENAMED).as_deref(),
-                Some(CONTENT),
-                "the destination holds the content the rename carried there"
-            );
-            assert_eq!(
-                fixture.working_file(MOVED),
-                None,
-                "the source name is left behind by the move"
-            );
-            assert_eq!(
-                written,
-                Written { files: 0, bytes: 0 },
-                "a source the two views disagree over costs no write, since the rename answers"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.working_file(RENAMED).as_deref(),
+            Some(CONTENT),
+            "the destination holds the content the rename carried there"
+        );
+        assert_eq!(
+            fixture.working_file(MOVED),
+            None,
+            "the source name is left behind by the move"
+        );
+        assert_eq!(
+            written,
+            Written { files: 0, bytes: 0 },
+            "a source the two views disagree over costs no write, since the rename answers"
+        );
+    }))
+    .await;
 }
 
 /// A move whose source the view admits is realized by the rename alone: the content is on disk
@@ -333,31 +328,29 @@ async fn a_move_whose_source_the_view_admits_is_realized_by_the_rename_alone() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[]);
 
-            let written = fixture.realize(repository.clone(), repository).await;
+        let written = fixture.realize(repository.clone(), repository).await;
 
-            assert_eq!(
-                fixture.working_file(RENAMED).as_deref(),
-                Some(CONTENT),
-                "the rename carries the content to the destination"
-            );
-            assert_eq!(
-                fixture.working_file(MOVED),
-                None,
-                "the source name is left behind by the move"
-            );
-            assert_eq!(
-                written,
-                Written { files: 0, bytes: 0 },
-                "an unchanged move writes nothing"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.working_file(RENAMED).as_deref(),
+            Some(CONTENT),
+            "the rename carries the content to the destination"
+        );
+        assert_eq!(
+            fixture.working_file(MOVED),
+            None,
+            "the source name is left behind by the move"
+        );
+        assert_eq!(
+            written,
+            Written { files: 0, bytes: 0 },
+            "an unchanged move writes nothing"
+        );
+    }))
+    .await;
 }
 
 /// A move that also rewrites the file is written from the store: the rename carries the content
@@ -367,29 +360,27 @@ async fn a_move_that_rewrites_the_file_is_written_from_the_store() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_rewriting(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_rewriting(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[]);
 
-            let written = fixture.realize(repository.clone(), repository).await;
+        let written = fixture.realize(repository.clone(), repository).await;
 
-            assert_eq!(
-                fixture.working_file(RENAMED).as_deref(),
-                Some(REWRITTEN),
-                "the destination holds what the newer revision holds, not what the rename carried"
-            );
-            assert_eq!(
-                written,
-                Written {
-                    files: 1,
-                    bytes: REWRITTEN.len() as u64
-                },
-                "a move whose content changed is written whatever the rename did"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.working_file(RENAMED).as_deref(),
+            Some(REWRITTEN),
+            "the destination holds what the newer revision holds, not what the rename carried"
+        );
+        assert_eq!(
+            written,
+            Written {
+                files: 1,
+                bytes: REWRITTEN.len() as u64
+            },
+            "a move whose content changed is written whatever the rename did"
+        );
+    }))
+    .await;
 }
 
 /// A bit the user set at the source is the working tree's own, and the rename carries it to the
@@ -403,31 +394,29 @@ async fn a_move_keeps_a_local_executable_bit_the_rename_carries() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[]);
-            fixture.make_working_executable(MOVED);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[]);
+        fixture.make_working_executable(MOVED);
 
-            let written = fixture.realize(repository.clone(), repository).await;
+        let written = fixture.realize(repository.clone(), repository).await;
 
-            assert_eq!(
-                fixture.working_file(RENAMED).as_deref(),
-                Some(CONTENT),
-                "the rename carries the content to the destination"
-            );
-            assert!(
-                fixture.working_executable(RENAMED),
-                "the bit the user set at the source stands at the destination"
-            );
-            assert_eq!(
-                written,
-                Written { files: 0, bytes: 0 },
-                "a bit of its own is no reason for a move to write the content"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.working_file(RENAMED).as_deref(),
+            Some(CONTENT),
+            "the rename carries the content to the destination"
+        );
+        assert!(
+            fixture.working_executable(RENAMED),
+            "the bit the user set at the source stands at the destination"
+        );
+        assert_eq!(
+            written,
+            Written { files: 0, bytes: 0 },
+            "a bit of its own is no reason for a move to write the content"
+        );
+    }))
+    .await;
 }
 
 /// The same where the move rewrites the file, which the rename cannot carry: the content is
@@ -439,34 +428,32 @@ async fn a_move_that_rewrites_the_file_keeps_a_local_executable_bit() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_rewriting(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[]);
-            fixture.make_working_executable(MOVED);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_rewriting(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[]);
+        fixture.make_working_executable(MOVED);
 
-            let written = fixture.realize(repository.clone(), repository).await;
+        let written = fixture.realize(repository.clone(), repository).await;
 
-            assert_eq!(
-                fixture.working_file(RENAMED).as_deref(),
-                Some(REWRITTEN),
-                "the destination holds what the newer revision holds"
-            );
-            assert!(
-                fixture.working_executable(RENAMED),
-                "the bit the user set survives the write the rewritten content takes"
-            );
-            assert_eq!(
-                written,
-                Written {
-                    files: 1,
-                    bytes: REWRITTEN.len() as u64
-                },
-                "the content still comes from the store"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.working_file(RENAMED).as_deref(),
+            Some(REWRITTEN),
+            "the destination holds what the newer revision holds"
+        );
+        assert!(
+            fixture.working_executable(RENAMED),
+            "the bit the user set survives the write the rewritten content takes"
+        );
+        assert_eq!(
+            written,
+            Written {
+                files: 1,
+                bytes: REWRITTEN.len() as u64
+            },
+            "the content still comes from the store"
+        );
+    }))
+    .await;
 }
 
 /// The same change set realized twice leaves the destination holding the content, which is what
@@ -481,33 +468,31 @@ async fn a_move_realized_twice_keeps_its_destination() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[]);
 
-            let first = fixture
-                .realize(repository.clone(), repository.clone())
-                .await;
-            let second = fixture.realize(repository.clone(), repository).await;
+        let first = fixture
+            .realize(repository.clone(), repository.clone())
+            .await;
+        let second = fixture.realize(repository.clone(), repository).await;
 
-            assert_eq!(
-                fixture.working_file(RENAMED).as_deref(),
-                Some(CONTENT),
-                "a move realized over its own result must leave the content in place"
-            );
-            assert_eq!(
-                (first, second),
-                (
-                    Written { files: 0, bytes: 0 },
-                    Written {
-                        files: 1,
-                        bytes: CONTENT.len() as u64
-                    }
-                ),
-                "the rename carries the first pass and the store the second"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.working_file(RENAMED).as_deref(),
+            Some(CONTENT),
+            "a move realized over its own result must leave the content in place"
+        );
+        assert_eq!(
+            (first, second),
+            (
+                Written { files: 0, bytes: 0 },
+                Written {
+                    files: 1,
+                    bytes: CONTENT.len() as u64
+                }
+            ),
+            "the rename carries the first pass and the store the second"
+        );
+    }))
+    .await;
 }

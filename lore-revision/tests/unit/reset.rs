@@ -14,7 +14,6 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_revision::branch;
@@ -103,50 +102,46 @@ async fn reset_purge_of_the_control_directory_path_leaves_it_in_place() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let path = fixture.path.clone();
 
-            test_file_write(&path.join("kept.txt"), b"kept");
-            test_commit_tree(&fixture, "Initial").await;
+        test_file_write(&path.join("kept.txt"), b"kept");
+        test_commit_tree(&fixture, "Initial").await;
 
-            let control = path.join(".lore");
+        let control = path.join(".lore");
+        assert!(
+            control.join("id").is_file(),
+            "the fixture's control directory holds the repository id"
+        );
+
+        for spelling in [".lore", ".LORE", ".Lore/id"] {
+            reset::reset(
+                repository.clone(),
+                &fixture.write_token,
+                LoreArray::from_vec(vec![LoreString::from(
+                    path.join(spelling).to_string_lossy().as_ref(),
+                )]),
+                LoreString::default(),
+                ResetOptions {
+                    purge: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|err| panic!("a reset naming {spelling} must succeed, got {err}"));
             assert!(
                 control.join("id").is_file(),
-                "the fixture's control directory holds the repository id"
+                "{spelling}: the reset removed the control directory"
             );
-
-            for spelling in [".lore", ".LORE", ".Lore/id"] {
-                reset::reset(
-                    repository.clone(),
-                    &fixture.write_token,
-                    LoreArray::from_vec(vec![LoreString::from(
-                        path.join(spelling).to_string_lossy().as_ref(),
-                    )]),
-                    LoreString::default(),
-                    ResetOptions {
-                        purge: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap_or_else(|err| panic!("a reset naming {spelling} must succeed, got {err}"));
-                assert!(
-                    control.join("id").is_file(),
-                    "{spelling}: the reset removed the control directory"
-                );
-            }
-            assert!(
-                path.join("kept.txt").is_file(),
-                "the content was left alone"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        }
+        assert!(
+            path.join("kept.txt").is_file(),
+            "the content was left alone"
+        );
+    }))
+    .await;
 }
 
 fn test_directory_create(path: &Path) {
@@ -3199,239 +3194,227 @@ async fn reset_all() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
 
-            // Add loreignore file
-            let mut file_loreignore = create_file(path.join(DOT_LOREIGNORE).as_path());
+        // Add loreignore file
+        let mut file_loreignore = create_file(path.join(DOT_LOREIGNORE).as_path());
 
-            // Add dir_ignored/ to the loreignore filter
-            file_loreignore
-                .seek(std::io::SeekFrom::Start(0))
-                .expect("Failed to seek to beginning of .loreignore");
-            file_loreignore
-                .write_all(b"dir_ignored/\nroot_file_ignored.txt\n")
-                .expect("Failed to write to .loreignore");
+        // Add dir_ignored/ to the loreignore filter
+        file_loreignore
+            .seek(std::io::SeekFrom::Start(0))
+            .expect("Failed to seek to beginning of .loreignore");
+        file_loreignore
+            .write_all(b"dir_ignored/\nroot_file_ignored.txt\n")
+            .expect("Failed to write to .loreignore");
 
-            let default_branch = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to create repository");
+        let default_branch = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to create repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id)
                     .with_filter(load_filter(&path).expect("Failed to load filter")),
-                )
-                .with_write_token(write_token.share()),
-            );
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch)
-                .await
-                .expect("Failed to store anchor branch");
-
-            // Create initial test directories
-            // - dir_deleted
-            // - dir_untouched
-            // - dir_modified
-            // - dir_modified/dir_notmodified
-            // - dir_ignored
-            std::fs::create_dir(path.join("dir_deleted").as_path())
-                .expect("Create dir_deleted failed");
-            std::fs::create_dir(path.join("dir_untouched").as_path())
-                .expect("Create dir_untouched failed");
-            std::fs::create_dir(path.join("dir_modified").as_path())
-                .expect("Create dir_modified failed");
-            std::fs::create_dir(path.join("dir_modified/dir_notmodified").as_path())
-                .expect("Create dir_modified failed");
-            std::fs::create_dir(path.join("dir_ignored").as_path())
-                .expect("Create dir_ignored failed");
-
-            // Create initial test files
-            // - file_unmodified.txt
-            // - dir_deleted/file_deleted.txt
-            // - dir_untouched/file_unmodified.txt
-            // - dir_modified/file_modified.txt
-            // - dir_modified/dir_notmodified/file_notmodified.txt
-            // - dir_ignored/file_ignored.txt
-            // - root_file_ignored.txt
-
-            let _ = create_file(path.join("file_unmodified.txt").as_path());
-            let _ = create_file(path.join("dir_deleted/file_deleted.txt").as_path());
-            let _ = create_file(path.join("dir_untouched/file_unmodified.txt").as_path());
-            let mut file_modified =
-                create_file(path.join("dir_modified/file_modified.txt").as_path());
-            let _ = create_file(
-                path.join("dir_modified/dir_notmodified/file_notmodified.txt")
-                    .as_path(),
-            );
-
-            let file_ignored_path = path.join("dir_ignored/file_ignored.txt");
-            let mut file_ignored = create_file(file_ignored_path.as_path());
-            let root_file_ignored_path = path.join("root_file_ignored.txt");
-            let _ = create_file(root_file_ignored_path.as_path());
-
-            // Stage current state
-            let _signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    scan: true,
-                    ..StageOptions::default()
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch)
             .await
-            .expect("Failed to stage repository");
+            .expect("Failed to store anchor branch");
 
-            // Commit the initial revision
-            let options = CommitOptions {
-                message: String::new(),
-                link_messages: std::collections::HashMap::new(),
-                link: None,
-                layer_messages: std::collections::HashMap::new(),
-                layer: None,
-            };
-            let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
-                .await
-                .expect("Failed to commit revision");
+        // Create initial test directories
+        // - dir_deleted
+        // - dir_untouched
+        // - dir_modified
+        // - dir_modified/dir_notmodified
+        // - dir_ignored
+        std::fs::create_dir(path.join("dir_deleted").as_path()).expect("Create dir_deleted failed");
+        std::fs::create_dir(path.join("dir_untouched").as_path())
+            .expect("Create dir_untouched failed");
+        std::fs::create_dir(path.join("dir_modified").as_path())
+            .expect("Create dir_modified failed");
+        std::fs::create_dir(path.join("dir_modified/dir_notmodified").as_path())
+            .expect("Create dir_modified failed");
+        std::fs::create_dir(path.join("dir_ignored").as_path()).expect("Create dir_ignored failed");
 
-            // Create a new directory
-            // - dir_added
-            std::fs::create_dir(path.join("dir_added").as_path()).expect("Create dir_added failed");
+        // Create initial test files
+        // - file_unmodified.txt
+        // - dir_deleted/file_deleted.txt
+        // - dir_untouched/file_unmodified.txt
+        // - dir_modified/file_modified.txt
+        // - dir_modified/dir_notmodified/file_notmodified.txt
+        // - dir_ignored/file_ignored.txt
+        // - root_file_ignored.txt
 
-            // Create a new file
-            // - dir_added/file_added.txt
-            let _ = create_file(path.join("dir_added/file_added.txt").as_path());
+        let _ = create_file(path.join("file_unmodified.txt").as_path());
+        let _ = create_file(path.join("dir_deleted/file_deleted.txt").as_path());
+        let _ = create_file(path.join("dir_untouched/file_unmodified.txt").as_path());
+        let mut file_modified = create_file(path.join("dir_modified/file_modified.txt").as_path());
+        let _ = create_file(
+            path.join("dir_modified/dir_notmodified/file_notmodified.txt")
+                .as_path(),
+        );
 
-            // Delete a directory
-            // - dir_deleted
-            std::fs::remove_dir_all(path.join("dir_deleted"))
-                .expect("Failed to delete dir_deleted directory");
+        let file_ignored_path = path.join("dir_ignored/file_ignored.txt");
+        let mut file_ignored = create_file(file_ignored_path.as_path());
+        let root_file_ignored_path = path.join("root_file_ignored.txt");
+        let _ = create_file(root_file_ignored_path.as_path());
 
-            // Rename a directory
-            // - dir_untouched -> dir_renamed
-            std::fs::rename(path.join("dir_untouched"), path.join("dir_renamed"))
-                .expect("Failed to rename dir_untouched directory");
+        // Stage current state
+        let _signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                scan: true,
+                ..StageOptions::default()
+            },
+        )
+        .await
+        .expect("Failed to stage repository");
 
-            // Modify a file
-            // - dir_modified/file_modified.txt
-            file_modified
-                .write_all(&[5, 6, 7, 8, 9])
-                .expect("Failed to modify file_modified.txt");
-            let _ = file_modified.set_modified(SystemTime::now());
+        // Commit the initial revision
+        let options = CommitOptions {
+            message: String::new(),
+            link_messages: std::collections::HashMap::new(),
+            link: None,
+            layer_messages: std::collections::HashMap::new(),
+            layer: None,
+        };
+        let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
+            .await
+            .expect("Failed to commit revision");
 
-            // Modify an ignored file
-            // - dir_ignored_file_ignored.txt
-            file_ignored
-                .write_all(&[5, 6, 7, 8, 9])
-                .expect("Failed to modify file_ignored.txt");
-            let _ = file_ignored.set_modified(SystemTime::now());
+        // Create a new directory
+        // - dir_added
+        std::fs::create_dir(path.join("dir_added").as_path()).expect("Create dir_added failed");
 
-            let file_ignore_path = path.join("dir_ignored").join("file_ignored.txt");
-            let file_ignored_contents = std::fs::read_to_string(file_ignore_path.as_path())
-                .expect("Failed to read file_ignored.txt");
+        // Create a new file
+        // - dir_added/file_added.txt
+        let _ = create_file(path.join("dir_added/file_added.txt").as_path());
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        // Delete a directory
+        // - dir_deleted
+        std::fs::remove_dir_all(path.join("dir_deleted"))
+            .expect("Failed to delete dir_deleted directory");
+
+        // Rename a directory
+        // - dir_untouched -> dir_renamed
+        std::fs::rename(path.join("dir_untouched"), path.join("dir_renamed"))
+            .expect("Failed to rename dir_untouched directory");
+
+        // Modify a file
+        // - dir_modified/file_modified.txt
+        file_modified
+            .write_all(&[5, 6, 7, 8, 9])
+            .expect("Failed to modify file_modified.txt");
+        let _ = file_modified.set_modified(SystemTime::now());
+
+        // Modify an ignored file
+        // - dir_ignored_file_ignored.txt
+        file_ignored
+            .write_all(&[5, 6, 7, 8, 9])
+            .expect("Failed to modify file_ignored.txt");
+        let _ = file_ignored.set_modified(SystemTime::now());
+
+        let file_ignore_path = path.join("dir_ignored").join("file_ignored.txt");
+        let file_ignored_contents = std::fs::read_to_string(file_ignore_path.as_path())
+            .expect("Failed to read file_ignored.txt");
+
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(path.as_path())
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id)
                     .with_filter(load_filter(&path).expect("Failed to load filter")),
-                )
-                .with_write_token(write_token.share()),
-            );
+            )
+            .with_write_token(write_token.share()),
+        );
 
-            let (current_revision, _current_branch) =
-                lore_revision::instance::load_current_anchor_boxed(&repository)
-                    .await
-                    .expect("Failed to load current anchor");
-
-            let state_current = state::State::deserialize(repository.clone(), current_revision)
+        let (current_revision, _current_branch) =
+            lore_revision::instance::load_current_anchor_boxed(&repository)
                 .await
-                .expect("Failed to deserialize current state");
+                .expect("Failed to load current anchor");
 
-            // Check the current filesystem status
-            let changes = filesystem_changes(&repository, &state_current).await;
-
-            // Couple of changes are expected
-            assert!(!changes.is_empty());
-
-            // Reset all changes to the repository without purging
-            reset::reset(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                LoreString::default(),
-                ResetOptions::default(),
-            )
+        let state_current = state::State::deserialize(repository.clone(), current_revision)
             .await
-            .expect("Failed to reset changes");
+            .expect("Failed to deserialize current state");
 
-            // Check the current filesystem status again
-            let changes = filesystem_changes(&repository, &state_current).await;
+        // Check the current filesystem status
+        let changes = filesystem_changes(&repository, &state_current).await;
 
-            // We expect four untracked changes
-            assert_eq!(changes.len(), 4);
+        // Couple of changes are expected
+        assert!(!changes.is_empty());
 
-            // We expect the ignored file to still be changed
-            let file_ignored_reset_contents = std::fs::read_to_string(file_ignore_path.as_path())
-                .expect("Could not read from file_ignored.txt");
-            assert_eq!(file_ignored_contents, file_ignored_reset_contents);
-
-            // Reset all changes to the repository this time purging untracked files
-            reset::reset(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                LoreString::default(),
-                ResetOptions {
-                    purge: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to reset changes");
-
-            // Check the current filesystem status again after reset with purging
-            let changes = filesystem_changes(&repository, &state_current).await;
-
-            // The purge deletes the untracked files whatever the ignore file says
-            for ignored in [file_ignored_path, root_file_ignored_path] {
-                assert!(
-                    !std::fs::exists(&ignored).expect("Could not check the existence of a file"),
-                    "{} was not purged.",
-                    ignored.display()
-                );
-            }
-
-            // No more changes expected after reset with purge
-            assert!(changes.is_empty());
-        }))
+        // Reset all changes to the repository without purging
+        reset::reset(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            LoreString::default(),
+            ResetOptions::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to reset changes");
+
+        // Check the current filesystem status again
+        let changes = filesystem_changes(&repository, &state_current).await;
+
+        // We expect four untracked changes
+        assert_eq!(changes.len(), 4);
+
+        // We expect the ignored file to still be changed
+        let file_ignored_reset_contents = std::fs::read_to_string(file_ignore_path.as_path())
+            .expect("Could not read from file_ignored.txt");
+        assert_eq!(file_ignored_contents, file_ignored_reset_contents);
+
+        // Reset all changes to the repository this time purging untracked files
+        reset::reset(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            LoreString::default(),
+            ResetOptions {
+                purge: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("Failed to reset changes");
+
+        // Check the current filesystem status again after reset with purging
+        let changes = filesystem_changes(&repository, &state_current).await;
+
+        // The purge deletes the untracked files whatever the ignore file says
+        for ignored in [file_ignored_path, root_file_ignored_path] {
+            assert!(
+                !std::fs::exists(&ignored).expect("Could not check the existence of a file"),
+                "{} was not purged.",
+                ignored.display()
+            );
+        }
+
+        // No more changes expected after reset with purge
+        assert!(changes.is_empty());
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -3440,134 +3423,125 @@ async fn reset_single_file_modified() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
 
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            // Create initial test directories
-            // - dir_modified/modified/inner
-            let inner_path = path.join("dir_modified").join("modified").join("inner");
-            std::fs::create_dir_all(inner_path.as_path())
-                .expect("Create modified directory chain failed");
-
-            // Create initial test files
-            // - dir_modified/modified/inner/file_modified.txt
-            let file_modified_path = inner_path.join("file_modified.txt");
-            let mut file_modified = create_file(file_modified_path.as_path());
-
-            // Stage current state
-            let _signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    scan: true,
-                    ..StageOptions::default()
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Failed to stage repository");
+            .expect("Failed to store anchor branch");
 
-            // Commit the initial revision
-            let options = CommitOptions {
-                message: String::new(),
-                link_messages: std::collections::HashMap::new(),
-                link: None,
-                layer_messages: std::collections::HashMap::new(),
-                layer: None,
-            };
-            let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
-                .await
-                .expect("Failed to commit revision");
+        // Create initial test directories
+        // - dir_modified/modified/inner
+        let inner_path = path.join("dir_modified").join("modified").join("inner");
+        std::fs::create_dir_all(inner_path.as_path())
+            .expect("Create modified directory chain failed");
 
-            // Modify a file
-            // - dir_modified/modified/inner/file_modified.txt
-            file_modified
-                .write_all(&[5, 6, 7, 8, 9])
-                .expect("Failed to modify file_modified.txt");
-            let _ = file_modified.set_modified(SystemTime::now());
+        // Create initial test files
+        // - dir_modified/modified/inner/file_modified.txt
+        let file_modified_path = inner_path.join("file_modified.txt");
+        let mut file_modified = create_file(file_modified_path.as_path());
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        // Stage current state
+        let _signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                scan: true,
+                ..StageOptions::default()
+            },
+        )
+        .await
+        .expect("Failed to stage repository");
+
+        // Commit the initial revision
+        let options = CommitOptions {
+            message: String::new(),
+            link_messages: std::collections::HashMap::new(),
+            link: None,
+            layer_messages: std::collections::HashMap::new(),
+            layer: None,
+        };
+        let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
+            .await
+            .expect("Failed to commit revision");
+
+        // Modify a file
+        // - dir_modified/modified/inner/file_modified.txt
+        file_modified
+            .write_all(&[5, 6, 7, 8, 9])
+            .expect("Failed to modify file_modified.txt");
+        let _ = file_modified.set_modified(SystemTime::now());
+
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(path.as_path())
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            let (current_revision, _current_branch) =
-                lore_revision::instance::load_current_anchor_boxed(&repository)
-                    .await
-                    .expect("Failed to load current anchor");
-
-            let state_current = state::State::deserialize(repository.clone(), current_revision)
-                .await
-                .expect("Failed to deserialize current state");
-
-            // Check the current filesystem status
-            let changes = filesystem_changes(&repository, &state_current).await;
-
-            // Couple of changes are expected
-            assert!(!changes.is_empty());
-
-            // Reset the modified file without purging
-            reset::reset(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                LoreString::default(),
-                ResetOptions::default(),
             )
+            .with_write_token(write_token.share()),
+        );
+
+        let (current_revision, _current_branch) =
+            lore_revision::instance::load_current_anchor_boxed(&repository)
+                .await
+                .expect("Failed to load current anchor");
+
+        let state_current = state::State::deserialize(repository.clone(), current_revision)
             .await
-            .expect("Failed to reset changes");
+            .expect("Failed to deserialize current state");
 
-            // Check the current filesystem status again
-            let changes = filesystem_changes(&repository, &state_current).await;
+        // Check the current filesystem status
+        let changes = filesystem_changes(&repository, &state_current).await;
 
-            // We expect no changes
-            assert_eq!(changes.len(), 0);
-        }))
+        // Couple of changes are expected
+        assert!(!changes.is_empty());
+
+        // Reset the modified file without purging
+        reset::reset(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            LoreString::default(),
+            ResetOptions::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to reset changes");
+
+        // Check the current filesystem status again
+        let changes = filesystem_changes(&repository, &state_current).await;
+
+        // We expect no changes
+        assert_eq!(changes.len(), 0);
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -3576,141 +3550,132 @@ async fn reset_staged_file() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
 
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            // Create initial test directories
-            // - dir_modified/modified/inner
-            let inner_path = path.join("dir_modified").join("modified").join("inner");
-            std::fs::create_dir_all(inner_path.as_path())
-                .expect("Create modified directory chain failed");
-
-            // Create initial test files
-            // - dir_modified/modified/inner/file_modified.txt
-            let file_modified_path = inner_path.join("file_modified.txt");
-            let mut file_modified = create_file(file_modified_path.as_path());
-
-            // Stage current state
-            let _signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    scan: true,
-                    ..StageOptions::default()
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Failed to stage repository");
+            .expect("Failed to store anchor branch");
 
-            // Commit the initial revision
-            let options = CommitOptions {
-                message: String::new(),
-                link_messages: std::collections::HashMap::new(),
-                link: None,
-                layer_messages: std::collections::HashMap::new(),
-                layer: None,
-            };
-            let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
-                .await
-                .expect("Failed to commit revision");
+        // Create initial test directories
+        // - dir_modified/modified/inner
+        let inner_path = path.join("dir_modified").join("modified").join("inner");
+        std::fs::create_dir_all(inner_path.as_path())
+            .expect("Create modified directory chain failed");
 
-            // Modify a file
-            // - dir_modified/modified/inner/file_modified.txt
-            file_modified
-                .write_all(&[5, 6, 7, 8, 9])
-                .expect("Failed to modify file_modified.txt");
-            let _ = file_modified.set_modified(SystemTime::now());
+        // Create initial test files
+        // - dir_modified/modified/inner/file_modified.txt
+        let file_modified_path = inner_path.join("file_modified.txt");
+        let mut file_modified = create_file(file_modified_path.as_path());
 
-            // Stage current state again
-            let _signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    scan: true,
-                    ..StageOptions::default()
-                },
-            )
+        // Stage current state
+        let _signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                scan: true,
+                ..StageOptions::default()
+            },
+        )
+        .await
+        .expect("Failed to stage repository");
+
+        // Commit the initial revision
+        let options = CommitOptions {
+            message: String::new(),
+            link_messages: std::collections::HashMap::new(),
+            link: None,
+            layer_messages: std::collections::HashMap::new(),
+            layer: None,
+        };
+        let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
             .await
-            .expect("Failed to stage repository");
+            .expect("Failed to commit revision");
 
-            // Reset the modified file without purging, expect it to fail
-            reset::reset(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                LoreString::default(),
-                ResetOptions::default(),
-            )
-            .await
-            .expect_err("Failed to reset changes");
+        // Modify a file
+        // - dir_modified/modified/inner/file_modified.txt
+        file_modified
+            .write_all(&[5, 6, 7, 8, 9])
+            .expect("Failed to modify file_modified.txt");
+        let _ = file_modified.set_modified(SystemTime::now());
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        // Stage current state again
+        let _signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                scan: true,
+                ..StageOptions::default()
+            },
+        )
+        .await
+        .expect("Failed to stage repository");
+
+        // Reset the modified file without purging, expect it to fail
+        reset::reset(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            LoreString::default(),
+            ResetOptions::default(),
+        )
+        .await
+        .expect_err("Failed to reset changes");
+
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(path.as_path())
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
+            )
+            .with_write_token(write_token.share()),
+        );
 
-            let (current_revision, _current_branch) =
-                lore_revision::instance::load_current_anchor_boxed(&repository)
-                    .await
-                    .expect("Failed to load current anchor");
-
-            let state_current = state::State::deserialize(repository.clone(), current_revision)
+        let (current_revision, _current_branch) =
+            lore_revision::instance::load_current_anchor_boxed(&repository)
                 .await
-                .expect("Failed to deserialize current state");
+                .expect("Failed to load current anchor");
 
-            // Check the current filesystem status
-            let changes = filesystem_changes(&repository, &state_current).await;
+        let state_current = state::State::deserialize(repository.clone(), current_revision)
+            .await
+            .expect("Failed to deserialize current state");
 
-            // We expect one change
-            assert_eq!(changes.len(), 1);
-        }))
-        .await
-        .expect("Test task failed");
+        // Check the current filesystem status
+        let changes = filesystem_changes(&repository, &state_current).await;
+
+        // We expect one change
+        assert_eq!(changes.len(), 1);
+    }))
+    .await;
 }
 
 /// Commits `Dir` holding `a.txt`, `b.txt` and `c.txt`, then renames it in the working tree to

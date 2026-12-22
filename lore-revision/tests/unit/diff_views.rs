@@ -20,7 +20,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_revision::change::sort_by_path;
 use lore_revision::filter::Filter;
 use lore_revision::filter::FilterMode;
@@ -588,25 +587,23 @@ async fn a_root_the_to_view_alone_excludes_is_walked_and_emptied() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            assert_eq!(
-                fixture
-                    .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_SUBDIRECTORY]))
-                    .await,
-                vec![
-                    ("D".to_string(), FILE.to_string()),
-                    ("D".to_string(), NESTED.to_string()),
-                    ("D".to_string(), NESTED_FILE.to_string()),
-                    ("D".to_string(), STEADY.to_string()),
-                ],
-                "a root the from side alone holds must leave the tree path by path"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture
+                .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_SUBDIRECTORY]))
+                .await,
+            vec![
+                ("D".to_string(), FILE.to_string()),
+                ("D".to_string(), NESTED.to_string()),
+                ("D".to_string(), NESTED_FILE.to_string()),
+                ("D".to_string(), STEADY.to_string()),
+            ],
+            "a root the from side alone holds must leave the tree path by path"
+        );
+    }))
+    .await;
 }
 
 /// The from side excludes the walk's root and the to side admits it, so the from side's
@@ -617,25 +614,23 @@ async fn a_root_the_from_view_alone_excludes_enters_the_view() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            assert_eq!(
-                fixture
-                    .changes(fixture.view(&[EXCLUDE_SUBDIRECTORY]), fixture.view(&[]))
-                    .await,
-                vec![
-                    ("A".to_string(), FILE.to_string()),
-                    ("A".to_string(), NESTED.to_string()),
-                    ("A".to_string(), NESTED_FILE.to_string()),
-                    ("A".to_string(), STEADY.to_string()),
-                ],
-                "a subtree the from view never held must be added, not modified"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture
+                .changes(fixture.view(&[EXCLUDE_SUBDIRECTORY]), fixture.view(&[]))
+                .await,
+            vec![
+                ("A".to_string(), FILE.to_string()),
+                ("A".to_string(), NESTED.to_string()),
+                ("A".to_string(), NESTED_FILE.to_string()),
+                ("A".to_string(), STEADY.to_string()),
+            ],
+            "a subtree the from view never held must be added, not modified"
+        );
+    }))
+    .await;
 }
 
 /// A file the from view holds and the to view drops leaves the working tree, so the walk
@@ -645,20 +640,18 @@ async fn a_file_leaving_the_view_is_deleted() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            assert_eq!(
-                fixture
-                    .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_FILE]))
-                    .await,
-                vec![("D".to_string(), FILE.to_string())],
-                "a file the to view drops must be deleted, not reported as modified"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture
+                .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_FILE]))
+                .await,
+            vec![("D".to_string(), FILE.to_string())],
+            "a file the to view drops must be deleted, not reported as modified"
+        );
+    }))
+    .await;
 }
 
 /// A file whose content never changed still leaves the working tree when the to view drops it,
@@ -668,23 +661,21 @@ async fn an_unchanged_file_leaving_the_view_is_deleted() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            assert_eq!(
-                fixture
-                    .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_STEADY]))
-                    .await,
-                vec![
-                    ("M".to_string(), FILE.to_string()),
-                    ("D".to_string(), STEADY.to_string()),
-                ],
-                "the view a file left routes it, not a change to its content"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture
+                .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_STEADY]))
+                .await,
+            vec![
+                ("M".to_string(), FILE.to_string()),
+                ("D".to_string(), STEADY.to_string()),
+            ],
+            "the view a file left routes it, not a change to its content"
+        );
+    }))
+    .await;
 }
 
 /// A directory the from view holds and the to view drops leaves with everything under it,
@@ -694,24 +685,22 @@ async fn a_directory_leaving_the_view_is_deleted_with_its_contents() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            assert_eq!(
-                fixture
-                    .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_NESTED]))
-                    .await,
-                vec![
-                    ("M".to_string(), FILE.to_string()),
-                    ("D".to_string(), NESTED.to_string()),
-                    ("D".to_string(), NESTED_FILE.to_string()),
-                ],
-                "a directory the to view drops must take its contents with it"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture
+                .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_NESTED]))
+                .await,
+            vec![
+                ("M".to_string(), FILE.to_string()),
+                ("D".to_string(), NESTED.to_string()),
+                ("D".to_string(), NESTED_FILE.to_string()),
+            ],
+            "a directory the to view drops must take its contents with it"
+        );
+    }))
+    .await;
 }
 
 /// A file the from view re-included below a directory it excluded leaves the tree when the to
@@ -726,27 +715,25 @@ async fn a_re_included_file_leaves_with_the_directory_the_to_view_drops() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            assert_eq!(
-                fixture
-                    .changes(
-                        fixture.view(&[EXCLUDE_NESTED, REINCLUDE_NESTED_FILE]),
-                        fixture.view(&[EXCLUDE_NESTED]),
-                    )
-                    .await,
-                vec![
-                    ("M".to_string(), FILE.to_string()),
-                    ("D".to_string(), NESTED.to_string()),
-                    ("D".to_string(), NESTED_FILE.to_string()),
-                ],
-                "the file the from view held below the directory must leave with it"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture
+                .changes(
+                    fixture.view(&[EXCLUDE_NESTED, REINCLUDE_NESTED_FILE]),
+                    fixture.view(&[EXCLUDE_NESTED]),
+                )
+                .await,
+            vec![
+                ("M".to_string(), FILE.to_string()),
+                ("D".to_string(), NESTED.to_string()),
+                ("D".to_string(), NESTED_FILE.to_string()),
+            ],
+            "the file the from view held below the directory must leave with it"
+        );
+    }))
+    .await;
 }
 
 /// A directory leaving the view is emptied of what the from side holds, which is what stands on
@@ -760,24 +747,22 @@ async fn a_directory_leaving_the_view_is_emptied_of_what_the_from_side_holds() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_reshaping(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_reshaping(immutable_store, mutable_store).await;
 
-            assert_eq!(
-                fixture
-                    .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_RESHAPED]))
-                    .await,
-                vec![
-                    ("M".to_string(), FILE.to_string()),
-                    ("D".to_string(), RESHAPED.to_string()),
-                    ("D".to_string(), HELD.to_string()),
-                ],
-                "the delete names the file the working tree holds, not the one arriving"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture
+                .changes(fixture.view(&[]), fixture.view(&[EXCLUDE_RESHAPED]))
+                .await,
+            vec![
+                ("M".to_string(), FILE.to_string()),
+                ("D".to_string(), RESHAPED.to_string()),
+                ("D".to_string(), HELD.to_string()),
+            ],
+            "the delete names the file the working tree holds, not the one arriving"
+        );
+    }))
+    .await;
 }
 
 /// A path that is a file in one revision and a directory in the next leaves the working tree
@@ -791,25 +776,23 @@ async fn a_retype_is_deleted_and_added_at_the_one_path() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_retyping(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_retyping(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[]);
 
-            assert_eq!(
-                by_path_and_action(fixture.changes(repository.clone(), repository).await),
-                vec![
-                    ("M".to_string(), FILE.to_string()),
-                    ("A".to_string(), RETYPED.to_string()),
-                    ("D".to_string(), RETYPED.to_string()),
-                    ("A".to_string(), RETYPED_FILE.to_string()),
-                ],
-                "a retyped path leaves as the file it was and arrives as the directory it \
+        assert_eq!(
+            by_path_and_action(fixture.changes(repository.clone(), repository).await),
+            vec![
+                ("M".to_string(), FILE.to_string()),
+                ("A".to_string(), RETYPED.to_string()),
+                ("D".to_string(), RETYPED.to_string()),
+                ("A".to_string(), RETYPED_FILE.to_string()),
+            ],
+            "a retyped path leaves as the file it was and arrives as the directory it \
                      becomes, carrying what that directory holds"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+    }))
+    .await;
 }
 
 /// A directory-only rule matches a path that becomes a directory and not the file it was, so
@@ -820,22 +803,20 @@ async fn a_retype_into_an_excluded_directory_is_not_added_back() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_retyping(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[EXCLUDE_RETYPED_DIRECTORY]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_retyping(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[EXCLUDE_RETYPED_DIRECTORY]);
 
-            assert_eq!(
-                fixture.changes(repository.clone(), repository).await,
-                vec![
-                    ("M".to_string(), FILE.to_string()),
-                    ("D".to_string(), RETYPED.to_string()),
-                ],
-                "a node retyped into an excluded directory is deleted and not added back"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.changes(repository.clone(), repository).await,
+            vec![
+                ("M".to_string(), FILE.to_string()),
+                ("D".to_string(), RETYPED.to_string()),
+            ],
+            "a node retyped into an excluded directory is deleted and not added back"
+        );
+    }))
+    .await;
 }
 
 /// A file renamed into a path the view excludes leaves the working tree, under one view as
@@ -846,22 +827,20 @@ async fn a_rename_into_an_excluded_path_is_deleted() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_renaming(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[EXCLUDE_RENAMED]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_renaming(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[EXCLUDE_RENAMED]);
 
-            assert_eq!(
-                fixture.changes(repository.clone(), repository).await,
-                vec![
-                    ("M".to_string(), FILE.to_string()),
-                    ("D".to_string(), MOVED.to_string()),
-                ],
-                "a file whose new name the view excludes must leave the tree"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            fixture.changes(repository.clone(), repository).await,
+            vec![
+                ("M".to_string(), FILE.to_string()),
+                ("D".to_string(), MOVED.to_string()),
+            ],
+            "a file whose new name the view excludes must leave the tree"
+        );
+    }))
+    .await;
 }
 
 /// Both views exclude the walk's root, so nothing under it is held by either and the walk drops
@@ -871,28 +850,26 @@ async fn a_root_both_views_exclude_is_dropped_and_announced_once() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            let (changes, announced) = fixture
-                .announcements(
-                    fixture.view(&[EXCLUDE_SUBDIRECTORY]),
-                    fixture.view(&[EXCLUDE_SUBDIRECTORY]),
-                )
-                .await;
+        let (changes, announced) = fixture
+            .announcements(
+                fixture.view(&[EXCLUDE_SUBDIRECTORY]),
+                fixture.view(&[EXCLUDE_SUBDIRECTORY]),
+            )
+            .await;
 
-            assert!(
-                changes.is_empty(),
-                "a root neither side admits reports nothing"
-            );
-            assert_eq!(
-                announced, 1,
-                "two sides asked is still one path dropped, so the to side announces alone"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(
+            changes.is_empty(),
+            "a root neither side admits reports nothing"
+        );
+        assert_eq!(
+            announced, 1,
+            "two sides asked is still one path dropped, so the to side announces alone"
+        );
+    }))
+    .await;
 }
 
 /// The walk reports the directories it entered, which is the only place a subtree it skipped
@@ -902,33 +879,31 @@ async fn a_walk_reports_the_directories_it_entered() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[]);
 
-            let (changes, stats) = fixture.walk(repository.clone(), repository, TREE).await;
+        let (changes, stats) = fixture.walk(repository.clone(), repository, TREE).await;
 
-            assert_eq!(
-                changes,
-                vec![("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED)))],
-                "one file was rewritten between the revisions"
-            );
-            assert_eq!(
-                stats.directories_entered.load(Ordering::Relaxed),
-                2,
-                "the root and the one sibling whose content differs, of {SIBLINGS}"
-            );
-            assert_eq!(
-                stats.filter_queries.load(Ordering::Relaxed),
-                u64::from(SIBLINGS) * 2 + 2,
-                "each sibling costs the verdict admitting it and the subtree verdict for the \
+        assert_eq!(
+            changes,
+            vec![("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED)))],
+            "one file was rewritten between the revisions"
+        );
+        assert_eq!(
+            stats.directories_entered.load(Ordering::Relaxed),
+            2,
+            "the root and the one sibling whose content differs, of {SIBLINGS}"
+        );
+        assert_eq!(
+            stats.filter_queries.load(Ordering::Relaxed),
+            u64::from(SIBLINGS) * 2 + 2,
+            "each sibling costs the verdict admitting it and the subtree verdict for the \
                      pair, the two files below the one entered cost the verdict admitting each, \
                      and one filter asks no prune question"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+    }))
+    .await;
 }
 
 /// A paired file costs one verdict under one view and two under two, which is the whole of
@@ -938,31 +913,29 @@ async fn a_paired_file_costs_a_second_verdict_under_two_views() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
-            let one_filter = fixture.view(&[]);
-            let files = sibling(CHANGED);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
+        let one_filter = fixture.view(&[]);
+        let files = sibling(CHANGED);
 
-            let (_, single) = fixture.walk(one_filter.clone(), one_filter, &files).await;
-            let (_, two) = fixture
-                .walk(fixture.view(&[]), fixture.view(&[]), &files)
-                .await;
+        let (_, single) = fixture.walk(one_filter.clone(), one_filter, &files).await;
+        let (_, two) = fixture
+            .walk(fixture.view(&[]), fixture.view(&[]), &files)
+            .await;
 
-            assert_eq!(
-                single.filter_queries.load(Ordering::Relaxed),
-                2,
-                "one filter answers for both sides, so each file costs the verdict admitting \
+        assert_eq!(
+            single.filter_queries.load(Ordering::Relaxed),
+            2,
+            "one filter answers for both sides, so each file costs the verdict admitting \
                      it and nothing more"
-            );
-            assert_eq!(
-                two.filter_queries.load(Ordering::Relaxed),
-                4,
-                "a second view is a second verdict per paired file"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+        assert_eq!(
+            two.filter_queries.load(Ordering::Relaxed),
+            4,
+            "a second view is a second verdict per paired file"
+        );
+    }))
+    .await;
 }
 
 /// Two views that cover a content-equal subtree agree about everything in it, so the walk
@@ -975,34 +948,32 @@ async fn views_that_cover_a_content_equal_subtree_do_not_enter_it() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
-            let reinclude_tree = format!("!/{TREE}");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
+        let reinclude_tree = format!("!/{TREE}");
 
-            for rules in [
-                &[EXCLUDE_SUBDIRECTORY][..],
-                &["/*", reinclude_tree.as_str()][..],
-            ] {
-                let (changes, stats) = fixture
-                    .walk(fixture.view(rules), fixture.view(rules), TREE)
-                    .await;
+        for rules in [
+            &[EXCLUDE_SUBDIRECTORY][..],
+            &["/*", reinclude_tree.as_str()][..],
+        ] {
+            let (changes, stats) = fixture
+                .walk(fixture.view(rules), fixture.view(rules), TREE)
+                .await;
 
-                assert_eq!(
-                    changes,
-                    vec![("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED)))],
-                    "{rules:?} exclude nothing under the tree, so they change nothing in it"
-                );
-                assert_eq!(
-                    stats.directories_entered.load(Ordering::Relaxed),
-                    2,
-                    "under {rules:?}, the root and the one sibling whose content differs, of \
+            assert_eq!(
+                changes,
+                vec![("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED)))],
+                "{rules:?} exclude nothing under the tree, so they change nothing in it"
+            );
+            assert_eq!(
+                stats.directories_entered.load(Ordering::Relaxed),
+                2,
+                "under {rules:?}, the root and the one sibling whose content differs, of \
                          {SIBLINGS}"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+            );
+        }
+    }))
+    .await;
 }
 
 /// A walk between any two of [`LAYERED_VIEWS`] reports exactly the file and directory changes
@@ -1015,28 +986,26 @@ async fn a_walk_between_any_two_views_reports_what_the_verdicts_predict() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_layered(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_layered(immutable_store, mutable_store).await;
 
-            for from_rules in LAYERED_VIEWS {
-                for to_rules in LAYERED_VIEWS {
-                    let from = fixture.view(from_rules);
-                    let to = fixture.view(to_rules);
-                    let expected = predicted(&from.filter, &to.filter);
+        for from_rules in LAYERED_VIEWS {
+            for to_rules in LAYERED_VIEWS {
+                let from = fixture.view(from_rules);
+                let to = fixture.view(to_rules);
+                let expected = predicted(&from.filter, &to.filter);
 
-                    let (changes, _) = fixture.walk(from, to, LAYERED).await;
+                let (changes, _) = fixture.walk(from, to, LAYERED).await;
 
-                    assert_eq!(
-                        by_path_and_action(changes),
-                        by_path_and_action(expected),
-                        "from {from_rules:?} to {to_rules:?}"
-                    );
-                }
+                assert_eq!(
+                    by_path_and_action(changes),
+                    by_path_and_action(expected),
+                    "from {from_rules:?} to {to_rules:?}"
+                );
             }
-        }))
-        .await
-        .expect("Test task failed");
+        }
+    }))
+    .await;
 }
 
 /// Literal cases over [`SHARED_LAYER`] of a directory one view keeps and the other excludes.
@@ -1051,68 +1020,66 @@ async fn a_directory_holding_files_changes_with_its_files_or_where_one_view_name
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_layered(immutable_store, mutable_store).await;
-            let emptied: &[&str] = &["/layered/x/y/z/*"];
-            let re_included: &[&str] = &["!/layered/x/y/z/", "/layered/x/y/z/*"];
-            let walked: &[&str] = &["/layered/x/y/z/", "!/layered/x/y/z/four.txt"];
-            let hidden: &[&str] = &["/layered/x/y/z/", "!/layered/x/y/z/none.txt"];
-            type Case = (
-                &'static [&'static str],
-                &'static [&'static str],
-                &'static [(&'static str, &'static str)],
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_layered(immutable_store, mutable_store).await;
+        let emptied: &[&str] = &["/layered/x/y/z/*"];
+        let re_included: &[&str] = &["!/layered/x/y/z/", "/layered/x/y/z/*"];
+        let walked: &[&str] = &["/layered/x/y/z/", "!/layered/x/y/z/four.txt"];
+        let hidden: &[&str] = &["/layered/x/y/z/", "!/layered/x/y/z/none.txt"];
+        type Case = (
+            &'static [&'static str],
+            &'static [&'static str],
+            &'static [(&'static str, &'static str)],
+        );
+        let cases: &[Case] = &[
+            (&[], &["!/layered/x/y/z/"], &[]),
+            (emptied, re_included, &[("A", "layered/x/y/z")]),
+            (re_included, emptied, &[("D", "layered/x/y/z")]),
+            (walked, emptied, &[("D", "layered/x/y/z/four.txt")]),
+            (emptied, walked, &[("A", "layered/x/y/z/four.txt")]),
+            (walked, &[], &[("A", "layered/x/y/z/three.tmp")]),
+            (&[], walked, &[("D", "layered/x/y/z/three.tmp")]),
+            (hidden, emptied, &[]),
+            (emptied, hidden, &[]),
+            (
+                &[],
+                re_included,
+                &[
+                    ("D", "layered/x/y/z/four.txt"),
+                    ("D", "layered/x/y/z/three.tmp"),
+                ],
+            ),
+            (
+                re_included,
+                &[],
+                &[
+                    ("A", "layered/x/y/z/four.txt"),
+                    ("A", "layered/x/y/z/three.tmp"),
+                ],
+            ),
+        ];
+
+        for (from_rules, to_rules, expected) in cases {
+            let (changes, _) = fixture
+                .walk(
+                    fixture.view(from_rules),
+                    fixture.view(to_rules),
+                    SHARED_LAYER,
+                )
+                .await;
+
+            let expected = expected
+                .iter()
+                .map(|(action, path)| (action.to_string(), path.to_string()))
+                .collect();
+            assert_eq!(
+                by_path_and_action(changes),
+                by_path_and_action(expected),
+                "from {from_rules:?} to {to_rules:?}"
             );
-            let cases: &[Case] = &[
-                (&[], &["!/layered/x/y/z/"], &[]),
-                (emptied, re_included, &[("A", "layered/x/y/z")]),
-                (re_included, emptied, &[("D", "layered/x/y/z")]),
-                (walked, emptied, &[("D", "layered/x/y/z/four.txt")]),
-                (emptied, walked, &[("A", "layered/x/y/z/four.txt")]),
-                (walked, &[], &[("A", "layered/x/y/z/three.tmp")]),
-                (&[], walked, &[("D", "layered/x/y/z/three.tmp")]),
-                (hidden, emptied, &[]),
-                (emptied, hidden, &[]),
-                (
-                    &[],
-                    re_included,
-                    &[
-                        ("D", "layered/x/y/z/four.txt"),
-                        ("D", "layered/x/y/z/three.tmp"),
-                    ],
-                ),
-                (
-                    re_included,
-                    &[],
-                    &[
-                        ("A", "layered/x/y/z/four.txt"),
-                        ("A", "layered/x/y/z/three.tmp"),
-                    ],
-                ),
-            ];
-
-            for (from_rules, to_rules, expected) in cases {
-                let (changes, _) = fixture
-                    .walk(
-                        fixture.view(from_rules),
-                        fixture.view(to_rules),
-                        SHARED_LAYER,
-                    )
-                    .await;
-
-                let expected = expected
-                    .iter()
-                    .map(|(action, path)| (action.to_string(), path.to_string()))
-                    .collect();
-                assert_eq!(
-                    by_path_and_action(changes),
-                    by_path_and_action(expected),
-                    "from {from_rules:?} to {to_rules:?}"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+        }
+    }))
+    .await;
 }
 
 /// A directory the to view excludes while re-including below it holds content on either side
@@ -1129,38 +1096,36 @@ async fn a_re_inclusion_below_an_excluded_directory_is_reached() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
 
-            for index in [CHANGED, UNTOUCHED] {
-                let directory = sibling(index);
-                let (changes, _) = fixture
-                    .walk(
-                        fixture.view(&[]),
-                        fixture.view_excluding_but_for_kept(index),
-                        TREE,
-                    )
-                    .await;
+        for index in [CHANGED, UNTOUCHED] {
+            let directory = sibling(index);
+            let (changes, _) = fixture
+                .walk(
+                    fixture.view(&[]),
+                    fixture.view_excluding_but_for_kept(index),
+                    TREE,
+                )
+                .await;
 
-                assert!(
-                    changes.contains(&("D".to_string(), format!("{directory}/{DROPPED}"))),
-                    "{directory} holds a file the to view drops: {changes:?}"
-                );
-                assert!(
-                    !changes
-                        .iter()
-                        .any(|(_, path)| *path == format!("{directory}/{KEPT}")),
-                    "{directory} holds a re-included file that stays put: {changes:?}"
-                );
-                assert!(
-                    !changes.contains(&("D".to_string(), directory.clone())),
-                    "{directory} still holds the re-included file, so it stays: {changes:?}"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+            assert!(
+                changes.contains(&("D".to_string(), format!("{directory}/{DROPPED}"))),
+                "{directory} holds a file the to view drops: {changes:?}"
+            );
+            assert!(
+                !changes
+                    .iter()
+                    .any(|(_, path)| *path == format!("{directory}/{KEPT}")),
+                "{directory} holds a re-included file that stays put: {changes:?}"
+            );
+            assert!(
+                !changes.contains(&("D".to_string(), directory.clone())),
+                "{directory} still holds the re-included file, so it stays: {changes:?}"
+            );
+        }
+    }))
+    .await;
 }
 
 /// Two views that exclude one content-equal directory and re-include different files below it
@@ -1171,37 +1136,35 @@ async fn views_re_including_different_files_below_one_directory_diverge() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
-            let directory = sibling(UNTOUCHED);
-            let excluded = format!("/{directory}");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
+        let directory = sibling(UNTOUCHED);
+        let excluded = format!("/{directory}");
 
-            let (changes, stats) = fixture
-                .walk(
-                    fixture.view(&[&excluded, &format!("!/{directory}/{KEPT}")]),
-                    fixture.view(&[&excluded, &format!("!/{directory}/{DROPPED}")]),
-                    TREE,
-                )
-                .await;
+        let (changes, stats) = fixture
+            .walk(
+                fixture.view(&[&excluded, &format!("!/{directory}/{KEPT}")]),
+                fixture.view(&[&excluded, &format!("!/{directory}/{DROPPED}")]),
+                TREE,
+            )
+            .await;
 
-            assert_eq!(
-                changes,
-                vec![
-                    ("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED))),
-                    ("A".to_string(), format!("{directory}/{DROPPED}")),
-                    ("D".to_string(), format!("{directory}/{KEPT}")),
-                ],
-                "each file is routed by the view that holds it"
-            );
-            assert_eq!(
-                stats.directories_entered.load(Ordering::Relaxed),
-                3,
-                "the root, the sibling whose content differs, and the one the views diverge in"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            changes,
+            vec![
+                ("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED))),
+                ("A".to_string(), format!("{directory}/{DROPPED}")),
+                ("D".to_string(), format!("{directory}/{KEPT}")),
+            ],
+            "each file is routed by the view that holds it"
+        );
+        assert_eq!(
+            stats.directories_entered.load(Ordering::Relaxed),
+            3,
+            "the root, the sibling whose content differs, and the one the views diverge in"
+        );
+    }))
+    .await;
 }
 
 /// An ignore rule the two sides share cannot make them diverge, so it must not cost the prune.
@@ -1216,26 +1179,24 @@ async fn a_shared_ignore_rule_does_not_cost_the_prune() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
 
-            let (_, stats) = fixture
-                .walk(
-                    fixture.ignoring(&["*.tmp"]),
-                    fixture.ignoring(&["*.tmp"]),
-                    TREE,
-                )
-                .await;
+        let (_, stats) = fixture
+            .walk(
+                fixture.ignoring(&["*.tmp"]),
+                fixture.ignoring(&["*.tmp"]),
+                TREE,
+            )
+            .await;
 
-            assert_eq!(
-                stats.directories_entered.load(Ordering::Relaxed),
-                2,
-                "an ignore rule both sides hold leaves every sibling coverable"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            stats.directories_entered.load(Ordering::Relaxed),
+            2,
+            "an ignore rule both sides hold leaves every sibling coverable"
+        );
+    }))
+    .await;
 }
 
 /// A view holding an exclusion that can match at any depth leaves the walk nothing to prune,
@@ -1248,28 +1209,26 @@ async fn an_unanchored_exclusion_costs_the_walk_every_prune() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
 
-            let (changes, stats) = fixture
-                .walk(fixture.view(&[]), fixture.view(&["*.tmp"]), TREE)
-                .await;
+        let (changes, stats) = fixture
+            .walk(fixture.view(&[]), fixture.view(&["*.tmp"]), TREE)
+            .await;
 
-            assert_eq!(
-                changes,
-                vec![("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED)))],
-                "the rule matches nothing here, so it changes nothing -- only what it cost \
+        assert_eq!(
+            changes,
+            vec![("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED)))],
+            "the rule matches nothing here, so it changes nothing -- only what it cost \
                      to find that out"
-            );
-            assert_eq!(
-                stats.directories_entered.load(Ordering::Relaxed),
-                u64::from(SIBLINGS) + 1,
-                "a name rule reaches below every path, so no sibling is covered"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+        assert_eq!(
+            stats.directories_entered.load(Ordering::Relaxed),
+            u64::from(SIBLINGS) + 1,
+            "a name rule reaches below every path, so no sibling is covered"
+        );
+    }))
+    .await;
 }
 
 /// A directory the to view drops whole leaves without being entered: the verdict taken where
@@ -1279,37 +1238,35 @@ async fn a_directory_the_to_view_drops_whole_is_not_entered() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
-            let directory = sibling(UNTOUCHED);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create_wide(immutable_store, mutable_store).await;
+        let directory = sibling(UNTOUCHED);
 
-            let (changes, stats) = fixture
-                .walk(
-                    fixture.view(&[]),
-                    fixture.view(&[&format!("/{directory}")]),
-                    TREE,
-                )
-                .await;
+        let (changes, stats) = fixture
+            .walk(
+                fixture.view(&[]),
+                fixture.view(&[&format!("/{directory}")]),
+                TREE,
+            )
+            .await;
 
-            assert_eq!(
-                changes,
-                vec![
-                    ("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED))),
-                    ("D".to_string(), directory.clone()),
-                    ("D".to_string(), format!("{directory}/{DROPPED}")),
-                    ("D".to_string(), format!("{directory}/{KEPT}")),
-                ],
-                "the directory leaves with everything under it"
-            );
-            assert_eq!(
-                stats.directories_entered.load(Ordering::Relaxed),
-                2,
-                "the root and the one sibling whose content differs, of {SIBLINGS}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            changes,
+            vec![
+                ("M".to_string(), format!("{}/{DROPPED}", sibling(CHANGED))),
+                ("D".to_string(), directory.clone()),
+                ("D".to_string(), format!("{directory}/{DROPPED}")),
+                ("D".to_string(), format!("{directory}/{KEPT}")),
+            ],
+            "the directory leaves with everything under it"
+        );
+        assert_eq!(
+            stats.directories_entered.load(Ordering::Relaxed),
+            2,
+            "the root and the one sibling whose content differs, of {SIBLINGS}"
+        );
+    }))
+    .await;
 }
 
 /// One filter answers for both sides, so a dropped root is asked about once and announced once.
@@ -1318,16 +1275,14 @@ async fn one_filter_announces_a_dropped_root_once() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let repository = fixture.view(&[EXCLUDE_SUBDIRECTORY]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let repository = fixture.view(&[EXCLUDE_SUBDIRECTORY]);
 
-            let (changes, announced) = fixture.announcements(repository.clone(), repository).await;
+        let (changes, announced) = fixture.announcements(repository.clone(), repository).await;
 
-            assert!(changes.is_empty(), "an excluded root reports nothing");
-            assert_eq!(announced, 1, "one answer is one exclusion");
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(changes.is_empty(), "an excluded root reports nothing");
+        assert_eq!(announced, 1, "one answer is one exclusion");
+    }))
+    .await;
 }

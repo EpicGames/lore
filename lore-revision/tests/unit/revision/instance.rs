@@ -44,6 +44,7 @@ use lore_revision::state::State;
 use lore_revision::state::StateError;
 
 use crate::helper::create_branch_on_instance;
+use crate::helper::in_place;
 use crate::helper::test_file_write;
 use crate::helper::test_store_create;
 
@@ -56,12 +57,13 @@ pub(super) struct Instance {
     _tempdir: TempDir,
 }
 
-/// Runs `test` offline against an instance holding `tree` committed on the main branch, each file
-/// holding its own path. The instance's directory is named for `name`, the test's.
-pub(super) async fn run<F, Fut>(name: &str, tree: &'static [&'static str], test: F)
+/// Runs `test` offline on an instance with `tree` committed on the main branch and returns the
+/// result of `test`. Each file contains its own path. The instance's directory name starts with
+/// `name`, the calling test's name.
+pub(super) async fn run<F, Fut>(name: &str, tree: &'static [&'static str], test: F) -> Fut::Output
 where
-    F: FnOnce(Instance) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send,
+    F: FnOnce(Instance) -> Fut,
+    Fut: Future,
 {
     test_store_create().await.expect("Failed to create stores");
     let execution = Arc::new(ExecutionContext::new_client(
@@ -70,7 +72,7 @@ where
     ));
     execution.set_user_id("operator@example.com").await;
     let prefix = format!("{name}-");
-    lore_base::lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let tempdir = TempDir::new(&prefix);
         let path = tempdir.to_path_buf();
         let main = BranchId::from(uuid::Uuid::now_v7());
@@ -97,10 +99,9 @@ where
             write(&instance, path, path);
         }
         stage_and_commit(&instance, &instance.path, "First").await;
-        test(instance).await;
+        test(instance).await
     }))
     .await
-    .expect("Test task failed");
 }
 
 /// Writes `content` to the file at `path` in the working tree, creating its directory.

@@ -12,7 +12,6 @@
 #![allow(clippy::disallowed_methods)] // Test fixture writes; not subject to repository write-token discipline.
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_revision::change::NodeChange;
 use lore_revision::commit;
 use lore_revision::commit::CommitOptions;
@@ -63,65 +62,61 @@ async fn collecting_and_reading_report_the_same_changes() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let path = fixture.path.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let path = fixture.path.clone();
 
-            write_tree(&path);
-            file::stage::stage(
-                repository.clone(),
-                &fixture.write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    scan: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to stage the fixture");
-            commit::commit_boxed(
-                repository.clone(),
-                &fixture.write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Commit failed");
-
-            test_file_write(path.join("dir0").join("file0.txt").as_path(), b"edited");
-            std::fs::remove_file(path.join("dir1").join("file1.txt")).expect("Remove file failed");
-            test_file_write(path.join("dir2").join("added.txt").as_path(), b"new");
-            std::fs::create_dir_all(path.join("dir3").join("subdir"))
-                .expect("Create directory failed");
-            test_file_write(
-                path.join("dir3").join("subdir").join("added.txt").as_path(),
-                b"new",
-            );
-
-            let (current, staged) = test_anchor_states(&repository).await;
-            let mut collected = test_scan_with_intent(
-                repository.clone(),
-                staged,
-                current,
-                lore_revision::fs::filesystem_provider::FilesystemDiffIntent::Report,
-            )
-            .await;
-
-            let (current, staged) = test_anchor_states(&repository).await;
-            let mut read = test_scan_streaming(repository.clone(), staged, current).await;
-
-            assert!(
-                !collected.is_empty(),
-                "the fixture's edits must report changes"
-            );
-            assert_eq!(
-                reported(&mut collected),
-                reported(&mut read),
-                "reading a diff one change at a time must report what collecting does"
-            );
-        }))
+        write_tree(&path);
+        file::stage::stage(
+            repository.clone(),
+            &fixture.write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                scan: true,
+                ..Default::default()
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage the fixture");
+        commit::commit_boxed(
+            repository.clone(),
+            &fixture.write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+
+        test_file_write(path.join("dir0").join("file0.txt").as_path(), b"edited");
+        std::fs::remove_file(path.join("dir1").join("file1.txt")).expect("Remove file failed");
+        test_file_write(path.join("dir2").join("added.txt").as_path(), b"new");
+        std::fs::create_dir_all(path.join("dir3").join("subdir")).expect("Create directory failed");
+        test_file_write(
+            path.join("dir3").join("subdir").join("added.txt").as_path(),
+            b"new",
+        );
+
+        let (current, staged) = test_anchor_states(&repository).await;
+        let mut collected = test_scan_with_intent(
+            repository.clone(),
+            staged,
+            current,
+            lore_revision::fs::filesystem_provider::FilesystemDiffIntent::Report,
+        )
+        .await;
+
+        let (current, staged) = test_anchor_states(&repository).await;
+        let mut read = test_scan_streaming(repository.clone(), staged, current).await;
+
+        assert!(
+            !collected.is_empty(),
+            "the fixture's edits must report changes"
+        );
+        assert_eq!(
+            reported(&mut collected),
+            reported(&mut read),
+            "reading a diff one change at a time must report what collecting does"
+        );
+    }))
+    .await;
 }

@@ -6,7 +6,6 @@ use std::io::Write;
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_revision::branch;
@@ -56,140 +55,136 @@ async fn stage_dry_run_no_persist() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                Context::from(uuid::Uuid::now_v7()),
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
-
-            let file_path = path.as_path().join("test.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4])
-                    .expect("Failed to write test file");
-            }
-
-            let _ = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Failed to stage initial file");
-
-            let options = CommitOptions {
-                message: String::new(),
-                link_messages: std::collections::HashMap::new(),
-                link: None,
-                layer_messages: std::collections::HashMap::new(),
-                layer: None,
-            };
-            let committed_signature =
-                commit::commit_boxed(repository.clone(), &write_token, options)
-                    .await
-                    .expect("Failed to commit revision");
-
-            {
-                let mut file = std::fs::File::options()
-                    .write(true)
-                    .truncate(true)
-                    .open(file_path.as_path())
-                    .expect("Failed to reopen test file");
-                file.write_all(&[5, 6, 7, 8, 9])
-                    .expect("Failed to modify test file");
-            }
-
-            let dry_run_execution = std::sync::Arc::new(ExecutionContext::new_client(
-                LoreGlobalArgs {
-                    dry_run: 1,
-                    ..Default::default()
-                },
-                EventDispatcher::no_dispatch(),
-            ));
-
-            LORE_CONTEXT
-                .scope(
-                    dry_run_execution,
-                    file::stage::stage(
-                        repository.clone(),
-                        &write_token,
-                        LoreArray::from_vec(vec![LoreString::from(&path)]),
-                        StageOptions {
-                            case_change: stage::StageCaseChange::Error,
-                            node_flags: NodeFlags::NoFlags,
-                            file_id: None,
-                            no_children: false,
-                            scan: true,
-                        },
-                    ),
-                )
-                .await
-                .expect("Dry-run stage failed");
-
-            let staged_revision = instance::load_staged_revision(&repository)
-                .await
-                .ok()
-                .flatten();
-            assert!(
-                staged_revision.is_none() || staged_revision == Some(committed_signature),
-                "Dry-run stage should not persist a new staged anchor"
-            );
-
-            let signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Real stage after dry-run failed");
-
-            assert_ne!(
-                signature, committed_signature,
-                "Real stage after dry-run should persist staged changes"
-            );
-
-            let staged_revision = instance::load_staged_revision(&repository)
-                .await
-                .ok()
-                .flatten()
-                .expect("Real stage should persist staged anchor");
-            assert_eq!(staged_revision, signature);
-        }))
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to initialize repository");
+
+        let file_path = path.as_path().join("test.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4])
+                .expect("Failed to write test file");
+        }
+
+        let _ = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Failed to stage initial file");
+
+        let options = CommitOptions {
+            message: String::new(),
+            link_messages: std::collections::HashMap::new(),
+            link: None,
+            layer_messages: std::collections::HashMap::new(),
+            layer: None,
+        };
+        let committed_signature = commit::commit_boxed(repository.clone(), &write_token, options)
+            .await
+            .expect("Failed to commit revision");
+
+        {
+            let mut file = std::fs::File::options()
+                .write(true)
+                .truncate(true)
+                .open(file_path.as_path())
+                .expect("Failed to reopen test file");
+            file.write_all(&[5, 6, 7, 8, 9])
+                .expect("Failed to modify test file");
+        }
+
+        let dry_run_execution = std::sync::Arc::new(ExecutionContext::new_client(
+            LoreGlobalArgs {
+                dry_run: 1,
+                ..Default::default()
+            },
+            EventDispatcher::no_dispatch(),
+        ));
+
+        LORE_CONTEXT
+            .scope(
+                dry_run_execution,
+                file::stage::stage(
+                    repository.clone(),
+                    &write_token,
+                    LoreArray::from_vec(vec![LoreString::from(&path)]),
+                    StageOptions {
+                        case_change: stage::StageCaseChange::Error,
+                        node_flags: NodeFlags::NoFlags,
+                        file_id: None,
+                        no_children: false,
+                        scan: true,
+                    },
+                ),
+            )
+            .await
+            .expect("Dry-run stage failed");
+
+        let staged_revision = instance::load_staged_revision(&repository)
+            .await
+            .ok()
+            .flatten();
+        assert!(
+            staged_revision.is_none() || staged_revision == Some(committed_signature),
+            "Dry-run stage should not persist a new staged anchor"
+        );
+
+        let signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Real stage after dry-run failed");
+
+        assert_ne!(
+            signature, committed_signature,
+            "Real stage after dry-run should persist staged changes"
+        );
+
+        let staged_revision = instance::load_staged_revision(&repository)
+            .await
+            .ok()
+            .flatten()
+            .expect("Real stage should persist staged anchor");
+        assert_eq!(staged_revision, signature);
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -198,65 +193,59 @@ async fn stage_non_exist() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            let paths = LoreArray::from_vec(vec![
-                LoreString::from("does.not.exist"),
-                LoreString::from("some/other/path"),
-            ]);
-
-            file::stage::stage(
-                repository.clone(),
-                &write_token,
-                paths,
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Stage of nonexisting file failed");
-        }))
+            .expect("Failed to store anchor branch");
+
+        let paths = LoreArray::from_vec(vec![
+            LoreString::from("does.not.exist"),
+            LoreString::from("some/other/path"),
+        ]);
+
+        file::stage::stage(
+            repository.clone(),
+            &write_token,
+            paths,
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage of nonexisting file failed");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -265,147 +254,138 @@ async fn stage_delete() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
-
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
-                    .with_path(&path)
-                    .with_id(repository_id)
-                    .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            let file_path = path.as_path().join("test.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4])
-                    .expect("Failed to write test file");
-            }
-
-            let signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Failed to stage file");
-
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
-                    .with_path(&path)
-                    .with_id(repository_id)
-                    .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            // Load the initial state and verify it has one node
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize initial staged state");
-            let tree = state
-                .tree(repository.clone())
-                .await
-                .expect("Failed to deserialize tree");
-            assert_eq!(tree.block_count, 1);
-
-            let block = state
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to deserialize block");
-            assert!(block.node(0).child().is_some());
-
-            // Committed first: a file no commit holds has no delete to stage.
-            commit::commit_boxed(
-                repository.clone(),
-                &write_token,
-                CommitOptions::new("Initial".to_string()),
-            )
-            .await
-            .expect("Failed to commit test file");
-
-            std::fs::remove_file(file_path.as_path()).expect("Failed to remove test file");
-
-            let signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Failed to stage file delete");
-
-            // Load the final state and verify the file is staged for delete
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize staged state");
-            let tree = state
-                .tree(repository.clone())
-                .await
-                .expect("Failed to deserialize tree");
-            assert_eq!(tree.block_count, 1);
-
-            let block = state
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to deserialize block");
-            assert!(block.node(0).child().is_some());
-
-            let node = block.node(block.node(0).child().unwrap() as usize);
-            assert!(node.is_staged_delete());
-        }))
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to initialize repository");
+
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                    .with_path(&path)
+                    .with_id(repository_id)
+                    .with_instance_id(created_repo.instance_id),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
+            .await
+            .expect("Failed to store anchor branch");
+
+        let file_path = path.as_path().join("test.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4])
+                .expect("Failed to write test file");
+        }
+
+        let signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Failed to stage file");
+
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                    .with_path(&path)
+                    .with_id(repository_id)
+                    .with_instance_id(created_repo.instance_id),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        // Load the initial state and verify it has one node
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize initial staged state");
+        let tree = state
+            .tree(repository.clone())
+            .await
+            .expect("Failed to deserialize tree");
+        assert_eq!(tree.block_count, 1);
+
+        let block = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to deserialize block");
+        assert!(block.node(0).child().is_some());
+
+        // Committed first: a file no commit holds has no delete to stage.
+        commit::commit_boxed(
+            repository.clone(),
+            &write_token,
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Failed to commit test file");
+
+        std::fs::remove_file(file_path.as_path()).expect("Failed to remove test file");
+
+        let signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Failed to stage file delete");
+
+        // Load the final state and verify the file is staged for delete
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize staged state");
+        let tree = state
+            .tree(repository.clone())
+            .await
+            .expect("Failed to deserialize tree");
+        assert_eq!(tree.block_count, 1);
+
+        let block = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to deserialize block");
+        assert!(block.node(0).child().is_some());
+
+        let node = block.node(block.node(0).child().unwrap() as usize);
+        assert!(node.is_staged_delete());
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -414,102 +394,99 @@ async fn stage_error_case() {
 
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                Context::from(uuid::Uuid::now_v7()),
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
-
-            let file_path = path.as_path().join("test.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4])
-                    .expect("Failed to write test file");
-            }
-
-            let signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Failed to stage file");
-
-            // Load the initial state and verify it has one node
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize initial staged state");
-            let tree = state
-                .tree(repository.clone())
-                .await
-                .expect("Failed to deserialize tree");
-            assert_eq!(tree.block_count, 1);
-
-            let block = state
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to deserialize block");
-            assert!(block.node(0).child().is_some());
-
-            std::fs::remove_file(file_path.as_path()).expect("Failed to remove test file");
-
-            // Create test file that differs by case
-            let file_path = path.as_path().join("test.File");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4, 5])
-                    .expect("Failed to write test file");
-            }
-
-            file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect_err("Case difference not detected as expected");
-        }))
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to initialize repository");
+
+        let file_path = path.as_path().join("test.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4])
+                .expect("Failed to write test file");
+        }
+
+        let signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Failed to stage file");
+
+        // Load the initial state and verify it has one node
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize initial staged state");
+        let tree = state
+            .tree(repository.clone())
+            .await
+            .expect("Failed to deserialize tree");
+        assert_eq!(tree.block_count, 1);
+
+        let block = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to deserialize block");
+        assert!(block.node(0).child().is_some());
+
+        std::fs::remove_file(file_path.as_path()).expect("Failed to remove test file");
+
+        // Create test file that differs by case
+        let file_path = path.as_path().join("test.File");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4, 5])
+                .expect("Failed to write test file");
+        }
+
+        file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect_err("Case difference not detected as expected");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -518,132 +495,126 @@ async fn stage_keep_case() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            let first_file_path = path.as_path().join("test.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(first_file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4])
-                    .expect("Failed to write test file");
-            }
-
-            let signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Failed to stage file");
+            .expect("Failed to store anchor branch");
 
-            // Load the initial state and verify it has one node
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize initial staged state");
-            let tree = state
-                .tree(repository.clone())
-                .await
-                .expect("Failed to deserialize tree");
-            assert_eq!(tree.block_count, 1);
+        let first_file_path = path.as_path().join("test.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(first_file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4])
+                .expect("Failed to write test file");
+        }
 
-            let block = state
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to deserialize block");
-            assert!(block.node(0).child().is_some());
-
-            std::fs::remove_file(first_file_path.as_path()).expect("Failed to remove test file");
-
-            // Create test file that differs by case
-            let second_file_path = path.as_path().join("test.File");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(second_file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4, 5])
-                    .expect("Failed to write test file");
-            }
-
-            // Verify the file system was updated
-            let updated_name = names_folding_to(path.as_path(), "Test.file");
-            assert_eq!(updated_name.len(), 1);
-            let updated_name = updated_name[0].clone();
-            assert_eq!(updated_name, "test.File");
-
-            file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Keep,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Case difference not resolved as expected");
-
-            // Verify the file system was updated
-            let updated_name = names_folding_to(path.as_path(), "Test.file");
-            assert_eq!(updated_name.len(), 1);
-            let updated_name = updated_name[0].clone();
-            assert_eq!(updated_name, "test.file");
-        }))
+        let signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage file");
+
+        // Load the initial state and verify it has one node
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize initial staged state");
+        let tree = state
+            .tree(repository.clone())
+            .await
+            .expect("Failed to deserialize tree");
+        assert_eq!(tree.block_count, 1);
+
+        let block = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to deserialize block");
+        assert!(block.node(0).child().is_some());
+
+        std::fs::remove_file(first_file_path.as_path()).expect("Failed to remove test file");
+
+        // Create test file that differs by case
+        let second_file_path = path.as_path().join("test.File");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(second_file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4, 5])
+                .expect("Failed to write test file");
+        }
+
+        // Verify the file system was updated
+        let updated_name = names_folding_to(path.as_path(), "Test.file");
+        assert_eq!(updated_name.len(), 1);
+        let updated_name = updated_name[0].clone();
+        assert_eq!(updated_name, "test.File");
+
+        file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Keep,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Case difference not resolved as expected");
+
+        // Verify the file system was updated
+        let updated_name = names_folding_to(path.as_path(), "Test.file");
+        assert_eq!(updated_name.len(), 1);
+        let updated_name = updated_name[0].clone();
+        assert_eq!(updated_name, "test.file");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -652,144 +623,136 @@ async fn stage_keep_case_recursive() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            let first_directory_path = path.as_path().join("testDir");
-            std::fs::create_dir_all(first_directory_path.as_path())
-                .expect("Create directory failed");
-            let first_file_path = first_directory_path.as_path().join("teST.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(first_file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4])
-                    .expect("Failed to write test file");
-            }
-
-            let stage_path = path.as_path().join("testdir").join("test.file");
-            let signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&stage_path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Failed to stage file");
+            .expect("Failed to store anchor branch");
 
-            // Load the initial state and verify it has one node
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize initial staged state");
-            let tree = state
-                .tree(repository.clone())
-                .await
-                .expect("Failed to deserialize tree");
-            assert_eq!(tree.block_count, 1);
+        let first_directory_path = path.as_path().join("testDir");
+        std::fs::create_dir_all(first_directory_path.as_path()).expect("Create directory failed");
+        let first_file_path = first_directory_path.as_path().join("teST.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(first_file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4])
+                .expect("Failed to write test file");
+        }
 
-            let block = state
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to deserialize block");
-            assert!(block.node(0).child().is_some());
-
-            std::fs::remove_dir_all(first_directory_path.as_path())
-                .expect("Failed to remove test directory");
-
-            // Create test directory and file that differs by case
-            let second_directory_path = path.as_path().join("Testdir");
-            std::fs::create_dir_all(second_directory_path.as_path())
-                .expect("Create directory failed");
-            let second_file_path = second_directory_path.as_path().join("test.File");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(second_file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4, 5])
-                    .expect("Failed to write test file");
-            }
-
-            // Verify the file system was updated
-            let updated_name = names_folding_to(path.as_path(), "testdir");
-            assert_eq!(updated_name.len(), 1);
-            let updated_name = updated_name[0].clone();
-            assert_eq!(updated_name, "Testdir");
-
-            file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Keep,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Case difference not resolved as expected");
-
-            // Verify the file system was updated
-            let updated_directory_name = names_folding_to(path.as_path(), "testdir");
-            assert_eq!(updated_directory_name.len(), 1);
-            let updated_directory_name = updated_directory_name[0].clone();
-            assert_eq!(updated_directory_name, "testDir");
-            let updated_file_name = names_folding_to(first_directory_path.as_path(), "test.file");
-            assert_eq!(updated_file_name.len(), 1);
-            let updated_file_name = updated_file_name[0].clone();
-            assert_eq!(updated_file_name, "teST.file");
-        }))
+        let stage_path = path.as_path().join("testdir").join("test.file");
+        let signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&stage_path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage file");
+
+        // Load the initial state and verify it has one node
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize initial staged state");
+        let tree = state
+            .tree(repository.clone())
+            .await
+            .expect("Failed to deserialize tree");
+        assert_eq!(tree.block_count, 1);
+
+        let block = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to deserialize block");
+        assert!(block.node(0).child().is_some());
+
+        std::fs::remove_dir_all(first_directory_path.as_path())
+            .expect("Failed to remove test directory");
+
+        // Create test directory and file that differs by case
+        let second_directory_path = path.as_path().join("Testdir");
+        std::fs::create_dir_all(second_directory_path.as_path()).expect("Create directory failed");
+        let second_file_path = second_directory_path.as_path().join("test.File");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(second_file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4, 5])
+                .expect("Failed to write test file");
+        }
+
+        // Verify the file system was updated
+        let updated_name = names_folding_to(path.as_path(), "testdir");
+        assert_eq!(updated_name.len(), 1);
+        let updated_name = updated_name[0].clone();
+        assert_eq!(updated_name, "Testdir");
+
+        file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Keep,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Case difference not resolved as expected");
+
+        // Verify the file system was updated
+        let updated_directory_name = names_folding_to(path.as_path(), "testdir");
+        assert_eq!(updated_directory_name.len(), 1);
+        let updated_directory_name = updated_directory_name[0].clone();
+        assert_eq!(updated_directory_name, "testDir");
+        let updated_file_name = names_folding_to(first_directory_path.as_path(), "test.file");
+        assert_eq!(updated_file_name.len(), 1);
+        let updated_file_name = updated_file_name[0].clone();
+        assert_eq!(updated_file_name, "teST.file");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -798,164 +761,158 @@ async fn stage_rename_case() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            let file_path = path.as_path().join("test.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4])
-                    .expect("Failed to write test file");
-            }
-
-            let signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Failed to stage file");
+            .expect("Failed to store anchor branch");
 
-            // Load the initial state and verify it has one node
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize initial staged state");
-            let tree = state
-                .tree(repository.clone())
-                .await
-                .expect("Failed to deserialize tree");
-            assert_eq!(tree.block_count, 1);
+        let file_path = path.as_path().join("test.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4])
+                .expect("Failed to write test file");
+        }
 
-            let block = state
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to deserialize block");
-            assert!(block.node(0).child().is_some());
-
-            std::fs::remove_file(file_path.as_path()).expect("Failed to remove test file");
-
-            // Create test file that differs by case
-            let file_path = path.as_path().join("test.File");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4, 5])
-                    .expect("Failed to write test file");
-            }
-
-            // Verify the file system was updated
-            let updated_name = names_folding_to(path.as_path(), "Test.file");
-            assert_eq!(updated_name.len(), 1);
-            let updated_name = updated_name[0].clone();
-            assert_eq!(updated_name, "test.File");
-
-            let signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Rename,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Case difference not resolved as expected");
-
-            // Verify the file system was maintained
-            let updated_name = names_folding_to(path.as_path(), "Test.file");
-            assert_eq!(updated_name.len(), 1);
-            let updated_name = updated_name[0].clone();
-            assert_eq!(updated_name, "test.File");
-
-            // Verify the state was updated
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize staged state");
-
-            let node_link = state
-                .find_node_link(repository.clone(), "Test.file")
-                .await
-                .expect("Failed to find staged node");
-
-            assert!(node_link.is_valid());
-
-            let node = state
-                .node(repository.clone(), node_link.node)
-                .await
-                .expect("Failed to load staged node");
-
-            assert!(
-                node.is_staged_move(),
-                "Node is not staged moved as expected"
-            );
-
-            let block = state
-                .block_with_nametable(repository.clone(), node::NodeBlock::index(node_link.node))
-                .await
-                .expect("Failed to deserialize block");
-            let node_name = block
-                .node_name_ref(node_link.node)
-                .expect("Invalid node name");
-
-            assert_eq!(&*node_name, updated_name.as_str());
-        }))
+        let signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage file");
+
+        // Load the initial state and verify it has one node
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize initial staged state");
+        let tree = state
+            .tree(repository.clone())
+            .await
+            .expect("Failed to deserialize tree");
+        assert_eq!(tree.block_count, 1);
+
+        let block = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to deserialize block");
+        assert!(block.node(0).child().is_some());
+
+        std::fs::remove_file(file_path.as_path()).expect("Failed to remove test file");
+
+        // Create test file that differs by case
+        let file_path = path.as_path().join("test.File");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4, 5])
+                .expect("Failed to write test file");
+        }
+
+        // Verify the file system was updated
+        let updated_name = names_folding_to(path.as_path(), "Test.file");
+        assert_eq!(updated_name.len(), 1);
+        let updated_name = updated_name[0].clone();
+        assert_eq!(updated_name, "test.File");
+
+        let signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Rename,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Case difference not resolved as expected");
+
+        // Verify the file system was maintained
+        let updated_name = names_folding_to(path.as_path(), "Test.file");
+        assert_eq!(updated_name.len(), 1);
+        let updated_name = updated_name[0].clone();
+        assert_eq!(updated_name, "test.File");
+
+        // Verify the state was updated
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize staged state");
+
+        let node_link = state
+            .find_node_link(repository.clone(), "Test.file")
+            .await
+            .expect("Failed to find staged node");
+
+        assert!(node_link.is_valid());
+
+        let node = state
+            .node(repository.clone(), node_link.node)
+            .await
+            .expect("Failed to load staged node");
+
+        assert!(
+            node.is_staged_move(),
+            "Node is not staged moved as expected"
+        );
+
+        let block = state
+            .block_with_nametable(repository.clone(), node::NodeBlock::index(node_link.node))
+            .await
+            .expect("Failed to deserialize block");
+        let node_name = block
+            .node_name_ref(node_link.node)
+            .expect("Invalid node name");
+
+        assert_eq!(&*node_name, updated_name.as_str());
+    }))
+    .await;
 }
 
 /// Two targets under one directory whose case the tree and the file system
@@ -974,167 +931,161 @@ async fn stage_keep_case_of_a_directory_two_targets_share() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            let directory = path.as_path().join("Assets");
-            std::fs::create_dir(directory.as_path()).expect("Create directory failed");
-            for name in ["first.file", "second.file"] {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(directory.as_path().join(name))
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2])
-                    .expect("Failed to write test file");
-            }
-
-            file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Failed to stage the tree");
+            .expect("Failed to store anchor branch");
 
-            // The file system now disagrees with the tree about the
-            // directory, and the targets are given in the file system's
-            // case - so the given path, the file system and the node all
-            // have to be reconciled, for a directory two targets share.
-            let renamed = path.as_path().join("assets_renamed");
-            std::fs::rename(directory.as_path(), renamed.as_path()).expect("rename away");
-            let lowered = path.as_path().join("assets");
-            std::fs::rename(renamed.as_path(), lowered.as_path()).expect("rename to lowercase");
+        let directory = path.as_path().join("Assets");
+        std::fs::create_dir(directory.as_path()).expect("Create directory failed");
+        for name in ["first.file", "second.file"] {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(directory.as_path().join(name))
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2])
+                .expect("Failed to write test file");
+        }
 
-            let signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![
-                    LoreString::from(&lowered.join("first.file")),
-                    LoreString::from(&lowered.join("second.file")),
-                ]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Keep,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: false,
-                },
-            )
-            .await
-            .expect("Case difference not resolved as expected");
-
-            // Keep puts the file system back to what the tree holds, for the
-            // directory and for everything that was under it.
-            assert_eq!(
-                vec!["Assets".to_string()],
-                names_folding_to(path.as_path(), "assets")
-            );
-            let held = path.as_path().join("Assets");
-            assert_eq!(
-                vec!["first.file".to_string()],
-                names_folding_to(&held, "first.file"),
-                "the first file must still be there, under the directory the tree names"
-            );
-            assert_eq!(
-                vec!["second.file".to_string()],
-                names_folding_to(&held, "second.file"),
-                "the second file must still be there, under the directory the tree names"
-            );
-
-            // And the tree holds one directory, not one per case variation that
-            // was resolved along the way.
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize the staged state");
-            let root = state
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to read the root block");
-            let mut child = root.node(0).child();
-            let mut children = Vec::new();
-            while let Some(node) = child {
-                let block_index = node::NodeBlock::index(node);
-                let block = state
-                    .block(repository.clone(), block_index)
-                    .await
-                    .expect("Failed to read a block");
-                block
-                    .deserialize_nametable_for_tests(repository.clone())
-                    .await
-                    .expect("Failed to read a name table");
-                let index = node::Node::index(node);
-                children.push(
-                    block
-                        .node_name_clone(node)
-                        .expect("Failed to read a node name"),
-                );
-                child = block.node(index).sibling();
-            }
-            assert_eq!(children, vec!["Assets".to_string()]);
-            for name in ["first.file", "second.file"] {
-                let node_link = state
-                    .find_node_link(repository.clone(), &format!("Assets/{name}"))
-                    .await
-                    .expect("Failed to find the node");
-                let node = state
-                    .node(repository.clone(), node_link.node)
-                    .await
-                    .expect("Failed to load the node");
-                assert!(node.is_staged_add(), "{name} must stay staged as an add");
-                assert_eq!(
-                    state
-                        .node_path(repository.clone(), node_link.node)
-                        .await
-                        .expect("Failed to read the node path"),
-                    format!("Assets/{name}")
-                );
-            }
-        }))
+        file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage the tree");
+
+        // The file system now disagrees with the tree about the
+        // directory, and the targets are given in the file system's
+        // case - so the given path, the file system and the node all
+        // have to be reconciled, for a directory two targets share.
+        let renamed = path.as_path().join("assets_renamed");
+        std::fs::rename(directory.as_path(), renamed.as_path()).expect("rename away");
+        let lowered = path.as_path().join("assets");
+        std::fs::rename(renamed.as_path(), lowered.as_path()).expect("rename to lowercase");
+
+        let signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![
+                LoreString::from(&lowered.join("first.file")),
+                LoreString::from(&lowered.join("second.file")),
+            ]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Keep,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: false,
+            },
+        )
+        .await
+        .expect("Case difference not resolved as expected");
+
+        // Keep puts the file system back to what the tree holds, for the
+        // directory and for everything that was under it.
+        assert_eq!(
+            vec!["Assets".to_string()],
+            names_folding_to(path.as_path(), "assets")
+        );
+        let held = path.as_path().join("Assets");
+        assert_eq!(
+            vec!["first.file".to_string()],
+            names_folding_to(&held, "first.file"),
+            "the first file must still be there, under the directory the tree names"
+        );
+        assert_eq!(
+            vec!["second.file".to_string()],
+            names_folding_to(&held, "second.file"),
+            "the second file must still be there, under the directory the tree names"
+        );
+
+        // And the tree holds one directory, not one per case variation that
+        // was resolved along the way.
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize the staged state");
+        let root = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to read the root block");
+        let mut child = root.node(0).child();
+        let mut children = Vec::new();
+        while let Some(node) = child {
+            let block_index = node::NodeBlock::index(node);
+            let block = state
+                .block(repository.clone(), block_index)
+                .await
+                .expect("Failed to read a block");
+            block
+                .deserialize_nametable_for_tests(repository.clone())
+                .await
+                .expect("Failed to read a name table");
+            let index = node::Node::index(node);
+            children.push(
+                block
+                    .node_name_clone(node)
+                    .expect("Failed to read a node name"),
+            );
+            child = block.node(index).sibling();
+        }
+        assert_eq!(children, vec!["Assets".to_string()]);
+        for name in ["first.file", "second.file"] {
+            let node_link = state
+                .find_node_link(repository.clone(), &format!("Assets/{name}"))
+                .await
+                .expect("Failed to find the node");
+            let node = state
+                .node(repository.clone(), node_link.node)
+                .await
+                .expect("Failed to load the node");
+            assert!(node.is_staged_add(), "{name} must stay staged as an add");
+            assert_eq!(
+                state
+                    .node_path(repository.clone(), node_link.node)
+                    .await
+                    .expect("Failed to read the node path"),
+                format!("Assets/{name}")
+            );
+        }
+    }))
+    .await;
 }
 
 /// Committed files under a directory the file system now spells in another case, staged
@@ -1148,76 +1099,72 @@ async fn stage_keep_case_of_a_committed_directory_two_targets_share() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            if case_insensitive(&fixture.path) {
-                return;
-            }
-            let committed = fixture.path.join("Game").join("Fyre");
-            std::fs::create_dir_all(&committed).expect("Create directory failed");
-            for name in ["a.txt", "b.txt", "c.txt"] {
-                test_file_write(&committed.join(name), name.as_bytes());
-            }
-            test_commit_tree(&fixture, "Initial").await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        if case_insensitive(&fixture.path) {
+            return;
+        }
+        let committed = fixture.path.join("Game").join("Fyre");
+        std::fs::create_dir_all(&committed).expect("Create directory failed");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            test_file_write(&committed.join(name), name.as_bytes());
+        }
+        test_commit_tree(&fixture, "Initial").await;
 
-            let lowered = fixture.path.join("Game").join("fyre");
-            std::fs::rename(&committed, &lowered).expect("rename to lowercase");
-            test_file_write(&lowered.join("a.txt"), b"a changed");
-            test_file_write(&lowered.join("b.txt"), b"b changed");
+        let lowered = fixture.path.join("Game").join("fyre");
+        std::fs::rename(&committed, &lowered).expect("rename to lowercase");
+        test_file_write(&lowered.join("a.txt"), b"a changed");
+        test_file_write(&lowered.join("b.txt"), b"b changed");
 
-            let signature = file::stage::stage(
-                fixture.repository.clone(),
-                &fixture.write_token,
-                LoreArray::from_vec(vec![
-                    LoreString::from(&lowered.join("a.txt")),
-                    LoreString::from(&lowered.join("b.txt")),
-                ]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Keep,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to stage the case variation");
-
-            assert_eq!(
-                vec!["Fyre".to_string()],
-                names_folding_to(&fixture.path.join("Game"), "fyre"),
-                "Keep puts the directory back in the tree's case"
-            );
-
-            let repository = fixture.repository.clone();
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize the staged state");
-            for (name, staged) in [("a.txt", true), ("b.txt", true), ("c.txt", false)] {
-                let node_link = state
-                    .find_node_link(repository.clone(), &format!("Game/Fyre/{name}"))
-                    .await
-                    .expect("Failed to find the node");
-                let node = state
-                    .node(repository.clone(), node_link.node)
-                    .await
-                    .expect("Failed to load the node");
-                assert_eq!(
-                    (node.is_staged_modify(), node.is_staged_delete()),
-                    (staged, false),
-                    "{name} must be staged modified only where it was given"
-                );
-                assert_eq!(
-                    state
-                        .node_path(repository.clone(), node_link.node)
-                        .await
-                        .expect("Failed to read the node path"),
-                    format!("Game/Fyre/{name}")
-                );
-            }
-        }))
+        let signature = file::stage::stage(
+            fixture.repository.clone(),
+            &fixture.write_token,
+            LoreArray::from_vec(vec![
+                LoreString::from(&lowered.join("a.txt")),
+                LoreString::from(&lowered.join("b.txt")),
+            ]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Keep,
+                ..Default::default()
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage the case variation");
+
+        assert_eq!(
+            vec!["Fyre".to_string()],
+            names_folding_to(&fixture.path.join("Game"), "fyre"),
+            "Keep puts the directory back in the tree's case"
+        );
+
+        let repository = fixture.repository.clone();
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize the staged state");
+        for (name, staged) in [("a.txt", true), ("b.txt", true), ("c.txt", false)] {
+            let node_link = state
+                .find_node_link(repository.clone(), &format!("Game/Fyre/{name}"))
+                .await
+                .expect("Failed to find the node");
+            let node = state
+                .node(repository.clone(), node_link.node)
+                .await
+                .expect("Failed to load the node");
+            assert_eq!(
+                (node.is_staged_modify(), node.is_staged_delete()),
+                (staged, false),
+                "{name} must be staged modified only where it was given"
+            );
+            assert_eq!(
+                state
+                    .node_path(repository.clone(), node_link.node)
+                    .await
+                    .expect("Failed to read the node path"),
+                format!("Game/Fyre/{name}")
+            );
+        }
+    }))
+    .await;
 }
 
 /// The staged action of the node at `path`: `A`, `M`, `D`, or `-` where it is not staged.
@@ -1895,132 +1842,126 @@ async fn stage_case_scenario_with_scan(
     let on_disk: Vec<String> = on_disk.iter().map(|it| (*it).to_string()).collect();
     let given: Vec<String> = given.iter().map(|it| (*it).to_string()).collect();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            let write_files = |names: &[String]| {
-                for name in names {
-                    let file = path.as_path().join(name);
-                    std::fs::create_dir_all(file.parent().expect("has a parent"))
-                        .expect("create parent");
-                    let mut handle = std::fs::File::options()
-                        .create(true)
-                        .truncate(true)
-                        .write(true)
-                        .open(file.as_path())
-                        .expect("create file");
-                    handle.write_all(&[0, 1, 2]).expect("write file");
-                }
-            };
-
-            write_files(&initial);
-            file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Failed to stage the initial tree");
+            .expect("Failed to store anchor branch");
 
-            // Delete before creating, so the case on disk is the one asked
-            // for rather than the one already recorded.
-            for entry in std::fs::read_dir(path.as_path()).expect("read root") {
-                let entry = entry.expect("entry");
-                if entry.file_name() == ".lore" {
-                    continue;
-                }
-                if entry.path().is_dir() {
-                    std::fs::remove_dir_all(entry.path()).expect("remove dir");
-                } else {
-                    std::fs::remove_file(entry.path()).expect("remove file");
-                }
+        let write_files = |names: &[String]| {
+            for name in names {
+                let file = path.as_path().join(name);
+                std::fs::create_dir_all(file.parent().expect("has a parent"))
+                    .expect("create parent");
+                let mut handle = std::fs::File::options()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(file.as_path())
+                    .expect("create file");
+                handle.write_all(&[0, 1, 2]).expect("write file");
             }
-            write_files(&on_disk);
+        };
 
-            let targets: Vec<LoreString> = given
-                .iter()
-                .map(|name| LoreString::from(&path.as_path().join(name)))
-                .collect();
-            let staged = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(targets),
-                StageOptions {
-                    case_change,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan,
-                },
-            )
-            .await;
-
-            let mut filesystem = Vec::new();
-            collect_filesystem(path.as_path(), "", &mut filesystem);
-
-            let mut tree = Vec::new();
-            if let Ok(signature) = staged.as_ref() {
-                let state = state::State::deserialize(repository.clone(), *signature)
-                    .await
-                    .expect("Failed to deserialize the staged state");
-                let root = state
-                    .block(repository.clone(), 0)
-                    .await
-                    .expect("Failed to read the root block");
-                if let Some(child) = root.node(0).child() {
-                    collect_tree(repository.clone(), &state, child, "", &mut tree).await;
-                }
-                tree.sort();
-            }
-
-            CaseOutcome {
-                staged: staged.is_ok(),
-                filesystem,
-                tree,
-            }
-        }))
+        write_files(&initial);
+        file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed")
+        .expect("Failed to stage the initial tree");
+
+        // Delete before creating, so the case on disk is the one asked
+        // for rather than the one already recorded.
+        for entry in std::fs::read_dir(path.as_path()).expect("read root") {
+            let entry = entry.expect("entry");
+            if entry.file_name() == ".lore" {
+                continue;
+            }
+            if entry.path().is_dir() {
+                std::fs::remove_dir_all(entry.path()).expect("remove dir");
+            } else {
+                std::fs::remove_file(entry.path()).expect("remove file");
+            }
+        }
+        write_files(&on_disk);
+
+        let targets: Vec<LoreString> = given
+            .iter()
+            .map(|name| LoreString::from(&path.as_path().join(name)))
+            .collect();
+        let staged = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(targets),
+            StageOptions {
+                case_change,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan,
+            },
+        )
+        .await;
+
+        let mut filesystem = Vec::new();
+        collect_filesystem(path.as_path(), "", &mut filesystem);
+
+        let mut tree = Vec::new();
+        if let Ok(signature) = staged.as_ref() {
+            let state = state::State::deserialize(repository.clone(), *signature)
+                .await
+                .expect("Failed to deserialize the staged state");
+            let root = state
+                .block(repository.clone(), 0)
+                .await
+                .expect("Failed to read the root block");
+            if let Some(child) = root.node(0).child() {
+                collect_tree(repository.clone(), &state, child, "", &mut tree).await;
+            }
+            tree.sort();
+        }
+
+        CaseOutcome {
+            staged: staged.is_ok(),
+            filesystem,
+            tree,
+        }
+    }))
+    .await
 }
 
 const LEAF_TREE: &[&str] = &["Assets/Rock.mesh"];
@@ -2274,219 +2215,213 @@ async fn stage_move() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to initialize repository");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            let file_path = path.as_path().join("test.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4])
-                    .expect("Failed to write test file");
-            }
-
-            let _ = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Error,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Failed to stage file");
+            .expect("Failed to store anchor branch");
 
-            // Commit the initial state
-            let options = CommitOptions {
-                message: String::new(),
-                link_messages: std::collections::HashMap::new(),
-                link: None,
-                layer_messages: std::collections::HashMap::new(),
-                layer: None,
-            };
-            let signature = commit::commit_boxed(repository.clone(), &write_token, options)
-                .await
-                .expect("Failed to commit");
+        let file_path = path.as_path().join("test.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4])
+                .expect("Failed to write test file");
+        }
 
-            // Load the initial state and verify it has one node
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize initial staged state");
-            let tree = state
-                .tree(repository.clone())
-                .await
-                .expect("Failed to deserialize tree");
-            assert_eq!(tree.block_count, 1);
-
-            let block = state
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to deserialize block");
-            assert!(block.node(0).child().is_some());
-
-            let node_id = block.node(0).child().unwrap();
-
-            let node = state
-                .node(repository.clone(), node_id)
-                .await
-                .expect("Failed to get staged node");
-
-            let file_id = node.address.context;
-
-            std::fs::remove_file(file_path.as_path()).expect("Failed to remove test file");
-
-            // Create test file that differs in a different path
-            let other_path = path.join("someDir");
-            std::fs::create_dir_all(other_path.as_path()).expect("Failed to create directory");
-            let other_file_path = other_path.as_path().join("Some.file");
-            {
-                let mut file = std::fs::File::options()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(other_file_path.as_path())
-                    .expect("Failed to create test file");
-                file.write_all(&[0, 1, 2, 3, 4, 5])
-                    .expect("Failed to write test file");
-            }
-
-            lore_debug!("Staging bad move, expecting failure",);
-            let bad_file_path = other_path.as_path().join("bad.file");
-            let _ = file::stage::stage_move(
-                repository.clone(),
-                &write_token,
-                file_path.to_string_lossy().to_string(),
-                bad_file_path.to_string_lossy().to_string(),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Rename,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect_err("Stage moved to non-existing target file did not fail as expected");
-
-            lore_debug!("Staging good move, expecting success");
-            let signature = file::stage::stage_move(
-                repository.clone(),
-                &write_token,
-                file_path.to_string_lossy().to_string(),
-                other_file_path.to_string_lossy().to_string(),
-                StageOptions {
-                    case_change: stage::StageCaseChange::Rename,
-                    node_flags: NodeFlags::NoFlags,
-                    file_id: None,
-                    no_children: false,
-                    scan: true,
-                },
-            )
-            .await
-            .expect("Stage moved file failed");
-
-            // Verify the state was updated as expected
-            lore_debug!("Verify updated state");
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize staged state");
-
-            let node_link = state
-                .find_node_link(repository.clone(), "someDir/Some.file")
-                .await
-                .expect("Failed to find staged node");
-
-            let node = state
-                .node(repository.clone(), node_link.node)
-                .await
-                .expect("Failed to load staged node");
-
-            assert!(
-                node.is_staged_move(),
-                "Node is not staged moved as expected"
-            );
-
-            // Commit the updated state
-            lore_debug!("Commit updated state");
-            let options = CommitOptions {
-                message: String::new(),
-                link_messages: std::collections::HashMap::new(),
-                link: None,
-                layer_messages: std::collections::HashMap::new(),
-                layer: None,
-            };
-            let signature = commit::commit_boxed(repository.clone(), &write_token, options)
-                .await
-                .expect("Failed to commit");
-
-            // Verify the committed state
-            lore_debug!("Verify committed state");
-            let state = state::State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize committed state");
-
-            // Verify the node and file ID was maintained
-            lore_debug!("Verify node and file ID was maintained");
-            let node_link = state
-                .find_node_link(repository.clone(), "someDir/Some.file")
-                .await
-                .expect("Failed to find staged node");
-
-            assert_eq!(node_link.node, node_id);
-
-            let node = state
-                .node(repository.clone(), node_link.node)
-                .await
-                .expect("Failed to get child node");
-
-            assert_eq!(node.address.context, file_id);
-        }))
+        let _ = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                case_change: stage::StageCaseChange::Error,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage file");
+
+        // Commit the initial state
+        let options = CommitOptions {
+            message: String::new(),
+            link_messages: std::collections::HashMap::new(),
+            link: None,
+            layer_messages: std::collections::HashMap::new(),
+            layer: None,
+        };
+        let signature = commit::commit_boxed(repository.clone(), &write_token, options)
+            .await
+            .expect("Failed to commit");
+
+        // Load the initial state and verify it has one node
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize initial staged state");
+        let tree = state
+            .tree(repository.clone())
+            .await
+            .expect("Failed to deserialize tree");
+        assert_eq!(tree.block_count, 1);
+
+        let block = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to deserialize block");
+        assert!(block.node(0).child().is_some());
+
+        let node_id = block.node(0).child().unwrap();
+
+        let node = state
+            .node(repository.clone(), node_id)
+            .await
+            .expect("Failed to get staged node");
+
+        let file_id = node.address.context;
+
+        std::fs::remove_file(file_path.as_path()).expect("Failed to remove test file");
+
+        // Create test file that differs in a different path
+        let other_path = path.join("someDir");
+        std::fs::create_dir_all(other_path.as_path()).expect("Failed to create directory");
+        let other_file_path = other_path.as_path().join("Some.file");
+        {
+            let mut file = std::fs::File::options()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(other_file_path.as_path())
+                .expect("Failed to create test file");
+            file.write_all(&[0, 1, 2, 3, 4, 5])
+                .expect("Failed to write test file");
+        }
+
+        lore_debug!("Staging bad move, expecting failure",);
+        let bad_file_path = other_path.as_path().join("bad.file");
+        let _ = file::stage::stage_move(
+            repository.clone(),
+            &write_token,
+            file_path.to_string_lossy().to_string(),
+            bad_file_path.to_string_lossy().to_string(),
+            StageOptions {
+                case_change: stage::StageCaseChange::Rename,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect_err("Stage moved to non-existing target file did not fail as expected");
+
+        lore_debug!("Staging good move, expecting success");
+        let signature = file::stage::stage_move(
+            repository.clone(),
+            &write_token,
+            file_path.to_string_lossy().to_string(),
+            other_file_path.to_string_lossy().to_string(),
+            StageOptions {
+                case_change: stage::StageCaseChange::Rename,
+                node_flags: NodeFlags::NoFlags,
+                file_id: None,
+                no_children: false,
+                scan: true,
+            },
+        )
+        .await
+        .expect("Stage moved file failed");
+
+        // Verify the state was updated as expected
+        lore_debug!("Verify updated state");
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize staged state");
+
+        let node_link = state
+            .find_node_link(repository.clone(), "someDir/Some.file")
+            .await
+            .expect("Failed to find staged node");
+
+        let node = state
+            .node(repository.clone(), node_link.node)
+            .await
+            .expect("Failed to load staged node");
+
+        assert!(
+            node.is_staged_move(),
+            "Node is not staged moved as expected"
+        );
+
+        // Commit the updated state
+        lore_debug!("Commit updated state");
+        let options = CommitOptions {
+            message: String::new(),
+            link_messages: std::collections::HashMap::new(),
+            link: None,
+            layer_messages: std::collections::HashMap::new(),
+            layer: None,
+        };
+        let signature = commit::commit_boxed(repository.clone(), &write_token, options)
+            .await
+            .expect("Failed to commit");
+
+        // Verify the committed state
+        lore_debug!("Verify committed state");
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize committed state");
+
+        // Verify the node and file ID was maintained
+        lore_debug!("Verify node and file ID was maintained");
+        let node_link = state
+            .find_node_link(repository.clone(), "someDir/Some.file")
+            .await
+            .expect("Failed to find staged node");
+
+        assert_eq!(node_link.node, node_id);
+
+        let node = state
+            .node(repository.clone(), node_link.node)
+            .await
+            .expect("Failed to get child node");
+
+        assert_eq!(node.address.context, file_id);
+    }))
+    .await;
 }
 
 /// How the targets given to one `stage` call are handed to it.
@@ -2750,32 +2685,30 @@ async fn a_directory_stage_over_an_exact_diff_stages_what_nothing_marked() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (instance, exact, filesystem, committed) =
-                exact_fixture(immutable_store, mutable_store).await;
-            test_file_write(&instance.path.join("added.txt"), b"added");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (instance, exact, filesystem, committed) =
+            exact_fixture(immutable_store, mutable_store).await;
+        test_file_write(&instance.path.join("added.txt"), b"added");
 
-            let trusting = stage_root(&instance, instance.repository.clone()).await;
-            assert_eq!(trusting, committed, "the fixture staged an unmarked file");
+        let trusting = stage_root(&instance, instance.repository.clone()).await;
+        assert_eq!(trusting, committed, "the fixture staged an unmarked file");
 
-            let staged = stage_root(&instance, exact.clone()).await;
-            assert_eq!(
-                filesystem.begins.load(std::sync::atomic::Ordering::Acquire),
-                1,
-                "the stage marked and staged through more than one operation"
-            );
-            let state = state::State::deserialize(exact.clone(), staged)
-                .await
-                .expect("Failed to deserialize the staged state");
-            let listing = staged_file_listing(exact, state).await;
-            assert!(
-                listing.iter().any(|file| file.starts_with("added.txt ")),
-                "the stage left out the file the exact diff finds: {listing:?}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let staged = stage_root(&instance, exact.clone()).await;
+        assert_eq!(
+            filesystem.begins.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "the stage marked and staged through more than one operation"
+        );
+        let state = state::State::deserialize(exact.clone(), staged)
+            .await
+            .expect("Failed to deserialize the staged state");
+        let listing = staged_file_listing(exact, state).await;
+        assert!(
+            listing.iter().any(|file| file.starts_with("added.txt ")),
+            "the stage left out the file the exact diff finds: {listing:?}"
+        );
+    }))
+    .await;
 }
 
 /// A stage over an exact diff discards an add the working tree no longer holds, and with
@@ -2785,32 +2718,29 @@ async fn a_stage_over_an_exact_diff_discards_a_reverted_add() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (instance, exact, _, committed) =
-                exact_fixture(immutable_store, mutable_store).await;
-            let added = instance.path.join("added.txt");
-            test_file_write(&added, b"added");
-            file::dirty::dirty(
-                instance.repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(&added)]),
-            )
-            .await
-            .expect("Dirty failed");
-            std::fs::remove_file(&added).expect("Remove failed");
-
-            let staged = stage_root(&instance, exact.clone()).await;
-            let (_, held, _) = state::State::deserialize_current_and_staged(exact)
-                .await
-                .expect("Failed to deserialize the states");
-            assert_eq!(staged, committed);
-            assert!(
-                held.is_none(),
-                "the staged state still holds the reverted add"
-            );
-        }))
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (instance, exact, _, committed) = exact_fixture(immutable_store, mutable_store).await;
+        let added = instance.path.join("added.txt");
+        test_file_write(&added, b"added");
+        file::dirty::dirty(
+            instance.repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(&added)]),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Dirty failed");
+        std::fs::remove_file(&added).expect("Remove failed");
+
+        let staged = stage_root(&instance, exact.clone()).await;
+        let (_, held, _) = state::State::deserialize_current_and_staged(exact)
+            .await
+            .expect("Failed to deserialize the states");
+        assert_eq!(staged, committed);
+        assert!(
+            held.is_none(),
+            "the staged state still holds the reverted add"
+        );
+    }))
+    .await;
 }
 
 /// A stage of several targets over an exact diff marks below each, the walks running side by
@@ -2820,55 +2750,53 @@ async fn a_stage_of_several_targets_over_an_exact_diff_marks_below_each() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (instance, exact, _, _) = exact_fixture(immutable_store, mutable_store).await;
-            for directory in ["a", "b"] {
-                let directory = instance.path.join(directory);
-                std::fs::create_dir_all(&directory).expect("Create failed");
-                test_file_write(&directory.join("seed.txt"), b"seed");
-            }
-            test_commit_tree(&instance, "Directories").await;
-            test_file_write(&instance.path.join("a/added.txt"), b"added");
-            test_file_write(&instance.path.join("b/added.txt"), b"added");
-            let gone = instance.path.join("b/gone.txt");
-            test_file_write(&gone, b"gone");
-            file::dirty::dirty(
-                instance.repository.clone(),
-                LoreArray::from_vec(vec![LoreString::from(&gone)]),
-            )
-            .await
-            .expect("Dirty failed");
-            std::fs::remove_file(&gone).expect("Remove failed");
-
-            let staged = file::stage::stage(
-                exact.clone(),
-                &instance.write_token,
-                LoreArray::from_vec(vec![
-                    LoreString::from(&instance.path.join("a")),
-                    LoreString::from(&instance.path.join("b")),
-                ]),
-                StageOptions::default(),
-            )
-            .await
-            .expect("Stage failed");
-            let state = state::State::deserialize(exact.clone(), staged)
-                .await
-                .expect("Failed to deserialize the staged state");
-            let listing = staged_file_listing(exact, state).await;
-            for added in ["a/added.txt ", "b/added.txt "] {
-                assert!(
-                    listing.iter().any(|file| file.starts_with(added)),
-                    "the stage left out {added}found below a target: {listing:?}"
-                );
-            }
-            assert!(
-                !listing.iter().any(|file| file.starts_with("b/gone.txt ")),
-                "the staged state still holds the reverted add: {listing:?}"
-            );
-        }))
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (instance, exact, _, _) = exact_fixture(immutable_store, mutable_store).await;
+        for directory in ["a", "b"] {
+            let directory = instance.path.join(directory);
+            std::fs::create_dir_all(&directory).expect("Create failed");
+            test_file_write(&directory.join("seed.txt"), b"seed");
+        }
+        test_commit_tree(&instance, "Directories").await;
+        test_file_write(&instance.path.join("a/added.txt"), b"added");
+        test_file_write(&instance.path.join("b/added.txt"), b"added");
+        let gone = instance.path.join("b/gone.txt");
+        test_file_write(&gone, b"gone");
+        file::dirty::dirty(
+            instance.repository.clone(),
+            LoreArray::from_vec(vec![LoreString::from(&gone)]),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Dirty failed");
+        std::fs::remove_file(&gone).expect("Remove failed");
+
+        let staged = file::stage::stage(
+            exact.clone(),
+            &instance.write_token,
+            LoreArray::from_vec(vec![
+                LoreString::from(&instance.path.join("a")),
+                LoreString::from(&instance.path.join("b")),
+            ]),
+            StageOptions::default(),
+        )
+        .await
+        .expect("Stage failed");
+        let state = state::State::deserialize(exact.clone(), staged)
+            .await
+            .expect("Failed to deserialize the staged state");
+        let listing = staged_file_listing(exact, state).await;
+        for added in ["a/added.txt ", "b/added.txt "] {
+            assert!(
+                listing.iter().any(|file| file.starts_with(added)),
+                "the stage left out {added}found below a target: {listing:?}"
+            );
+        }
+        assert!(
+            !listing.iter().any(|file| file.starts_with("b/gone.txt ")),
+            "the staged state still holds the reverted add: {listing:?}"
+        );
+    }))
+    .await;
 }
 
 /// A stage over an exact diff marks the paths it is given in parallel, and the walk below an
@@ -2880,46 +2808,44 @@ async fn a_stage_of_new_files_over_an_exact_diff_creates_each_shared_new_directo
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (instance, exact, _, _) = exact_fixture(immutable_store, mutable_store).await;
-            let mut paths = Vec::new();
-            for directory in ["fresh/one", "fresh/two"] {
-                std::fs::create_dir_all(instance.path.join(directory))
-                    .expect("Create directory failed");
-                for index in 0..FILES {
-                    let path = instance.path.join(format!("{directory}/{index:03}.txt"));
-                    test_file_write(&path, b"new");
-                    paths.push(LoreString::from(&path));
-                }
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (instance, exact, _, _) = exact_fixture(immutable_store, mutable_store).await;
+        let mut paths = Vec::new();
+        for directory in ["fresh/one", "fresh/two"] {
+            std::fs::create_dir_all(instance.path.join(directory))
+                .expect("Create directory failed");
+            for index in 0..FILES {
+                let path = instance.path.join(format!("{directory}/{index:03}.txt"));
+                test_file_write(&path, b"new");
+                paths.push(LoreString::from(&path));
             }
+        }
 
-            let staged = file::stage::stage(
-                exact.clone(),
-                &instance.write_token,
-                LoreArray::from_vec(paths),
-                StageOptions::default(),
-            )
-            .await
-            .expect("Stage failed");
-            let staged = state::State::deserialize(exact.clone(), staged)
-                .await
-                .expect("Failed to deserialize the staged state");
-
-            let fresh = children_named(&exact, &staged, node::ROOT_NODE, "fresh").await;
-            assert_eq!(fresh.len(), 1, "one node for the shared directory");
-            for directory in ["one", "two"] {
-                let nodes = children_named(&exact, &staged, fresh[0], directory).await;
-                assert_eq!(nodes.len(), 1, "one node for fresh/{directory}");
-                for index in 0..FILES {
-                    let name = format!("{index:03}.txt");
-                    let files = children_named(&exact, &staged, nodes[0], &name).await;
-                    assert_eq!(files.len(), 1, "one node for fresh/{directory}/{name}");
-                }
-            }
-        }))
+        let staged = file::stage::stage(
+            exact.clone(),
+            &instance.write_token,
+            LoreArray::from_vec(paths),
+            StageOptions::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Stage failed");
+        let staged = state::State::deserialize(exact.clone(), staged)
+            .await
+            .expect("Failed to deserialize the staged state");
+
+        let fresh = children_named(&exact, &staged, node::ROOT_NODE, "fresh").await;
+        assert_eq!(fresh.len(), 1, "one node for the shared directory");
+        for directory in ["one", "two"] {
+            let nodes = children_named(&exact, &staged, fresh[0], directory).await;
+            assert_eq!(nodes.len(), 1, "one node for fresh/{directory}");
+            for index in 0..FILES {
+                let name = format!("{index:03}.txt");
+                let files = children_named(&exact, &staged, nodes[0], &name).await;
+                assert_eq!(files.len(), 1, "one node for fresh/{directory}/{name}");
+            }
+        }
+    }))
+    .await;
 }
 
 /// A layer drawn from a repository holding `kept.txt`, mounted at `mount` in a repository read
@@ -2973,38 +2899,35 @@ async fn a_stage_over_an_exact_diff_marks_layer_files_in_the_layer() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (source, instance, exact) =
-                exact_layer_fixture(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (source, instance, exact) = exact_layer_fixture(immutable_store, mutable_store).await;
 
-            let staged = stage_root(&instance, exact.clone()).await;
+        let staged = stage_root(&instance, exact.clone()).await;
 
-            let parent = state::State::deserialize(exact.clone(), staged)
-                .await
-                .expect("Failed to deserialize the parent state");
-            let parent = staged_file_listing(exact.clone(), parent).await;
-            assert!(
-                !parent.iter().any(|file| file.starts_with("mount/")),
-                "the parent holds the mount's files: {parent:?}"
-            );
-            let layer = lore_revision::layer::list(exact)
-                .await
-                .expect("Failed to read the layer set")
-                .pop()
-                .expect("The fixture configures one layer");
-            assert!(!layer.staged.is_zero(), "the layer staged nothing");
-            let layer_state = state::State::deserialize(source.repository.clone(), layer.staged)
-                .await
-                .expect("Failed to deserialize the layer state");
-            let layer_files = staged_file_listing(source.repository.clone(), layer_state).await;
-            assert!(
-                layer_files.iter().any(|file| file.starts_with("new.txt ")),
-                "the layer left out its new file: {layer_files:?}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let parent = state::State::deserialize(exact.clone(), staged)
+            .await
+            .expect("Failed to deserialize the parent state");
+        let parent = staged_file_listing(exact.clone(), parent).await;
+        assert!(
+            !parent.iter().any(|file| file.starts_with("mount/")),
+            "the parent holds the mount's files: {parent:?}"
+        );
+        let layer = lore_revision::layer::list(exact)
+            .await
+            .expect("Failed to read the layer set")
+            .pop()
+            .expect("The fixture configures one layer");
+        assert!(!layer.staged.is_zero(), "the layer staged nothing");
+        let layer_state = state::State::deserialize(source.repository.clone(), layer.staged)
+            .await
+            .expect("Failed to deserialize the layer state");
+        let layer_files = staged_file_listing(source.repository.clone(), layer_state).await;
+        assert!(
+            layer_files.iter().any(|file| file.starts_with("new.txt ")),
+            "the layer left out its new file: {layer_files:?}"
+        );
+    }))
+    .await;
 }
 
 /// A status over an exact diff scoped to a layer mount, or to a directory below it, marks
@@ -3015,44 +2938,41 @@ async fn a_status_of_a_layer_mount_over_an_exact_diff_marks_nothing_in_the_paren
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (_source, _instance, exact) =
-                exact_layer_fixture(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (_source, _instance, exact) = exact_layer_fixture(immutable_store, mutable_store).await;
 
-            for scan in [false, true] {
-                for path in ["mount", "mount/dir"] {
-                    repository::status::status_boxed(
-                        exact.clone(),
-                        Some(vec![
-                            lore_revision::util::path::RelativePath::new_from_initial_path(path)
-                                .expect("A relative path"),
-                        ]),
-                        repository::status::StatusOptions {
-                            staged: true,
-                            scan,
-                            check_dirty: false,
-                            reset: false,
-                            sync_point: false,
-                            revision_only: false,
-                            count: false,
-                        },
-                    )
-                    .await
-                    .expect("Status failed");
-                }
-            }
-
-            let (_, staged, _) = state::State::deserialize_current_and_staged(exact.clone())
+        for scan in [false, true] {
+            for path in ["mount", "mount/dir"] {
+                repository::status::status_boxed(
+                    exact.clone(),
+                    Some(vec![
+                        lore_revision::util::path::RelativePath::new_from_initial_path(path)
+                            .expect("A relative path"),
+                    ]),
+                    repository::status::StatusOptions {
+                        staged: true,
+                        scan,
+                        check_dirty: false,
+                        reset: false,
+                        sync_point: false,
+                        revision_only: false,
+                        count: false,
+                    },
+                )
                 .await
-                .expect("Failed to deserialize the states");
-            if let Some(staged) = staged {
-                let mount = children_named(&exact, &staged, node::ROOT_NODE, "mount").await;
-                assert!(mount.is_empty(), "the parent holds a node for the mount");
+                .expect("Status failed");
             }
-        }))
-        .await
-        .expect("Test task failed");
+        }
+
+        let (_, staged, _) = state::State::deserialize_current_and_staged(exact.clone())
+            .await
+            .expect("Failed to deserialize the states");
+        if let Some(staged) = staged {
+            let mount = children_named(&exact, &staged, node::ROOT_NODE, "mount").await;
+            assert!(mount.is_empty(), "the parent holds a node for the mount");
+        }
+    }))
+    .await;
 }
 
 /// Resolution collects targets in completion order, and only the antichain
@@ -3068,33 +2988,30 @@ async fn targets_staged_together_reach_the_same_tree_as_one_at_a_time() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let together = stage_targets_and_list(
-                immutable_store.clone(),
-                mutable_store.clone(),
-                TargetDelivery::Together,
-            )
-            .await;
-            let one_at_a_time = stage_targets_and_list(
-                immutable_store.clone(),
-                mutable_store.clone(),
-                TargetDelivery::OneAtATime,
-            )
-            .await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let together = stage_targets_and_list(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            TargetDelivery::Together,
+        )
+        .await;
+        let one_at_a_time = stage_targets_and_list(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            TargetDelivery::OneAtATime,
+        )
+        .await;
 
-            assert!(
-                !together.is_empty(),
-                "the fixture must stage something for the comparison to mean anything"
-            );
-            assert_eq!(
-                together, one_at_a_time,
-                "targets resolved at once must reach the same tree as targets resolved singly"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(
+            !together.is_empty(),
+            "the fixture must stage something for the comparison to mean anything"
+        );
+        assert_eq!(
+            together, one_at_a_time,
+            "targets resolved at once must reach the same tree as targets resolved singly"
+        );
+    }))
+    .await;
 }
 
 /// The mode `signature`'s state records for `script.sh`.
@@ -3128,107 +3045,101 @@ async fn the_executable_bit_a_file_carries_reaches_the_revision() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = repository::create_local(
-                path.as_path(),
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
+
+        let file_path = path.as_path().join("script.sh");
+        test_file_write(file_path.as_path(), b"#!/bin/sh\necho unchanged");
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(file_path.as_path(), std::fs::Permissions::from_mode(mode))
+                .expect("Failed to set test file mode");
+        };
+        let stage_all = async || {
+            let signature = file::stage::stage(
+                repository.clone(),
                 &write_token,
-                repository_id,
-                Context::from(uuid::Uuid::now_v7()),
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
+                LoreArray::from_vec(vec![LoreString::from(&path)]),
+                StageOptions {
+                    case_change: stage::StageCaseChange::Error,
+                    node_flags: NodeFlags::NoFlags,
+                    file_id: None,
+                    no_children: false,
+                    scan: true,
+                },
             )
             .await
-            .expect("Failed to initialize repository");
-
-            let file_path = path.as_path().join("script.sh");
-            test_file_write(file_path.as_path(), b"#!/bin/sh\necho unchanged");
-            let set_mode = |mode: u32| {
-                std::fs::set_permissions(
-                    file_path.as_path(),
-                    std::fs::Permissions::from_mode(mode),
-                )
-                .expect("Failed to set test file mode");
-            };
-            let stage_all = async || {
-                let signature = file::stage::stage(
-                    repository.clone(),
-                    &write_token,
-                    LoreArray::from_vec(vec![LoreString::from(&path)]),
-                    StageOptions {
-                        case_change: stage::StageCaseChange::Error,
-                        node_flags: NodeFlags::NoFlags,
-                        file_id: None,
-                        no_children: false,
-                        scan: true,
-                    },
-                )
+            .expect("Failed to stage the test file");
+            script_mode(repository.clone(), signature).await
+        };
+        let commit_all = async || {
+            let signature = commit::commit_boxed(
+                repository.clone(),
+                &write_token,
+                CommitOptions {
+                    message: String::new(),
+                    link_messages: std::collections::HashMap::new(),
+                    link: None,
+                    layer_messages: std::collections::HashMap::new(),
+                    layer: None,
+                },
+            )
+            .await
+            .expect("Failed to commit the test file");
+            let state = state::State::deserialize(repository.clone(), signature)
                 .await
-                .expect("Failed to stage the test file");
-                script_mode(repository.clone(), signature).await
-            };
-            let commit_all = async || {
-                let signature = commit::commit_boxed(
-                    repository.clone(),
-                    &write_token,
-                    CommitOptions {
-                        message: String::new(),
-                        link_messages: std::collections::HashMap::new(),
-                        link: None,
-                        layer_messages: std::collections::HashMap::new(),
-                        layer: None,
-                    },
-                )
+                .expect("Failed to deserialize the committed state");
+            let link = state
+                .find_node_link(repository.clone(), "script.sh")
                 .await
-                .expect("Failed to commit the test file");
-                let state = state::State::deserialize(repository.clone(), signature)
+                .expect("The committed state must hold the file");
+            assert!(
+                state
+                    .node_change(repository.clone(), link.node)
                     .await
-                    .expect("Failed to deserialize the committed state");
-                let link = state
-                    .find_node_link(repository.clone(), "script.sh")
-                    .await
-                    .expect("The committed state must hold the file");
-                assert!(
-                    state
-                        .node_change(repository.clone(), link.node)
-                        .await
-                        .expect("The delta must read back")
-                        .is_some(),
-                    "the revision must name the file among the nodes it changed"
-                );
-                script_mode(repository.clone(), signature).await
-            };
-
-            let executable = node::NodeFileMode::Executable.bits();
-
-            set_mode(0o755);
-            assert_eq!(
-                executable,
-                stage_all().await & executable,
-                "a staged add must record the bit the file carries"
+                    .expect("The delta must read back")
+                    .is_some(),
+                "the revision must name the file among the nodes it changed"
             );
-            assert_eq!(
-                executable,
-                commit_all().await & executable,
-                "the revision must record the bit"
-            );
+            script_mode(repository.clone(), signature).await
+        };
 
-            set_mode(0o644);
-            stage_all().await;
-            assert_eq!(
-                0,
-                commit_all().await & executable,
-                "the revision must record the loss of the bit"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let executable = node::NodeFileMode::Executable.bits();
+
+        set_mode(0o755);
+        assert_eq!(
+            executable,
+            stage_all().await & executable,
+            "a staged add must record the bit the file carries"
+        );
+        assert_eq!(
+            executable,
+            commit_all().await & executable,
+            "the revision must record the bit"
+        );
+
+        set_mode(0o644);
+        stage_all().await;
+        assert_eq!(
+            0,
+            commit_all().await & executable,
+            "the revision must record the loss of the bit"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -5844,39 +5755,35 @@ async fn stage_of_a_file_marked_dirty_below_another_spelling_of_its_directory() 
     }
     let mut wrong = Vec::new();
     for case_change in CASE_OPTIONS {
-        let outcome = runtime()
-            .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-                let fixture = layout_repository(
-                    &[("Dir_Net/A.txt", "a")],
-                    &[("Dir_Net/A.txt", "a"), ("Dir_net/C.txt", "c")],
-                )
-                .await;
-                file::dirty::dirty(
-                    fixture.repository.clone(),
-                    LoreArray::from_vec(vec![LoreString::from(
-                        &fixture.path.join("Dir_net/C.txt"),
-                    )]),
-                )
-                .await
-                .expect("mark the file dirty");
-                let staged = file::stage::stage(
-                    fixture.repository.clone(),
-                    &fixture.write_token,
-                    LoreArray::from_vec(vec![LoreString::from(&fixture.path)]),
-                    StageOptions {
-                        case_change,
-                        ..Default::default()
-                    },
-                )
-                .await;
-                let tree = match &staged {
-                    Ok(signature) => staged_layout(&fixture.repository, *signature).await,
-                    Err(_) => Vec::new(),
-                };
-                (staged.is_ok(), tree, files_on_disk_of(&fixture.path))
-            }))
+        let outcome = in_place(LORE_CONTEXT.scope(setup_test_execution(), async move {
+            let fixture = layout_repository(
+                &[("Dir_Net/A.txt", "a")],
+                &[("Dir_Net/A.txt", "a"), ("Dir_net/C.txt", "c")],
+            )
+            .await;
+            file::dirty::dirty(
+                fixture.repository.clone(),
+                LoreArray::from_vec(vec![LoreString::from(&fixture.path.join("Dir_net/C.txt"))]),
+            )
             .await
-            .expect("Test task failed");
+            .expect("mark the file dirty");
+            let staged = file::stage::stage(
+                fixture.repository.clone(),
+                &fixture.write_token,
+                LoreArray::from_vec(vec![LoreString::from(&fixture.path)]),
+                StageOptions {
+                    case_change,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let tree = match &staged {
+                Ok(signature) => staged_layout(&fixture.repository, *signature).await,
+                Err(_) => Vec::new(),
+            };
+            (staged.is_ok(), tree, files_on_disk_of(&fixture.path))
+        }))
+        .await;
         let right = match case_change {
             stage::StageCaseChange::Keep => {
                 outcome

@@ -10,7 +10,6 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Hash;
 use lore_base::types::TypedBytes;
 use lore_revision::branch;
@@ -66,6 +65,7 @@ use crate::fs::filesystem_provider::test_store_create;
 use crate::helper::RepositoryContextCreationArgsExt;
 use crate::helper::TestRepository;
 use crate::helper::default_repository_creation_args;
+use crate::helper::in_place;
 use crate::helper::mount_intermediate_at;
 use crate::helper::test_commit as committed_state;
 
@@ -83,20 +83,18 @@ async fn one_call_reads_the_working_tree_through_one_operation() {
         test_store_create().await.expect("Making test stores");
     let root = dir.to_path_buf();
 
-    let begins = runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = counting_repository(&root, immutable_store, mutable_store).await;
-            stage_working_tree(&fixture, &root).await;
-            fixture.begins.store(0, Ordering::Release);
+    let begins = in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = counting_repository(&root, immutable_store, mutable_store).await;
+        stage_working_tree(&fixture, &root).await;
+        fixture.begins.store(0, Ordering::Release);
 
-            commit_staged(&fixture.repository, &fixture.token, test_commit())
-                .await
-                .expect("Committing");
+        commit_staged(&fixture.repository, &fixture.token, test_commit())
+            .await
+            .expect("Committing");
 
-            fixture.begins.load(Ordering::Acquire)
-        }))
-        .await
-        .expect("Test task failed");
+        fixture.begins.load(Ordering::Acquire)
+    }))
+    .await;
 
     assert_eq!(
         1, begins,
@@ -986,39 +984,37 @@ async fn a_commit_lists_each_directory_of_its_gone_files_once() {
         test_store_create().await.expect("Making test stores");
     let root = dir.to_path_buf();
     let counted = filesystem.clone();
-    let (listed, folded) = runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (fixture, committing) = committing_repository(
-                &root,
-                immutable_store,
-                mutable_store,
-                counted.clone(),
-                Arc::default(),
-            )
-            .await;
-            stage_working_tree(&fixture, &root).await;
-            commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("the first commit");
-            for file in gone {
-                std::fs::write(root.join(file), b"two").expect("rewrite file");
-            }
-            stage_working_tree(&fixture, &root).await;
-            for file in gone {
-                std::fs::remove_file(root.join(file)).expect("the removal on disk");
-            }
-            let listed = counted.directory_reads.load(Ordering::Acquire);
-            let folded = counted.names_folding_count.load(Ordering::Acquire);
-            commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("the commit of the gone files");
-            (
-                counted.directory_reads.load(Ordering::Acquire) - listed,
-                counted.names_folding_count.load(Ordering::Acquire) - folded,
-            )
-        }))
-        .await
-        .expect("the test task");
+    let (listed, folded) = in_place(LORE_CONTEXT.scope(execution, async move {
+        let (fixture, committing) = committing_repository(
+            &root,
+            immutable_store,
+            mutable_store,
+            counted.clone(),
+            Arc::default(),
+        )
+        .await;
+        stage_working_tree(&fixture, &root).await;
+        commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("the first commit");
+        for file in gone {
+            std::fs::write(root.join(file), b"two").expect("rewrite file");
+        }
+        stage_working_tree(&fixture, &root).await;
+        for file in gone {
+            std::fs::remove_file(root.join(file)).expect("the removal on disk");
+        }
+        let listed = counted.directory_reads.load(Ordering::Acquire);
+        let folded = counted.names_folding_count.load(Ordering::Acquire);
+        commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("the commit of the gone files");
+        (
+            counted.directory_reads.load(Ordering::Acquire) - listed,
+            counted.names_folding_count.load(Ordering::Acquire) - folded,
+        )
+    }))
+    .await;
     assert_eq!(
         (listed, folded),
         (2, 0),
@@ -1044,61 +1040,59 @@ async fn a_commit_lists_the_parent_of_removed_siblings_once() {
         test_store_create().await.expect("Making test stores");
     let root = dir.to_path_buf();
     let counted = filesystem.clone();
-    let (listed, folded, kept) = runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (fixture, committing) = committing_repository(
-                &root,
-                immutable_store,
-                mutable_store,
-                counted.clone(),
-                Arc::default(),
-            )
-            .await;
-            stage_working_tree(&fixture, &root).await;
-            commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("the first commit");
-            for file in gone {
-                std::fs::write(root.join(file), b"two").expect("rewrite file");
-            }
-            stage_working_tree(&fixture, &root).await;
-            for sibling in ["d/e1", "d/e2", "d/e3"] {
-                std::fs::remove_dir_all(root.join(sibling)).expect("the removal on disk");
-            }
-            let listed = counted.directory_reads.load(Ordering::Acquire);
-            let folded = counted.names_folding_count.load(Ordering::Acquire);
-            commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("the commit of the gone files");
-            let current = State::deserialize(
-                fixture.repository.clone(),
-                lore_revision::instance::load_current_anchor_boxed(&fixture.repository)
-                    .await
-                    .expect("the current revision")
-                    .0,
-            )
+    let (listed, folded, kept) = in_place(LORE_CONTEXT.scope(execution, async move {
+        let (fixture, committing) = committing_repository(
+            &root,
+            immutable_store,
+            mutable_store,
+            counted.clone(),
+            Arc::default(),
+        )
+        .await;
+        stage_working_tree(&fixture, &root).await;
+        commit_staged(&committing, &fixture.token, test_commit())
             .await
-            .expect("the revision");
-            let kept: Vec<bool> = {
-                let mut kept = Vec::new();
-                for path in ["d/k.txt", "d/e1", "d/e2", "d/e3"] {
-                    kept.push(
-                        current
-                            .find_node_link(fixture.repository.clone(), path)
-                            .await
-                            .is_ok(),
-                    );
-                }
-                kept
-            };
-            (
-                counted.directory_reads.load(Ordering::Acquire) - listed,
-                counted.names_folding_count.load(Ordering::Acquire) - folded,
-                kept,
-            )
-        }))
+            .expect("the first commit");
+        for file in gone {
+            std::fs::write(root.join(file), b"two").expect("rewrite file");
+        }
+        stage_working_tree(&fixture, &root).await;
+        for sibling in ["d/e1", "d/e2", "d/e3"] {
+            std::fs::remove_dir_all(root.join(sibling)).expect("the removal on disk");
+        }
+        let listed = counted.directory_reads.load(Ordering::Acquire);
+        let folded = counted.names_folding_count.load(Ordering::Acquire);
+        commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("the commit of the gone files");
+        let current = State::deserialize(
+            fixture.repository.clone(),
+            lore_revision::instance::load_current_anchor_boxed(&fixture.repository)
+                .await
+                .expect("the current revision")
+                .0,
+        )
         .await
-        .expect("the test task");
+        .expect("the revision");
+        let kept: Vec<bool> = {
+            let mut kept = Vec::new();
+            for path in ["d/k.txt", "d/e1", "d/e2", "d/e3"] {
+                kept.push(
+                    current
+                        .find_node_link(fixture.repository.clone(), path)
+                        .await
+                        .is_ok(),
+                );
+            }
+            kept
+        };
+        (
+            counted.directory_reads.load(Ordering::Acquire) - listed,
+            counted.names_folding_count.load(Ordering::Acquire) - folded,
+            kept,
+        )
+    }))
+    .await;
     assert_eq!(
         (listed, folded),
         (2, 0),
@@ -1126,31 +1120,29 @@ async fn a_commit_reads_no_directory_a_file_it_read_shows_held() {
         test_store_create().await.expect("Making test stores");
     let root = dir.to_path_buf();
     let counted = filesystem.clone();
-    let read = runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (fixture, committing) = committing_repository(
-                &root,
-                immutable_store,
-                mutable_store,
-                counted.clone(),
-                Arc::default(),
-            )
-            .await;
-            stage_working_tree(&fixture, &root).await;
-            commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("the first commit");
-            std::fs::remove_file(root.join("d/a.txt")).expect("the removal on disk");
-            std::fs::write(root.join("d/b.txt"), b"two").expect("rewrite file");
-            stage_working_tree(&fixture, &root).await;
-            let before = counted.file_infos();
-            commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("the commit");
-            counted.file_infos() - before
-        }))
-        .await
-        .expect("the test task");
+    let read = in_place(LORE_CONTEXT.scope(execution, async move {
+        let (fixture, committing) = committing_repository(
+            &root,
+            immutable_store,
+            mutable_store,
+            counted.clone(),
+            Arc::default(),
+        )
+        .await;
+        stage_working_tree(&fixture, &root).await;
+        commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("the first commit");
+        std::fs::remove_file(root.join("d/a.txt")).expect("the removal on disk");
+        std::fs::write(root.join("d/b.txt"), b"two").expect("rewrite file");
+        stage_working_tree(&fixture, &root).await;
+        let before = counted.file_infos();
+        commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("the commit");
+        counted.file_infos() - before
+    }))
+    .await;
     assert_eq!(read, 1, "file-information reads of the commit");
 }
 
@@ -1538,79 +1530,77 @@ async fn the_operation_is_told_what_each_file_it_read_was_stored_as_before_the_h
     }
     let filter = Arc::new(filter);
 
-    let (signature, read, sizes) = runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (fixture, committing) = committing_repository(
-                &root,
-                immutable_store,
-                mutable_store,
-                committed,
-                filter.clone(),
-            )
-            .await;
-            stage_working_tree(&fixture, &root).await;
-            commit_staged(&fixture.repository, &fixture.token, test_commit())
-                .await
-                .expect("Committing through the OS filesystem");
+    let (signature, read, sizes) = in_place(LORE_CONTEXT.scope(execution, async move {
+        let (fixture, committing) = committing_repository(
+            &root,
+            immutable_store,
+            mutable_store,
+            committed,
+            filter.clone(),
+        )
+        .await;
+        stage_working_tree(&fixture, &root).await;
+        commit_staged(&fixture.repository, &fixture.token, test_commit())
+            .await
+            .expect("Committing through the OS filesystem");
 
-            std::fs::write(root.join("one.txt"), b"two!").expect("rewrite file");
-            stage_working_tree(&fixture, &root).await;
-            stage_as_merged(&fixture, &["merged.txt", "adopted.txt"]).await;
-            for file in ["excluded.txt", "merged.txt"] {
-                std::fs::write(root.join(file), b"two!").expect("rewrite file");
-            }
-            let sparse = Arc::new(fixture.repository.to_filter_context(filter));
-            LORE_CONTEXT
-                .scope(
-                    crate::helper::forced_execution(),
-                    lore_revision::file::stage::stage(
-                        sparse,
-                        &fixture.token,
-                        LoreArray::from_vec(vec![LoreString::from(&root)]),
-                        lore_revision::stage::StageOptions {
-                            scan: true,
-                            ..Default::default()
-                        },
-                    ),
-                )
+        std::fs::write(root.join("one.txt"), b"two!").expect("rewrite file");
+        stage_working_tree(&fixture, &root).await;
+        stage_as_merged(&fixture, &["merged.txt", "adopted.txt"]).await;
+        for file in ["excluded.txt", "merged.txt"] {
+            std::fs::write(root.join(file), b"two!").expect("rewrite file");
+        }
+        let sparse = Arc::new(fixture.repository.to_filter_context(filter));
+        LORE_CONTEXT
+            .scope(
+                crate::helper::forced_execution(),
+                lore_revision::file::stage::stage(
+                    sparse,
+                    &fixture.token,
+                    LoreArray::from_vec(vec![LoreString::from(&root)]),
+                    lore_revision::stage::StageOptions {
+                        scan: true,
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await
+            .expect("Forced staging of the working tree");
+        let signature = commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("Committing");
+        let state = State::deserialize(committing.clone(), signature)
+            .await
+            .expect("The committed State");
+        let mut read = Vec::new();
+        let mut sizes = Vec::new();
+        for file in ["adopted.txt", "excluded.txt", "merged.txt", "one.txt"] {
+            let node = state
+                .find_node(committing.clone(), file)
                 .await
-                .expect("Forced staging of the working tree");
-            let signature = commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("Committing");
-            let state = State::deserialize(committing.clone(), signature)
-                .await
-                .expect("The committed State");
-            let mut read = Vec::new();
-            let mut sizes = Vec::new();
-            for file in ["adopted.txt", "excluded.txt", "merged.txt", "one.txt"] {
-                let node = state
-                    .find_node(committing.clone(), file)
-                    .await
-                    .expect("The committed file");
-                let content = lore_revision::immutable::read(
-                    committing.clone(),
+                .expect("The committed file");
+            let content = lore_revision::immutable::read(
+                committing.clone(),
+                node.address,
+                None,
+                lore_revision::immutable::read_options_from_repository(&committing),
+            )
+            .await
+            .expect("The committed content");
+            sizes.push((file, node.size, content.len() as u64));
+            if file != "adopted.txt" {
+                read.push((
+                    String::from(file),
                     node.address,
-                    None,
-                    lore_revision::immutable::read_options_from_repository(&committing),
-                )
-                .await
-                .expect("The committed content");
-                sizes.push((file, node.size, content.len() as u64));
-                if file != "adopted.txt" {
-                    read.push((
-                        String::from(file),
-                        node.address,
-                        node.size,
-                        node.mode,
-                        false,
-                    ));
-                }
+                    node.size,
+                    node.mode,
+                    false,
+                ));
             }
-            (signature, read, sizes)
-        }))
-        .await
-        .expect("Test task failed");
+        }
+        (signature, read, sizes)
+    }))
+    .await;
 
     let mut stored = filesystem.stored_calls.lock().clone();
     stored.sort_by(|left, right| left.0.cmp(&right.0));
@@ -1720,44 +1710,42 @@ async fn a_commit_carrying_a_staged_layer_is_refused_on_a_provider_holding_its_s
     let root = dir.to_path_buf();
     let committed = filesystem.clone();
 
-    let (signature, refused, current) = runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (fixture, committing) = committing_repository(
-                &root,
-                immutable_store,
-                mutable_store,
-                committed,
-                Arc::default(),
-            )
-            .await;
-            stage_working_tree(&fixture, &root).await;
-            let signature = commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("Committing");
-
-            std::fs::write(root.join("one.txt"), b"two").expect("rewrite file");
-            stage_working_tree(&fixture, &root).await;
-            lore_revision::util::config::save(
-                &LayerConfig {
-                    layers: vec![Layer {
-                        target_path: String::from("layered"),
-                        repository: RepositoryId::from(uuid::Uuid::now_v7()),
-                        staged: Hash::from([1u8; 32]),
-                        ..Default::default()
-                    }],
-                },
-                layer::layer_config_path(&committing).expect("Layer config path"),
-            )
+    let (signature, refused, current) = in_place(LORE_CONTEXT.scope(execution, async move {
+        let (fixture, committing) = committing_repository(
+            &root,
+            immutable_store,
+            mutable_store,
+            committed,
+            Arc::default(),
+        )
+        .await;
+        stage_working_tree(&fixture, &root).await;
+        let signature = commit_staged(&committing, &fixture.token, test_commit())
             .await
-            .expect("Writing the layer set");
-            let refused = commit_staged(&committing, &fixture.token, test_commit()).await;
-            let (current, _) = lore_revision::instance::load_current_anchor_boxed(&committing)
-                .await
-                .expect("The current anchor");
-            (signature, refused, current)
-        }))
+            .expect("Committing");
+
+        std::fs::write(root.join("one.txt"), b"two").expect("rewrite file");
+        stage_working_tree(&fixture, &root).await;
+        lore_revision::util::config::save(
+            &LayerConfig {
+                layers: vec![Layer {
+                    target_path: String::from("layered"),
+                    repository: RepositoryId::from(uuid::Uuid::now_v7()),
+                    staged: Hash::from([1u8; 32]),
+                    ..Default::default()
+                }],
+            },
+            layer::layer_config_path(&committing).expect("Layer config path"),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Writing the layer set");
+        let refused = commit_staged(&committing, &fixture.token, test_commit()).await;
+        let (current, _) = lore_revision::instance::load_current_anchor_boxed(&committing)
+            .await
+            .expect("The current anchor");
+        (signature, refused, current)
+    }))
+    .await;
 
     assert!(
         matches!(&refused, Err(CommitError::InvalidArguments(error))
@@ -1789,54 +1777,51 @@ async fn a_commit_cut_short_is_held_by_a_provider_holding_its_state_once_complet
     let root = dir.to_path_buf();
     let committed = filesystem.clone();
 
-    let (first, second, third) = runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (fixture, committing) = committing_repository(
-                &root,
-                immutable_store,
-                mutable_store,
-                committed,
-                Arc::default(),
-            )
-            .await;
-            stage_working_tree(&fixture, &root).await;
-            let first = commit_staged(&committing, &fixture.token, test_commit())
+    let (first, second, third) = in_place(LORE_CONTEXT.scope(execution, async move {
+        let (fixture, committing) = committing_repository(
+            &root,
+            immutable_store,
+            mutable_store,
+            committed,
+            Arc::default(),
+        )
+        .await;
+        stage_working_tree(&fixture, &root).await;
+        let first = commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("Committing");
+        std::fs::write(root.join("one.txt"), b"two").expect("rewrite file");
+        stage_working_tree(&fixture, &root).await;
+        let second = commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("Committing");
+        for (function, revision) in [
+            (ANCHOR_COMMITTING, second),
+            (ANCHOR_CURRENT, first),
+            (ANCHOR_STAGED, Hash::default()),
+        ] {
+            let (key, key_type) = anchor_key(committing.salt(), function, committing.instance_id);
+            committing
+                .try_write_mutable_store()
+                .expect("A write handle")
+                .store(committing.id, key, revision, key_type)
                 .await
-                .expect("Committing");
-            std::fs::write(root.join("one.txt"), b"two").expect("rewrite file");
-            stage_working_tree(&fixture, &root).await;
-            let second = commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("Committing");
-            for (function, revision) in [
-                (ANCHOR_COMMITTING, second),
-                (ANCHOR_CURRENT, first),
-                (ANCHOR_STAGED, Hash::default()),
-            ] {
-                let (key, key_type) =
-                    anchor_key(committing.salt(), function, committing.instance_id);
-                committing
-                    .try_write_mutable_store()
-                    .expect("A write handle")
-                    .store(committing.id, key, revision, key_type)
-                    .await
-                    .expect("Storing the anchor");
-            }
+                .expect("Storing the anchor");
+        }
 
-            let completed = commit_staged(&committing, &fixture.token, test_commit()).await;
-            assert!(
-                matches!(completed, Err(CommitError::NothingStaged(_))),
-                "{completed:?}"
-            );
-            std::fs::write(root.join("two.txt"), b"two").expect("write file");
-            stage_working_tree(&fixture, &root).await;
-            let third = commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("Committing over the completed commit");
-            (first, second, third)
-        }))
-        .await
-        .expect("Test task failed");
+        let completed = commit_staged(&committing, &fixture.token, test_commit()).await;
+        assert!(
+            matches!(completed, Err(CommitError::NothingStaged(_))),
+            "{completed:?}"
+        );
+        std::fs::write(root.join("two.txt"), b"two").expect("write file");
+        stage_working_tree(&fixture, &root).await;
+        let third = commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("Committing over the completed commit");
+        (first, second, third)
+    }))
+    .await;
 
     assert_eq!(
         *filesystem.hold_calls.lock(),
@@ -1872,42 +1857,40 @@ async fn commit_then_dry_run(
         test_store_create().await.expect("Making test stores");
     let root = dir.to_path_buf();
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let (fixture, committing) = committing_repository(
-                &root,
-                immutable_store,
-                mutable_store,
-                filesystem,
-                Arc::default(),
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let (fixture, committing) = committing_repository(
+            &root,
+            immutable_store,
+            mutable_store,
+            filesystem,
+            Arc::default(),
+        )
+        .await;
+
+        stage_working_tree(&fixture, &root).await;
+        let signature = commit_staged(&committing, &fixture.token, test_commit())
+            .await
+            .expect("Committing");
+
+        std::fs::write(root.join("one.txt"), b"two").expect("rewrite file");
+        stage_working_tree(&fixture, &root).await;
+        let dry_run = test_execution_with(LoreGlobalArgs {
+            dry_run: 1,
+            ..Default::default()
+        });
+        LORE_CONTEXT
+            .scope(
+                dry_run,
+                commit_staged(&committing, &fixture.token, test_commit()),
             )
-            .await;
-
-            stage_working_tree(&fixture, &root).await;
-            let signature = commit_staged(&committing, &fixture.token, test_commit())
-                .await
-                .expect("Committing");
-
-            std::fs::write(root.join("one.txt"), b"two").expect("rewrite file");
-            stage_working_tree(&fixture, &root).await;
-            let dry_run = test_execution_with(LoreGlobalArgs {
-                dry_run: 1,
-                ..Default::default()
-            });
-            LORE_CONTEXT
-                .scope(
-                    dry_run,
-                    commit_staged(&committing, &fixture.token, test_commit()),
-                )
-                .await
-                .expect("A dry run commits");
-            let (current, _) = lore_revision::instance::load_current_anchor_boxed(&committing)
-                .await
-                .expect("The current anchor");
-            (signature, current)
-        }))
-        .await
-        .expect("Test task failed")
+            .await
+            .expect("A dry run commits");
+        let (current, _) = lore_revision::instance::load_current_anchor_boxed(&committing)
+            .await
+            .expect("The current anchor");
+        (signature, current)
+    }))
+    .await
 }
 
 /// An [`OsFilesystem`] that counts the operations opened on it.

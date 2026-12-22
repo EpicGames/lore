@@ -200,24 +200,20 @@ pub fn in_the_resolve(file: &str) -> bool {
 
 /// Runs `body` on a fresh repository fixture, in the test store's execution context.
 #[allow(dead_code)]
-pub async fn with_fixture<F>(body: impl FnOnce(TestRepository) -> F + Send + 'static)
+pub async fn with_fixture<F>(body: impl FnOnce(TestRepository) -> F)
 where
-    F: std::future::Future<Output = ()> + Send,
+    F: std::future::Future<Output = ()>,
 {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
     let repository_id = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    lore_base::runtime::runtime()
-        .spawn(
-            lore_base::runtime::LORE_CONTEXT.scope(execution, async move {
-                body(test_repository_create(immutable_store, mutable_store, repository_id).await)
-                    .await;
-            }),
-        )
-        .await
-        .expect("Test task failed");
+    in_place(
+        lore_base::runtime::LORE_CONTEXT.scope(execution, async move {
+            body(test_repository_create(immutable_store, mutable_store, repository_id).await).await;
+        }),
+    )
+    .await;
 }
 
 /// For a repository opened for writing, returns the write token `repository` holds.
@@ -1050,15 +1046,20 @@ pub fn forced_execution() -> std::sync::Arc<lore_revision::interface::ExecutionC
     ))
 }
 
-/// Runs `body` inside the execution context a command runs in.
+/// Runs `body` in a command's execution context. Like [`in_place`], it runs `body` in the
+/// caller's task.
 #[allow(dead_code)]
-pub fn in_execution<F: std::future::Future<Output = ()> + Send + 'static>(
+pub fn in_execution<F: std::future::Future<Output = ()>>(
     body: F,
 ) -> impl std::future::Future<Output = ()> {
-    #[allow(clippy::disallowed_methods)]
-    let task = lore_base::runtime::runtime()
-        .spawn(lore_base::runtime::LORE_CONTEXT.scope(setup_test_execution(), body));
-    async move { task.await.expect("Test task failed") }
+    in_place(lore_base::runtime::LORE_CONTEXT.scope(setup_test_execution(), body))
+}
+
+/// Boxes a test's `body` for the caller's task to await. Spawning it would require `Send`
+/// (ADR-00070). The box keeps a large body out of the caller's future.
+#[allow(dead_code)]
+pub fn in_place<F: std::future::Future>(body: F) -> std::pin::Pin<Box<F>> {
+    Box::pin(body)
 }
 
 /// A repository opened as the command line opens it, so a status run finds its branch and

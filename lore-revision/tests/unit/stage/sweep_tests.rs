@@ -5,11 +5,11 @@
 //! staged State an earlier session saved. Without the call the slot stays taken. The fixtures
 //! serve the commits' calls too.
 
-use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::lore::RepositoryId;
 use lore_revision::state::State;
 
+use crate::helper::in_place;
 use crate::helper::stage_paths;
 use crate::helper::test_file_write;
 use crate::helper::test_repository_create;
@@ -27,7 +27,7 @@ pub(crate) use fixture::*;
 async fn a_stage_frees_a_slot_left_in_flight_before_it_saves() {
     let (immutable, mutable, execution) =
         test_store_create().await.expect("Failed to create stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let instance =
             test_repository_create(immutable, mutable, RepositoryId::from(uuid::Uuid::now_v7()))
                 .await;
@@ -51,6 +51,5 @@ async fn a_stage_frees_a_slot_left_in_flight_before_it_saves() {
             "the stage freed slot {leaked} before it saved"
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }

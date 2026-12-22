@@ -40,6 +40,7 @@ use lore_storage::local::immutable_store::LocalImmutableStore;
 
 use crate::fs::fuse::fuse_fixture;
 use crate::fs::fuse::fuse_fixture::RepositoryContextCreationArgsExt;
+use crate::helper::in_place;
 
 /// Builds a `Listing` the way [`Listing::build`] would, minus the async
 /// State walk: sorted by `(name_hash, name bytes)`, one arena, `flags`
@@ -457,7 +458,7 @@ async fn listing_skips_names_with_slash_nul_dot_dotdot_or_over_255_bytes_and_cou
     let (_immutable, mutable, execution) = fuse_fixture::test_store_create()
         .await
         .expect("test store creation must succeed");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory_repository(mutable).await;
         let state = State::new();
 
@@ -494,8 +495,7 @@ async fn listing_skips_names_with_slash_nul_dot_dotdot_or_over_255_bytes_and_cou
         assert_eq!(listing.len(), 1, "the representable child must remain");
         assert_eq!(listing.name(0), b"a.txt");
     }))
-    .await
-    .expect("task failed");
+    .await;
 }
 
 /// A link is listed as a directory marked a link, and its own listing holds nothing: the mount
@@ -505,7 +505,7 @@ async fn a_link_is_listed_as_a_directory_with_an_empty_listing() {
     let (_immutable, mutable, execution) = fuse_fixture::test_store_create()
         .await
         .expect("test store creation must succeed");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory_repository(mutable).await;
         let state = State::new();
 
@@ -542,8 +542,7 @@ async fn a_link_is_listed_as_a_directory_with_an_empty_listing() {
         assert_eq!(linked.len(), 0, "a link's content is not served");
         assert_eq!(linked.dir, link);
     }))
-    .await
-    .expect("task failed");
+    .await;
 }
 
 #[tokio::test]
@@ -599,16 +598,14 @@ async fn root_listing_build_uses_root_node() {
     assert_eq!(listing.name(0), b"only.txt");
 }
 
-// `child_filter` reports a hit through `LoreEvent::send`, which reads the
-// task-local execution context -- absent under a bare `#[tokio::test]` once
-// `fuse_fixture::committed`'s own internal scope has returned. The other
-// tests never trip this because `FilterStates::ROOT` over an unfiltered
-// default `Filter` never actually excludes anything, so `emit` never sends.
-// These three actually exclude something, so they need the same
-// `lore_spawn!(LORE_CONTEXT.scope(...))` wrapping `commit_in_memory.rs` uses.
+// `child_filter` reports a hit through `LoreEvent::send`, which reads the task-local
+// execution context. A bare `#[tokio::test]` lacks that context once `fuse_fixture::committed`'s
+// own internal scope returns. In the other tests, `FilterStates::ROOT` over an unfiltered
+// default `Filter` never excludes anything, so `emit` never sends. These tests do exclude
+// something, so they run in `in_place(LORE_CONTEXT.scope(...))`.
 #[tokio::test]
 async fn view_excluded_children_are_flagged() {
-    lore_spawn!(
+    in_place(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
             let fixture =
                 fuse_fixture::committed(&[("keep.txt", b"k"), ("secret.txt", b"s")]).await;
@@ -649,15 +646,14 @@ async fn view_excluded_children_are_flagged() {
                 0,
                 "keep.txt must not be flagged view-excluded"
             );
-        })
+        }),
     )
-    .await
-    .expect("task failed");
+    .await;
 }
 
 #[tokio::test]
 async fn nested_directory_inherits_filter_state() {
-    lore_spawn!(
+    in_place(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
             let fixture =
                 fuse_fixture::committed(&[("dir/keep.txt", b"k"), ("dir/secret.txt", b"s")]).await;
@@ -706,10 +702,9 @@ async fn nested_directory_inherits_filter_state() {
                      of its own"
                 );
             }
-        })
+        }),
     )
-    .await
-    .expect("task failed");
+    .await;
 }
 
 /// A listing below an excluded directory, built from the directory's entry as a lookup chain
@@ -717,7 +712,7 @@ async fn nested_directory_inherits_filter_state() {
 /// before it lost there and re-includes nothing below, as an ordinary clone's walk leaves it.
 #[tokio::test]
 async fn a_nested_listing_resumes_from_the_line_that_excluded_its_directory() {
-    lore_spawn!(
+    in_place(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
             let fixture = fuse_fixture::committed(&[
                 ("assets/keep.txt", b"k"),
@@ -751,15 +746,14 @@ async fn a_nested_listing_resumes_from_the_line_that_excluded_its_directory() {
                 0,
                 "the view's `assets/plain/` excludes p1.txt, whatever `!assets/**` above it says"
             );
-        })
+        }),
     )
-    .await
-    .expect("task failed");
+    .await;
 }
 
 #[tokio::test]
 async fn view_change_yields_new_listing_cache() {
-    lore_spawn!(
+    in_place(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
             let fixture = fuse_fixture::committed(&[("secret.txt", b"s")]).await;
 
@@ -843,10 +837,9 @@ async fn view_change_yields_new_listing_cache() {
                 ),
                 "view B's cache must hand back view B's listing, independent of cache A"
             );
-        })
+        }),
     )
-    .await
-    .expect("task failed");
+    .await;
 }
 
 #[tokio::test]
@@ -854,7 +847,7 @@ async fn listing_build_skips_discarded_nodes() {
     let (_immutable, mutable, execution) = fuse_fixture::test_store_create()
         .await
         .expect("test store creation must succeed");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory_repository(mutable).await;
         let state = State::new();
 
@@ -895,8 +888,7 @@ async fn listing_build_skips_discarded_nodes() {
         assert_eq!(listing.len(), 1, "the discarded node must not be listed");
         assert_eq!(listing.name(0), b"keep.txt");
     }))
-    .await
-    .expect("task failed");
+    .await;
 }
 
 /// The example view of a virtual instance: `a/b` named, `a/c/file.txt` named, `.bat` files below
@@ -940,7 +932,7 @@ async fn only_a_view_that_excludes_something_leaves_rows_to_decide() {
             "{view:?}"
         );
     }
-    lore_spawn!(
+    in_place(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
             let fixture = fuse_fixture::committed(EXAMPLE_FILES).await;
             for view in EXCLUDING_NOTHING {
@@ -973,10 +965,9 @@ async fn only_a_view_that_excludes_something_leaves_rows_to_decide() {
                     }
                 }
             }
-        })
+        }),
     )
-    .await
-    .expect("task failed");
+    .await;
 }
 
 /// The listing of the directory at `path` under `served`, built from its parent's entries as a
@@ -1052,7 +1043,7 @@ async fn unlisted(served: &Served, listing: &Listing, path: &str) -> Vec<String>
 /// finds it, as no child is flagged view-excluded.
 #[tokio::test]
 async fn the_example_view_leaves_out_of_readdir_what_a_plain_instance_does_not_create() {
-    lore_spawn!(
+    in_place(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
             let fixture = fuse_fixture::committed(EXAMPLE_FILES).await;
             let served = test_served(
@@ -1073,10 +1064,9 @@ async fn the_example_view_leaves_out_of_readdir_what_a_plain_instance_does_not_c
                 "READDIR reads the rows left out from the answers recorded"
             );
             assert!(a.find(b"d").is_some(), "LOOKUP finds a/d");
-        })
+        }),
     )
-    .await
-    .expect("task failed");
+    .await;
 }
 
 /// A listing of a linked state, which a link serves, leaves no row to what lies below it, as a
@@ -1084,7 +1074,7 @@ async fn the_example_view_leaves_out_of_readdir_what_a_plain_instance_does_not_c
 /// state 1 flags none of the rows its listing in the filesystem State leaves to decide.
 #[tokio::test]
 async fn a_listing_of_a_linked_state_leaves_nothing_to_decide() {
-    lore_spawn!(
+    in_place(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
             let fixture = fuse_fixture::committed(EXAMPLE_FILES).await;
             let served = test_served(
@@ -1114,17 +1104,16 @@ async fn a_listing_of_a_linked_state_leaves_nothing_to_decide() {
                 );
                 assert_eq!(a.leaves_any_below(), source == 0, "state {source}");
             }
-        })
+        }),
     )
-    .await
-    .expect("task failed");
+    .await;
 }
 
 /// With no view, and under a view whose rules lie elsewhere, a listing flags no directory to be
 /// decided, so READDIR reads nothing more than the listing.
 #[tokio::test]
 async fn a_view_excluding_nothing_below_a_directory_leaves_nothing_to_decide() {
-    lore_spawn!(
+    in_place(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
             let fixture = fuse_fixture::committed(EXAMPLE_FILES).await;
             for view in [&[][..], &["/elsewhere/"][..]] {
@@ -1142,10 +1131,9 @@ async fn a_view_excluding_nothing_below_a_directory_leaves_nothing_to_decide() {
                     }));
                 }
             }
-        })
+        }),
     )
-    .await
-    .expect("task failed");
+    .await;
 }
 
 /// A decision that finds the State changed records nothing, though READDIR leaves out what it
@@ -1153,7 +1141,7 @@ async fn a_view_excluding_nothing_below_a_directory_leaves_nothing_to_decide() {
 /// the two, and only once forgotten.
 #[tokio::test]
 async fn an_answer_is_recorded_only_while_unchanged_and_kept_until_forgotten() {
-    lore_spawn!(
+    in_place(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
             let fixture = fuse_fixture::committed(EXAMPLE_FILES).await;
             let served = test_served(
@@ -1173,10 +1161,9 @@ async fn an_answer_is_recorded_only_while_unchanged_and_kept_until_forgotten() {
             assert!(a.forget(d_node, d_hash), "a/d's answer is forgotten");
             assert!(!a.forget(d_node, d_hash), "once");
             assert_eq!(a.left_out().err(), Some(Undecided::Unanswered));
-        })
+        }),
     )
-    .await
-    .expect("task failed");
+    .await;
 }
 
 /// A listing served while the default warm-up of a cloned instance loads every node block, one of

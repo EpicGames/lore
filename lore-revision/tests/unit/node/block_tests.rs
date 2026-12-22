@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Address;
 use lore_base::types::CloneHeapAlloc;
 use lore_base::types::Context;
@@ -58,120 +57,117 @@ async fn convert_version_v2_to_v1() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = rand::random::<RepositoryId>();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                Context::from(uuid::Uuid::now_v7()),
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to create repository");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to create repository");
 
-            let repository = Arc::new(RepositoryContext::new(
-                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
-                    .with_path(&path)
-                    .with_id(repository_id),
-            ));
+        let repository = Arc::new(RepositoryContext::new(
+            default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                .with_path(&path)
+                .with_id(repository_id),
+        ));
 
-            let mut block_v2 = NodeBlockDataV2::new_from_heap_zeroed();
+        let mut block_v2 = NodeBlockDataV2::new_from_heap_zeroed();
 
-            block_v2.flags = NodeBlockFlags::Dirty.as_u32();
-            block_v2.version = NodeBlockFormat::NoTimestamp as u32;
-            block_v2.node_count = 4;
+        block_v2.flags = NodeBlockFlags::Dirty.as_u32();
+        block_v2.version = NodeBlockFormat::NoTimestamp as u32;
+        block_v2.node_count = 4;
 
-            block_v2.node[0].child = 1;
+        block_v2.node[0].child = 1;
 
-            block_v2.node[1].flags = (NodeFlagsV2::File | NodeFlagsV2::StagedMergeMine).as_u32();
-            block_v2.node[1].name_offset = 1;
-            block_v2.node[1].name_length = 2;
-            block_v2.node[1].address = rand::random::<Address>();
-            block_v2.node[1].size = 123;
-            block_v2.node[1].name_hash = rand::random();
-            block_v2.node[1].parent = 0;
-            block_v2.node[1].sibling = 2;
+        block_v2.node[1].flags = (NodeFlagsV2::File | NodeFlagsV2::StagedMergeMine).as_u32();
+        block_v2.node[1].name_offset = 1;
+        block_v2.node[1].name_length = 2;
+        block_v2.node[1].address = rand::random::<Address>();
+        block_v2.node[1].size = 123;
+        block_v2.node[1].name_hash = rand::random();
+        block_v2.node[1].parent = 0;
+        block_v2.node[1].sibling = 2;
 
-            block_v2.node[2].flags = NodeFlagsV2::NoFlags.as_u32();
-            block_v2.node[2].name_offset = 2;
-            block_v2.node[2].name_length = 3;
-            block_v2.node[2].address = rand::random::<Address>();
-            block_v2.node[2].size = 234;
-            block_v2.node[2].name_hash = rand::random();
-            block_v2.node[2].parent = 0;
-            block_v2.node[2].sibling = 0;
-            block_v2.node[2].child = 3;
+        block_v2.node[2].flags = NodeFlagsV2::NoFlags.as_u32();
+        block_v2.node[2].name_offset = 2;
+        block_v2.node[2].name_length = 3;
+        block_v2.node[2].address = rand::random::<Address>();
+        block_v2.node[2].size = 234;
+        block_v2.node[2].name_hash = rand::random();
+        block_v2.node[2].parent = 0;
+        block_v2.node[2].sibling = 0;
+        block_v2.node[2].child = 3;
 
-            block_v2.node[3].flags = (NodeFlagsV2::File | NodeFlagsV2::Executable).as_u32();
-            block_v2.node[3].name_offset = 3;
-            block_v2.node[3].name_length = 4;
-            block_v2.node[3].address = rand::random::<Address>();
-            block_v2.node[3].size = 345;
-            block_v2.node[3].name_hash = rand::random();
-            block_v2.node[3].parent = 2;
-            block_v2.node[3].sibling = 0;
-            block_v2.node[3].child = 0;
+        block_v2.node[3].flags = (NodeFlagsV2::File | NodeFlagsV2::Executable).as_u32();
+        block_v2.node[3].name_offset = 3;
+        block_v2.node[3].name_length = 4;
+        block_v2.node[3].address = rand::random::<Address>();
+        block_v2.node[3].size = 345;
+        block_v2.node[3].name_hash = rand::random();
+        block_v2.node[3].parent = 2;
+        block_v2.node[3].sibling = 0;
+        block_v2.node[3].child = 0;
 
-            let block = NodeBlock::convert_block_v2(repository.clone(), block_v2.clone_on_heap())
-                .expect("Failed to convert block");
+        let block = NodeBlock::convert_block_v2(repository.clone(), block_v2.clone_on_heap())
+            .expect("Failed to convert block");
 
-            assert_eq!(block.node[0].child, 1, "Conversion failure");
+        assert_eq!(block.node[0].child, 1, "Conversion failure");
 
+        assert_eq!(
+            block.node[1].flags as u32,
+            (NodeFlags::File | NodeFlags::StagedMergeMine).as_u32(),
+            "Conversion failure"
+        );
+
+        assert_eq!(block.node[2].flags as u32, 0, "Conversion failure");
+
+        assert_eq!(block.node[2].flags as u32, 0, "Conversion failure");
+
+        for i in 1..3 {
             assert_eq!(
-                block.node[1].flags as u32,
-                (NodeFlags::File | NodeFlags::StagedMergeMine).as_u32(),
+                block.node[i].child, block_v2.node[i].child,
                 "Conversion failure"
             );
-
-            assert_eq!(block.node[2].flags as u32, 0, "Conversion failure");
-
-            assert_eq!(block.node[2].flags as u32, 0, "Conversion failure");
-
-            for i in 1..3 {
-                assert_eq!(
-                    block.node[i].child, block_v2.node[i].child,
-                    "Conversion failure"
-                );
-                assert_eq!(
-                    block.node[i].name_offset, block_v2.node[i].name_offset,
-                    "Conversion failure"
-                );
-                assert_eq!(
-                    block.node[i].name_length, block_v2.node[i].name_length,
-                    "Conversion failure"
-                );
-                assert_eq!(
-                    block.node[i].address, block_v2.node[i].address,
-                    "Conversion failure"
-                );
-                assert_eq!(
-                    block.node[i].size, block_v2.node[i].size,
-                    "Conversion failure"
-                );
-                assert_eq!(
-                    block.node[i].name_hash, block_v2.node[i].name_hash,
-                    "Conversion failure"
-                );
-                assert_eq!(
-                    block.node[i].parent, block_v2.node[i].parent,
-                    "Conversion failure"
-                );
-                assert_eq!(
-                    block.node[i].sibling, block_v2.node[i].sibling,
-                    "Conversion failure"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+            assert_eq!(
+                block.node[i].name_offset, block_v2.node[i].name_offset,
+                "Conversion failure"
+            );
+            assert_eq!(
+                block.node[i].name_length, block_v2.node[i].name_length,
+                "Conversion failure"
+            );
+            assert_eq!(
+                block.node[i].address, block_v2.node[i].address,
+                "Conversion failure"
+            );
+            assert_eq!(
+                block.node[i].size, block_v2.node[i].size,
+                "Conversion failure"
+            );
+            assert_eq!(
+                block.node[i].name_hash, block_v2.node[i].name_hash,
+                "Conversion failure"
+            );
+            assert_eq!(
+                block.node[i].parent, block_v2.node[i].parent,
+                "Conversion failure"
+            );
+            assert_eq!(
+                block.node[i].sibling, block_v2.node[i].sibling,
+                "Conversion failure"
+            );
+        }
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -179,74 +175,71 @@ async fn add_delete() {
     let (_immutable_store, _mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let block = NodeBlock::new_zeroed();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let block = NodeBlock::new_zeroed();
 
-            let mut rng = rand::rng();
-            for pass in 0..1000 {
-                let to_add = rng.random_range(1..BLOCK_NODE_COUNT);
-                for _ in 0..to_add {
+        let mut rng = rand::rng();
+        for pass in 0..1000 {
+            let to_add = rng.random_range(1..BLOCK_NODE_COUNT);
+            for _ in 0..to_add {
+                let mut block_writer = block.write_for_tests();
+                let node_index = block_writer.grab_node_unused(0);
+                if node_index == INVALID_NODE {
+                    continue;
+                }
+                let (name_offset, name_length) = {
+                    let node = block_writer.node(node_index as usize);
+                    (node.name_offset, node.name_length)
+                };
+                let random_string: String = rand::rng()
+                    .sample_iter(&Alphanumeric)
+                    .take(rng.random_range(1..16))
+                    .map(char::from)
+                    .collect();
+                let name = format!("{node_index}_{pass}_{random_string}");
+                let (name_offset, name_length) = block_writer
+                    .node_name_store(name.as_str(), name_offset, name_length)
+                    .expect("node_name_store should succeed in test");
+
+                let node = block_writer.node(node_index as usize);
+                node.name_offset = name_offset;
+                node.name_length = name_length;
+            }
+
+            let mut to_delete = rng.random_range(0..block.read().node_count());
+            to_delete = to_delete.saturating_sub(1);
+            if to_delete > 0 {
+                for _ in 0..to_delete {
                     let mut block_writer = block.write_for_tests();
-                    let node_index = block_writer.grab_node_unused(0);
-                    if node_index == INVALID_NODE {
+                    let node_index = rng.random_range(0..block_writer.node_count());
+                    let node = block_writer.node(node_index);
+                    if node.flags & NodeFlags::Discarded != 0 {
                         continue;
                     }
-                    let (name_offset, name_length) = {
-                        let node = block_writer.node(node_index as usize);
-                        (node.name_offset, node.name_length)
-                    };
-                    let random_string: String = rand::rng()
-                        .sample_iter(&Alphanumeric)
-                        .take(rng.random_range(1..16))
-                        .map(char::from)
-                        .collect();
-                    let name = format!("{node_index}_{pass}_{random_string}");
-                    let (name_offset, name_length) = block_writer
-                        .node_name_store(name.as_str(), name_offset, name_length)
-                        .expect("node_name_store should succeed in test");
-
-                    let node = block_writer.node(node_index as usize);
-                    node.name_offset = name_offset;
-                    node.name_length = name_length;
-                }
-
-                let mut to_delete = rng.random_range(0..block.read().node_count());
-                to_delete = to_delete.saturating_sub(1);
-                if to_delete > 0 {
-                    for _ in 0..to_delete {
-                        let mut block_writer = block.write_for_tests();
-                        let node_index = rng.random_range(0..block_writer.node_count());
-                        let node = block_writer.node(node_index);
-                        if node.flags & NodeFlags::Discarded != 0 {
-                            continue;
-                        }
-                        block_writer.discard_node(0, node_index);
-                    }
-                }
-                block.node_name_repack();
-
-                // Loop all nodes and ensure they are correctly named
-                let node_count = block.read().node_count();
-                if node_count > 0 {
-                    for node_index in 0..node_count {
-                        if block.node(node_index).flags & NodeFlags::Discarded != 0 {
-                            continue;
-                        }
-                        let node_name = block
-                            .node_name_ref(NodeBlock::node_id(0, node_index))
-                            .expect("Invalid node name");
-                        let (indexstr, _) = node_name
-                            .split_once('_')
-                            .expect("Node name had unexpected format");
-                        assert_eq!(indexstr, format!("{node_index}").as_str());
-                    }
+                    block_writer.discard_node(0, node_index);
                 }
             }
-        }))
-        .await
-        .expect("Test task failed");
+            block.node_name_repack();
+
+            // Loop all nodes and ensure they are correctly named
+            let node_count = block.read().node_count();
+            if node_count > 0 {
+                for node_index in 0..node_count {
+                    if block.node(node_index).flags & NodeFlags::Discarded != 0 {
+                        continue;
+                    }
+                    let node_name = block
+                        .node_name_ref(NodeBlock::node_id(0, node_index))
+                        .expect("Invalid node name");
+                    let (indexstr, _) = node_name
+                        .split_once('_')
+                        .expect("Node name had unexpected format");
+                    assert_eq!(indexstr, format!("{node_index}").as_str());
+                }
+            }
+        }
+    }))
+    .await;
 }
 
 /// The slots in use `nodes_in_use` gives are those `is_node_in_use` tells of
@@ -443,150 +436,147 @@ async fn roundtrip_serialize_node_block_data_v0() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = rand::random::<RepositoryId>();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                Context::from(uuid::Uuid::now_v7()),
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to create repository");
+
+        let repository = Arc::new(RepositoryContext::new(
+            default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                .with_path(path)
+                .with_id(repository_id),
+        ));
+
+        let mut block_v0 = NodeBlockDataV0::new_from_heap_zeroed();
+        block_v0.node_count = 4;
+
+        // Node 0: root directory with child pointing to node 1
+        block_v0.node[0].child_mtime_node = 1;
+        v0_set_inline_name(&mut block_v0.node[0], "root");
+
+        // Node 1: file node
+        block_v0.node[1].flags = NodeFlags::File.bits();
+        block_v0.node[1].parent = 0;
+        block_v0.node[1].sibling = 2;
+        block_v0.node[1].size = 1024;
+        block_v0.node[1].address = rand::random::<Address>();
+        v0_set_inline_name(&mut block_v0.node[1], "hello.txt");
+
+        // Node 2: subdirectory with a child
+        block_v0.node[2].parent = 0;
+        block_v0.node[2].sibling = 0;
+        block_v0.node[2].child_mtime_node = 3;
+        block_v0.node[2].size = 0;
+        block_v0.node[2].address = rand::random::<Address>();
+        v0_set_inline_name(&mut block_v0.node[2], "subdir");
+
+        // Node 3: file inside subdirectory
+        block_v0.node[3].flags = NodeFlags::File.bits();
+        block_v0.node[3].parent = 2;
+        block_v0.node[3].sibling = 0;
+        block_v0.node[3].size = 2048;
+        block_v0.node[3].address = rand::random::<Address>();
+        v0_set_inline_name(&mut block_v0.node[3], "nested_file.rs");
+
+        // Serialize V0 block to the immutable store
+        let address = block_v0
+            .write_to_immutable(
+                repository.clone(),
+                Context::default(),
+                WriteOptions::default(),
             )
             .await
-            .expect("Failed to create repository");
+            .expect("Failed to write V0 block to immutable store");
 
-            let repository = Arc::new(RepositoryContext::new(
-                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
-                    .with_path(path)
-                    .with_id(repository_id),
-            ));
+        // Deserialize it back via NodeBlock::deserialize which should detect V0 and convert
+        let state = State::new();
+        let deserialized = NodeBlock::deserialize(repository.clone(), &state, address)
+            .await
+            .expect("Failed to deserialize V0 block");
 
-            let mut block_v0 = NodeBlockDataV0::new_from_heap_zeroed();
-            block_v0.node_count = 4;
+        // Verify node count
+        assert_eq!(deserialized.read().node_count(), 4);
 
-            // Node 0: root directory with child pointing to node 1
-            block_v0.node[0].child_mtime_node = 1;
-            v0_set_inline_name(&mut block_v0.node[0], "root");
+        // Verify node 0 (root directory)
+        let node0 = deserialized.node(0);
+        assert_eq!(node0.child, 1);
 
-            // Node 1: file node
-            block_v0.node[1].flags = NodeFlags::File.bits();
-            block_v0.node[1].parent = 0;
-            block_v0.node[1].sibling = 2;
-            block_v0.node[1].size = 1024;
-            block_v0.node[1].address = rand::random::<Address>();
-            v0_set_inline_name(&mut block_v0.node[1], "hello.txt");
+        // Verify node 1 (file)
+        let node1 = deserialized.node(1);
+        assert_eq!(node1.flags & NodeFlags::File, NodeFlags::File.bits());
+        assert_eq!(node1.parent, 0);
+        assert_eq!(node1.sibling, 2);
+        assert_eq!(node1.size, 1024);
+        assert_eq!(node1.address, block_v0.node[1].address);
+        let name1 = deserialized
+            .node_name_clone(1)
+            .expect("Failed to get node 1 name");
+        assert_eq!(name1, "hello.txt");
 
-            // Node 2: subdirectory with a child
-            block_v0.node[2].parent = 0;
-            block_v0.node[2].sibling = 0;
-            block_v0.node[2].child_mtime_node = 3;
-            block_v0.node[2].size = 0;
-            block_v0.node[2].address = rand::random::<Address>();
-            v0_set_inline_name(&mut block_v0.node[2], "subdir");
+        // Verify node 2 (subdirectory)
+        let node2 = deserialized.node(2);
+        assert_eq!(node2.flags & NodeFlags::File, 0);
+        assert_eq!(node2.child, 3);
+        assert_eq!(node2.parent, 0);
+        assert_eq!(node2.sibling, 0);
+        assert_eq!(node2.address, block_v0.node[2].address);
+        let name2 = deserialized
+            .node_name_clone(2)
+            .expect("Failed to get node 2 name");
+        assert_eq!(name2, "subdir");
 
-            // Node 3: file inside subdirectory
-            block_v0.node[3].flags = NodeFlags::File.bits();
-            block_v0.node[3].parent = 2;
-            block_v0.node[3].sibling = 0;
-            block_v0.node[3].size = 2048;
-            block_v0.node[3].address = rand::random::<Address>();
-            v0_set_inline_name(&mut block_v0.node[3], "nested_file.rs");
+        // Verify node 3 (nested file)
+        let node3 = deserialized.node(3);
+        assert_eq!(node3.flags & NodeFlags::File, NodeFlags::File.bits());
+        assert_eq!(node3.parent, 2);
+        assert_eq!(node3.size, 2048);
+        assert_eq!(node3.address, block_v0.node[3].address);
+        let name3 = deserialized
+            .node_name_clone(3)
+            .expect("Failed to get node 3 name");
+        assert_eq!(name3, "nested_file.rs");
 
-            // Serialize V0 block to the immutable store
-            let address = block_v0
-                .write_to_immutable(
-                    repository.clone(),
-                    Context::default(),
-                    WriteOptions::default(),
-                )
-                .await
-                .expect("Failed to write V0 block to immutable store");
-
-            // Deserialize it back via NodeBlock::deserialize which should detect V0 and convert
-            let state = State::new();
-            let deserialized = NodeBlock::deserialize(repository.clone(), &state, address)
-                .await
-                .expect("Failed to deserialize V0 block");
-
-            // Verify node count
-            assert_eq!(deserialized.read().node_count(), 4);
-
-            // Verify node 0 (root directory)
-            let node0 = deserialized.node(0);
-            assert_eq!(node0.child, 1);
-
-            // Verify node 1 (file)
-            let node1 = deserialized.node(1);
-            assert_eq!(node1.flags & NodeFlags::File, NodeFlags::File.bits());
-            assert_eq!(node1.parent, 0);
-            assert_eq!(node1.sibling, 2);
-            assert_eq!(node1.size, 1024);
-            assert_eq!(node1.address, block_v0.node[1].address);
-            let name1 = deserialized
-                .node_name_clone(1)
-                .expect("Failed to get node 1 name");
-            assert_eq!(name1, "hello.txt");
-
-            // Verify node 2 (subdirectory)
-            let node2 = deserialized.node(2);
-            assert_eq!(node2.flags & NodeFlags::File, 0);
-            assert_eq!(node2.child, 3);
-            assert_eq!(node2.parent, 0);
-            assert_eq!(node2.sibling, 0);
-            assert_eq!(node2.address, block_v0.node[2].address);
-            let name2 = deserialized
-                .node_name_clone(2)
-                .expect("Failed to get node 2 name");
-            assert_eq!(name2, "subdir");
-
-            // Verify node 3 (nested file)
-            let node3 = deserialized.node(3);
-            assert_eq!(node3.flags & NodeFlags::File, NodeFlags::File.bits());
-            assert_eq!(node3.parent, 2);
-            assert_eq!(node3.size, 2048);
-            assert_eq!(node3.address, block_v0.node[3].address);
-            let name3 = deserialized
-                .node_name_clone(3)
-                .expect("Failed to get node 3 name");
-            assert_eq!(name3, "nested_file.rs");
-
-            // Verify the deserialized block has V1 (Nametable) format
-            let reader = deserialized.read();
-            assert_eq!(
-                reader.node_block().version,
-                NodeBlockFormat::Nametable as u32
-            );
-            // Dirty flag should be cleared after deserialization
-            assert_eq!(
-                reader.node_block().flags & NodeBlockFlags::Dirty.as_u32(),
-                0
-            );
-            // The conversion leaves the names in memory with nothing stored
-            // to load them from, which is what `State::serialize` relies on:
-            // it sees a deserialized name table, writes it out as its own
-            // object and records the hash here. That is where a v0 block's
-            // inline names move to the current model - and only if the block
-            // is edited, since serialize walks the dirty blocks. An
-            // untouched v0 block stays v0 in the store and is converted
-            // again on every load.
-            assert!(
-                deserialized.is_nametable_deserialized(),
-                "the converted block must carry its name table in memory"
-            );
-            assert!(
-                reader.node_block().name_table.is_zero(),
-                "a converted block has no stored name table until it is serialized"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        // Verify the deserialized block has V1 (Nametable) format
+        let reader = deserialized.read();
+        assert_eq!(
+            reader.node_block().version,
+            NodeBlockFormat::Nametable as u32
+        );
+        // Dirty flag should be cleared after deserialization
+        assert_eq!(
+            reader.node_block().flags & NodeBlockFlags::Dirty.as_u32(),
+            0
+        );
+        // The conversion leaves the names in memory with nothing stored
+        // to load them from, which is what `State::serialize` relies on:
+        // it sees a deserialized name table, writes it out as its own
+        // object and records the hash here. That is where a v0 block's
+        // inline names move to the current model - and only if the block
+        // is edited, since serialize walks the dirty blocks. An
+        // untouched v0 block stays v0 in the store and is converted
+        // again on every load.
+        assert!(
+            deserialized.is_nametable_deserialized(),
+            "the converted block must carry its name table in memory"
+        );
+        assert!(
+            reader.node_block().name_table.is_zero(),
+            "a converted block has no stored name table until it is serialized"
+        );
+    }))
+    .await;
 }
 
 /// A v0 record whose inline name length runs past the 43 bytes its name holds is refused,
@@ -596,32 +586,28 @@ async fn a_v0_inline_name_longer_than_its_record_is_refused() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let repository = Arc::new(RepositoryContext::new(default_repository_creation_args(
-                immutable_store,
-                mutable_store,
-            )));
-            let state = State::new();
-            let mut refused = Vec::new();
-            for length in [NODE_NAME_LIMIT + 1, 100] {
-                let mut block_v0 = NodeBlockDataV0::new_from_heap_zeroed();
-                block_v0.node_count = 2;
-                block_v0.node[1].flags = NodeFlags::File.bits();
-                block_v0.node[1].name_string[NODE_NAME_LIMIT] = length as u8;
-                let converted =
-                    NodeBlock::convert_block_v0(repository.clone(), &state, block_v0).await;
-                refused.push(converted.is_err_and(|error| error.is_internal()));
-            }
-            assert_eq!(
-                refused,
-                [true, true],
-                "inline name lengths of 44 and 100 are refused"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository = Arc::new(RepositoryContext::new(default_repository_creation_args(
+            immutable_store,
+            mutable_store,
+        )));
+        let state = State::new();
+        let mut refused = Vec::new();
+        for length in [NODE_NAME_LIMIT + 1, 100] {
+            let mut block_v0 = NodeBlockDataV0::new_from_heap_zeroed();
+            block_v0.node_count = 2;
+            block_v0.node[1].flags = NodeFlags::File.bits();
+            block_v0.node[1].name_string[NODE_NAME_LIMIT] = length as u8;
+            let converted = NodeBlock::convert_block_v0(repository.clone(), &state, block_v0).await;
+            refused.push(converted.is_err_and(|error| error.is_internal()));
+        }
+        assert_eq!(
+            refused,
+            [true, true],
+            "inline name lengths of 44 and 100 are refused"
+        );
+    }))
+    .await;
 }
 
 /// Names no writer may store. `node_name_store` is the enforcement point, so
@@ -787,150 +773,147 @@ async fn roundtrip_serialize_node_block_data_v2() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = rand::random::<RepositoryId>();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                Context::from(uuid::Uuid::now_v7()),
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to create repository");
+
+        let repository = Arc::new(RepositoryContext::new(
+            default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                .with_path(&path)
+                .with_id(repository_id),
+        ));
+
+        let mut block_v2 = NodeBlockDataV2::new_from_heap_zeroed();
+        block_v2.flags = NodeBlockFlags::Dirty.as_u32();
+        block_v2.version = NodeBlockFormat::NoTimestamp as u32;
+        block_v2.node_count = 4;
+
+        // Node 0: root directory
+        block_v2.node[0].child = 1;
+        block_v2.node[0].name_hash = hash_string("root");
+
+        // Node 1: file with StagedMergeMine flag
+        block_v2.node[1].flags = (NodeFlagsV2::File | NodeFlagsV2::StagedMergeMine).as_u32();
+        block_v2.node[1].name_offset = 10;
+        block_v2.node[1].name_length = 5;
+        block_v2.node[1].address = rand::random::<Address>();
+        block_v2.node[1].size = 512;
+        block_v2.node[1].name_hash = rand::random();
+        block_v2.node[1].parent = 0;
+        block_v2.node[1].sibling = 2;
+
+        // Node 2: subdirectory
+        block_v2.node[2].flags = NodeFlagsV2::NoFlags.as_u32();
+        block_v2.node[2].name_offset = 20;
+        block_v2.node[2].name_length = 6;
+        block_v2.node[2].address = rand::random::<Address>();
+        block_v2.node[2].size = 0;
+        block_v2.node[2].name_hash = rand::random();
+        block_v2.node[2].parent = 0;
+        block_v2.node[2].sibling = 0;
+        block_v2.node[2].child = 3;
+
+        // Node 3: executable file
+        block_v2.node[3].flags = (NodeFlagsV2::File | NodeFlagsV2::Executable).as_u32();
+        block_v2.node[3].name_offset = 30;
+        block_v2.node[3].name_length = 7;
+        block_v2.node[3].address = rand::random::<Address>();
+        block_v2.node[3].size = 4096;
+        block_v2.node[3].name_hash = rand::random();
+        block_v2.node[3].parent = 2;
+        block_v2.node[3].sibling = 0;
+        block_v2.node[3].child = 0;
+
+        // Serialize V2 block to the immutable store
+        let address = block_v2
+            .write_to_immutable(
+                repository.clone(),
+                Context::default(),
+                WriteOptions::default(),
             )
             .await
-            .expect("Failed to create repository");
+            .expect("Failed to write V2 block to immutable store");
 
-            let repository = Arc::new(RepositoryContext::new(
-                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
-                    .with_path(&path)
-                    .with_id(repository_id),
-            ));
+        // Deserialize it back via NodeBlock::deserialize which should detect V2 and convert
+        let state = State::new();
+        let deserialized = NodeBlock::deserialize(repository.clone(), &state, address)
+            .await
+            .expect("Failed to deserialize V2 block");
 
-            let mut block_v2 = NodeBlockDataV2::new_from_heap_zeroed();
-            block_v2.flags = NodeBlockFlags::Dirty.as_u32();
-            block_v2.version = NodeBlockFormat::NoTimestamp as u32;
-            block_v2.node_count = 4;
+        // Verify node count
+        assert_eq!(deserialized.read().node_count(), 4);
 
-            // Node 0: root directory
-            block_v2.node[0].child = 1;
-            block_v2.node[0].name_hash = hash_string("root");
+        // Verify node 0 (root directory)
+        let node0 = deserialized.node(0);
+        assert_eq!(node0.child, 1);
 
-            // Node 1: file with StagedMergeMine flag
-            block_v2.node[1].flags = (NodeFlagsV2::File | NodeFlagsV2::StagedMergeMine).as_u32();
-            block_v2.node[1].name_offset = 10;
-            block_v2.node[1].name_length = 5;
-            block_v2.node[1].address = rand::random::<Address>();
-            block_v2.node[1].size = 512;
-            block_v2.node[1].name_hash = rand::random();
-            block_v2.node[1].parent = 0;
-            block_v2.node[1].sibling = 2;
+        // Verify node 1 (file with staged flags)
+        let node1 = deserialized.node(1);
+        assert_eq!(
+            node1.flags & NodeFlags::File,
+            NodeFlags::File.bits(),
+            "File flag not preserved"
+        );
+        assert_eq!(
+            node1.flags as u32,
+            (NodeFlags::File | NodeFlags::StagedMergeMine).as_u32(),
+            "StagedMergeMine flag not converted correctly"
+        );
+        assert_eq!(node1.parent, block_v2.node[1].parent);
+        assert_eq!(node1.sibling, block_v2.node[1].sibling);
+        assert_eq!(node1.size, block_v2.node[1].size);
+        assert_eq!(node1.address, block_v2.node[1].address);
+        assert_eq!(node1.name_offset, block_v2.node[1].name_offset);
+        assert_eq!(node1.name_length, block_v2.node[1].name_length);
+        assert_eq!(node1.name_hash, block_v2.node[1].name_hash);
 
-            // Node 2: subdirectory
-            block_v2.node[2].flags = NodeFlagsV2::NoFlags.as_u32();
-            block_v2.node[2].name_offset = 20;
-            block_v2.node[2].name_length = 6;
-            block_v2.node[2].address = rand::random::<Address>();
-            block_v2.node[2].size = 0;
-            block_v2.node[2].name_hash = rand::random();
-            block_v2.node[2].parent = 0;
-            block_v2.node[2].sibling = 0;
-            block_v2.node[2].child = 3;
+        // Verify node 2 (directory, no flags)
+        let node2 = deserialized.node(2);
+        assert_eq!(node2.flags as u32, 0, "Directory should have no flags");
+        assert_eq!(node2.child, 3);
+        assert_eq!(node2.parent, block_v2.node[2].parent);
+        assert_eq!(node2.sibling, block_v2.node[2].sibling);
+        assert_eq!(node2.address, block_v2.node[2].address);
 
-            // Node 3: executable file
-            block_v2.node[3].flags = (NodeFlagsV2::File | NodeFlagsV2::Executable).as_u32();
-            block_v2.node[3].name_offset = 30;
-            block_v2.node[3].name_length = 7;
-            block_v2.node[3].address = rand::random::<Address>();
-            block_v2.node[3].size = 4096;
-            block_v2.node[3].name_hash = rand::random();
-            block_v2.node[3].parent = 2;
-            block_v2.node[3].sibling = 0;
-            block_v2.node[3].child = 0;
+        // Verify node 3 (executable file)
+        let node3 = deserialized.node(3);
+        assert_eq!(
+            node3.flags & NodeFlags::File,
+            NodeFlags::File.bits(),
+            "File flag not preserved on executable node"
+        );
+        // Executable flag is stored in mode field after V2->V1 conversion
+        assert_eq!(node3.mode & 0b1, 1, "Executable bit not set in mode");
+        assert_eq!(node3.parent, block_v2.node[3].parent);
+        assert_eq!(node3.size, block_v2.node[3].size);
+        assert_eq!(node3.address, block_v2.node[3].address);
 
-            // Serialize V2 block to the immutable store
-            let address = block_v2
-                .write_to_immutable(
-                    repository.clone(),
-                    Context::default(),
-                    WriteOptions::default(),
-                )
-                .await
-                .expect("Failed to write V2 block to immutable store");
-
-            // Deserialize it back via NodeBlock::deserialize which should detect V2 and convert
-            let state = State::new();
-            let deserialized = NodeBlock::deserialize(repository.clone(), &state, address)
-                .await
-                .expect("Failed to deserialize V2 block");
-
-            // Verify node count
-            assert_eq!(deserialized.read().node_count(), 4);
-
-            // Verify node 0 (root directory)
-            let node0 = deserialized.node(0);
-            assert_eq!(node0.child, 1);
-
-            // Verify node 1 (file with staged flags)
-            let node1 = deserialized.node(1);
-            assert_eq!(
-                node1.flags & NodeFlags::File,
-                NodeFlags::File.bits(),
-                "File flag not preserved"
-            );
-            assert_eq!(
-                node1.flags as u32,
-                (NodeFlags::File | NodeFlags::StagedMergeMine).as_u32(),
-                "StagedMergeMine flag not converted correctly"
-            );
-            assert_eq!(node1.parent, block_v2.node[1].parent);
-            assert_eq!(node1.sibling, block_v2.node[1].sibling);
-            assert_eq!(node1.size, block_v2.node[1].size);
-            assert_eq!(node1.address, block_v2.node[1].address);
-            assert_eq!(node1.name_offset, block_v2.node[1].name_offset);
-            assert_eq!(node1.name_length, block_v2.node[1].name_length);
-            assert_eq!(node1.name_hash, block_v2.node[1].name_hash);
-
-            // Verify node 2 (directory, no flags)
-            let node2 = deserialized.node(2);
-            assert_eq!(node2.flags as u32, 0, "Directory should have no flags");
-            assert_eq!(node2.child, 3);
-            assert_eq!(node2.parent, block_v2.node[2].parent);
-            assert_eq!(node2.sibling, block_v2.node[2].sibling);
-            assert_eq!(node2.address, block_v2.node[2].address);
-
-            // Verify node 3 (executable file)
-            let node3 = deserialized.node(3);
-            assert_eq!(
-                node3.flags & NodeFlags::File,
-                NodeFlags::File.bits(),
-                "File flag not preserved on executable node"
-            );
-            // Executable flag is stored in mode field after V2->V1 conversion
-            assert_eq!(node3.mode & 0b1, 1, "Executable bit not set in mode");
-            assert_eq!(node3.parent, block_v2.node[3].parent);
-            assert_eq!(node3.size, block_v2.node[3].size);
-            assert_eq!(node3.address, block_v2.node[3].address);
-
-            // Verify the deserialized block has V1 (Nametable) format
-            let reader = deserialized.read();
-            assert_eq!(
-                reader.node_block().version,
-                NodeBlockFormat::Nametable as u32
-            );
-            // Dirty flag should be cleared after deserialization
-            assert_eq!(
-                reader.node_block().flags & NodeBlockFlags::Dirty.as_u32(),
-                0
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        // Verify the deserialized block has V1 (Nametable) format
+        let reader = deserialized.read();
+        assert_eq!(
+            reader.node_block().version,
+            NodeBlockFormat::Nametable as u32
+        );
+        // Dirty flag should be cleared after deserialization
+        assert_eq!(
+            reader.node_block().flags & NodeBlockFlags::Dirty.as_u32(),
+            0
+        );
+    }))
+    .await;
 }
 
 // ------------------------------------------------------------------

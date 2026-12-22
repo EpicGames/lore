@@ -492,7 +492,6 @@ fn metadata_remove_key_then_re_add() {
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_revision::dependency::load_dependency_data;
 use lore_revision::dependency::store_dependency_data;
 use lore_revision::node::Node;
@@ -568,236 +567,218 @@ async fn setup_test_state() -> (Arc<RepositoryContext>, Arc<State>, u32, u32, u3
 async fn load_empty_returns_empty_data() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, _, _) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, _, _) = setup_test_state().await;
 
-            let data = load_dependency_data(repository, &state, node_a, DEPENDENCIES_KEY).await;
-            let data = data.expect("load_dependency_data");
-            assert!(data.is_empty());
-        }))
-        .await
-        .expect("test task");
+        let data = load_dependency_data(repository, &state, node_a, DEPENDENCIES_KEY).await;
+        let data = data.expect("load_dependency_data");
+        assert!(data.is_empty());
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn store_and_load_inline() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
 
-            // Store a small dependency data (will be inline)
-            let mut data = DependencyData::new();
-            data.add(node_b, &["build"]);
-            data.add(node_c, &["test"]);
+        // Store a small dependency data (will be inline)
+        let mut data = DependencyData::new();
+        data.add(node_b, &["build"]);
+        data.add(node_c, &["test"]);
 
-            store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
-                .await
-                .expect("store");
+        store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
+            .await
+            .expect("store");
 
-            // Load it back and verify
-            let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
-                .await
-                .expect("load");
-            assert_eq!(loaded.len(), 2);
-            assert!(loaded.contains(node_b));
-            assert!(loaded.contains(node_c));
-            assert!(loaded.contains_tag(node_b, "build"));
-            assert!(loaded.contains_tag(node_c, "test"));
-        }))
-        .await
-        .expect("test task");
+        // Load it back and verify
+        let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
+            .await
+            .expect("load");
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(node_b));
+        assert!(loaded.contains(node_c));
+        assert!(loaded.contains_tag(node_b, "build"));
+        assert!(loaded.contains_tag(node_c, "test"));
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn store_and_load_indirect() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, _, _) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, _, _) = setup_test_state().await;
 
-            // Build a large dependency data that exceeds the inline threshold
-            let mut data = DependencyData::new();
-            for i in 0..1100u32 {
-                data.add(i, &[]);
-            }
-            assert!(data.serialize().len() > DEPENDENCY_INLINE_THRESHOLD);
+        // Build a large dependency data that exceeds the inline threshold
+        let mut data = DependencyData::new();
+        for i in 0..1100u32 {
+            data.add(i, &[]);
+        }
+        assert!(data.serialize().len() > DEPENDENCY_INLINE_THRESHOLD);
 
-            store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
-                .await
-                .expect("store indirect");
+        store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
+            .await
+            .expect("store indirect");
 
-            // Load it back and verify
-            let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
-                .await
-                .expect("load indirect");
-            assert_eq!(loaded.len(), 1100);
-            assert!(loaded.contains(0));
-            assert!(loaded.contains(1099));
-        }))
-        .await
-        .expect("test task");
+        // Load it back and verify
+        let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
+            .await
+            .expect("load indirect");
+        assert_eq!(loaded.len(), 1100);
+        assert!(loaded.contains(0));
+        assert!(loaded.contains(1099));
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn store_empty_removes_key() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, node_b, _) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, node_b, _) = setup_test_state().await;
 
-            // Store some dependencies
-            let mut data = DependencyData::new();
-            data.add(node_b, &["tag"]);
-            store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
-                .await
-                .expect("store");
+        // Store some dependencies
+        let mut data = DependencyData::new();
+        data.add(node_b, &["tag"]);
+        store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
+            .await
+            .expect("store");
 
-            // Verify it's stored
-            let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
-                .await
-                .expect("load");
-            assert_eq!(loaded.len(), 1);
+        // Verify it's stored
+        let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
+            .await
+            .expect("load");
+        assert_eq!(loaded.len(), 1);
 
-            // Store empty data to remove the key
-            let empty = DependencyData::new();
-            store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &empty)
-                .await
-                .expect("store empty");
+        // Store empty data to remove the key
+        let empty = DependencyData::new();
+        store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &empty)
+            .await
+            .expect("store empty");
 
-            // Should load as empty
-            let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
-                .await
-                .expect("load after remove");
-            assert!(loaded.is_empty());
-        }))
-        .await
-        .expect("test task");
+        // Should load as empty
+        let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
+            .await
+            .expect("load after remove");
+        assert!(loaded.is_empty());
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn store_forward_and_backward_independently() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, node_b, _) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, node_b, _) = setup_test_state().await;
 
-            // Store forward dep: A depends on B
-            let mut forward = DependencyData::new();
-            forward.add(node_b, &["build"]);
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_a,
-                DEPENDENCIES_KEY,
-                &forward,
-            )
-            .await
-            .expect("store forward");
-
-            // Store back-ref: B is depended on by A
-            let mut backward = DependencyData::new();
-            backward.add(node_a, &["build"]);
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_b,
-                DEPENDENTS_KEY,
-                &backward,
-            )
-            .await
-            .expect("store backward");
-
-            // Verify both independently
-            let fwd = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
-                .await
-                .expect("load forward");
-            assert!(fwd.contains_tag(node_b, "build"));
-
-            let bwd = load_dependency_data(repository.clone(), &state, node_b, DEPENDENTS_KEY)
-                .await
-                .expect("load backward");
-            assert!(bwd.contains_tag(node_a, "build"));
-
-            // Forward deps key on B should be empty
-            let fwd_b = load_dependency_data(repository.clone(), &state, node_b, DEPENDENCIES_KEY)
-                .await
-                .expect("load B forward");
-            assert!(fwd_b.is_empty());
-        }))
+        // Store forward dep: A depends on B
+        let mut forward = DependencyData::new();
+        forward.add(node_b, &["build"]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_a,
+            DEPENDENCIES_KEY,
+            &forward,
+        )
         .await
-        .expect("test task");
+        .expect("store forward");
+
+        // Store back-ref: B is depended on by A
+        let mut backward = DependencyData::new();
+        backward.add(node_a, &["build"]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_b,
+            DEPENDENTS_KEY,
+            &backward,
+        )
+        .await
+        .expect("store backward");
+
+        // Verify both independently
+        let fwd = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
+            .await
+            .expect("load forward");
+        assert!(fwd.contains_tag(node_b, "build"));
+
+        let bwd = load_dependency_data(repository.clone(), &state, node_b, DEPENDENTS_KEY)
+            .await
+            .expect("load backward");
+        assert!(bwd.contains_tag(node_a, "build"));
+
+        // Forward deps key on B should be empty
+        let fwd_b = load_dependency_data(repository.clone(), &state, node_b, DEPENDENCIES_KEY)
+            .await
+            .expect("load B forward");
+        assert!(fwd_b.is_empty());
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn inline_to_indirect_transition() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, _, _) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, _, _) = setup_test_state().await;
 
-            // Start with a small (inline) dependency set
-            let mut data = DependencyData::new();
-            for i in 0..10u32 {
-                data.add(i, &[]);
-            }
-            assert!(data.serialize().len() <= DEPENDENCY_INLINE_THRESHOLD);
+        // Start with a small (inline) dependency set
+        let mut data = DependencyData::new();
+        for i in 0..10u32 {
+            data.add(i, &[]);
+        }
+        assert!(data.serialize().len() <= DEPENDENCY_INLINE_THRESHOLD);
 
-            store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
-                .await
-                .expect("store inline");
-
-            // Grow to exceed threshold (indirect)
-            for i in 10..1100u32 {
-                data.add(i, &[]);
-            }
-            assert!(data.serialize().len() > DEPENDENCY_INLINE_THRESHOLD);
-
-            store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
-                .await
-                .expect("store indirect");
-
-            let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
-                .await
-                .expect("load after transition to indirect");
-            assert_eq!(loaded.len(), 1100);
-
-            // Shrink back below threshold (back to inline)
-            let mut small_data = DependencyData::new();
-            for i in 0..5u32 {
-                small_data.add(i, &[]);
-            }
-            assert!(small_data.serialize().len() <= DEPENDENCY_INLINE_THRESHOLD);
-
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_a,
-                DEPENDENCIES_KEY,
-                &small_data,
-            )
+        store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
             .await
-            .expect("store back to inline");
+            .expect("store inline");
 
-            let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
-                .await
-                .expect("load after transition back to inline");
-            assert_eq!(loaded.len(), 5);
-        }))
+        // Grow to exceed threshold (indirect)
+        for i in 10..1100u32 {
+            data.add(i, &[]);
+        }
+        assert!(data.serialize().len() > DEPENDENCY_INLINE_THRESHOLD);
+
+        store_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY, &data)
+            .await
+            .expect("store indirect");
+
+        let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
+            .await
+            .expect("load after transition to indirect");
+        assert_eq!(loaded.len(), 1100);
+
+        // Shrink back below threshold (back to inline)
+        let mut small_data = DependencyData::new();
+        for i in 0..5u32 {
+            small_data.add(i, &[]);
+        }
+        assert!(small_data.serialize().len() <= DEPENDENCY_INLINE_THRESHOLD);
+
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_a,
+            DEPENDENCIES_KEY,
+            &small_data,
+        )
         .await
-        .expect("test task");
+        .expect("store back to inline");
+
+        let loaded = load_dependency_data(repository.clone(), &state, node_a, DEPENDENCIES_KEY)
+            .await
+            .expect("load after transition back to inline");
+        assert_eq!(loaded.len(), 5);
+    }))
+    .await;
 }
 
 // =========================================================================
@@ -812,330 +793,312 @@ use lore_revision::dependency::resolve::transitive_closure;
 async fn resolve_nonexistent_path_returns_file_not_found() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, _, _, _) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, _, _, _) = setup_test_state().await;
 
-            let result = resolve_dependency_file_set(
-                repository,
-                state,
-                &["nonexistent/path".to_string()],
-                &[],
-                false,
-                0,
-            )
-            .await;
+        let result = resolve_dependency_file_set(
+            repository,
+            state,
+            &["nonexistent/path".to_string()],
+            &[],
+            false,
+            0,
+        )
+        .await;
 
-            assert!(result.is_err());
-            assert!(
-                result.unwrap_err().is_file_not_found(),
-                "expected FileNotFound for a path absent from the state"
-            );
-        }))
-        .await
-        .expect("test task");
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().is_file_not_found(),
+            "expected FileNotFound for a path absent from the state"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn cycle_detection_self_dependency() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, _, _) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, _, _) = setup_test_state().await;
 
-            let result = check_cycle(
-                repository.clone(),
-                state.clone(),
-                node_a,
-                &[node_a],
-                DEPENDENCIES_KEY,
-            )
-            .await;
-            assert!(result.is_err());
-            assert!(result.unwrap_err().is_invalid_arguments());
-        }))
-        .await
-        .expect("test task");
+        let result = check_cycle(
+            repository.clone(),
+            state.clone(),
+            node_a,
+            &[node_a],
+            DEPENDENCIES_KEY,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().is_invalid_arguments());
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn cycle_detection_transitive() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
 
-            // A -> B
-            let mut data_a = DependencyData::new();
-            data_a.add(node_b, &[]);
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_a,
-                DEPENDENCIES_KEY,
-                &data_a,
-            )
-            .await
-            .expect("store A->B");
-
-            // B -> C
-            let mut data_b = DependencyData::new();
-            data_b.add(node_c, &[]);
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_b,
-                DEPENDENCIES_KEY,
-                &data_b,
-            )
-            .await
-            .expect("store B->C");
-
-            // Now check if C -> A would create a cycle
-            let result = check_cycle(
-                repository.clone(),
-                state.clone(),
-                node_c,
-                &[node_a],
-                DEPENDENCIES_KEY,
-            )
-            .await;
-            assert!(
-                result.as_ref().is_err_and(|e| e.is_invalid_arguments()),
-                "C -> A should form a cycle via A -> B -> C"
-            );
-
-            // But A -> C should not create a cycle (it's already reachable, not circular)
-            // Actually A -> C doesn't create a cycle since C doesn't reach A
-            let result = check_cycle(
-                repository.clone(),
-                state.clone(),
-                node_a,
-                &[node_c],
-                DEPENDENCIES_KEY,
-            )
-            .await;
-            assert!(result.is_ok(), "A -> C should not form a cycle");
-        }))
+        // A -> B
+        let mut data_a = DependencyData::new();
+        data_a.add(node_b, &[]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_a,
+            DEPENDENCIES_KEY,
+            &data_a,
+        )
         .await
-        .expect("test task");
+        .expect("store A->B");
+
+        // B -> C
+        let mut data_b = DependencyData::new();
+        data_b.add(node_c, &[]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_b,
+            DEPENDENCIES_KEY,
+            &data_b,
+        )
+        .await
+        .expect("store B->C");
+
+        // Now check if C -> A would create a cycle
+        let result = check_cycle(
+            repository.clone(),
+            state.clone(),
+            node_c,
+            &[node_a],
+            DEPENDENCIES_KEY,
+        )
+        .await;
+        assert!(
+            result.as_ref().is_err_and(|e| e.is_invalid_arguments()),
+            "C -> A should form a cycle via A -> B -> C"
+        );
+
+        // But A -> C should not create a cycle (it's already reachable, not circular)
+        // Actually A -> C doesn't create a cycle since C doesn't reach A
+        let result = check_cycle(
+            repository.clone(),
+            state.clone(),
+            node_a,
+            &[node_c],
+            DEPENDENCIES_KEY,
+        )
+        .await;
+        assert!(result.is_ok(), "A -> C should not form a cycle");
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn transitive_closure_diamond() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
 
-            // Create a diamond: A -> B, A -> C, B -> D, C -> D
-            // We'll use node IDs directly for D
-            let node_d = state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    Node {
-                        name_hash: hash_string("file_d"),
-                        ..Default::default()
-                    },
-                    "file_d",
-                )
-                .await
-                .expect("add node_d");
-
-            // A -> B, A -> C
-            let mut data_a = DependencyData::new();
-            data_a.add(node_b, &[]);
-            data_a.add(node_c, &[]);
-            store_dependency_data(
+        // Create a diamond: A -> B, A -> C, B -> D, C -> D
+        // We'll use node IDs directly for D
+        let node_d = state
+            .node_add(
                 repository.clone(),
-                &state,
-                node_a,
-                DEPENDENCIES_KEY,
-                &data_a,
+                ROOT_NODE,
+                Node {
+                    name_hash: hash_string("file_d"),
+                    ..Default::default()
+                },
+                "file_d",
             )
             .await
-            .expect("store A deps");
+            .expect("add node_d");
 
-            // B -> D
-            let mut data_b = DependencyData::new();
-            data_b.add(node_d, &[]);
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_b,
-                DEPENDENCIES_KEY,
-                &data_b,
-            )
-            .await
-            .expect("store B deps");
-
-            // C -> D
-            let mut data_c = DependencyData::new();
-            data_c.add(node_d, &[]);
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_c,
-                DEPENDENCIES_KEY,
-                &data_c,
-            )
-            .await
-            .expect("store C deps");
-
-            // Transitive closure from A should include B, C, D
-            let reachable = transitive_closure(
-                repository.clone(),
-                state.clone(),
-                &[node_a],
-                DEPENDENCIES_KEY,
-                &[],
-                0,
-                false,
-            )
-            .await
-            .expect("transitive closure");
-
-            assert!(reachable.contains(&node_b));
-            assert!(reachable.contains(&node_c));
-            assert!(reachable.contains(&node_d));
-            assert!(!reachable.contains(&node_a)); // root not included unless it's a target
-            assert_eq!(reachable.len(), 3);
-        }))
+        // A -> B, A -> C
+        let mut data_a = DependencyData::new();
+        data_a.add(node_b, &[]);
+        data_a.add(node_c, &[]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_a,
+            DEPENDENCIES_KEY,
+            &data_a,
+        )
         .await
-        .expect("test task");
+        .expect("store A deps");
+
+        // B -> D
+        let mut data_b = DependencyData::new();
+        data_b.add(node_d, &[]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_b,
+            DEPENDENCIES_KEY,
+            &data_b,
+        )
+        .await
+        .expect("store B deps");
+
+        // C -> D
+        let mut data_c = DependencyData::new();
+        data_c.add(node_d, &[]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_c,
+            DEPENDENCIES_KEY,
+            &data_c,
+        )
+        .await
+        .expect("store C deps");
+
+        // Transitive closure from A should include B, C, D
+        let reachable = transitive_closure(
+            repository.clone(),
+            state.clone(),
+            &[node_a],
+            DEPENDENCIES_KEY,
+            &[],
+            0,
+            false,
+        )
+        .await
+        .expect("transitive closure");
+
+        assert!(reachable.contains(&node_b));
+        assert!(reachable.contains(&node_c));
+        assert!(reachable.contains(&node_d));
+        assert!(!reachable.contains(&node_a)); // root not included unless it's a target
+        assert_eq!(reachable.len(), 3);
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn transitive_closure_with_depth_limit() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
 
-            // Chain: A -> B -> C
-            let mut data_a = DependencyData::new();
-            data_a.add(node_b, &[]);
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_a,
-                DEPENDENCIES_KEY,
-                &data_a,
-            )
-            .await
-            .expect("store A->B");
-
-            let mut data_b = DependencyData::new();
-            data_b.add(node_c, &[]);
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_b,
-                DEPENDENCIES_KEY,
-                &data_b,
-            )
-            .await
-            .expect("store B->C");
-
-            // Depth limit 1: only direct deps from A
-            let reachable = transitive_closure(
-                repository.clone(),
-                state.clone(),
-                &[node_a],
-                DEPENDENCIES_KEY,
-                &[],
-                1,
-                false,
-            )
-            .await
-            .expect("depth 1");
-            assert!(reachable.contains(&node_b));
-            assert!(!reachable.contains(&node_c));
-
-            // Depth limit 2: includes transitive
-            let reachable = transitive_closure(
-                repository.clone(),
-                state.clone(),
-                &[node_a],
-                DEPENDENCIES_KEY,
-                &[],
-                2,
-                false,
-            )
-            .await
-            .expect("depth 2");
-            assert!(reachable.contains(&node_b));
-            assert!(reachable.contains(&node_c));
-        }))
+        // Chain: A -> B -> C
+        let mut data_a = DependencyData::new();
+        data_a.add(node_b, &[]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_a,
+            DEPENDENCIES_KEY,
+            &data_a,
+        )
         .await
-        .expect("test task");
+        .expect("store A->B");
+
+        let mut data_b = DependencyData::new();
+        data_b.add(node_c, &[]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_b,
+            DEPENDENCIES_KEY,
+            &data_b,
+        )
+        .await
+        .expect("store B->C");
+
+        // Depth limit 1: only direct deps from A
+        let reachable = transitive_closure(
+            repository.clone(),
+            state.clone(),
+            &[node_a],
+            DEPENDENCIES_KEY,
+            &[],
+            1,
+            false,
+        )
+        .await
+        .expect("depth 1");
+        assert!(reachable.contains(&node_b));
+        assert!(!reachable.contains(&node_c));
+
+        // Depth limit 2: includes transitive
+        let reachable = transitive_closure(
+            repository.clone(),
+            state.clone(),
+            &[node_a],
+            DEPENDENCIES_KEY,
+            &[],
+            2,
+            false,
+        )
+        .await
+        .expect("depth 2");
+        assert!(reachable.contains(&node_b));
+        assert!(reachable.contains(&node_c));
+    }))
+    .await;
 }
 
 #[tokio::test]
 async fn transitive_closure_with_tag_filter() {
     let execution = setup_test_execution();
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (repository, state, node_a, node_b, node_c) = setup_test_state().await;
 
-            // A -> B (tag: build), A -> C (tag: test)
-            let mut data_a = DependencyData::new();
-            data_a.add(node_b, &["build"]);
-            data_a.add(node_c, &["test"]);
-            store_dependency_data(
-                repository.clone(),
-                &state,
-                node_a,
-                DEPENDENCIES_KEY,
-                &data_a,
-            )
-            .await
-            .expect("store A deps");
-
-            // Filter by "build" tag only
-            let reachable = transitive_closure(
-                repository.clone(),
-                state.clone(),
-                &[node_a],
-                DEPENDENCIES_KEY,
-                &["build"],
-                0,
-                false,
-            )
-            .await
-            .expect("filter by build");
-            assert!(reachable.contains(&node_b));
-            assert!(!reachable.contains(&node_c));
-
-            // Filter by "test" tag only
-            let reachable = transitive_closure(
-                repository.clone(),
-                state.clone(),
-                &[node_a],
-                DEPENDENCIES_KEY,
-                &["test"],
-                0,
-                false,
-            )
-            .await
-            .expect("filter by test");
-            assert!(!reachable.contains(&node_b));
-            assert!(reachable.contains(&node_c));
-        }))
+        // A -> B (tag: build), A -> C (tag: test)
+        let mut data_a = DependencyData::new();
+        data_a.add(node_b, &["build"]);
+        data_a.add(node_c, &["test"]);
+        store_dependency_data(
+            repository.clone(),
+            &state,
+            node_a,
+            DEPENDENCIES_KEY,
+            &data_a,
+        )
         .await
-        .expect("test task");
+        .expect("store A deps");
+
+        // Filter by "build" tag only
+        let reachable = transitive_closure(
+            repository.clone(),
+            state.clone(),
+            &[node_a],
+            DEPENDENCIES_KEY,
+            &["build"],
+            0,
+            false,
+        )
+        .await
+        .expect("filter by build");
+        assert!(reachable.contains(&node_b));
+        assert!(!reachable.contains(&node_c));
+
+        // Filter by "test" tag only
+        let reachable = transitive_closure(
+            repository.clone(),
+            state.clone(),
+            &[node_a],
+            DEPENDENCIES_KEY,
+            &["test"],
+            0,
+            false,
+        )
+        .await
+        .expect("filter by test");
+        assert!(!reachable.contains(&node_b));
+        assert!(reachable.contains(&node_c));
+    }))
+    .await;
 }
 
 /// The closure from the roots `before` and then `A`, which depends on `B`, run with dependency
@@ -1197,15 +1160,12 @@ async fn closure_from_a_in_call(
 /// reports the edge from `A` to `B` and answers `Cancelled` where it would answer `B`.
 #[tokio::test]
 async fn transitive_closure_of_a_cancelled_call_answers_cancelled() {
-    #[allow(clippy::disallowed_methods)]
-    let (_, _, counted) = runtime()
-        .spawn(closure_from_a_in_call(
-            lore_revision::runtime::Cancellation::new(),
-            &[],
-            |call| lore_base::cancellation::test_util::start_sweep(call, 0),
-        ))
-        .await
-        .expect("test task");
+    let (_, _, counted) = in_place(closure_from_a_in_call(
+        lore_revision::runtime::Cancellation::new(),
+        &[],
+        |call| lore_base::cancellation::test_util::start_sweep(call, 0),
+    ))
+    .await;
     let mut sites = Vec::new();
     for site in counted.sites() {
         if site
@@ -1221,15 +1181,12 @@ async fn transitive_closure_of_a_cancelled_call_answers_cancelled() {
         .last()
         .expect("the closure checks once its producer has ended");
 
-    #[allow(clippy::disallowed_methods)]
-    let (reachable, events, swept) = runtime()
-        .spawn(closure_from_a_in_call(
-            lore_revision::runtime::Cancellation::new(),
-            &[],
-            move |call| lore_base::cancellation::test_util::start_sweep_at(call, joined),
-        ))
-        .await
-        .expect("test task");
+    let (reachable, events, swept) = in_place(closure_from_a_in_call(
+        lore_revision::runtime::Cancellation::new(),
+        &[],
+        move |call| lore_base::cancellation::test_util::start_sweep_at(call, joined),
+    ))
+    .await;
     let last = swept.sites().last().copied();
 
     let edges = events
@@ -1258,15 +1215,12 @@ const UNHELD: lore_revision::node::NodeID = 1 << 20;
 /// cancelled as the producer of `A` checks before its load, it answers the failed load.
 #[tokio::test]
 async fn transitive_closure_keeps_a_failed_load_over_a_cancel_after_it() {
-    #[allow(clippy::disallowed_methods)]
-    let (_, _, counted) = runtime()
-        .spawn(closure_from_a_in_call(
-            lore_revision::runtime::Cancellation::new(),
-            &[UNHELD],
-            |call| lore_base::cancellation::test_util::start_sweep(call, 0),
-        ))
-        .await
-        .expect("test task");
+    let (_, _, counted) = in_place(closure_from_a_in_call(
+        lore_revision::runtime::Cancellation::new(),
+        &[UNHELD],
+        |call| lore_base::cancellation::test_util::start_sweep(call, 0),
+    ))
+    .await;
     let sites = counted.sites();
     let producing = *sites
         .iter()
@@ -1280,15 +1234,12 @@ async fn transitive_closure_keeps_a_failed_load_over_a_cancel_after_it() {
         .map(|(index, _)| index + 1)
         .expect("the producer of A checks before its load");
 
-    #[allow(clippy::disallowed_methods)]
-    let (reachable, _, swept) = runtime()
-        .spawn(closure_from_a_in_call(
-            lore_revision::runtime::Cancellation::new(),
-            &[UNHELD],
-            move |call| lore_base::cancellation::test_util::start_sweep(call, before_load_of_a),
-        ))
-        .await
-        .expect("test task");
+    let (reachable, _, swept) = in_place(closure_from_a_in_call(
+        lore_revision::runtime::Cancellation::new(),
+        &[UNHELD],
+        move |call| lore_base::cancellation::test_util::start_sweep(call, before_load_of_a),
+    ))
+    .await;
 
     assert!(
         reachable.as_ref().is_err_and(|error| error.is_internal())
@@ -1369,69 +1320,63 @@ fn cancel_at_each_edge(event: &lore_revision::interface::LoreEvent) -> bool {
 /// edge to `C` unresolved, and the closure answers `Cancelled`.
 #[tokio::test]
 async fn transitive_closure_cancelled_as_it_reports_an_edge_resolves_no_further_edge() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(async {
-            let (repository, state, node_a, _, _) = state_where_a_depends_on_b_and_c().await;
+    in_place(async {
+        let (repository, state, node_a, _, _) = state_where_a_depends_on_b_and_c().await;
 
-            let (reachable, edges) = in_call_cancelled_from_its_events(
-                cancel_at_each_edge,
-                transitive_closure(
-                    repository.clone(),
-                    state.clone(),
-                    &[node_a],
-                    DEPENDENCIES_KEY,
-                    &[],
-                    0,
-                    true,
-                ),
-            )
-            .await;
+        let (reachable, edges) = in_call_cancelled_from_its_events(
+            cancel_at_each_edge,
+            transitive_closure(
+                repository.clone(),
+                state.clone(),
+                &[node_a],
+                DEPENDENCIES_KEY,
+                &[],
+                0,
+                true,
+            ),
+        )
+        .await;
 
-            assert!(
-                reachable.as_ref().is_err_and(|error| error.is_cancelled()) && edges == 1,
-                "{reachable:?}, {edges} edges reported"
-            );
-        })
-        .await
-        .expect("test task");
+        assert!(
+            reachable.as_ref().is_err_and(|error| error.is_cancelled()) && edges == 1,
+            "{reachable:?}, {edges} edges reported"
+        );
+    })
+    .await;
 }
 
 /// A producer whose call is cancelled answers `Cancelled` before it loads the edges of its node: for
 /// `C`, which has none, it answers neither them nor a failure to load them.
 #[tokio::test]
 async fn a_producer_of_a_cancelled_call_answers_cancelled_before_it_loads() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(async {
-            let (repository, state, _, _, node_c) = LORE_CONTEXT
-                .scope(setup_test_execution(), setup_test_state())
-                .await;
-            let call = lore_revision::runtime::Cancellation::new();
-            call.cancel();
+    in_place(async {
+        let (repository, state, _, _, node_c) = LORE_CONTEXT
+            .scope(setup_test_execution(), setup_test_state())
+            .await;
+        let call = lore_revision::runtime::Cancellation::new();
+        call.cancel();
 
-            let produced = LORE_CONTEXT
-                .scope(
-                    cancellable_test_execution(call),
-                    lore_revision::dependency::resolve::produce(
-                        repository,
-                        state,
-                        node_c,
-                        0,
-                        DEPENDENCIES_KEY,
-                        &[],
-                        false,
-                    ),
-                )
-                .await;
+        let produced = LORE_CONTEXT
+            .scope(
+                cancellable_test_execution(call),
+                lore_revision::dependency::resolve::produce(
+                    repository,
+                    state,
+                    node_c,
+                    0,
+                    DEPENDENCIES_KEY,
+                    &[],
+                    false,
+                ),
+            )
+            .await;
 
-            assert!(
-                produced.as_ref().is_err_and(|error| error.is_cancelled()),
-                "{produced:?}"
-            );
-        })
-        .await
-        .expect("test task");
+        assert!(
+            produced.as_ref().is_err_and(|error| error.is_cancelled()),
+            "{produced:?}"
+        );
+    })
+    .await;
 }
 
 /// A closure whose call is cancelled before it starts answers `Cancelled` at its first check and
@@ -1442,13 +1387,10 @@ async fn transitive_closure_of_a_call_cancelled_before_it_starts_loads_nothing()
     let call = lore_revision::runtime::Cancellation::new();
     call.cancel();
 
-    #[allow(clippy::disallowed_methods)]
-    let (reachable, events, counted) = runtime()
-        .spawn(closure_from_a_in_call(call, &[], |call| {
-            lore_base::cancellation::test_util::start_sweep(call, 0)
-        }))
-        .await
-        .expect("test task");
+    let (reachable, events, counted) = in_place(closure_from_a_in_call(call, &[], |call| {
+        lore_base::cancellation::test_util::start_sweep(call, 0)
+    }))
+    .await;
     let checks = counted
         .sites()
         .into_iter()
@@ -1476,36 +1418,33 @@ async fn transitive_closure_of_a_call_cancelled_before_it_starts_loads_nothing()
 /// to find it.
 #[tokio::test]
 async fn a_dependency_set_of_a_cancelled_call_reads_no_root_file() {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(async {
-            let (repository, state, _, _, _) = LORE_CONTEXT
-                .scope(setup_test_execution(), setup_test_state())
-                .await;
-            let call = lore_revision::runtime::Cancellation::new();
-            call.cancel();
+    in_place(async {
+        let (repository, state, _, _, _) = LORE_CONTEXT
+            .scope(setup_test_execution(), setup_test_state())
+            .await;
+        let call = lore_revision::runtime::Cancellation::new();
+        call.cancel();
 
-            let resolved = LORE_CONTEXT
-                .scope(
-                    cancellable_test_execution(call),
-                    resolve_dependency_file_set(
-                        repository,
-                        state,
-                        &["nonexistent/path".to_string()],
-                        &[],
-                        false,
-                        0,
-                    ),
-                )
-                .await;
+        let resolved = LORE_CONTEXT
+            .scope(
+                cancellable_test_execution(call),
+                resolve_dependency_file_set(
+                    repository,
+                    state,
+                    &["nonexistent/path".to_string()],
+                    &[],
+                    false,
+                    0,
+                ),
+            )
+            .await;
 
-            assert!(
-                resolved.as_ref().is_err_and(|error| error.is_cancelled()),
-                "{resolved:?}"
-            );
-        })
-        .await
-        .expect("test task");
+        assert!(
+            resolved.as_ref().is_err_and(|error| error.is_cancelled()),
+            "{resolved:?}"
+        );
+    })
+    .await;
 }
 
 /// Cancels the call that sends `DependencyResolveBegin`, once its root files are read, sending
@@ -1545,14 +1484,11 @@ async fn direct_dependencies_in_call(
 /// `C`, which has no edges, where they would answer `C`.
 #[tokio::test]
 async fn direct_dependencies_of_a_call_cancelled_once_its_root_files_are_read_answer_cancelled() {
-    #[allow(clippy::disallowed_methods)]
-    let (resolved, _) = runtime()
-        .spawn(direct_dependencies_in_call(
-            "file_c",
-            cancel_once_the_root_files_are_read,
-        ))
-        .await
-        .expect("test task");
+    let (resolved, _) = in_place(direct_dependencies_in_call(
+        "file_c",
+        cancel_once_the_root_files_are_read,
+    ))
+    .await;
 
     assert!(
         resolved.as_ref().is_err_and(|error| error.is_cancelled()),
@@ -1565,11 +1501,8 @@ async fn direct_dependencies_of_a_call_cancelled_once_its_root_files_are_read_an
 /// answers `Cancelled` with no other edge reported, where they would answer and report both.
 #[tokio::test]
 async fn direct_dependencies_cancelled_as_an_edge_is_reported_stop_before_the_next_edge() {
-    #[allow(clippy::disallowed_methods)]
-    let (resolved, edges) = runtime()
-        .spawn(direct_dependencies_in_call("file_a", cancel_at_each_edge))
-        .await
-        .expect("test task");
+    let (resolved, edges) =
+        in_place(direct_dependencies_in_call("file_a", cancel_at_each_edge)).await;
 
     assert!(
         resolved.as_ref().is_err_and(|error| error.is_cancelled()) && edges == 1,

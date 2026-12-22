@@ -8,7 +8,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::FutureExt;
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Address;
 use lore_base::types::CloneHeapAlloc;
 use lore_base::types::Context;
@@ -71,89 +70,83 @@ async fn serialize_twice_writes_the_edits_made_between() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("Failed to create store");
+        let write_token =
+            lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                    .with_path(&path),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        let state = State::new();
+        state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                Node {
+                    name_hash: hash_string("first"),
+                    ..Default::default()
+                },
+                "first",
             )
             .await
-            .expect("Failed to create store");
-            let write_token =
-                lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
-                    .with_path(&path),
-                )
-                .with_write_token(write_token.share()),
-            );
+            .expect("Failed to add the first node");
+        let first = state
+            .serialize(repository.clone(), &write_token)
+            .await
+            .expect("Failed to serialize");
 
-            let state = State::new();
-            state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    Node {
-                        name_hash: hash_string("first"),
-                        ..Default::default()
-                    },
-                    "first",
-                )
-                .await
-                .expect("Failed to add the first node");
-            let first = state
-                .serialize(repository.clone(), &write_token)
-                .await
-                .expect("Failed to serialize");
+        let second_node = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                Node {
+                    name_hash: hash_string("second"),
+                    ..Default::default()
+                },
+                "second",
+            )
+            .await
+            .expect("Failed to add the second node");
+        assert!(
+            state.is_dirty(),
+            "an edit after a serialize must mark the state dirty again"
+        );
 
-            let second_node = state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    Node {
-                        name_hash: hash_string("second"),
-                        ..Default::default()
-                    },
-                    "second",
-                )
-                .await
-                .expect("Failed to add the second node");
-            assert!(
-                state.is_dirty(),
-                "an edit after a serialize must mark the state dirty again"
-            );
+        let second = state
+            .serialize(repository.clone(), &write_token)
+            .await
+            .expect("Failed to serialize again");
+        assert_ne!(
+            first, second,
+            "a state with a new edit must serialize to a new signature"
+        );
 
-            let second = state
-                .serialize(repository.clone(), &write_token)
-                .await
-                .expect("Failed to serialize again");
-            assert_ne!(
-                first, second,
-                "a state with a new edit must serialize to a new signature"
-            );
-
-            let restored = State::deserialize(repository.clone(), second)
-                .await
-                .expect("Failed to deserialize");
-            let node = restored
-                .node(repository, second_node)
-                .await
-                .expect("Failed to read the node back");
-            assert_eq!(
-                node.name_hash,
-                hash_string("second"),
-                "the second serialize must carry the edit made after the first"
-            );
-        }))
-        .await
-        .expect("Task failed");
+        let restored = State::deserialize(repository.clone(), second)
+            .await
+            .expect("Failed to deserialize");
+        let node = restored
+            .node(repository, second_node)
+            .await
+            .expect("Failed to read the node back");
+        assert_eq!(
+            node.name_hash,
+            hash_string("second"),
+            "the second serialize must carry the edit made after the first"
+        );
+    }))
+    .await;
 }
 
 /// The block that goes into the store has to be the block that is in
@@ -165,83 +158,77 @@ async fn a_serialized_block_is_the_block_in_memory() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("Failed to create store");
+        let write_token =
+            lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                    .with_path(&path),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        let state = State::new();
+        state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                Node {
+                    name_hash: hash_string("only"),
+                    ..Default::default()
+                },
+                "only",
             )
             .await
-            .expect("Failed to create store");
-            let write_token =
-                lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
-                    .with_path(&path),
-                )
-                .with_write_token(write_token.share()),
-            );
+            .expect("Failed to add the node");
+        let signature = state
+            .serialize(repository.clone(), &write_token)
+            .await
+            .expect("Failed to serialize");
 
-            let state = State::new();
-            state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    Node {
-                        name_hash: hash_string("only"),
-                        ..Default::default()
-                    },
-                    "only",
-                )
-                .await
-                .expect("Failed to add the node");
-            let signature = state
-                .serialize(repository.clone(), &write_token)
-                .await
-                .expect("Failed to serialize");
+        let live = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to read the block back in memory");
+        assert!(
+            !live.read().is_dirty(),
+            "serialize must release the blocks it wrote"
+        );
+        assert_eq!(
+            live.read().node_block().flags & NODE_BLOCK_RUNTIME_FLAGS,
+            0,
+            "the runtime flags must be held outside the block data"
+        );
 
-            let live = state
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to read the block back in memory");
-            assert!(
-                !live.read().is_dirty(),
-                "serialize must release the blocks it wrote"
-            );
-            assert_eq!(
-                live.read().node_block().flags & NODE_BLOCK_RUNTIME_FLAGS,
-                0,
-                "the runtime flags must be held outside the block data"
-            );
+        let restored = State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize");
+        let stored = restored
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to read the block back from the store");
 
-            let restored = State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize");
-            let stored = restored
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to read the block back from the store");
-
-            assert_eq!(
-                stored.read().node_block().flags & NODE_BLOCK_RUNTIME_FLAGS,
-                0,
-                "the runtime flags must not reach the store"
-            );
-            assert_eq!(
-                live.read().node_block().as_bytes(),
-                stored.read().node_block().as_bytes(),
-                "the stored block must be the in-memory block byte for byte"
-            );
-        }))
-        .await
-        .expect("Task failed");
+        assert_eq!(
+            stored.read().node_block().flags & NODE_BLOCK_RUNTIME_FLAGS,
+            0,
+            "the runtime flags must not reach the store"
+        );
+        assert_eq!(
+            live.read().node_block().as_bytes(),
+            stored.read().node_block().as_bytes(),
+            "the stored block must be the in-memory block byte for byte"
+        );
+    }))
+    .await;
 }
 
 /// A state that rehashes its node names rewrites its blocks unchanged. `force_rehash_names`
@@ -251,65 +238,59 @@ async fn a_state_rehashing_its_node_names_rewrites_its_blocks_unchanged() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("Failed to create store");
+        let write_token =
+            lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                    .with_path(&path),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        let state = State::new();
+        state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                Node {
+                    name_hash: hash_string("only"),
+                    ..Default::default()
+                },
+                "only",
             )
             .await
-            .expect("Failed to create store");
-            let write_token =
-                lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
-                    .with_path(&path),
-                )
-                .with_write_token(write_token.share()),
-            );
+            .expect("Failed to add the node");
+        let signature = state
+            .serialize(repository.clone(), &write_token)
+            .await
+            .expect("Failed to serialize");
 
-            let state = State::new();
-            state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    Node {
-                        name_hash: hash_string("only"),
-                        ..Default::default()
-                    },
-                    "only",
-                )
-                .await
-                .expect("Failed to add the node");
-            let signature = state
-                .serialize(repository.clone(), &write_token)
-                .await
-                .expect("Failed to serialize");
+        let rehashing = State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize");
+        rehashing.force_rehash_names();
+        rehashing.mark_dirty();
+        let rehashed = rehashing
+            .serialize(repository, &write_token)
+            .await
+            .expect("Failed to serialize while rehashing");
 
-            let rehashing = State::deserialize(repository.clone(), signature)
-                .await
-                .expect("Failed to deserialize");
-            rehashing.force_rehash_names();
-            rehashing.mark_dirty();
-            let rehashed = rehashing
-                .serialize(repository, &write_token)
-                .await
-                .expect("Failed to serialize while rehashing");
-
-            assert_eq!(
-                rehashed, signature,
-                "rewriting the blocks unchanged must give the same signature"
-            );
-        }))
-        .await
-        .expect("Task failed");
+        assert_eq!(
+            rehashed, signature,
+            "rewriting the blocks unchanged must give the same signature"
+        );
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -317,59 +298,56 @@ async fn a_cancelled_tree_walk_returns_no_tree() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let repository = Arc::new(RepositoryContext::new_server_context(
-                immutable_store,
-                mutable_store,
-                rand::random::<RepositoryId>(),
-                lore_revision::state::allow_all_repositories(),
-            ));
-            let state = State::new();
-            for name in ["a", "b", "c"] {
-                let node = Node {
-                    flags: NodeFlags::File.bits(),
-                    name_hash: hash_string(name),
-                    ..Default::default()
-                };
-                state
-                    .node_add(repository.clone(), ROOT_NODE, node, name)
-                    .await
-                    .expect("Failed to add node");
-            }
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store,
+            mutable_store,
+            rand::random::<RepositoryId>(),
+            lore_revision::state::allow_all_repositories(),
+        ));
+        let state = State::new();
+        for name in ["a", "b", "c"] {
+            let node = Node {
+                flags: NodeFlags::File.bits(),
+                name_hash: hash_string(name),
+                ..Default::default()
+            };
+            state
+                .node_add(repository.clone(), ROOT_NODE, node, name)
+                .await
+                .expect("Failed to add node");
+        }
 
-            let cancellation = lore_revision::runtime::Cancellation::new();
-            cancellation.cancel();
-            let cancelled = Arc::new(
-                lore_revision::interface::ExecutionContext::new_client(
-                    lore_revision::interface::LoreGlobalArgs::default(),
-                    lore_revision::relay::EventDispatcher::no_dispatch(),
+        let cancellation = lore_revision::runtime::Cancellation::new();
+        cancellation.cancel();
+        let cancelled = Arc::new(
+            lore_revision::interface::ExecutionContext::new_client(
+                lore_revision::interface::LoreGlobalArgs::default(),
+                lore_revision::relay::EventDispatcher::no_dispatch(),
+            )
+            .with_cancellation(cancellation),
+        );
+        for path in ["", "missing"] {
+            let Err(err) = LORE_CONTEXT
+                .scope(
+                    cancelled.clone(),
+                    lore_revision::state::gather_tree_paths(
+                        state.clone(),
+                        repository.clone(),
+                        lore_revision::util::path::RelativePath::new_from_initial_path(path)
+                            .expect("a valid path"),
+                        0,
+                        false,
+                    ),
                 )
-                .with_cancellation(cancellation),
-            );
-            for path in ["", "missing"] {
-                let Err(err) = LORE_CONTEXT
-                    .scope(
-                        cancelled.clone(),
-                        lore_revision::state::gather_tree_paths(
-                            state.clone(),
-                            repository.clone(),
-                            lore_revision::util::path::RelativePath::new_from_initial_path(path)
-                                .expect("a valid path"),
-                            0,
-                            false,
-                        ),
-                    )
-                    .await
-                else {
-                    panic!("a cancelled walk of {path:?} returns no tree");
-                };
-                assert!(err.is_cancelled(), "{path:?}: {err:?}");
-            }
-        }))
-        .await
-        .expect("Task failed");
+                .await
+            else {
+                panic!("a cancelled walk of {path:?} returns no tree");
+            };
+            assert!(err.is_cancelled(), "{path:?}: {err:?}");
+        }
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -377,78 +355,75 @@ async fn a_cancelled_fragment_collection_returns_no_list() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("Failed to create store");
+        let write_token =
+            lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store)
+                    .with_path(&path),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        let state_from = State::new();
+        let state_to = State::new();
+        let name = "test-node";
+        let node = Node {
+            name_hash: hash_string(name),
+            ..Default::default()
+        };
+        state_to
+            .node_add(repository.clone(), ROOT_NODE, node, name)
+            .await
+            .expect("Failed to add node");
+        state_from
+            .serialize(repository.clone(), &write_token)
+            .await
+            .expect("Failed to serialize from state");
+        let signature_to = state_to
+            .serialize(repository.clone(), &write_token)
+            .await
+            .expect("Failed to serialize to state");
+        let state_to = State::deserialize(repository.clone(), signature_to)
+            .await
+            .expect("Failed to deserialize state");
+
+        let cancellation = lore_revision::runtime::Cancellation::new();
+        cancellation.cancel();
+        let cancelled = Arc::new(
+            lore_revision::interface::ExecutionContext::new_client(
+                lore_revision::interface::LoreGlobalArgs::default(),
+                lore_revision::relay::EventDispatcher::no_dispatch(),
+            )
+            .with_cancellation(cancellation),
+        );
+        let err = LORE_CONTEXT
+            .scope(
+                cancelled,
+                collect_new_fragments(
+                    repository.clone(),
+                    state_from,
+                    state_to,
+                    true,
+                    Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    )),
+                ),
             )
             .await
-            .expect("Failed to create store");
-            let write_token =
-                lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(immutable_store.clone(), mutable_store)
-                        .with_path(&path),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            let state_from = State::new();
-            let state_to = State::new();
-            let name = "test-node";
-            let node = Node {
-                name_hash: hash_string(name),
-                ..Default::default()
-            };
-            state_to
-                .node_add(repository.clone(), ROOT_NODE, node, name)
-                .await
-                .expect("Failed to add node");
-            state_from
-                .serialize(repository.clone(), &write_token)
-                .await
-                .expect("Failed to serialize from state");
-            let signature_to = state_to
-                .serialize(repository.clone(), &write_token)
-                .await
-                .expect("Failed to serialize to state");
-            let state_to = State::deserialize(repository.clone(), signature_to)
-                .await
-                .expect("Failed to deserialize state");
-
-            let cancellation = lore_revision::runtime::Cancellation::new();
-            cancellation.cancel();
-            let cancelled = Arc::new(
-                lore_revision::interface::ExecutionContext::new_client(
-                    lore_revision::interface::LoreGlobalArgs::default(),
-                    lore_revision::relay::EventDispatcher::no_dispatch(),
-                )
-                .with_cancellation(cancellation),
-            );
-            let err = LORE_CONTEXT
-                .scope(
-                    cancelled,
-                    collect_new_fragments(
-                        repository.clone(),
-                        state_from,
-                        state_to,
-                        true,
-                        Arc::new(StoreRequestTracker::with_lookup_limit(
-                            std::num::NonZeroUsize::new(2).unwrap(),
-                        )),
-                    ),
-                )
-                .await
-                .expect_err("a cancelled collection returns no list");
-            assert!(err.is_cancelled(), "{err:?}");
-        }))
-        .await
-        .expect("Task failed");
+            .expect_err("a cancelled collection returns no list");
+        assert!(err.is_cancelled(), "{err:?}");
+    }))
+    .await;
 }
 
 #[tokio::test]
@@ -456,164 +431,158 @@ async fn collect_new_name_fragments() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
 
-            // Create an explicit immutable store to access some test functions
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
-            )
-            .await
-            .expect("Failed to create store");
-
-            let write_token =
-                lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
-                    .with_path(&path),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            let state_from = State::new();
-
-            let name = "test-node";
-            let node = Node {
-                name_hash: hash_string(name),
-                ..Default::default()
-            };
-            state_from
-                .node_add(repository.clone(), ROOT_NODE, node, "test-node")
-                .await
-                .expect("Failed to add node");
-            let signature_from = state_from
-                .serialize(repository.clone(), &write_token)
-                .await
-                .expect("Failed to serialize from state");
-
-            let state_to = State::deserialize(repository.clone(), signature_from)
-                .await
-                .expect("Failed to deserialize state");
-
-            let _signature_to = state_to
-                .serialize(repository.clone(), &write_token)
-                .await
-                .expect("Failed to serialize to state");
-
-            let fragments = collect_new_fragments(
-                repository.clone(),
-                state_from.clone(),
-                state_to.clone(),
-                true,
-                Arc::new(StoreRequestTracker::with_lookup_limit(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                )),
-            )
-            .await
-            .expect("Failed to collect fragments");
-
-            assert!(
-                fragments.is_empty(),
-                "Unmodified state does not yield empty collection of new fragments"
-            );
-
-            let other_name = "other-test-node";
-            let other_node = Node {
-                name_hash: hash_string(other_name),
-                ..Default::default()
-            };
-            state_to
-                .node_add(repository.clone(), ROOT_NODE, other_node, other_name)
-                .await
-                .expect("Failed to add node");
-
-            let signature_to = state_to
-                .serialize(repository.clone(), &write_token)
-                .await
-                .expect("Failed to serialize to state");
-
-            let state_to = State::deserialize(repository.clone(), signature_to)
-                .await
-                .expect("Failed to deserialize state");
-
-            let fragments = collect_new_fragments(
-                repository.clone(),
-                state_from.clone(),
-                state_to.clone(),
-                true,
-                Arc::new(StoreRequestTracker::with_lookup_limit(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                )),
-            )
-            .await
-            .expect("Failed to collect fragments");
-
-            assert!(
-                !fragments.is_empty(),
-                "Modified state yielded empty collection of new fragments"
-            );
-
-            let name_fragment = state_to
-                .block(repository.clone(), 0)
-                .await
-                .expect("Failed to access node block")
-                .read()
-                .raw()
-                .name_table;
-
-            // Hack to mark all data as durably stored
-            immutable_store.mark_all_as_durably_stored().await;
-
-            let fragments = collect_new_fragments(
-                repository.clone(),
-                state_from.clone(),
-                state_to.clone(),
-                true,
-                Arc::new(StoreRequestTracker::with_lookup_limit(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                )),
-            )
-            .await
-            .expect("Failed to collect fragments");
-
-            assert!(
-                fragments.is_empty(),
-                "New fragments not empty after all data marked as durably stored"
-            );
-
-            // Hack to mark all data as durably stored
-            let name_address = Address::zero_context_hash(name_fragment);
-            immutable_store
-                .mark_as_not_durably_stored(repository.id, name_address)
-                .await;
-
-            let fragments = collect_new_fragments(
-                repository.clone(),
-                state_from.clone(),
-                state_to.clone(),
-                true,
-                Arc::new(StoreRequestTracker::with_lookup_limit(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                )),
-            )
-            .await
-            .expect("Failed to collect fragments");
-
-            assert!(
-                fragments.contains(&name_address),
-                "Name table not collected as new fragment after marked as not durably stored"
-            );
-        }))
+        // Create an explicit immutable store to access some test functions
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to create store");
+
+        let write_token =
+            lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                    .with_path(&path),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        let state_from = State::new();
+
+        let name = "test-node";
+        let node = Node {
+            name_hash: hash_string(name),
+            ..Default::default()
+        };
+        state_from
+            .node_add(repository.clone(), ROOT_NODE, node, "test-node")
+            .await
+            .expect("Failed to add node");
+        let signature_from = state_from
+            .serialize(repository.clone(), &write_token)
+            .await
+            .expect("Failed to serialize from state");
+
+        let state_to = State::deserialize(repository.clone(), signature_from)
+            .await
+            .expect("Failed to deserialize state");
+
+        let _signature_to = state_to
+            .serialize(repository.clone(), &write_token)
+            .await
+            .expect("Failed to serialize to state");
+
+        let fragments = collect_new_fragments(
+            repository.clone(),
+            state_from.clone(),
+            state_to.clone(),
+            true,
+            Arc::new(StoreRequestTracker::with_lookup_limit(
+                std::num::NonZeroUsize::new(2).unwrap(),
+            )),
+        )
+        .await
+        .expect("Failed to collect fragments");
+
+        assert!(
+            fragments.is_empty(),
+            "Unmodified state does not yield empty collection of new fragments"
+        );
+
+        let other_name = "other-test-node";
+        let other_node = Node {
+            name_hash: hash_string(other_name),
+            ..Default::default()
+        };
+        state_to
+            .node_add(repository.clone(), ROOT_NODE, other_node, other_name)
+            .await
+            .expect("Failed to add node");
+
+        let signature_to = state_to
+            .serialize(repository.clone(), &write_token)
+            .await
+            .expect("Failed to serialize to state");
+
+        let state_to = State::deserialize(repository.clone(), signature_to)
+            .await
+            .expect("Failed to deserialize state");
+
+        let fragments = collect_new_fragments(
+            repository.clone(),
+            state_from.clone(),
+            state_to.clone(),
+            true,
+            Arc::new(StoreRequestTracker::with_lookup_limit(
+                std::num::NonZeroUsize::new(2).unwrap(),
+            )),
+        )
+        .await
+        .expect("Failed to collect fragments");
+
+        assert!(
+            !fragments.is_empty(),
+            "Modified state yielded empty collection of new fragments"
+        );
+
+        let name_fragment = state_to
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to access node block")
+            .read()
+            .raw()
+            .name_table;
+
+        // Hack to mark all data as durably stored
+        immutable_store.mark_all_as_durably_stored().await;
+
+        let fragments = collect_new_fragments(
+            repository.clone(),
+            state_from.clone(),
+            state_to.clone(),
+            true,
+            Arc::new(StoreRequestTracker::with_lookup_limit(
+                std::num::NonZeroUsize::new(2).unwrap(),
+            )),
+        )
+        .await
+        .expect("Failed to collect fragments");
+
+        assert!(
+            fragments.is_empty(),
+            "New fragments not empty after all data marked as durably stored"
+        );
+
+        // Hack to mark all data as durably stored
+        let name_address = Address::zero_context_hash(name_fragment);
+        immutable_store
+            .mark_as_not_durably_stored(repository.id, name_address)
+            .await;
+
+        let fragments = collect_new_fragments(
+            repository.clone(),
+            state_from.clone(),
+            state_to.clone(),
+            true,
+            Arc::new(StoreRequestTracker::with_lookup_limit(
+                std::num::NonZeroUsize::new(2).unwrap(),
+            )),
+        )
+        .await
+        .expect("Failed to collect fragments");
+
+        assert!(
+            fragments.contains(&name_address),
+            "Name table not collected as new fragment after marked as not durably stored"
+        );
+    }))
+    .await;
 }
 
 /// A revision metadata value of type Address names a payload held in a
@@ -630,90 +599,86 @@ async fn collect_new_revision_metadata_fragments() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
 
-            let payload = lore_revision::immutable::write(
-                repository.clone(),
-                Context::default(),
-                Bytes::from_static(b"revision metadata payload"),
-                lore_revision::immutable::write_options_from_repository(repository.clone()),
-            )
-            .await
-            .expect("Failed to write the metadata payload");
-
-            let state_from = State::new();
-            state_from
-                .serialize(repository.clone(), write_token)
-                .await
-                .expect("Failed to serialize from state");
-
-            let state_to = State::new();
-            state_to
-                .serialize(repository.clone(), write_token)
-                .await
-                .expect("Failed to serialize to state");
-
-            let fragments = collect_new_fragments(
-                repository.clone(),
-                state_from.clone(),
-                state_to.clone(),
-                true,
-                Arc::new(StoreRequestTracker::with_lookup_limit(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                )),
-            )
-            .await
-            .expect("Failed to collect fragments");
-
-            assert!(
-                !fragments.contains(&payload),
-                "A payload no metadata names was collected"
-            );
-
-            let mut metadata = Metadata::new();
-            metadata
-                .set_address("build-artifact", payload)
-                .expect("Failed to set the metadata address");
-            let metadata_hash = metadata
-                .serialize(repository.clone())
-                .await
-                .expect("Failed to serialize the metadata");
-
-            state_to.set_metadata_hash(metadata_hash);
-            state_to
-                .serialize(repository.clone(), write_token)
-                .await
-                .expect("Failed to serialize to state");
-
-            let fragments = collect_new_fragments(
-                repository.clone(),
-                state_from.clone(),
-                state_to.clone(),
-                true,
-                Arc::new(StoreRequestTracker::with_lookup_limit(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                )),
-            )
-            .await
-            .expect("Failed to collect fragments");
-
-            assert!(
-                fragments.contains(&Address::zero_context_hash(metadata_hash)),
-                "The blob holding the revision metadata was not collected"
-            );
-            assert!(
-                fragments.contains(&payload),
-                "The payload the revision metadata names was not collected"
-            );
-        }))
+        let payload = lore_revision::immutable::write(
+            repository.clone(),
+            Context::default(),
+            Bytes::from_static(b"revision metadata payload"),
+            lore_revision::immutable::write_options_from_repository(repository.clone()),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to write the metadata payload");
+
+        let state_from = State::new();
+        state_from
+            .serialize(repository.clone(), write_token)
+            .await
+            .expect("Failed to serialize from state");
+
+        let state_to = State::new();
+        state_to
+            .serialize(repository.clone(), write_token)
+            .await
+            .expect("Failed to serialize to state");
+
+        let fragments = collect_new_fragments(
+            repository.clone(),
+            state_from.clone(),
+            state_to.clone(),
+            true,
+            Arc::new(StoreRequestTracker::with_lookup_limit(
+                std::num::NonZeroUsize::new(2).unwrap(),
+            )),
+        )
+        .await
+        .expect("Failed to collect fragments");
+
+        assert!(
+            !fragments.contains(&payload),
+            "A payload no metadata names was collected"
+        );
+
+        let mut metadata = Metadata::new();
+        metadata
+            .set_address("build-artifact", payload)
+            .expect("Failed to set the metadata address");
+        let metadata_hash = metadata
+            .serialize(repository.clone())
+            .await
+            .expect("Failed to serialize the metadata");
+
+        state_to.set_metadata_hash(metadata_hash);
+        state_to
+            .serialize(repository.clone(), write_token)
+            .await
+            .expect("Failed to serialize to state");
+
+        let fragments = collect_new_fragments(
+            repository.clone(),
+            state_from.clone(),
+            state_to.clone(),
+            true,
+            Arc::new(StoreRequestTracker::with_lookup_limit(
+                std::num::NonZeroUsize::new(2).unwrap(),
+            )),
+        )
+        .await
+        .expect("Failed to collect fragments");
+
+        assert!(
+            fragments.contains(&Address::zero_context_hash(metadata_hash)),
+            "The blob holding the revision metadata was not collected"
+        );
+        assert!(
+            fragments.contains(&payload),
+            "The payload the revision metadata names was not collected"
+        );
+    }))
+    .await;
 }
 
 fn file_content(hash: u64) -> Address {
@@ -749,99 +714,98 @@ mod collect_new_fragments {
             test_store_create().await.expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-        #[allow(clippy::disallowed_methods)]
-            runtime()
-                .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                    let fixture =
-                        test_repository_create(immutable_store, mutable_store, repository_id).await;
-                    let repository = fixture.repository.clone();
-                    let write_token = &fixture.write_token;
+        in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            let repository = fixture.repository.clone();
+            let write_token = &fixture.write_token;
 
-                    const FILE_COUNT: u64 = 64;
-                    let state_from = State::new();
-                    let mut file_ids = vec![];
-                    for index in 0..FILE_COUNT {
-                        let name = format!("file-{index:03}");
-                        let file_id = state_from
-                            .node_add(
-                                repository.clone(),
-                                ROOT_NODE,
-                                file_node(&name, file_content(1000 + index)),
-                                &name,
-                            )
-                            .await
-                            .expect("Failed to add a file");
-                        file_ids.push(file_id);
-                    }
-                    let signature_from = state_from
-                        .serialize(repository.clone(), write_token)
-                        .await
-                        .expect("Failed to serialize from state");
-
-                    let state_to = State::deserialize(repository.clone(), signature_from)
-                        .await
-                        .expect("Failed to deserialize state");
-                    state_to
-                        .node_rewrite(
-                            &repository,
-                            file_ids[10],
-                            &Content {
-                                mode: 0o644,
-                                size: 10,
-                                address: file_content(2000),
-                            },
-                            Rewrite::Plain,
-                        )
-                        .await
-                        .expect("Failed to modify a file");
-                    state_to
-                        .node_delete(repository.clone(), file_ids[20])
-                        .await
-                        .expect("Failed to delete a file");
-                    for (name, content) in [("added-a", 3000), ("added-b", 3001)] {
-                        state_to
-                            .node_add(
-                                repository.clone(),
-                                ROOT_NODE,
-                                file_node(name, file_content(content)),
-                                name,
-                            )
-                            .await
-                            .expect("Failed to add a file");
-                    }
-                    let signature_to = state_to
-                        .serialize(repository.clone(), write_token)
-                        .await
-                        .expect("Failed to serialize to state");
-                    let state_to = State::deserialize(repository.clone(), signature_to)
-                        .await
-                        .expect("Failed to deserialize state");
-
-                    let fragments = collect_new_fragments(
+            const FILE_COUNT: u64 = 64;
+            let state_from = State::new();
+            let mut file_ids = vec![];
+            for index in 0..FILE_COUNT {
+                let name = format!("file-{index:03}");
+                let file_id = state_from
+                    .node_add(
                         repository.clone(),
-                        state_from.clone(),
-                        state_to.clone(),
-                        true,
-                        Arc::new(StoreRequestTracker::with_lookup_limit(std::num::NonZeroUsize::new(2).unwrap())),
+                        ROOT_NODE,
+                        file_node(&name, file_content(1000 + index)),
+                        &name,
                     )
                     .await
-                    .expect("Failed to collect fragments");
-
-                    for content in [2000, 3000, 3001] {
-                        assert!(
-                            fragments.contains(&file_content(content)),
-                            "Content {content} of a modified or added file was not collected"
-                        );
-                    }
-                    for index in 0..FILE_COUNT {
-                        assert!(
-                            !fragments.contains(&file_content(1000 + index)),
-                            "Content of file-{index:03} was collected, which the old revision already names"
-                        );
-                    }
-                }))
+                    .expect("Failed to add a file");
+                file_ids.push(file_id);
+            }
+            let signature_from = state_from
+                .serialize(repository.clone(), write_token)
                 .await
-                .expect("Test task failed");
+                .expect("Failed to serialize from state");
+
+            let state_to = State::deserialize(repository.clone(), signature_from)
+                .await
+                .expect("Failed to deserialize state");
+            state_to
+                .node_rewrite(
+                    &repository,
+                    file_ids[10],
+                    &Content {
+                        mode: 0o644,
+                        size: 10,
+                        address: file_content(2000),
+                    },
+                    Rewrite::Plain,
+                )
+                .await
+                .expect("Failed to modify a file");
+            state_to
+                .node_delete(repository.clone(), file_ids[20])
+                .await
+                .expect("Failed to delete a file");
+            for (name, content) in [("added-a", 3000), ("added-b", 3001)] {
+                state_to
+                    .node_add(
+                        repository.clone(),
+                        ROOT_NODE,
+                        file_node(name, file_content(content)),
+                        name,
+                    )
+                    .await
+                    .expect("Failed to add a file");
+            }
+            let signature_to = state_to
+                .serialize(repository.clone(), write_token)
+                .await
+                .expect("Failed to serialize to state");
+            let state_to = State::deserialize(repository.clone(), signature_to)
+                .await
+                .expect("Failed to deserialize state");
+
+            let fragments = collect_new_fragments(
+                repository.clone(),
+                state_from.clone(),
+                state_to.clone(),
+                true,
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
+            )
+            .await
+            .expect("Failed to collect fragments");
+
+            for content in [2000, 3000, 3001] {
+                assert!(
+                    fragments.contains(&file_content(content)),
+                    "Content {content} of a modified or added file was not collected"
+                );
+            }
+            for index in 0..FILE_COUNT {
+                assert!(
+                    !fragments.contains(&file_content(1000 + index)),
+                    "Content of file-{index:03} was collected, which the old revision already names"
+                );
+            }
+        }))
+        .await;
     }
 
     /// The collection a push makes of a revision against its parent, of [`Collection::New`],
@@ -855,104 +819,101 @@ mod collect_new_fragments {
             test_store_create().await.expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
-                let repository = fixture.repository.clone();
-                let write_token = &fixture.write_token;
-                let stored = async |state: Arc<State>| {
-                    let signature = state
-                        .serialize(repository.clone(), write_token)
-                        .await
-                        .expect("Failed to serialize a state");
-                    State::deserialize(repository.clone(), signature)
-                        .await
-                        .expect("Failed to deserialize a state")
-                };
-                let adding = async |parent: &Arc<State>, directory: &str, name: &str| {
-                    let state = stored(parent.clone()).await;
-                    let directory = if directory.is_empty() {
-                        ROOT_NODE
-                    } else {
-                        let node = state
-                            .find_node_link(repository.clone(), directory)
-                            .await
-                            .expect("Failed to find the directory")
-                            .node;
-                        let block = state
-                            .block(repository.clone(), NodeBlock::index(node))
-                            .await
-                            .expect("Failed to read the directory's block");
-                        state.node_edit_for_tests(&block, node, |held| {
-                            held.address.hash = Hash::from_u64(hash_string(name));
-                        });
-                        node
-                    };
-                    state
-                        .node_add(
-                            repository.clone(),
-                            directory,
-                            file_node(name, file_content(hash_string(name))),
-                            name,
-                        )
-                        .await
-                        .expect("Failed to add a file");
-                    stored(state).await
-                };
-                let collected = async |from: &Arc<State>, to: &Arc<State>| {
-                    collect_fragments(
-                        repository.clone(),
-                        from.clone(),
-                        to.clone(),
-                        Collection::New,
-                        Arc::new(StoreRequestTracker::default()),
-                    )
+        in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            let repository = fixture.repository.clone();
+            let write_token = &fixture.write_token;
+            let stored = async |state: Arc<State>| {
+                let signature = state
+                    .serialize(repository.clone(), write_token)
                     .await
-                };
-
-                let parent = State::new();
-                let directory = parent
-                    .node_add(
-                        repository.clone(),
-                        ROOT_NODE,
-                        Node {
-                            name_hash: hash_string("d"),
-                            ..Default::default()
-                        },
-                        "d",
-                    )
+                    .expect("Failed to serialize a state");
+                State::deserialize(repository.clone(), signature)
                     .await
-                    .expect("Failed to add a directory");
-                parent
+                    .expect("Failed to deserialize a state")
+            };
+            let adding = async |parent: &Arc<State>, directory: &str, name: &str| {
+                let state = stored(parent.clone()).await;
+                let directory = if directory.is_empty() {
+                    ROOT_NODE
+                } else {
+                    let node = state
+                        .find_node_link(repository.clone(), directory)
+                        .await
+                        .expect("Failed to find the directory")
+                        .node;
+                    let block = state
+                        .block(repository.clone(), NodeBlock::index(node))
+                        .await
+                        .expect("Failed to read the directory's block");
+                    state.node_edit_for_tests(&block, node, |held| {
+                        held.address.hash = Hash::from_u64(hash_string(name));
+                    });
+                    node
+                };
+                state
                     .node_add(
                         repository.clone(),
                         directory,
-                        file_node("a.txt", file_content(1)),
-                        "a.txt",
+                        file_node(name, file_content(hash_string(name))),
+                        name,
                     )
                     .await
                     .expect("Failed to add a file");
-                let parent = stored(parent).await;
+                stored(state).await
+            };
+            let collected = async |from: &Arc<State>, to: &Arc<State>| {
+                collect_fragments(
+                    repository.clone(),
+                    from.clone(),
+                    to.clone(),
+                    Collection::New,
+                    Arc::new(StoreRequestTracker::default()),
+                )
+                .await
+            };
 
-                for (directory, name) in [("", "D"), ("d", "A.TXT")] {
-                    let pair = adding(&parent, directory, name).await;
-                    match collected(&parent, &pair).await {
-                        Err(error) => assert!(error.is_invalid_arguments(), "{name}: {error}"),
-                        Ok(_) => panic!("{name}: the collection succeeded"),
-                    }
+            let parent = State::new();
+            let directory = parent
+                .node_add(
+                    repository.clone(),
+                    ROOT_NODE,
+                    Node {
+                        name_hash: hash_string("d"),
+                        ..Default::default()
+                    },
+                    "d",
+                )
+                .await
+                .expect("Failed to add a directory");
+            parent
+                .node_add(
+                    repository.clone(),
+                    directory,
+                    file_node("a.txt", file_content(1)),
+                    "a.txt",
+                )
+                .await
+                .expect("Failed to add a file");
+            let parent = stored(parent).await;
+
+            for (directory, name) in [("", "D"), ("d", "A.TXT")] {
+                let pair = adding(&parent, directory, name).await;
+                match collected(&parent, &pair).await {
+                    Err(error) => assert!(error.is_invalid_arguments(), "{name}: {error}"),
+                    Ok(_) => panic!("{name}: the collection succeeded"),
                 }
+            }
 
-                let pair = adding(&parent, "d", "A.TXT").await;
-                let beside = adding(&pair, "", "e.txt").await;
-                let fragments = collected(&pair, &beside)
-                    .await
-                    .expect("Failed to collect beside the pair");
-                assert!(fragments.contains(&file_content(hash_string("e.txt"))));
-            }))
-            .await
-            .expect("Test task failed");
+            let pair = adding(&parent, "d", "A.TXT").await;
+            let beside = adding(&pair, "", "e.txt").await;
+            let fragments = collected(&pair, &beside)
+                .await
+                .expect("Failed to collect beside the pair");
+            assert!(fragments.contains(&file_content(hash_string("e.txt"))));
+        }))
+        .await;
     }
 
     /// Every content fragment a collection looks up in the store is counted as a lookup by the
@@ -963,79 +924,76 @@ mod collect_new_fragments {
             test_store_create().await.expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
-                let repository = fixture.repository.clone();
-                let write_token = &fixture.write_token;
+        in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            let repository = fixture.repository.clone();
+            let write_token = &fixture.write_token;
 
-                let state_from = State::new();
-                let signature_from = state_from
-                    .serialize(repository.clone(), write_token)
-                    .await
-                    .expect("Failed to serialize from state");
-
-                let state_to = State::deserialize(repository.clone(), signature_from)
-                    .await
-                    .expect("Failed to deserialize state");
-                const ADDED: u64 = 8;
-                for index in 0..ADDED {
-                    let name = format!("added-{index}");
-                    state_to
-                        .node_add(
-                            repository.clone(),
-                            ROOT_NODE,
-                            file_node(&name, file_content(4000 + index)),
-                            &name,
-                        )
-                        .await
-                        .expect("Failed to add a file");
-                }
-                let signature_to = state_to
-                    .serialize(repository.clone(), write_token)
-                    .await
-                    .expect("Failed to serialize to state");
-                let state_to = State::deserialize(repository.clone(), signature_to)
-                    .await
-                    .expect("Failed to deserialize state");
-
-                let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                ));
-                let collected = std::time::Instant::now();
-                collect_new_fragments(
-                    repository.clone(),
-                    state_from.clone(),
-                    state_to.clone(),
-                    true,
-                    tracker.clone(),
-                )
+            let state_from = State::new();
+            let signature_from = state_from
+                .serialize(repository.clone(), write_token)
                 .await
-                .expect("Failed to collect fragments");
+                .expect("Failed to serialize from state");
 
-                assert!(
-                    tracker.lookups() >= ADDED,
-                    "{} lookups counted for {ADDED} added files",
-                    tracker.lookups()
-                );
-                assert!(tracker.peak_lookups_in_flight() >= 1);
-                let elapsed = collected.elapsed();
-                let steps = tracker.collect_steps().expect("the collection is timed");
-                for step in CollectStep::ALL {
-                    let finished = steps
-                        .finished(step)
-                        .unwrap_or_else(|| panic!("{} finished in {steps}", step.label()));
-                    assert!(
-                        finished <= elapsed,
-                        "{} finished within the collection in {steps}",
-                        step.label()
-                    );
-                }
-            }))
+            let state_to = State::deserialize(repository.clone(), signature_from)
+                .await
+                .expect("Failed to deserialize state");
+            const ADDED: u64 = 8;
+            for index in 0..ADDED {
+                let name = format!("added-{index}");
+                state_to
+                    .node_add(
+                        repository.clone(),
+                        ROOT_NODE,
+                        file_node(&name, file_content(4000 + index)),
+                        &name,
+                    )
+                    .await
+                    .expect("Failed to add a file");
+            }
+            let signature_to = state_to
+                .serialize(repository.clone(), write_token)
+                .await
+                .expect("Failed to serialize to state");
+            let state_to = State::deserialize(repository.clone(), signature_to)
+                .await
+                .expect("Failed to deserialize state");
+
+            let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
+                std::num::NonZeroUsize::new(2).unwrap(),
+            ));
+            let collected = std::time::Instant::now();
+            collect_new_fragments(
+                repository.clone(),
+                state_from.clone(),
+                state_to.clone(),
+                true,
+                tracker.clone(),
+            )
             .await
-            .expect("Test task failed");
+            .expect("Failed to collect fragments");
+
+            assert!(
+                tracker.lookups() >= ADDED,
+                "{} lookups counted for {ADDED} added files",
+                tracker.lookups()
+            );
+            assert!(tracker.peak_lookups_in_flight() >= 1);
+            let elapsed = collected.elapsed();
+            let steps = tracker.collect_steps().expect("the collection is timed");
+            for step in CollectStep::ALL {
+                let finished = steps
+                    .finished(step)
+                    .unwrap_or_else(|| panic!("{} finished in {steps}", step.label()));
+                assert!(
+                    finished <= elapsed,
+                    "{} finished within the collection in {steps}",
+                    step.label()
+                );
+            }
+        }))
+        .await;
     }
 
     /// The tracker passed to the collection counts each metadata blob referenced by a changed
@@ -1047,95 +1005,92 @@ mod collect_new_fragments {
             test_store_create().await.expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
-                let repository = fixture.repository.clone();
-                let write_token = &fixture.write_token;
+        in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let fixture =
+                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            let repository = fixture.repository.clone();
+            let write_token = &fixture.write_token;
 
-                const CHANGED: u64 = 6;
-                let state_from = State::new();
-                let mut nodes = vec![];
-                for index in 0..CHANGED {
-                    let name = format!("dir-{index}");
-                    let node = state_from
-                        .node_add(
-                            repository.clone(),
-                            ROOT_NODE,
-                            Node {
-                                name_hash: hash_string(&name),
-                                ..Default::default()
-                            },
-                            &name,
-                        )
-                        .await
-                        .expect("Failed to add a node");
-                    nodes.push(node);
-                }
-                let signature_from = state_from
-                    .serialize(repository.clone(), write_token)
+            const CHANGED: u64 = 6;
+            let state_from = State::new();
+            let mut nodes = vec![];
+            for index in 0..CHANGED {
+                let name = format!("dir-{index}");
+                let node = state_from
+                    .node_add(
+                        repository.clone(),
+                        ROOT_NODE,
+                        Node {
+                            name_hash: hash_string(&name),
+                            ..Default::default()
+                        },
+                        &name,
+                    )
                     .await
-                    .expect("Failed to serialize from state");
-
-                let state_to = State::deserialize(repository.clone(), signature_from)
-                    .await
-                    .expect("Failed to deserialize state");
-                let block_index = NodeFileMetadataBlock::index(node_to_file_metadata(nodes[0]));
-                let metadata_block = state_to
-                    .block_file_metadata(repository.clone(), block_index)
-                    .await
-                    .expect("Failed to read the file metadata block");
-                for (index, &node) in nodes.iter().enumerate() {
-                    let metadata_node = node_to_file_metadata(node);
-                    assert_eq!(
-                        NodeFileMetadataBlock::index(metadata_node),
-                        block_index,
-                        "Every node must share one file metadata block"
-                    );
-                    let mut metadata = Metadata::new();
-                    metadata
-                        .set_address("payload", file_content(5000 + index as u64))
-                        .expect("Failed to set the metadata address");
-                    let hash = metadata
-                        .serialize(repository.clone())
-                        .await
-                        .expect("Failed to serialize the metadata");
-                    metadata_block
-                        .write()
-                        .node(NodeFileMetadata::index(metadata_node))
-                        .metadata = hash;
-                }
-                metadata_block.write().mark_dirty();
-                state_to.block_file_metadata_modified(metadata_block, block_index);
-                state_to.mark_dirty();
-                let signature_to = state_to
-                    .serialize(repository.clone(), write_token)
-                    .await
-                    .expect("Failed to serialize to state");
-                let state_to = State::deserialize(repository.clone(), signature_to)
-                    .await
-                    .expect("Failed to deserialize state");
-
-                let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                ));
-                collect_new_fragments(
-                    repository.clone(),
-                    state_from.clone(),
-                    state_to.clone(),
-                    true,
-                    tracker.clone(),
-                )
+                    .expect("Failed to add a node");
+                nodes.push(node);
+            }
+            let signature_from = state_from
+                .serialize(repository.clone(), write_token)
                 .await
-                .expect("Failed to collect fragments");
+                .expect("Failed to serialize from state");
 
-                assert_eq!(tracker.metadata_reads(), CHANGED);
-                assert_eq!(tracker.peak_metadata_reads_in_flight(), 1);
-            }))
+            let state_to = State::deserialize(repository.clone(), signature_from)
+                .await
+                .expect("Failed to deserialize state");
+            let block_index = NodeFileMetadataBlock::index(node_to_file_metadata(nodes[0]));
+            let metadata_block = state_to
+                .block_file_metadata(repository.clone(), block_index)
+                .await
+                .expect("Failed to read the file metadata block");
+            for (index, &node) in nodes.iter().enumerate() {
+                let metadata_node = node_to_file_metadata(node);
+                assert_eq!(
+                    NodeFileMetadataBlock::index(metadata_node),
+                    block_index,
+                    "Every node must share one file metadata block"
+                );
+                let mut metadata = Metadata::new();
+                metadata
+                    .set_address("payload", file_content(5000 + index as u64))
+                    .expect("Failed to set the metadata address");
+                let hash = metadata
+                    .serialize(repository.clone())
+                    .await
+                    .expect("Failed to serialize the metadata");
+                metadata_block
+                    .write()
+                    .node(NodeFileMetadata::index(metadata_node))
+                    .metadata = hash;
+            }
+            metadata_block.write().mark_dirty();
+            state_to.block_file_metadata_modified(metadata_block, block_index);
+            state_to.mark_dirty();
+            let signature_to = state_to
+                .serialize(repository.clone(), write_token)
+                .await
+                .expect("Failed to serialize to state");
+            let state_to = State::deserialize(repository.clone(), signature_to)
+                .await
+                .expect("Failed to deserialize state");
+
+            let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
+                std::num::NonZeroUsize::new(2).unwrap(),
+            ));
+            collect_new_fragments(
+                repository.clone(),
+                state_from.clone(),
+                state_to.clone(),
+                true,
+                tracker.clone(),
+            )
             .await
-            .expect("Test task failed");
+            .expect("Failed to collect fragments");
+
+            assert_eq!(tracker.metadata_reads(), CHANGED);
+            assert_eq!(tracker.peak_metadata_reads_in_flight(), 1);
+        }))
+        .await;
     }
 
     mod missing_block_list {
@@ -1154,43 +1109,40 @@ mod collect_new_fragments {
             let (_, mutable_store, execution) =
                 test_store_create().await.expect("Failed to create stores");
 
-            #[allow(clippy::disallowed_methods)]
-            runtime()
-                .spawn(LORE_CONTEXT.scope(execution, async move {
-                    let seed = Box::pin(seeded_repository(mutable_store)).await;
-                    let state_to = State::deserialize(seed.repository.clone(), seed.signature)
-                        .await
-                        .expect("Failed to deserialize state");
-                    seed.store
-                        .clone()
-                        .obliterate(seed.repository.id, list(&seed), Arc::default())
-                        .await
-                        .expect("Failed to obliterate the block list");
-
-                    let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
-                        std::num::NonZeroUsize::new(2).unwrap(),
-                    ));
-                    let err = collect_new_fragments(
-                        seed.repository.clone(),
-                        State::new(),
-                        state_to,
-                        true,
-                        tracker.clone(),
-                    )
+            in_place(LORE_CONTEXT.scope(execution, async move {
+                let seed = Box::pin(seeded_repository(mutable_store)).await;
+                let state_to = State::deserialize(seed.repository.clone(), seed.signature)
                     .await
-                    .expect_err("a collection missing a block list fails");
-                    let missing = err
-                        .as_address_not_found()
-                        .unwrap_or_else(|| panic!("the failure names a missing address: {err}"));
-                    assert_eq!(
-                        missing.address,
-                        AddressNotFound::from(list(&seed)).address,
-                        "the failure names the obliterated list"
-                    );
-                    tracker.collect_steps().expect("the collection is timed")
-                }))
+                    .expect("Failed to deserialize state");
+                seed.store
+                    .clone()
+                    .obliterate(seed.repository.id, list(&seed), Arc::default())
+                    .await
+                    .expect("Failed to obliterate the block list");
+
+                let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                ));
+                let err = collect_new_fragments(
+                    seed.repository.clone(),
+                    State::new(),
+                    state_to,
+                    true,
+                    tracker.clone(),
+                )
                 .await
-                .expect("Test task failed")
+                .expect_err("a collection missing a block list fails");
+                let missing = err
+                    .as_address_not_found()
+                    .unwrap_or_else(|| panic!("the failure names a missing address: {err}"));
+                assert_eq!(
+                    missing.address,
+                    AddressNotFound::from(list(&seed)).address,
+                    "the failure names the obliterated list"
+                );
+                tracker.collect_steps().expect("the collection is timed")
+            }))
+            .await
         }
 
         /// A collection that cannot read the file metadata block list never reaches the metadata
@@ -1251,42 +1203,39 @@ mod collect_new_fragments {
                 let (_, mutable_store, execution) =
                     test_store_create().await.expect("Failed to create stores");
 
-                #[allow(clippy::disallowed_methods)]
-                runtime()
-                    .spawn(LORE_CONTEXT.scope(execution, async move {
-                        let seed = Box::pin(seeded_repository(mutable_store)).await;
-                        declare_oversized(&seed, list(&seed)).await;
+                in_place(LORE_CONTEXT.scope(execution, async move {
+                    let seed = Box::pin(seeded_repository(mutable_store)).await;
+                    declare_oversized(&seed, list(&seed)).await;
 
-                        let state_to = State::deserialize(seed.repository.clone(), seed.signature)
-                            .await
-                            .expect("Failed to deserialize state");
-                        let err = collect_new_fragments(
-                            seed.repository.clone(),
-                            State::new(),
-                            state_to,
-                            true,
-                            Arc::new(StoreRequestTracker::default()),
-                        )
+                    let state_to = State::deserialize(seed.repository.clone(), seed.signature)
                         .await
-                        .expect_err("a collection over an oversized list fails");
-                        assert!(err.is_oversized(), "{err}");
-
-                        let state = State::deserialize(seed.repository.clone(), seed.signature)
-                            .await
-                            .expect("Failed to deserialize state");
-                        let looked_up = if list(&seed) == seed.node_list {
-                            state.block(seed.repository.clone(), 0).await.map(drop)
-                        } else {
-                            state
-                                .block_file_metadata(seed.repository.clone(), 0)
-                                .await
-                                .map(drop)
-                        };
-                        let err = looked_up.expect_err("a lookup over an oversized list fails");
-                        assert!(err.is_oversized(), "{err}");
-                    }))
+                        .expect("Failed to deserialize state");
+                    let err = collect_new_fragments(
+                        seed.repository.clone(),
+                        State::new(),
+                        state_to,
+                        true,
+                        Arc::new(StoreRequestTracker::default()),
+                    )
                     .await
-                    .expect("Test task failed");
+                    .expect_err("a collection over an oversized list fails");
+                    assert!(err.is_oversized(), "{err}");
+
+                    let state = State::deserialize(seed.repository.clone(), seed.signature)
+                        .await
+                        .expect("Failed to deserialize state");
+                    let looked_up = if list(&seed) == seed.node_list {
+                        state.block(seed.repository.clone(), 0).await.map(drop)
+                    } else {
+                        state
+                            .block_file_metadata(seed.repository.clone(), 0)
+                            .await
+                            .map(drop)
+                    };
+                    let err = looked_up.expect_err("a lookup over an oversized list fails");
+                    assert!(err.is_oversized(), "{err}");
+                }))
+                .await;
             }
         }
     }
@@ -1495,35 +1444,32 @@ async fn deserialize_nonexistent_hash_returns_not_found() {
 
     let (_, mutable_store, execution) = test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
 
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
-            )
-            .await
-            .expect("Failed to create immutable store");
-
-            let repository = Arc::new(RepositoryContext::new(
-                default_repository_creation_args(immutable_store, mutable_store).with_path(&path),
-            ));
-
-            // A non-zero hash that was never written to the store.
-            let fake_hash = Hash::from([1u8; 32]);
-            let result = State::deserialize(repository, fake_hash).await;
-
-            assert!(result.is_err());
-            assert!(
-                result.unwrap_err().is_not_found(),
-                "expected NotFound for a hash that does not exist in the store"
-            );
-        }))
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to create immutable store");
+
+        let repository = Arc::new(RepositoryContext::new(
+            default_repository_creation_args(immutable_store, mutable_store).with_path(&path),
+        ));
+
+        // A non-zero hash that was never written to the store.
+        let fake_hash = Hash::from([1u8; 32]);
+        let result = State::deserialize(repository, fake_hash).await;
+
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().is_not_found(),
+            "expected NotFound for a hash that does not exist in the store"
+        );
+    }))
+    .await;
 }
 
 /// Run `body` against a fresh in-memory state, inside the execution scope the
@@ -1532,30 +1478,27 @@ async fn deserialize_nonexistent_hash_returns_not_found() {
 /// provider over it reads its Lore directory.
 async fn with_state<F, Fut>(body: F)
 where
-    F: FnOnce(Arc<RepositoryContext>, Arc<State>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send,
+    F: FnOnce(Arc<RepositoryContext>, Arc<State>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
 {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
-            )
-            .await
-            .expect("Failed to create store");
-            let tempdir = generate_tempdir();
-            let repository = Arc::new(RepositoryContext::new(
-                default_repository_creation_args(immutable_store, mutable_store)
-                    .with_path(tempdir.path()),
-            ));
-            body(repository, State::new()).await;
-        }))
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to create store");
+        let tempdir = generate_tempdir();
+        let repository = Arc::new(RepositoryContext::new(
+            default_repository_creation_args(immutable_store, mutable_store)
+                .with_path(tempdir.path()),
+        ));
+        body(repository, State::new()).await;
+    }))
+    .await;
 }
 
 /// Add a node of `flags` under `parent`, carrying a file id of its own so a move
@@ -3345,6 +3288,7 @@ mod block_single_flight {
     use lore_storage::immutable_store::CopyBehavior;
     use lore_storage::local::immutable_store::LocalImmutableStore;
 
+    use crate::helper::in_place;
     use crate::state::repository_tests::RepositoryContextCreationArgsExt;
     use crate::state::repository_tests::TempDir;
     use crate::state::repository_tests::default_repository_creation_args;
@@ -3694,41 +3638,38 @@ mod block_single_flight {
             test_store_create().await.expect("Failed to create stores");
         let spawn_execution = execution.clone();
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let seed = Box::pin(seeded_repository(mutable_store)).await;
-                let block_index = seed.block_index;
+        in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let seed = Box::pin(seeded_repository(mutable_store)).await;
+            let block_index = seed.block_index;
 
-                let reads = reads_during_burst(
-                    &seed,
-                    &spawn_execution,
-                    move |state: Arc<State>, repository: Arc<RepositoryContext>| async move {
-                        state
-                            .block(repository, block_index)
-                            .await
-                            .expect("Failed to read the node block")
-                    },
-                )
-                .await;
+            let reads = reads_during_burst(
+                &seed,
+                &spawn_execution,
+                move |state: Arc<State>, repository: Arc<RepositoryContext>| async move {
+                    state
+                        .block(repository, block_index)
+                        .await
+                        .expect("Failed to read the node block")
+                },
+            )
+            .await;
 
-                assert_eq!(
-                    reads.get(&seed.node_block).copied(),
-                    Some(1),
-                    "{BURST} readers of one node block must read it once"
-                );
-                assert!(
-                    reads.values().all(|&count| count == 1),
-                    "the burst must read nothing twice, got {reads:?}"
-                );
-                assert!(
-                    !reads.contains_key(&seed.metadata_list)
-                        && !reads.contains_key(&seed.metadata_block),
-                    "a node block load reads no file metadata, got {reads:?}"
-                );
-            }))
-            .await
-            .expect("Test task failed");
+            assert_eq!(
+                reads.get(&seed.node_block).copied(),
+                Some(1),
+                "{BURST} readers of one node block must read it once"
+            );
+            assert!(
+                reads.values().all(|&count| count == 1),
+                "the burst must read nothing twice, got {reads:?}"
+            );
+            assert!(
+                !reads.contains_key(&seed.metadata_list)
+                    && !reads.contains_key(&seed.metadata_block),
+                "a node block load reads no file metadata, got {reads:?}"
+            );
+        }))
+        .await;
     }
 
     /// The file metadata block is reached the same way and is far larger, and it
@@ -3739,36 +3680,33 @@ mod block_single_flight {
             test_store_create().await.expect("Failed to create stores");
         let spawn_execution = execution.clone();
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let seed = Box::pin(seeded_repository(mutable_store)).await;
-                let block_index = seed.block_index;
+        in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+            let seed = Box::pin(seeded_repository(mutable_store)).await;
+            let block_index = seed.block_index;
 
-                let reads = reads_during_burst(
-                    &seed,
-                    &spawn_execution,
-                    move |state: Arc<State>, repository: Arc<RepositoryContext>| async move {
-                        state
-                            .block_file_metadata(repository, block_index)
-                            .await
-                            .expect("Failed to read the file metadata block")
-                    },
-                )
-                .await;
+            let reads = reads_during_burst(
+                &seed,
+                &spawn_execution,
+                move |state: Arc<State>, repository: Arc<RepositoryContext>| async move {
+                    state
+                        .block_file_metadata(repository, block_index)
+                        .await
+                        .expect("Failed to read the file metadata block")
+                },
+            )
+            .await;
 
-                assert_eq!(
-                    reads.get(&seed.metadata_block).copied(),
-                    Some(1),
-                    "{BURST} readers of one file metadata block must read it once"
-                );
-                assert!(
-                    reads.values().all(|&count| count == 1),
-                    "the burst must read nothing twice, got {reads:?}"
-                );
-            }))
-            .await
-            .expect("Test task failed");
+            assert_eq!(
+                reads.get(&seed.metadata_block).copied(),
+                Some(1),
+                "{BURST} readers of one file metadata block must read it once"
+            );
+            assert!(
+                reads.values().all(|&count| count == 1),
+                "the burst must read nothing twice, got {reads:?}"
+            );
+        }))
+        .await;
     }
 
     /// Every add asks for its block's file metadata block, to clear what a recycled slot may
@@ -3779,45 +3717,42 @@ mod block_single_flight {
         let (_, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                let seed = Box::pin(seeded_repository(mutable_store)).await;
-                let state = State::deserialize(seed.repository.clone(), seed.signature)
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            let seed = Box::pin(seeded_repository(mutable_store)).await;
+            let state = State::deserialize(seed.repository.clone(), seed.signature)
+                .await
+                .expect("Failed to deserialize state");
+            seed.store.take_reads();
+
+            for index in 0..BURST {
+                let name = format!("added{index}");
+                let node = state
+                    .node_add(
+                        seed.repository.clone(),
+                        ROOT_NODE,
+                        Node {
+                            name_hash: hash_string(&name),
+                            ..Default::default()
+                        },
+                        &name,
+                    )
                     .await
-                    .expect("Failed to deserialize state");
-                seed.store.take_reads();
-
-                for index in 0..BURST {
-                    let name = format!("added{index}");
-                    let node = state
-                        .node_add(
-                            seed.repository.clone(),
-                            ROOT_NODE,
-                            Node {
-                                name_hash: hash_string(&name),
-                                ..Default::default()
-                            },
-                            &name,
-                        )
-                        .await
-                        .expect("Failed to add a node");
-                    assert_eq!(
-                        NodeFileMetadataBlock::index(node_to_file_metadata(node)),
-                        seed.block_index,
-                        "every add lands in the block whose file metadata is stored"
-                    );
-                }
-
-                let reads = seed.store.take_reads();
+                    .expect("Failed to add a node");
                 assert_eq!(
-                    reads.get(&seed.metadata_block).copied(),
-                    Some(1),
-                    "{BURST} adds into one block must read its file metadata block once"
+                    NodeFileMetadataBlock::index(node_to_file_metadata(node)),
+                    seed.block_index,
+                    "every add lands in the block whose file metadata is stored"
                 );
-            }))
-            .await
-            .expect("Test task failed");
+            }
+
+            let reads = seed.store.take_reads();
+            assert_eq!(
+                reads.get(&seed.metadata_block).copied(),
+                Some(1),
+                "{BURST} adds into one block must read its file metadata block once"
+            );
+        }))
+        .await;
     }
 
     /// An add into a block with no file metadata stored is answered by the address list once
@@ -3828,48 +3763,45 @@ mod block_single_flight {
         let (_, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                let seed = Box::pin(seeded_repository(mutable_store)).await;
-                let state = State::deserialize(seed.repository.clone(), seed.signature)
-                    .await
-                    .expect("Failed to deserialize state");
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            let seed = Box::pin(seeded_repository(mutable_store)).await;
+            let state = State::deserialize(seed.repository.clone(), seed.signature)
+                .await
+                .expect("Failed to deserialize state");
 
-                let mut appended = None;
-                for index in 0..=BLOCK_NODE_COUNT {
-                    let name = format!("added{index}");
-                    let node = state
-                        .node_add(
-                            seed.repository.clone(),
-                            ROOT_NODE,
-                            Node {
-                                name_hash: hash_string(&name),
-                                ..Default::default()
-                            },
-                            &name,
-                        )
-                        .await
-                        .expect("Failed to add a node");
-                    let block_index = NodeFileMetadataBlock::index(node_to_file_metadata(node));
-                    if block_index != seed.block_index {
-                        appended = Some(block_index);
-                        break;
-                    }
+            let mut appended = None;
+            for index in 0..=BLOCK_NODE_COUNT {
+                let name = format!("added{index}");
+                let node = state
+                    .node_add(
+                        seed.repository.clone(),
+                        ROOT_NODE,
+                        Node {
+                            name_hash: hash_string(&name),
+                            ..Default::default()
+                        },
+                        &name,
+                    )
+                    .await
+                    .expect("Failed to add a node");
+                let block_index = NodeFileMetadataBlock::index(node_to_file_metadata(node));
+                if block_index != seed.block_index {
+                    appended = Some(block_index);
+                    break;
                 }
-                let block_index = appended.expect("The adds fill the seeded block");
+            }
+            let block_index = appended.expect("The adds fill the seeded block");
 
-                let kept = state
-                    .try_block_file_metadata_existing(seed.repository.clone(), block_index)
-                    .await
-                    .expect("Failed to check the file metadata block");
-                assert!(
-                    kept.is_none(),
-                    "a block with nothing stored stays out of memory"
-                );
-            }))
-            .await
-            .expect("Test task failed");
+            let kept = state
+                .try_block_file_metadata_existing(seed.repository.clone(), block_index)
+                .await
+                .expect("Failed to check the file metadata block");
+            assert!(
+                kept.is_none(),
+                "a block with nothing stored stays out of memory"
+            );
+        }))
+        .await;
     }
 
     /// The stored file metadata blocks a state checks are kept, but no more of them than the
@@ -3880,87 +3812,84 @@ mod block_single_flight {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                let tempdir = generate_tempdir();
-                let path = tempdir.to_path_buf();
-                let write_token = RepositoryWriteToken::acquire(path.as_path()).await;
-                let repository = Arc::new(
-                    RepositoryContext::new(
-                        default_repository_creation_args(immutable_store, mutable_store)
-                            .with_path(&path),
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            let tempdir = generate_tempdir();
+            let path = tempdir.to_path_buf();
+            let write_token = RepositoryWriteToken::acquire(path.as_path()).await;
+            let repository = Arc::new(
+                RepositoryContext::new(
+                    default_repository_creation_args(immutable_store, mutable_store)
+                        .with_path(&path),
+                )
+                .with_write_token(write_token.share()),
+            );
+
+            let blocks = MAX_CHECKED_FILE_METADATA_BLOCKS + 1;
+            let state = State::new();
+            let mut stored = Vec::with_capacity(blocks);
+            let mut index = 0;
+            while stored.len() < blocks {
+                let name = format!("node{index}");
+                index += 1;
+                let node = state
+                    .node_add(
+                        repository.clone(),
+                        ROOT_NODE,
+                        Node {
+                            name_hash: hash_string(&name),
+                            ..Default::default()
+                        },
+                        &name,
                     )
-                    .with_write_token(write_token.share()),
-                );
-
-                let blocks = MAX_CHECKED_FILE_METADATA_BLOCKS + 1;
-                let state = State::new();
-                let mut stored = Vec::with_capacity(blocks);
-                let mut index = 0;
-                while stored.len() < blocks {
-                    let name = format!("node{index}");
-                    index += 1;
-                    let node = state
-                        .node_add(
-                            repository.clone(),
-                            ROOT_NODE,
-                            Node {
-                                name_hash: hash_string(&name),
-                                ..Default::default()
-                            },
-                            &name,
-                        )
-                        .await
-                        .expect("Failed to add a node");
-                    let metadata_node = node_to_file_metadata(node);
-                    let block_index = NodeFileMetadataBlock::index(metadata_node);
-                    if stored.last() == Some(&block_index) {
-                        continue;
-                    }
-                    let metadata_block = state
-                        .block_file_metadata(repository.clone(), block_index)
-                        .await
-                        .expect("Failed to read the file metadata block");
-                    {
-                        let mut writer = metadata_block.write();
-                        writer.node(NodeFileMetadata::index(metadata_node)).metadata =
-                            Hash::from_u64(9);
-                        writer.mark_dirty();
-                    }
-                    state.block_file_metadata_modified(metadata_block, block_index);
-                    stored.push(block_index);
-                }
-                state.mark_dirty();
-                let signature = state
-                    .serialize(repository.clone(), &write_token)
                     .await
-                    .expect("Failed to serialize");
-
-                let state = State::deserialize(repository.clone(), signature)
-                    .await
-                    .expect("Failed to deserialize state");
-                let mut read = Vec::with_capacity(blocks);
-                for &block_index in &stored {
-                    let metadata_block = state
-                        .try_block_file_metadata_existing(repository.clone(), block_index)
-                        .await
-                        .expect("Failed to read the file metadata block")
-                        .expect("Every block has metadata stored");
-                    read.push(Arc::downgrade(&metadata_block));
+                    .expect("Failed to add a node");
+                let metadata_node = node_to_file_metadata(node);
+                let block_index = NodeFileMetadataBlock::index(metadata_node);
+                if stored.last() == Some(&block_index) {
+                    continue;
                 }
+                let metadata_block = state
+                    .block_file_metadata(repository.clone(), block_index)
+                    .await
+                    .expect("Failed to read the file metadata block");
+                {
+                    let mut writer = metadata_block.write();
+                    writer.node(NodeFileMetadata::index(metadata_node)).metadata =
+                        Hash::from_u64(9);
+                    writer.mark_dirty();
+                }
+                state.block_file_metadata_modified(metadata_block, block_index);
+                stored.push(block_index);
+            }
+            state.mark_dirty();
+            let signature = state
+                .serialize(repository.clone(), &write_token)
+                .await
+                .expect("Failed to serialize");
 
-                assert!(
-                    read[0].upgrade().is_none(),
-                    "the block read first is let go of once {blocks} have been read"
-                );
-                assert!(
-                    read[1..].iter().all(|block| block.upgrade().is_some()),
-                    "the {MAX_CHECKED_FILE_METADATA_BLOCKS} blocks read last stay in memory"
-                );
-            }))
-            .await
-            .expect("Test task failed");
+            let state = State::deserialize(repository.clone(), signature)
+                .await
+                .expect("Failed to deserialize state");
+            let mut read = Vec::with_capacity(blocks);
+            for &block_index in &stored {
+                let metadata_block = state
+                    .try_block_file_metadata_existing(repository.clone(), block_index)
+                    .await
+                    .expect("Failed to read the file metadata block")
+                    .expect("Every block has metadata stored");
+                read.push(Arc::downgrade(&metadata_block));
+            }
+
+            assert!(
+                read[0].upgrade().is_none(),
+                "the block read first is let go of once {blocks} have been read"
+            );
+            assert!(
+                read[1..].iter().all(|block| block.upgrade().is_some()),
+                "the {MAX_CHECKED_FILE_METADATA_BLOCKS} blocks read last stay in memory"
+            );
+        }))
+        .await;
     }
 
     /// A block added since the file metadata address list was read stores nothing, which the
@@ -3972,63 +3901,60 @@ mod block_single_flight {
         let (_, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                let seed = Box::pin(seeded_repository(mutable_store)).await;
-                let state = State::deserialize(seed.repository.clone(), seed.signature)
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            let seed = Box::pin(seeded_repository(mutable_store)).await;
+            let state = State::deserialize(seed.repository.clone(), seed.signature)
+                .await
+                .expect("Failed to deserialize state");
+            seed.store.take_reads();
+            let _seeded = state
+                .block_file_metadata(seed.repository.clone(), seed.block_index)
+                .await
+                .expect("Failed to read the file metadata block");
+
+            let mut added = Vec::with_capacity(2);
+            let mut index = 0;
+            while added.len() < 2 {
+                let name = format!("added{index}");
+                index += 1;
+                let node = state
+                    .node_add(
+                        seed.repository.clone(),
+                        ROOT_NODE,
+                        Node {
+                            name_hash: hash_string(&name),
+                            ..Default::default()
+                        },
+                        &name,
+                    )
                     .await
-                    .expect("Failed to deserialize state");
-                seed.store.take_reads();
-                let _seeded = state
-                    .block_file_metadata(seed.repository.clone(), seed.block_index)
+                    .expect("Failed to add a node");
+                let block_index = NodeFileMetadataBlock::index(node_to_file_metadata(node));
+                if block_index != seed.block_index && added.last() != Some(&block_index) {
+                    added.push(block_index);
+                }
+            }
+
+            for &block_index in &added {
+                let existing = state
+                    .try_block_file_metadata_existing(seed.repository.clone(), block_index)
+                    .await
+                    .expect("Failed to check the file metadata block");
+                assert!(existing.is_none(), "block {block_index} stores nothing");
+                state
+                    .block_file_metadata(seed.repository.clone(), block_index)
                     .await
                     .expect("Failed to read the file metadata block");
+            }
 
-                let mut added = Vec::with_capacity(2);
-                let mut index = 0;
-                while added.len() < 2 {
-                    let name = format!("added{index}");
-                    index += 1;
-                    let node = state
-                        .node_add(
-                            seed.repository.clone(),
-                            ROOT_NODE,
-                            Node {
-                                name_hash: hash_string(&name),
-                                ..Default::default()
-                            },
-                            &name,
-                        )
-                        .await
-                        .expect("Failed to add a node");
-                    let block_index = NodeFileMetadataBlock::index(node_to_file_metadata(node));
-                    if block_index != seed.block_index && added.last() != Some(&block_index) {
-                        added.push(block_index);
-                    }
-                }
-
-                for &block_index in &added {
-                    let existing = state
-                        .try_block_file_metadata_existing(seed.repository.clone(), block_index)
-                        .await
-                        .expect("Failed to check the file metadata block");
-                    assert!(existing.is_none(), "block {block_index} stores nothing");
-                    state
-                        .block_file_metadata(seed.repository.clone(), block_index)
-                        .await
-                        .expect("Failed to read the file metadata block");
-                }
-
-                let reads = seed.store.take_reads();
-                assert_eq!(
-                    reads.get(&seed.metadata_list).copied(),
-                    Some(1),
-                    "the address list is read once, got {reads:?}"
-                );
-            }))
-            .await
-            .expect("Test task failed");
+            let reads = seed.store.take_reads();
+            assert_eq!(
+                reads.get(&seed.metadata_list).copied(),
+                Some(1),
+                "the address list is read once, got {reads:?}"
+            );
+        }))
+        .await;
     }
 
     /// Every future awaiting a lookup holds the lookup's future, whether or not the lookup loads,
@@ -4189,67 +4115,64 @@ mod block_single_flight {
         let (_, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                let seed = Box::pin(seeded_repository(mutable_store)).await;
-                let repository = seed.repository.clone();
-                let state = State::deserialize(repository.clone(), seed.signature)
-                    .await
-                    .expect("Failed to deserialize state");
-                let first = state
-                    .find_subnode(repository.clone(), ROOT_NODE, hash_string("first"))
-                    .await
-                    .expect("the seeded node");
-                lore_revision::state::node_discard_fused(state.clone(), repository.clone(), first)
-                    .await
-                    .expect("Failed to discard the seeded node");
-                let slot_metadata = || {
-                    let state = state.clone();
-                    let repository = repository.clone();
-                    async move {
-                        let metadata_node = node_to_file_metadata(first);
-                        let block = state
-                            .block_file_metadata(
-                                repository,
-                                NodeFileMetadataBlock::index(metadata_node),
-                            )
-                            .await
-                            .expect("Failed to read the file metadata block");
-                        block
-                            .read()
-                            .node(NodeFileMetadata::index(metadata_node))
-                            .metadata
-                    }
-                };
-                let add = |name: &'static str| {
-                    state.node_add(
-                        repository.clone(),
-                        ROOT_NODE,
-                        Node {
-                            name_hash: hash_string(name),
-                            ..Default::default()
-                        },
-                        name,
-                    )
-                };
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            let seed = Box::pin(seeded_repository(mutable_store)).await;
+            let repository = seed.repository.clone();
+            let state = State::deserialize(repository.clone(), seed.signature)
+                .await
+                .expect("Failed to deserialize state");
+            let first = state
+                .find_subnode(repository.clone(), ROOT_NODE, hash_string("first"))
+                .await
+                .expect("the seeded node");
+            lore_revision::state::node_discard_fused(state.clone(), repository.clone(), first)
+                .await
+                .expect("Failed to discard the seeded node");
+            let slot_metadata = || {
+                let state = state.clone();
+                let repository = repository.clone();
+                async move {
+                    let metadata_node = node_to_file_metadata(first);
+                    let block = state
+                        .block_file_metadata(
+                            repository,
+                            NodeFileMetadataBlock::index(metadata_node),
+                        )
+                        .await
+                        .expect("Failed to read the file metadata block");
+                    block
+                        .read()
+                        .node(NodeFileMetadata::index(metadata_node))
+                        .metadata
+                }
+            };
+            let add = |name: &'static str| {
+                state.node_add(
+                    repository.clone(),
+                    ROOT_NODE,
+                    Node {
+                        name_hash: hash_string(name),
+                        ..Default::default()
+                    },
+                    name,
+                )
+            };
 
-                assert!(add("..").await.is_err(), "the name table refuses `..`");
-                assert_eq!(
-                    slot_metadata().await,
-                    Hash::from_u64(9),
-                    "the refused add cleared the recycled slot's metadata"
-                );
+            assert!(add("..").await.is_err(), "the name table refuses `..`");
+            assert_eq!(
+                slot_metadata().await,
+                Hash::from_u64(9),
+                "the refused add cleared the recycled slot's metadata"
+            );
 
-                let added = add("second").await.expect("Failed to add a node");
-                assert_eq!(added, first, "the add takes the recycled slot");
-                assert!(
-                    slot_metadata().await.is_zero(),
-                    "the add that took the slot cleared its metadata"
-                );
-            }))
-            .await
-            .expect("Test task failed");
+            let added = add("second").await.expect("Failed to add a node");
+            assert_eq!(added, first, "the add takes the recycled slot");
+            assert!(
+                slot_metadata().await.is_zero(),
+                "the add that took the slot cleared its metadata"
+            );
+        }))
+        .await;
     }
 
     /// An add whose slot's file metadata block cannot be read fails before the node is
@@ -4259,47 +4182,44 @@ mod block_single_flight {
         let (_, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                let seed = Box::pin(seeded_repository(mutable_store)).await;
-                let state = State::deserialize(seed.repository.clone(), seed.signature)
-                    .await
-                    .expect("Failed to deserialize state");
-                seed.store
-                    .clone()
-                    .obliterate(seed.repository.id, seed.metadata_block, Arc::default())
-                    .await
-                    .expect("Failed to obliterate the file metadata block");
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            let seed = Box::pin(seeded_repository(mutable_store)).await;
+            let state = State::deserialize(seed.repository.clone(), seed.signature)
+                .await
+                .expect("Failed to deserialize state");
+            seed.store
+                .clone()
+                .obliterate(seed.repository.id, seed.metadata_block, Arc::default())
+                .await
+                .expect("Failed to obliterate the file metadata block");
 
-                let added = state
-                    .node_add(
-                        seed.repository.clone(),
-                        ROOT_NODE,
-                        Node {
-                            name_hash: hash_string("second"),
-                            ..Default::default()
-                        },
-                        "second",
-                    )
-                    .await;
+            let added = state
+                .node_add(
+                    seed.repository.clone(),
+                    ROOT_NODE,
+                    Node {
+                        name_hash: hash_string("second"),
+                        ..Default::default()
+                    },
+                    "second",
+                )
+                .await;
 
-                assert!(
-                    added.is_err(),
-                    "the add cannot clear the slot's file metadata"
-                );
-                let children = state
-                    .node_children(seed.repository.clone(), ROOT_NODE)
-                    .await
-                    .expect("the root's children");
-                assert_eq!(
-                    children.len(),
-                    1,
-                    "the root holds only the node it held: {children:?}"
-                );
-            }))
-            .await
-            .expect("Test task failed");
+            assert!(
+                added.is_err(),
+                "the add cannot clear the slot's file metadata"
+            );
+            let children = state
+                .node_children(seed.repository.clone(), ROOT_NODE)
+                .await
+                .expect("the root's children");
+            assert_eq!(
+                children.len(),
+                1,
+                "the root holds only the node it held: {children:?}"
+            );
+        }))
+        .await;
     }
 }
 
@@ -4906,8 +4826,8 @@ mod collect_fragment_lists {
     /// of at most `max_query_batch` addresses.
     async fn with_fixture<F, Fut>(max_query_batch: Option<usize>, test: F)
     where
-        F: FnOnce(Fixture) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = ()> + Send,
+        F: FnOnce(Fixture) -> Fut,
+        Fut: std::future::Future<Output = ()>,
     {
         with_gated_fixture(max_query_batch, None, test).await;
     }
@@ -4978,19 +4898,15 @@ mod collect_fragment_lists {
         gate: Option<Arc<CallGate>>,
         test: F,
     ) where
-        F: FnOnce(Fixture) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = ()> + Send,
+        F: FnOnce(Fixture) -> Fut,
+        Fut: std::future::Future<Output = ()>,
     {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                test(Fixture::new(immutable_store, mutable_store, max_query_batch, gate).await)
-                    .await;
-            }))
-            .await
-            .expect("Test task failed");
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            test(Fixture::new(immutable_store, mutable_store, max_query_batch, gate).await).await;
+        }))
+        .await;
     }
 
     /// A walk of more contents than it describes at once holds [`COLLECT_LOOKUPS`] descriptions
@@ -5698,8 +5614,8 @@ mod collect_fragment_lists {
     /// reachable remote fails it.
     async fn with_unreachable_remote_fixture<F, Fut>(test: F)
     where
-        F: FnOnce(Fixture) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = ()> + Send,
+        F: FnOnce(Fixture) -> Fut,
+        Fut: std::future::Future<Output = ()>,
     {
         let (remote, _, _) = test_store_create().await.expect("Failed to create stores");
         let remote = HookedImmutableStore::wrap(remote, |call, _, _| match call {
@@ -5718,8 +5634,8 @@ mod collect_fragment_lists {
     /// not durable, and one stored in neither as absent.
     async fn with_durable_remote_fixture<F, Fut>(max_query_batch: Option<usize>, test: F)
     where
-        F: FnOnce(Fixture) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = ()> + Send,
+        F: FnOnce(Fixture) -> Fut,
+        Fut: std::future::Future<Output = ()>,
     {
         let (remote, _, _) = test_store_create().await.expect("Failed to create stores");
         with_remote_fixture(max_query_batch, remote, test).await;
@@ -5733,36 +5649,33 @@ mod collect_fragment_lists {
         remote: Arc<dyn lore_storage::ImmutableStore>,
         test: F,
     ) where
-        F: FnOnce(Fixture) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = ()> + Send,
+        F: FnOnce(Fixture) -> Fut,
+        Fut: std::future::Future<Output = ()>,
     {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                let mut fixture =
-                    Fixture::new(immutable_store, mutable_store, max_query_batch, None).await;
-                let store = CompositeStoreBuilder::default()
-                    .with_local("local".to_string(), fixture.repository.immutable_store())
-                    .expect("Failed to add the local store")
-                    .with_durable("remote".to_string(), remote)
-                    .expect("Failed to add the durable store")
-                    .build()
-                    .expect("Failed to build the composite store");
-                fixture.collecting = Arc::new(RepositoryContext::new(
-                    default_repository_creation_args(
-                        Arc::new(store),
-                        fixture.repository.mutable_store.clone(),
-                    )
-                    .with_path(&fixture.test_repository.path)
-                    .with_id(fixture.repository.id)
-                    .with_instance_id(fixture.repository.instance_id),
-                ));
-                test(fixture).await;
-            }))
-            .await
-            .expect("Test task failed");
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            let mut fixture =
+                Fixture::new(immutable_store, mutable_store, max_query_batch, None).await;
+            let store = CompositeStoreBuilder::default()
+                .with_local("local".to_string(), fixture.repository.immutable_store())
+                .expect("Failed to add the local store")
+                .with_durable("remote".to_string(), remote)
+                .expect("Failed to add the durable store")
+                .build()
+                .expect("Failed to build the composite store");
+            fixture.collecting = Arc::new(RepositoryContext::new(
+                default_repository_creation_args(
+                    Arc::new(store),
+                    fixture.repository.mutable_store.clone(),
+                )
+                .with_path(&fixture.test_repository.path)
+                .with_id(fixture.repository.id)
+                .with_instance_id(fixture.repository.instance_id),
+            ));
+            test(fixture).await;
+        }))
+        .await;
     }
 
     /// A list the local store holds, a leaf of which it lacks, fails the collection with the

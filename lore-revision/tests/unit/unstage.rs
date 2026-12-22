@@ -9,7 +9,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Context;
 use lore_revision::branch;
 use lore_revision::commit;
@@ -53,220 +52,207 @@ async fn unstage_all() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
-            std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
 
-            let default_branch_id = Context::from(uuid::Uuid::now_v7());
-            let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let created_repo = repository::create_local(
-                path.as_path(),
-                &write_token,
-                repository_id,
-                default_branch_id,
-                branch::DEFAULT_DEFAULT_NAME.to_string(),
-                repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("Failed to create repository");
+        let default_branch_id = Context::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let created_repo = repository::create_local(
+            path.as_path(),
+            &write_token,
+            repository_id,
+            default_branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to create repository");
 
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(&path)
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
-                .await
-                .expect("Failed to store anchor branch");
-
-            // Create initial test directories
-            // - dir_deleted
-            // - dir_modified
-            std::fs::create_dir(path.join("dir_deleted").as_path())
-                .expect("Create dir_deleted failed");
-            std::fs::create_dir(path.join("dir_modified").as_path())
-                .expect("Create dir_modified failed");
-
-            let file_modified_path = path.join("dir_modified/file_modified.txt");
-
-            // Create initial test files
-            // - dir_deleted/file_deleted.txt
-            // - dir_modified/file_modified.txt
-            let _ = create_file(path.join("dir_deleted/file_deleted.txt").as_path());
-            let mut file_modified = create_file(file_modified_path.as_path());
-
-            // Stage current state
-            let _signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    scan: true,
-                    ..StageOptions::default()
-                },
             )
+            .with_write_token(write_token.share()),
+        );
+
+        lore_revision::instance::store_current_anchor_branch(&repository, default_branch_id)
             .await
-            .expect("Failed to stage repository");
+            .expect("Failed to store anchor branch");
 
-            // Commit the initial revision
-            let options = CommitOptions {
-                message: String::new(),
-                link_messages: std::collections::HashMap::new(),
-                link: None,
-                layer_messages: std::collections::HashMap::new(),
-                layer: None,
-            };
-            let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
-                .await
-                .expect("Failed to commit revision");
+        // Create initial test directories
+        // - dir_deleted
+        // - dir_modified
+        std::fs::create_dir(path.join("dir_deleted").as_path()).expect("Create dir_deleted failed");
+        std::fs::create_dir(path.join("dir_modified").as_path())
+            .expect("Create dir_modified failed");
 
-            // Create a new directory
-            // - dir_added
-            std::fs::create_dir(path.join("dir_added").as_path()).expect("Create dir_added failed");
+        let file_modified_path = path.join("dir_modified/file_modified.txt");
 
-            // Create a new file
-            // - dir_added/file_added.txt
-            let _ = create_file(path.join("dir_added/file_added.txt").as_path());
+        // Create initial test files
+        // - dir_deleted/file_deleted.txt
+        // - dir_modified/file_modified.txt
+        let _ = create_file(path.join("dir_deleted/file_deleted.txt").as_path());
+        let mut file_modified = create_file(file_modified_path.as_path());
 
-            // Delete a directory
-            // - dir_deleted
-            std::fs::remove_dir_all(path.join("dir_deleted"))
-                .expect("Failed to delete dir_deleted directory");
+        // Stage current state
+        let _signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                scan: true,
+                ..StageOptions::default()
+            },
+        )
+        .await
+        .expect("Failed to stage repository");
 
-            // Modify a file
-            // - dir_modified/file_modified.txt
-            file_modified
-                .write_all(&[5, 6, 7, 8, 9])
-                .expect("Failed to modify file_modified.txt");
-
-            // Stage the other stages
-            let _signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                StageOptions {
-                    scan: true,
-                    ..StageOptions::default()
-                },
-            )
+        // Commit the initial revision
+        let options = CommitOptions {
+            message: String::new(),
+            link_messages: std::collections::HashMap::new(),
+            link: None,
+            layer_messages: std::collections::HashMap::new(),
+            layer: None,
+        };
+        let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
             .await
-            .expect("Failed to stage repository");
+            .expect("Failed to commit revision");
 
-            let repository_context = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
+        // Create a new directory
+        // - dir_added
+        std::fs::create_dir(path.join("dir_added").as_path()).expect("Create dir_added failed");
+
+        // Create a new file
+        // - dir_added/file_added.txt
+        let _ = create_file(path.join("dir_added/file_added.txt").as_path());
+
+        // Delete a directory
+        // - dir_deleted
+        std::fs::remove_dir_all(path.join("dir_deleted"))
+            .expect("Failed to delete dir_deleted directory");
+
+        // Modify a file
+        // - dir_modified/file_modified.txt
+        file_modified
+            .write_all(&[5, 6, 7, 8, 9])
+            .expect("Failed to modify file_modified.txt");
+
+        // Stage the other stages
+        let _signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            StageOptions {
+                scan: true,
+                ..StageOptions::default()
+            },
+        )
+        .await
+        .expect("Failed to stage repository");
+
+        let repository_context = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
                     .with_path(path.as_path())
                     .with_id(repository_id)
                     .with_instance_id(created_repo.instance_id),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            unstage::unstage(
-                repository_context.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&path)]),
-                UnstageOptions::default(),
             )
-            .await
-            .expect("Failed to unstage repository");
+            .with_write_token(write_token.share()),
+        );
 
-            let (current_revision, _current_branch) =
-                lore_revision::instance::load_current_anchor_boxed(&repository_context)
-                    .await
-                    .expect("Failed to load current anchor");
-
-            let staged_revision =
-                lore_revision::instance::load_staged_revision(&repository_context)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(current_revision);
-
-            let state_current =
-                state::State::deserialize(repository_context.clone(), current_revision)
-                    .await
-                    .expect("Failed to deserialize current state");
-
-            let state_staged =
-                state::State::deserialize(repository_context.clone(), staged_revision)
-                    .await
-                    .expect("Failed to deserialize staged state");
-
-            let changes = state::diff_collect(
-                repository_context.clone(),
-                state_current.clone(),
-                repository_context.clone(),
-                state_staged.clone(),
-                None, /* No subpath */
-                lore_revision::filter::FilterMode::Full,
-            )
-            .await
-            .expect("Failed to diff staged and current states");
-
-            for change in changes.iter() {
-                println!(
-                    "{}: {} {:?}",
-                    change.action.as_string_short(),
-                    change.path(),
-                    change.flags
-                );
-            }
-
-            for change in changes.iter() {
-                assert!(!change.flags.is_stage());
-            }
-
-            // Modify single file
-            file_modified
-                .write_all(&[10, 11, 12, 13, 14])
-                .expect("Failed to modify file_modified.txt");
-
-            // Stage the modified file
-            let _signature = file::stage::stage(
-                repository.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(&file_modified_path)]),
-                StageOptions {
-                    scan: true,
-                    ..StageOptions::default()
-                },
-            )
-            .await
-            .expect("Failed to stage repository");
-
-            // Unstage single file
-            unstage::unstage(
-                repository_context.clone(),
-                &write_token,
-                LoreArray::from_vec(vec![LoreString::from(file_modified_path.as_path())]),
-                UnstageOptions::default(),
-            )
-            .await
-            .expect("Failed to unstage modified file");
-
-            let staged_anchor_exists = std::fs::exists(path.join(".urc/staged").as_path())
-                .expect("Failed to check whether staged anchor exists");
-
-            assert!(!staged_anchor_exists);
-        }))
+        unstage::unstage(
+            repository_context.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&path)]),
+            UnstageOptions::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to unstage repository");
+
+        let (current_revision, _current_branch) =
+            lore_revision::instance::load_current_anchor_boxed(&repository_context)
+                .await
+                .expect("Failed to load current anchor");
+
+        let staged_revision = lore_revision::instance::load_staged_revision(&repository_context)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(current_revision);
+
+        let state_current = state::State::deserialize(repository_context.clone(), current_revision)
+            .await
+            .expect("Failed to deserialize current state");
+
+        let state_staged = state::State::deserialize(repository_context.clone(), staged_revision)
+            .await
+            .expect("Failed to deserialize staged state");
+
+        let changes = state::diff_collect(
+            repository_context.clone(),
+            state_current.clone(),
+            repository_context.clone(),
+            state_staged.clone(),
+            None, /* No subpath */
+            lore_revision::filter::FilterMode::Full,
+        )
+        .await
+        .expect("Failed to diff staged and current states");
+
+        for change in changes.iter() {
+            println!(
+                "{}: {} {:?}",
+                change.action.as_string_short(),
+                change.path(),
+                change.flags
+            );
+        }
+
+        for change in changes.iter() {
+            assert!(!change.flags.is_stage());
+        }
+
+        // Modify single file
+        file_modified
+            .write_all(&[10, 11, 12, 13, 14])
+            .expect("Failed to modify file_modified.txt");
+
+        // Stage the modified file
+        let _signature = file::stage::stage(
+            repository.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(&file_modified_path)]),
+            StageOptions {
+                scan: true,
+                ..StageOptions::default()
+            },
+        )
+        .await
+        .expect("Failed to stage repository");
+
+        // Unstage single file
+        unstage::unstage(
+            repository_context.clone(),
+            &write_token,
+            LoreArray::from_vec(vec![LoreString::from(file_modified_path.as_path())]),
+            UnstageOptions::default(),
+        )
+        .await
+        .expect("Failed to unstage modified file");
+
+        let staged_anchor_exists = std::fs::exists(path.join(".urc/staged").as_path())
+            .expect("Failed to check whether staged anchor exists");
+
+        assert!(!staged_anchor_exists);
+    }))
+    .await;
 }
 
 /// Unstaging a staged modification of a file puts the current revision's size and mode back

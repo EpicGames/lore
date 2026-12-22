@@ -6,13 +6,11 @@
 //!
 //! Run with:
 //!     `cargo test -p lore-revision --release --test unit_fuse fs::fuse::view_directories_bench -- --ignored --nocapture`
-#![allow(clippy::disallowed_methods)] // A benchmark's own runtime task; no command runs it.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_revision::filter::FilterStates;
 use lore_revision::fs::fuse::listing::Listing;
 use lore_revision::fs::fuse::listing_cache::LISTING_BLOCK_BYTES;
@@ -32,6 +30,7 @@ use lore_storage::hash::hash_string;
 
 use crate::helper::RepositoryContextCreationArgsExt as _;
 use crate::helper::default_repository_creation_args;
+use crate::helper::in_place;
 use crate::helper::test_filter;
 use crate::helper::test_store_create;
 
@@ -300,8 +299,7 @@ fn ms(started: Instant) -> f64 {
 #[ignore = "benchmark: run on demand with --ignored"]
 async fn view_directory_decisions() {
     let (immutable, mutable, execution) = test_store_create().await.expect("stores");
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
             let plain = context(immutable.clone(), mutable.clone(), &[]);
             let built = State::new();
             let start = Instant::now();
@@ -415,7 +413,5 @@ async fn view_directory_decisions() {
                     ms(started)
                 );
             }
-        }))
-        .await
-        .expect("benchmark task");
+        })).await;
 }

@@ -15,7 +15,6 @@
 use std::time::Duration;
 use std::time::Instant;
 
-use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Hash;
@@ -29,6 +28,7 @@ use crate::helper::in_memory::commit;
 use crate::helper::in_memory::directory;
 use crate::helper::in_memory::file;
 use crate::helper::in_memory::revision_state;
+use crate::helper::in_place;
 use crate::helper::test_store_create;
 
 /// The directory every commit rehashes.
@@ -55,7 +55,7 @@ async fn commit_rehashing_a_wide_directory() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         for children in [1_000, 10_000, 100_000].map(|count| count * scale()) {
             let repository = in_memory::repository(immutable_store.clone(), mutable_store.clone());
             let branch = branch_id();
@@ -103,6 +103,5 @@ async fn commit_rehashing_a_wide_directory() {
             );
         }
     }))
-    .await
-    .expect("Test task failed");
+    .await;
 }

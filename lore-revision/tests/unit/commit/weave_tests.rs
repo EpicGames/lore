@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
@@ -23,6 +22,7 @@ use crate::helper::in_memory::file;
 use crate::helper::in_memory::modify;
 use crate::helper::in_memory::revision_state;
 use crate::helper::in_memory::weave_as_divergent_merge;
+use crate::helper::in_place;
 use crate::helper::test_store_create;
 
 /// The revision and the node in it that the first-parent history of `node_id` names.
@@ -49,7 +49,7 @@ async fn first_parent_history(
 #[tokio::test]
 async fn weaving_a_merge_of_divergent_history_records_the_remote_history_on_its_file() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let main = branch_id();
 
@@ -113,8 +113,7 @@ async fn weaving_a_merge_of_divergent_history_records_the_remote_history_on_its_
             remote_latest
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// A file the local side renamed keeps its node ID and its file ID, so the remote's change to it
@@ -122,7 +121,7 @@ async fn weaving_a_merge_of_divergent_history_records_the_remote_history_on_its_
 #[tokio::test]
 async fn weaving_a_merge_of_divergent_history_records_the_remote_history_on_a_renamed_file() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let main = branch_id();
 
@@ -198,8 +197,7 @@ async fn weaving_a_merge_of_divergent_history_records_the_remote_history_on_a_re
             (remote_latest, renamed)
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// The remote latest numbers a file past every node block the merge holds. The file is found by
@@ -207,7 +205,7 @@ async fn weaving_a_merge_of_divergent_history_records_the_remote_history_on_a_re
 #[tokio::test]
 async fn weaving_a_merge_of_divergent_history_finds_a_file_numbered_past_the_merge_by_path() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let main = branch_id();
 
@@ -269,8 +267,7 @@ async fn weaving_a_merge_of_divergent_history_finds_a_file_numbered_past_the_mer
             (remote_latest, last_in_remote)
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// A revision committed on its first parent shares that parent's node IDs, so a directory it
@@ -278,7 +275,7 @@ async fn weaving_a_merge_of_divergent_history_finds_a_file_numbered_past_the_mer
 #[tokio::test]
 async fn weaving_a_revision_on_its_first_parent_records_history_on_a_renamed_directory() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let main = branch_id();
 
@@ -309,8 +306,7 @@ async fn weaving_a_revision_on_its_first_parent_records_history_on_a_renamed_dir
             (second, renamed)
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// The remote changes a file in a revision before its latest, and the merge takes the change. The
@@ -318,7 +314,7 @@ async fn weaving_a_revision_on_its_first_parent_records_history_on_a_renamed_dir
 #[tokio::test]
 async fn weaving_a_merge_of_divergent_history_carries_the_remote_history_before_its_latest() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let main = branch_id();
         let remote_branch = branch_id();
@@ -388,8 +384,7 @@ async fn weaving_a_merge_of_divergent_history_carries_the_remote_history_before_
             (changed, changed_file)
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// Each revision committed on its first parent records, for every entry, the revision that last
@@ -398,7 +393,7 @@ async fn weaving_a_merge_of_divergent_history_carries_the_remote_history_before_
 #[tokio::test]
 async fn weaving_a_revision_on_its_first_parent_records_the_last_change_of_each_entry() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable, mutable);
         let main = branch_id();
 
@@ -468,6 +463,5 @@ async fn weaving_a_revision_on_its_first_parent_records_the_last_change_of_each_
             third
         );
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }

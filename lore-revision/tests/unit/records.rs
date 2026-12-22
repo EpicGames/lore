@@ -9,7 +9,6 @@ use futures::FutureExt;
 use lore_base::lore_spawn;
 use lore_base::lore_spawn_blocking;
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::test_util::TempDir;
 use lore_base::types::FragmentFlags;
 use lore_base::types::Hash;
@@ -45,6 +44,7 @@ use lore_storage::test_util::fail_packfile_syncs;
 use lore_storage::test_util::packfile_sync_failures_left;
 
 use crate::helper::committed_repository;
+use crate::helper::in_place;
 use crate::helper::relative_path;
 use crate::helper::stage_paths;
 use crate::helper::test_execution_with;
@@ -903,13 +903,13 @@ async fn commit_conditions(repository: &RepositoryContext, root: &Path, name: &s
     format!("the file's time {mtime}, the clock now {clock:?}")
 }
 
-/// Runs `test` in a task on the test's own runtime, under the execution `args` give, against a
-/// committed repository, which it is handed with the repository's path. Where `files` are given, a
-/// second commit adds them, each dated before the clock the commit reads ([`commit_dated`]).
+/// Runs `test` in the calling test's own task, in an execution context whose global arguments
+/// are `args`. It passes a committed repository and its path to `test`. If `files` are given, a second commit adds
+/// them, each with a date earlier than the clock reading for that commit ([`commit_dated`]).
 async fn in_repository_with<F, Fut>(args: LoreGlobalArgs, files: &[&str], test: F)
 where
-    F: FnOnce(Arc<RepositoryContext>, PathBuf) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send,
+    F: FnOnce(Arc<RepositoryContext>, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = ()>,
 {
     let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
     in_execution_with(args, async move {
@@ -925,21 +925,14 @@ where
 }
 
 /// Runs `body` in the execution context of a command given `args`.
-async fn in_execution_with(
-    args: LoreGlobalArgs,
-    body: impl std::future::Future<Output = ()> + Send + 'static,
-) {
-    #[allow(clippy::disallowed_methods)]
-    runtime()
-        .spawn(LORE_CONTEXT.scope(test_execution_with(args), body))
-        .await
-        .expect("Test task failed");
+async fn in_execution_with(args: LoreGlobalArgs, body: impl std::future::Future<Output = ()>) {
+    in_place(LORE_CONTEXT.scope(test_execution_with(args), body)).await;
 }
 
 async fn in_repository<F, Fut>(test: F)
 where
-    F: FnOnce(Arc<RepositoryContext>, PathBuf) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send,
+    F: FnOnce(Arc<RepositoryContext>, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = ()>,
 {
     in_repository_with(LoreGlobalArgs::default(), &[], test).await;
 }

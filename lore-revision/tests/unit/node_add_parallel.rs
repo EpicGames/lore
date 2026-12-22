@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Context;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
@@ -44,130 +43,125 @@ async fn node_add_parallel_siblings_are_race_free() {
         test_store_create().await.expect("Failed to create stores");
     let _repository_id = Context::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
 
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("Failed to create store");
+
+        let write_token =
+            lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                    .with_path(&path),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        let state = State::new();
+
+        // Non-root directory parent (flags == 0 is a directory).
+        let parent_name = "parent";
+        let parent = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                Node {
+                    name_hash: hash_string(parent_name),
+                    ..Default::default()
+                },
+                parent_name,
             )
             .await
-            .expect("Failed to create store");
+            .expect("add parent");
 
-            let write_token =
-                lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
-                    .with_path(&path),
-                )
-                .with_write_token(write_token.share()),
-            );
+        let names: Vec<String> = (0..SIBLING_COUNT)
+            .map(|i| format!("child-{i:04}"))
+            .collect();
+        let done = Arc::new(AtomicBool::new(false));
 
-            let state = State::new();
-
-            // Non-root directory parent (flags == 0 is a directory).
-            let parent_name = "parent";
-            let parent = state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    Node {
-                        name_hash: hash_string(parent_name),
-                        ..Default::default()
-                    },
-                    parent_name,
-                )
-                .await
-                .expect("add parent");
-
-            let names: Vec<String> = (0..SIBLING_COUNT)
-                .map(|i| format!("child-{i:04}"))
-                .collect();
-            let done = Arc::new(AtomicBool::new(false));
-
-            // Readers: walk the parent's child chain until the adds finish,
-            // collecting any error the walk raises.
-            let mut readers: JoinSet<Vec<String>> = JoinSet::new();
-            for _ in 0..READER_TASKS {
-                let repo = repository.clone();
-                let state = state.clone();
-                let done = done.clone();
-                lore_spawn!(readers, async move {
-                    let mut errors = Vec::new();
-                    let mut reads = 0usize;
-                    while !done.load(Ordering::Relaxed) && reads < READS_PER_TASK {
-                        reads += 1;
-                        if let Err(err) = state.node_children(repo.clone(), parent).await {
-                            errors.push(format!("{err:?}"));
-                        }
+        // Readers: walk the parent's child chain until the adds finish,
+        // collecting any error the walk raises.
+        let mut readers: JoinSet<Vec<String>> = JoinSet::new();
+        for _ in 0..READER_TASKS {
+            let repo = repository.clone();
+            let state = state.clone();
+            let done = done.clone();
+            lore_spawn!(readers, async move {
+                let mut errors = Vec::new();
+                let mut reads = 0usize;
+                while !done.load(Ordering::Relaxed) && reads < READS_PER_TASK {
+                    reads += 1;
+                    if let Err(err) = state.node_children(repo.clone(), parent).await {
+                        errors.push(format!("{err:?}"));
                     }
-                    errors
-                });
-            }
+                }
+                errors
+            });
+        }
 
-            // Adders: one distinct sibling each, all concurrent.
-            let mut adders: JoinSet<()> = JoinSet::new();
-            for name in &names {
-                let repo = repository.clone();
-                let state = state.clone();
-                let name = name.clone();
-                lore_spawn!(adders, async move {
-                    state
-                        .node_add(
-                            repo,
-                            parent,
-                            Node {
-                                name_hash: hash_string(&name),
-                                ..Default::default()
-                            },
-                            &name,
-                        )
-                        .await
-                        .expect("add child");
-                });
-            }
-
-            while let Some(joined) = adders.join_next().await {
-                joined.expect("adder task panicked");
-            }
-            done.store(true, Ordering::Relaxed);
-
-            let mut all_errors = Vec::new();
-            while let Some(joined) = readers.join_next().await {
-                all_errors.extend(joined.expect("reader task panicked"));
-            }
-
-            assert!(
-                all_errors.is_empty(),
-                "concurrent child-chain walks must not error; got {} error(s), first: {}",
-                all_errors.len(),
-                all_errors.first().map_or("", String::as_str),
-            );
-
-            let children = state
-                .node_children(repository.clone(), parent)
-                .await
-                .expect("final node_children");
-            assert_eq!(
-                children.len(),
-                SIBLING_COUNT,
-                "final child count must equal the number of concurrent adds"
-            );
-            for name in &names {
+        // Adders: one distinct sibling each, all concurrent.
+        let mut adders: JoinSet<()> = JoinSet::new();
+        for name in &names {
+            let repo = repository.clone();
+            let state = state.clone();
+            let name = name.clone();
+            lore_spawn!(adders, async move {
                 state
-                    .find_subnode(repository.clone(), parent, hash_string(name))
+                    .node_add(
+                        repo,
+                        parent,
+                        Node {
+                            name_hash: hash_string(&name),
+                            ..Default::default()
+                        },
+                        &name,
+                    )
                     .await
-                    .expect("every concurrently-added sibling must be findable");
-            }
-        }))
-        .await
-        .expect("Test task failed");
+                    .expect("add child");
+            });
+        }
+
+        while let Some(joined) = adders.join_next().await {
+            joined.expect("adder task panicked");
+        }
+        done.store(true, Ordering::Relaxed);
+
+        let mut all_errors = Vec::new();
+        while let Some(joined) = readers.join_next().await {
+            all_errors.extend(joined.expect("reader task panicked"));
+        }
+
+        assert!(
+            all_errors.is_empty(),
+            "concurrent child-chain walks must not error; got {} error(s), first: {}",
+            all_errors.len(),
+            all_errors.first().map_or("", String::as_str),
+        );
+
+        let children = state
+            .node_children(repository.clone(), parent)
+            .await
+            .expect("final node_children");
+        assert_eq!(
+            children.len(),
+            SIBLING_COUNT,
+            "final child count must equal the number of concurrent adds"
+        );
+        for name in &names {
+            state
+                .find_subnode(repository.clone(), parent, hash_string(name))
+                .await
+                .expect("every concurrently-added sibling must be findable");
+        }
+    }))
+    .await;
 }
 
 /// Regression test for the node allocator draining a block it had just allocated.
@@ -186,73 +180,68 @@ async fn node_add_parallel_across_block_boundaries_hands_out_distinct_slots() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
 
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
-            )
-            .await
-            .expect("Failed to create store");
-
-            let write_token =
-                lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
-                    .with_path(&path),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            let state = State::new();
-            let start = Arc::new(tokio::sync::Barrier::new(ALLOCATED_NODES));
-            let mut adders: JoinSet<NodeID> = JoinSet::new();
-            for index in 0..ALLOCATED_NODES {
-                let repo = repository.clone();
-                let state = state.clone();
-                let start = start.clone();
-                lore_spawn!(adders, async move {
-                    let name = format!("node-{index:05}");
-                    start.wait().await;
-                    state
-                        .node_add(
-                            repo,
-                            ROOT_NODE,
-                            Node {
-                                name_hash: hash_string(&name),
-                                ..Default::default()
-                            },
-                            &name,
-                        )
-                        .await
-                        .expect("every concurrent add must be given a slot")
-                });
-            }
-
-            let mut slots = std::collections::BTreeSet::new();
-            while let Some(joined) = adders.join_next().await {
-                slots.insert(joined.expect("adder task panicked"));
-            }
-            assert_eq!(
-                ALLOCATED_NODES,
-                slots.len(),
-                "no two concurrent adds may be given the same slot"
-            );
-            assert!(
-                state.block_count() >= ALLOCATED_NODES / BLOCK_NODE_COUNT,
-                "the adds must have crossed several block boundaries, blocks {}",
-                state.block_count()
-            );
-        }))
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to create store");
+
+        let write_token =
+            lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                    .with_path(&path),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        let state = State::new();
+        let start = Arc::new(tokio::sync::Barrier::new(ALLOCATED_NODES));
+        let mut adders: JoinSet<NodeID> = JoinSet::new();
+        for index in 0..ALLOCATED_NODES {
+            let repo = repository.clone();
+            let state = state.clone();
+            let start = start.clone();
+            lore_spawn!(adders, async move {
+                let name = format!("node-{index:05}");
+                start.wait().await;
+                state
+                    .node_add(
+                        repo,
+                        ROOT_NODE,
+                        Node {
+                            name_hash: hash_string(&name),
+                            ..Default::default()
+                        },
+                        &name,
+                    )
+                    .await
+                    .expect("every concurrent add must be given a slot")
+            });
+        }
+
+        let mut slots = std::collections::BTreeSet::new();
+        while let Some(joined) = adders.join_next().await {
+            slots.insert(joined.expect("adder task panicked"));
+        }
+        assert_eq!(
+            ALLOCATED_NODES,
+            slots.len(),
+            "no two concurrent adds may be given the same slot"
+        );
+        assert!(
+            state.block_count() >= ALLOCATED_NODES / BLOCK_NODE_COUNT,
+            "the adds must have crossed several block boundaries, blocks {}",
+            state.block_count()
+        );
+    }))
+    .await;
 }
 
 /// The lazy tree install is inherently racy: several callers can miss the
@@ -266,55 +255,50 @@ async fn concurrent_tree_installs_push_one_block_placeholder() {
         test_store_create().await.expect("Failed to create stores");
     let _repository_id = Context::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tempdir = generate_tempdir();
-            let path = tempdir.to_path_buf();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
 
-            let immutable_store = LocalImmutableStore::new(
-                None,
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
-            )
-            .await
-            .expect("Failed to create store");
-
-            let write_token =
-                lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-            let repository = Arc::new(
-                RepositoryContext::new(
-                    default_repository_creation_args(
-                        immutable_store.clone(),
-                        mutable_store.clone(),
-                    )
-                    .with_path(&path),
-                )
-                .with_write_token(write_token.share()),
-            );
-
-            for round in 0..TREE_INSTALL_ROUNDS {
-                let state = State::new();
-                let start = Arc::new(tokio::sync::Barrier::new(TREE_INSTALL_TASKS));
-                let mut tasks: JoinSet<()> = JoinSet::new();
-                for _ in 0..TREE_INSTALL_TASKS {
-                    let repo = repository.clone();
-                    let state = state.clone();
-                    let start = start.clone();
-                    lore_spawn!(tasks, async move {
-                        start.wait().await;
-                        assert!(state.tree(repo).await.is_ok(), "tree install must succeed");
-                    });
-                }
-                while let Some(joined) = tasks.join_next().await {
-                    joined.expect("tree install task panicked");
-                }
-
-                assert_eq!(
-                    state.block_count(),
-                    1,
-                    "round {round}: a raced install must leave one block placeholder"
-                );
-            }
-        }))
+        let immutable_store = LocalImmutableStore::new(
+            None,
+            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to create store");
+
+        let write_token =
+            lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable_store.clone(), mutable_store.clone())
+                    .with_path(&path),
+            )
+            .with_write_token(write_token.share()),
+        );
+
+        for round in 0..TREE_INSTALL_ROUNDS {
+            let state = State::new();
+            let start = Arc::new(tokio::sync::Barrier::new(TREE_INSTALL_TASKS));
+            let mut tasks: JoinSet<()> = JoinSet::new();
+            for _ in 0..TREE_INSTALL_TASKS {
+                let repo = repository.clone();
+                let state = state.clone();
+                let start = start.clone();
+                lore_spawn!(tasks, async move {
+                    start.wait().await;
+                    assert!(state.tree(repo).await.is_ok(), "tree install must succeed");
+                });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                joined.expect("tree install task panicked");
+            }
+
+            assert_eq!(
+                state.block_count(),
+                1,
+                "round {round}: a raced install must leave one block placeholder"
+            );
+        }
+    }))
+    .await;
 }

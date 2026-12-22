@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Hash;
@@ -21,6 +20,7 @@ use crate::helper::in_memory::commit;
 use crate::helper::in_memory::directory;
 use crate::helper::in_memory::file;
 use crate::helper::in_memory::revision_state;
+use crate::helper::in_place;
 use crate::helper::test_store_create;
 
 /// The node `revision` holds at `Dir`.
@@ -109,7 +109,7 @@ async fn commit_with_refused_name(
 async fn a_child_with_a_refused_name_counts_in_its_directory() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let repository = in_memory::repository(immutable_store, mutable_store);
         let state = State::new();
         let directory = add(
@@ -148,6 +148,5 @@ async fn a_child_with_a_refused_name_counts_in_its_directory() {
         assert_eq!(first.size, 25);
         assert_ne!(first.address, second.address);
     }))
-    .await
-    .expect("Test task failed");
+    .await;
 }

@@ -19,7 +19,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Hash;
 use lore_revision::file::reset::ResetOptions;
 use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
@@ -400,74 +399,72 @@ async fn a_view_change_at_a_standing_revision_narrows_the_working_tree() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let before = fixture.anchor().await;
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let before = fixture.anchor().await;
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
 
-            let (result, recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        view: Some(narrow),
-                        ..Default::default()
-                    },
-                )
-                .await;
-
-            result.expect("Failed to narrow the view");
-            assert_eq!(
-                (
-                    fixture.working_file(DROPPED),
-                    fixture.working_file(ALSO_DROPPED),
-                    fixture.working(DROPPED_DIRECTORY).exists(),
-                ),
-                (None, None, false),
-                "the target view drops the directory whole"
-            );
-            assert_eq!(
-                fixture.working_file(KEPT).as_deref(),
-                Some(KEPT_CONTENT),
-                "a path both views admit is left as it stands"
-            );
-            assert_eq!(
-                fixture.anchor().await,
-                before,
-                "a view change mints no revision and moves the anchor nowhere"
-            );
-            assert_eq!(
-                fixture.stored_view().as_deref(),
-                Some(EXCLUDE_DROPPED),
-                "the view the tree now stands under is published as the instance's own"
-            );
-            assert_eq!(
-                recorded.realized(),
-                Realized {
-                    files_written: 0,
-                    bytes_written: 0,
-                    files_deleted: 3,
+        let (result, recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    view: Some(narrow),
+                    ..Default::default()
                 },
-                "a narrowing writes nothing and removes the two files and their directory"
-            );
-            let mut reported = recorded.reported();
-            let directory = reported.pop();
-            reported.sort();
-            assert_eq!(
-                (reported, directory),
-                (
-                    vec![
-                        "Delete drop/also-dropped.txt".to_string(),
-                        "Delete drop/dropped.txt".to_string(),
-                    ],
-                    Some("Delete drop".to_string()),
-                ),
-                "each path leaving the view is reported once, the files before the directory \
+            )
+            .await;
+
+        result.expect("Failed to narrow the view");
+        assert_eq!(
+            (
+                fixture.working_file(DROPPED),
+                fixture.working_file(ALSO_DROPPED),
+                fixture.working(DROPPED_DIRECTORY).exists(),
+            ),
+            (None, None, false),
+            "the target view drops the directory whole"
+        );
+        assert_eq!(
+            fixture.working_file(KEPT).as_deref(),
+            Some(KEPT_CONTENT),
+            "a path both views admit is left as it stands"
+        );
+        assert_eq!(
+            fixture.anchor().await,
+            before,
+            "a view change mints no revision and moves the anchor nowhere"
+        );
+        assert_eq!(
+            fixture.stored_view().as_deref(),
+            Some(EXCLUDE_DROPPED),
+            "the view the tree now stands under is published as the instance's own"
+        );
+        assert_eq!(
+            recorded.realized(),
+            Realized {
+                files_written: 0,
+                bytes_written: 0,
+                files_deleted: 3,
+            },
+            "a narrowing writes nothing and removes the two files and their directory"
+        );
+        let mut reported = recorded.reported();
+        let directory = reported.pop();
+        reported.sort();
+        assert_eq!(
+            (reported, directory),
+            (
+                vec![
+                    "Delete drop/also-dropped.txt".to_string(),
+                    "Delete drop/dropped.txt".to_string(),
+                ],
+                Some("Delete drop".to_string()),
+            ),
+            "each path leaving the view is reported once, the files before the directory \
                      that held them"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        );
+    }))
+    .await;
 }
 
 /// Commits [`NESTED`] below [`DROPPED_DIRECTORY`], then a revision without the directory,
@@ -503,44 +500,42 @@ async fn a_deleted_directory_keeps_a_nested_directory_holding_a_local_file() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let (_, gone) = nested_then_gone(&fixture).await;
-            let local = format!(
-                "{NESTED_DIRECTORY}/local{}",
-                lore_revision::repository::TEMP_FILE_EXTENSION
-            );
-            test_file_write(fixture.working(&local).as_path(), b"local work");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let (_, gone) = nested_then_gone(&fixture).await;
+        let local = format!(
+            "{NESTED_DIRECTORY}/local{}",
+            lore_revision::repository::TEMP_FILE_EXTENSION
+        );
+        test_file_write(fixture.working(&local).as_path(), b"local work");
 
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(gone),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(gone),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to sync to the revision without the directory");
-            assert_eq!(
-                (
-                    fixture.working_file(DROPPED),
-                    fixture.working_file(ALSO_DROPPED),
-                    fixture.working_file(NESTED),
-                    fixture.working_file(&local).as_deref(),
-                ),
-                (None, None, None, Some(b"local work".as_slice())),
-                "the tracked files go and the local file stays"
-            );
-            assert!(
-                fixture.working(NESTED_DIRECTORY).is_dir(),
-                "the directory holding the local file is kept, and so is the one above it"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to sync to the revision without the directory");
+        assert_eq!(
+            (
+                fixture.working_file(DROPPED),
+                fixture.working_file(ALSO_DROPPED),
+                fixture.working_file(NESTED),
+                fixture.working_file(&local).as_deref(),
+            ),
+            (None, None, None, Some(b"local work".as_slice())),
+            "the tracked files go and the local file stays"
+        );
+        assert!(
+            fixture.working(NESTED_DIRECTORY).is_dir(),
+            "the directory holding the local file is kept, and so is the one above it"
+        );
+    }))
+    .await;
 }
 
 /// A path the view excludes below a directory a sync deletes whole is reported as often as when
@@ -551,50 +546,48 @@ async fn a_path_excluded_below_a_deleted_directory_is_reported_by_no_extra_walk(
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let first = fixture.anchor().await;
-            std::fs::remove_dir_all(fixture.working(DROPPED_DIRECTORY)).expect("Delete failed");
-            test_file_write(fixture.working(ADDED).as_path(), ADDED_CONTENT);
-            let gone = test_commit_tree(&fixture.instance, "Gone").await.revision();
-            let view = fixture.view_file(NARROW_VIEW, &[&format!("/{ALSO_DROPPED}")]);
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(first.to_string()),
-                        view: Some(view),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            result.expect("Failed to sync back under the view");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let first = fixture.anchor().await;
+        std::fs::remove_dir_all(fixture.working(DROPPED_DIRECTORY)).expect("Delete failed");
+        test_file_write(fixture.working(ADDED).as_path(), ADDED_CONTENT);
+        let gone = test_commit_tree(&fixture.instance, "Gone").await.revision();
+        let view = fixture.view_file(NARROW_VIEW, &[&format!("/{ALSO_DROPPED}")]);
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(first.to_string()),
+                    view: Some(view),
+                    ..Default::default()
+                },
+            )
+            .await;
+        result.expect("Failed to sync back under the view");
 
-            let (result, recorded) = fixture
-                .sync(
-                    fixture.reopened(),
-                    SyncOptions {
-                        revision: Some(gone.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, recorded) = fixture
+            .sync(
+                fixture.reopened(),
+                SyncOptions {
+                    revision: Some(gone.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to sync to the revision without the directory");
-            assert!(
-                !fixture.working(DROPPED_DIRECTORY).exists(),
-                "the directory is deleted"
-            );
-            let excluded: Vec<_> = recorded
-                .excluded()
-                .into_iter()
-                .filter(|path| path == ALSO_DROPPED)
-                .collect();
-            assert_eq!(excluded.len(), 2, "reported twice: {excluded:?}");
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to sync to the revision without the directory");
+        assert!(
+            !fixture.working(DROPPED_DIRECTORY).exists(),
+            "the directory is deleted"
+        );
+        let excluded: Vec<_> = recorded
+            .excluded()
+            .into_iter()
+            .filter(|path| path == ALSO_DROPPED)
+            .collect();
+        assert_eq!(excluded.len(), 2, "reported twice: {excluded:?}");
+    }))
+    .await;
 }
 
 /// A sync that can't delete a file below a directory it deletes whole fails with that failure,
@@ -613,37 +606,35 @@ async fn a_sync_answers_a_file_below_a_deleted_directory_it_cannot_delete() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let (_, gone) = nested_then_gone(&fixture).await;
-            let nested = fixture.working(NESTED_DIRECTORY);
-            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555))
-                .expect("Failed to make the directory read-only");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let (_, gone) = nested_then_gone(&fixture).await;
+        let nested = fixture.working(NESTED_DIRECTORY);
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555))
+            .expect("Failed to make the directory read-only");
 
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(gone),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(gone),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755))
-                .expect("Failed to make the directory writable again");
-            assert!(
-                result.as_ref().is_err_and(|err| err.is_internal()),
-                "the sync answers the failed delete: {result:?}"
-            );
-            assert!(
-                fixture.working_file(NESTED).is_some(),
-                "the file it couldn't delete stays"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755))
+            .expect("Failed to make the directory writable again");
+        assert!(
+            result.as_ref().is_err_and(|err| err.is_internal()),
+            "the sync answers the failed delete: {result:?}"
+        );
+        assert!(
+            fixture.working_file(NESTED).is_some(),
+            "the file it couldn't delete stays"
+        );
+    }))
+    .await;
 }
 
 /// A sync deleting a directory whole that the working tree no longer holds reports each file the
@@ -655,47 +646,42 @@ async fn a_sync_deleting_a_directory_already_gone_from_disk_clears_what_it_recor
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let (_, gone) = nested_then_gone(&fixture).await;
-            let nested = RelativePath::new_from_initial_path(NESTED).expect("a valid path");
-            let recorded_time = async || {
-                lore_revision::state::file_modified_time(
-                    fixture.instance.repository.clone(),
-                    &nested,
-                )
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let (_, gone) = nested_then_gone(&fixture).await;
+        let nested = RelativePath::new_from_initial_path(NESTED).expect("a valid path");
+        let recorded_time = async || {
+            lore_revision::state::file_modified_time(fixture.instance.repository.clone(), &nested)
                 .await
-            };
-            assert_ne!(recorded_time().await, 0, "the sync records the file's time");
-            std::fs::remove_dir_all(fixture.working(DROPPED_DIRECTORY))
-                .expect("Failed to remove the directory by hand");
+        };
+        assert_ne!(recorded_time().await, 0, "the sync records the file's time");
+        std::fs::remove_dir_all(fixture.working(DROPPED_DIRECTORY))
+            .expect("Failed to remove the directory by hand");
 
-            let (result, recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(gone),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(gone),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to sync to the revision deleting the directory");
-            assert!(!fixture.working(DROPPED_DIRECTORY).exists());
-            assert!(
-                recorded.reported().contains(&format!("Delete {NESTED}")),
-                "the file below the directory is reported: {:?}",
-                recorded.reported()
-            );
-            assert_eq!(
-                recorded_time().await,
-                0,
-                "the file's recorded time is cleared"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to sync to the revision deleting the directory");
+        assert!(!fixture.working(DROPPED_DIRECTORY).exists());
+        assert!(
+            recorded.reported().contains(&format!("Delete {NESTED}")),
+            "the file below the directory is reported: {:?}",
+            recorded.reported()
+        );
+        assert_eq!(
+            recorded_time().await,
+            0,
+            "the file's recorded time is cleared"
+        );
+    }))
+    .await;
 }
 
 /// A sync deleting a directory whole that holds more files than it deletes at once deletes
@@ -707,47 +693,45 @@ async fn a_sync_deletes_every_file_of_a_directory_larger_than_its_delete_bound()
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let files = MAX_CONCURRENT_TREE_TASKS + 500;
-            let many = fixture.working("many");
-            std::fs::create_dir_all(&many).expect("Create directory failed");
-            for index in 0..files {
-                test_file_write(many.join(format!("{index}.txt")).as_path(), b"many");
-            }
-            let held = test_commit_tree(&fixture.instance, "Many").await.revision();
-            std::fs::remove_dir_all(&many).expect("Delete failed");
-            let gone = test_commit_tree(&fixture.instance, "Gone").await.revision();
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(held.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            result.expect("Failed to sync back to the revision holding the files");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let files = MAX_CONCURRENT_TREE_TASKS + 500;
+        let many = fixture.working("many");
+        std::fs::create_dir_all(&many).expect("Create directory failed");
+        for index in 0..files {
+            test_file_write(many.join(format!("{index}.txt")).as_path(), b"many");
+        }
+        let held = test_commit_tree(&fixture.instance, "Many").await.revision();
+        std::fs::remove_dir_all(&many).expect("Delete failed");
+        let gone = test_commit_tree(&fixture.instance, "Gone").await.revision();
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(held.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        result.expect("Failed to sync back to the revision holding the files");
 
-            let (result, recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(gone.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(gone.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to sync to the revision deleting the directory");
-            assert!(!many.exists(), "the directory and its files are gone");
-            let (deleted, total) = recorded.deletes();
-            assert_eq!(deleted, total, "every file counted is deleted");
-            assert!(total > files, "every file and the directory are counted");
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to sync to the revision deleting the directory");
+        assert!(!many.exists(), "the directory and its files are gone");
+        let (deleted, total) = recorded.deletes();
+        assert_eq!(deleted, total, "every file counted is deleted");
+        assert!(total > files, "every file and the directory are counted");
+    }))
+    .await;
 }
 
 /// A sync deleting a directory whole that holds more files than it deletes at once stops
@@ -769,55 +753,53 @@ async fn a_sync_stops_walking_a_deleted_directory_at_its_first_failed_delete() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let files = MAX_CONCURRENT_TREE_TASKS + 500;
-            let many = fixture.working("many");
-            std::fs::create_dir_all(&many).expect("Create directory failed");
-            for index in 0..files {
-                test_file_write(many.join(format!("{index}.txt")).as_path(), b"many");
-            }
-            let held = test_commit_tree(&fixture.instance, "Many").await.revision();
-            std::fs::remove_dir_all(&many).expect("Delete failed");
-            let gone = test_commit_tree(&fixture.instance, "Gone").await.revision();
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(held.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            result.expect("Failed to sync back to the revision holding the files");
-            std::fs::set_permissions(&many, std::fs::Permissions::from_mode(0o555))
-                .expect("Failed to make the directory read-only");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let files = MAX_CONCURRENT_TREE_TASKS + 500;
+        let many = fixture.working("many");
+        std::fs::create_dir_all(&many).expect("Create directory failed");
+        for index in 0..files {
+            test_file_write(many.join(format!("{index}.txt")).as_path(), b"many");
+        }
+        let held = test_commit_tree(&fixture.instance, "Many").await.revision();
+        std::fs::remove_dir_all(&many).expect("Delete failed");
+        let gone = test_commit_tree(&fixture.instance, "Gone").await.revision();
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(held.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        result.expect("Failed to sync back to the revision holding the files");
+        std::fs::set_permissions(&many, std::fs::Permissions::from_mode(0o555))
+            .expect("Failed to make the directory read-only");
 
-            let (result, recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(gone.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(gone.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            std::fs::set_permissions(&many, std::fs::Permissions::from_mode(0o755))
-                .expect("Failed to make the directory writable again");
-            assert!(
-                result.as_ref().is_err_and(|err| err.is_internal()),
-                "the sync answers the failed delete: {result:?}"
-            );
-            let (_, total) = recorded.deletes();
-            assert!(
-                total <= MAX_CONCURRENT_TREE_TASKS + 1,
-                "the walk stopped once the deletes in flight failed, at {total} of {files}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        std::fs::set_permissions(&many, std::fs::Permissions::from_mode(0o755))
+            .expect("Failed to make the directory writable again");
+        assert!(
+            result.as_ref().is_err_and(|err| err.is_internal()),
+            "the sync answers the failed delete: {result:?}"
+        );
+        let (_, total) = recorded.deletes();
+        assert!(
+            total <= MAX_CONCURRENT_TREE_TASKS + 1,
+            "the walk stopped once the deletes in flight failed, at {total} of {files}"
+        );
+    }))
+    .await;
 }
 
 /// A view change and a revision change in one sync leave the tree holding exactly what the
@@ -827,41 +809,39 @@ async fn a_view_change_carries_the_tree_to_the_target_revision_as_well() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let second = fixture.second_revision().await;
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let second = fixture.second_revision().await;
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
 
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(second.to_string()),
-                        view: Some(narrow),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(second.to_string()),
+                    view: Some(narrow),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to sync the revision and the view together");
-            assert_eq!(
-                (
-                    fixture.working_file(KEPT).as_deref(),
-                    fixture.working_file(ADDED).as_deref(),
-                    fixture.working_file(DROPPED),
-                ),
-                (Some(KEPT_REWRITTEN), Some(ADDED_CONTENT), None),
-                "the target revision's content for what the target view admits, and nothing else"
-            );
-            assert_eq!(
-                fixture.anchor().await,
-                second,
-                "the revision the sync resolved is the one the instance is left on"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to sync the revision and the view together");
+        assert_eq!(
+            (
+                fixture.working_file(KEPT).as_deref(),
+                fixture.working_file(ADDED).as_deref(),
+                fixture.working_file(DROPPED),
+            ),
+            (Some(KEPT_REWRITTEN), Some(ADDED_CONTENT), None),
+            "the target revision's content for what the target view admits, and nothing else"
+        );
+        assert_eq!(
+            fixture.anchor().await,
+            second,
+            "the revision the sync resolved is the one the instance is left on"
+        );
+    }))
+    .await;
 }
 
 /// Widening the view restores what a narrowing removed, reading it from the store: the tree is
@@ -874,68 +854,66 @@ async fn a_widening_restores_what_the_narrowing_removed() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
-            let wide = fixture.view_file(WIDE_VIEW, &[]);
-            fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        view: Some(narrow),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .0
-                .expect("Failed to narrow the view");
-
-            let (result, recorded) = fixture
-                .sync(
-                    fixture.reopened(),
-                    SyncOptions {
-                        view: Some(wide),
-                        ..Default::default()
-                    },
-                )
-                .await;
-
-            result.expect("Failed to widen the view");
-            assert_eq!(
-                (
-                    fixture.working_file(DROPPED).as_deref(),
-                    fixture.working_file(ALSO_DROPPED).as_deref(),
-                ),
-                (Some(DROPPED_CONTENT), Some(ALSO_DROPPED_CONTENT)),
-                "a path entering the view is written from the store"
-            );
-            assert_eq!(
-                fixture.stored_view().as_deref(),
-                Some(""),
-                "a view holding no rules is published as a file holding none"
-            );
-            assert_eq!(
-                recorded.realized(),
-                Realized {
-                    files_written: 2,
-                    bytes_written: (DROPPED_CONTENT.len() + ALSO_DROPPED_CONTENT.len()) as u64,
-                    files_deleted: 0,
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
+        let wide = fixture.view_file(WIDE_VIEW, &[]);
+        fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    view: Some(narrow),
+                    ..Default::default()
                 },
-                "a widening writes what enters the view and removes nothing"
-            );
-            assert_eq!(
-                recorded.reported(),
-                vec![
-                    "Add drop".to_string(),
-                    "Add drop/also-dropped.txt".to_string(),
-                    "Add drop/dropped.txt".to_string(),
-                ],
-                "the directory and the files entering the view are each reported once"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+            )
+            .await
+            .0
+            .expect("Failed to narrow the view");
+
+        let (result, recorded) = fixture
+            .sync(
+                fixture.reopened(),
+                SyncOptions {
+                    view: Some(wide),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        result.expect("Failed to widen the view");
+        assert_eq!(
+            (
+                fixture.working_file(DROPPED).as_deref(),
+                fixture.working_file(ALSO_DROPPED).as_deref(),
+            ),
+            (Some(DROPPED_CONTENT), Some(ALSO_DROPPED_CONTENT)),
+            "a path entering the view is written from the store"
+        );
+        assert_eq!(
+            fixture.stored_view().as_deref(),
+            Some(""),
+            "a view holding no rules is published as a file holding none"
+        );
+        assert_eq!(
+            recorded.realized(),
+            Realized {
+                files_written: 2,
+                bytes_written: (DROPPED_CONTENT.len() + ALSO_DROPPED_CONTENT.len()) as u64,
+                files_deleted: 0,
+            },
+            "a widening writes what enters the view and removes nothing"
+        );
+        assert_eq!(
+            recorded.reported(),
+            vec![
+                "Add drop".to_string(),
+                "Add drop/also-dropped.txt".to_string(),
+                "Add drop/dropped.txt".to_string(),
+            ],
+            "the directory and the files entering the view are each reported once"
+        );
+    }))
+    .await;
 }
 
 /// Applying the view the instance already holds carries nothing: the two views admit the same
@@ -945,50 +923,48 @@ async fn applying_the_view_the_instance_already_holds_changes_nothing() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
-            fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        view: Some(narrow.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .0
-                .expect("Failed to narrow the view");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
+        fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    view: Some(narrow.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .0
+            .expect("Failed to narrow the view");
 
-            let (result, recorded) = fixture
-                .sync(
-                    fixture.reopened(),
-                    SyncOptions {
-                        view: Some(narrow),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, recorded) = fixture
+            .sync(
+                fixture.reopened(),
+                SyncOptions {
+                    view: Some(narrow),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to re-apply the view the instance holds");
-            assert_eq!(
-                recorded.realized(),
-                Realized::default(),
-                "two views admitting the same paths leave the tree alone"
-            );
-            assert_eq!(
-                (
-                    fixture.working_file(KEPT).as_deref(),
-                    fixture.working_file(DROPPED),
-                    fixture.stored_view().as_deref(),
-                ),
-                (Some(KEPT_CONTENT), None, Some(EXCLUDE_DROPPED)),
-                "the tree and the view file are what the first apply left"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to re-apply the view the instance holds");
+        assert_eq!(
+            recorded.realized(),
+            Realized::default(),
+            "two views admitting the same paths leave the tree alone"
+        );
+        assert_eq!(
+            (
+                fixture.working_file(KEPT).as_deref(),
+                fixture.working_file(DROPPED),
+                fixture.stored_view().as_deref(),
+            ),
+            (Some(KEPT_CONTENT), None, Some(EXCLUDE_DROPPED)),
+            "the tree and the view file are what the first apply left"
+        );
+    }))
+    .await;
 }
 
 /// The view is stored as its file was written, so an escaped `!` or `#` names a file rather than
@@ -999,49 +975,47 @@ async fn a_view_is_stored_as_its_file_was_written() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            for path in ["!important.txt", "#notes.txt"] {
-                test_file_write(fixture.working(path).as_path(), path.as_bytes());
-            }
-            test_commit_tree(&fixture.instance, "Names a view file escapes").await;
-            let written = "# Names starting with ! or # are escaped.\n\\!important.txt\n\
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        for path in ["!important.txt", "#notes.txt"] {
+            test_file_write(fixture.working(path).as_path(), path.as_bytes());
+        }
+        test_commit_tree(&fixture.instance, "Names a view file escapes").await;
+        let written = "# Names starting with ! or # are escaped.\n\\!important.txt\n\
                                \\#notes.txt\n**/Also-Dropped.TXT\n***/absent/\n/Leading\n";
-            let options = SyncOptions {
-                view: Some(fixture.view_file_bytes("authored", written.as_bytes())),
-                ..Default::default()
-            };
-            fixture
-                .sync(fixture.instance.repository.clone(), options.clone())
-                .await
-                .0
-                .expect("Failed to apply the view");
+        let options = SyncOptions {
+            view: Some(fixture.view_file_bytes("authored", written.as_bytes())),
+            ..Default::default()
+        };
+        fixture
+            .sync(fixture.instance.repository.clone(), options.clone())
+            .await
+            .0
+            .expect("Failed to apply the view");
 
-            let reopened = fixture.reopened();
-            let (current, staged) = test_anchor_states(&reopened).await;
-            assert_eq!(
-                test_reported(&test_scan(reopened, staged, current).await),
-                Vec::<(String, String)>::new(),
-                "a scan finds the tree as the stored view left it"
-            );
-            assert_eq!(
-                fixture.stored_view().as_deref(),
-                Some(written),
-                "the view is stored as written"
-            );
+        let reopened = fixture.reopened();
+        let (current, staged) = test_anchor_states(&reopened).await;
+        assert_eq!(
+            test_reported(&test_scan(reopened, staged, current).await),
+            Vec::<(String, String)>::new(),
+            "a scan finds the tree as the stored view left it"
+        );
+        assert_eq!(
+            fixture.stored_view().as_deref(),
+            Some(written),
+            "the view is stored as written"
+        );
 
-            let (result, recorded) = fixture.sync(fixture.reopened(), options).await;
+        let (result, recorded) = fixture.sync(fixture.reopened(), options).await;
 
-            result.expect("Failed to re-apply the view");
-            assert_eq!(
-                (recorded.realized(), fixture.stored_view().as_deref()),
-                (Realized::default(), Some(written)),
-                "a re-applied view file carries nothing and stores the same file"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to re-apply the view");
+        assert_eq!(
+            (recorded.realized(), fixture.stored_view().as_deref()),
+            (Realized::default(), Some(written)),
+            "a re-applied view file carries nothing and stores the same file"
+        );
+    }))
+    .await;
 }
 
 /// A reset and a dependency set are each refused with a view change, before anything is read for
@@ -1052,41 +1026,39 @@ async fn a_reset_or_a_dependency_set_refuses_a_view_change() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
 
-            for options in [
-                SyncOptions {
-                    reset: true,
-                    view: Some(narrow.clone()),
-                    ..Default::default()
-                },
-                SyncOptions {
-                    root_files: vec![fixture.working(KEPT).to_string_lossy().into_owned()],
-                    view: Some(narrow.clone()),
-                    ..Default::default()
-                },
-            ] {
-                let (result, recorded) = fixture
-                    .sync(fixture.instance.repository.clone(), options.clone())
-                    .await;
+        for options in [
+            SyncOptions {
+                reset: true,
+                view: Some(narrow.clone()),
+                ..Default::default()
+            },
+            SyncOptions {
+                root_files: vec![fixture.working(KEPT).to_string_lossy().into_owned()],
+                view: Some(narrow.clone()),
+                ..Default::default()
+            },
+        ] {
+            let (result, recorded) = fixture
+                .sync(fixture.instance.repository.clone(), options.clone())
+                .await;
 
-                let error = result.expect_err("A view change is not honoured by this sync");
-                assert!(
-                    error.is_invalid_arguments(),
-                    "{options:?} is refused as an argument error, not attempted: {error}"
-                );
-                assert_eq!(
-                    (recorded.realized(), fixture.stored_view()),
-                    (Realized::default(), None),
-                    "{options:?} leaves the tree and the instance's view untouched"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+            let error = result.expect_err("A view change is not honoured by this sync");
+            assert!(
+                error.is_invalid_arguments(),
+                "{options:?} is refused as an argument error, not attempted: {error}"
+            );
+            assert_eq!(
+                (recorded.realized(), fixture.stored_view()),
+                (Realized::default(), None),
+                "{options:?} leaves the tree and the instance's view untouched"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A view file that cannot be read or cannot be understood is refused. An absent one especially:
@@ -1097,44 +1069,42 @@ async fn a_view_file_that_cannot_be_read_or_parsed_is_refused() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let views = [
-                fixture.views.to_path_buf().join("absent"),
-                // A lone continuation byte, which is no encoding this reads.
-                fixture.view_file_bytes("undecodable", &[b'/', 0x80]),
-                // `add_inclusion` refuses a `**`-prefixed inclusion naming more than one
-                // component.
-                fixture.view_file("malformed", &["/*", "!**/keep/kept.txt"]),
-            ];
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let views = [
+            fixture.views.to_path_buf().join("absent"),
+            // A lone continuation byte, which is no encoding this reads.
+            fixture.view_file_bytes("undecodable", &[b'/', 0x80]),
+            // `add_inclusion` refuses a `**`-prefixed inclusion naming more than one
+            // component.
+            fixture.view_file("malformed", &["/*", "!**/keep/kept.txt"]),
+        ];
 
-            for view in views {
-                let (result, recorded) = fixture
-                    .sync(
-                        fixture.instance.repository.clone(),
-                        SyncOptions {
-                            view: Some(view.clone()),
-                            ..Default::default()
-                        },
-                    )
-                    .await;
+        for view in views {
+            let (result, recorded) = fixture
+                .sync(
+                    fixture.instance.repository.clone(),
+                    SyncOptions {
+                        view: Some(view.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await;
 
-                result.expect_err("A view file that cannot be read is not a view");
-                assert_eq!(
-                    (
-                        recorded.realized(),
-                        fixture.stored_view(),
-                        fixture.working_file(DROPPED).as_deref(),
-                    ),
-                    (Realized::default(), None, Some(DROPPED_CONTENT)),
-                    "{} leaves the tree and the instance's view untouched",
-                    view.display()
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+            result.expect_err("A view file that cannot be read is not a view");
+            assert_eq!(
+                (
+                    recorded.realized(),
+                    fixture.stored_view(),
+                    fixture.working_file(DROPPED).as_deref(),
+                ),
+                (Realized::default(), None, Some(DROPPED_CONTENT)),
+                "{} leaves the tree and the instance's view untouched",
+                view.display()
+            );
+        }
+    }))
+    .await;
 }
 
 /// A dirty flag on a path the target view drops is not carried forward: the file it names is one
@@ -1146,16 +1116,14 @@ async fn a_dirty_path_the_target_view_drops_is_not_carried_forward() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            fixture
-                .narrow_over_a_dirty_path(LoreGlobalArgs::default())
-                .await;
-        }))
-        .await
-        .expect("Test task failed");
+        fixture
+            .narrow_over_a_dirty_path(LoreGlobalArgs::default())
+            .await;
+    }))
+    .await;
 }
 
 /// The same, forced. `--force` carries dirty flags the filter excludes, for an operation whose
@@ -1166,19 +1134,17 @@ async fn a_dirty_path_the_target_view_drops_is_not_carried_forward_even_when_for
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            fixture
-                .narrow_over_a_dirty_path(LoreGlobalArgs {
-                    force: 1,
-                    ..Default::default()
-                })
-                .await;
-        }))
-        .await
-        .expect("Test task failed");
+        fixture
+            .narrow_over_a_dirty_path(LoreGlobalArgs {
+                force: 1,
+                ..Default::default()
+            })
+            .await;
+    }))
+    .await;
 }
 
 impl Fixture {
@@ -1229,42 +1195,40 @@ async fn a_dry_run_reports_the_view_change_and_publishes_nothing() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
 
-            let (result, recorded) = fixture
-                .sync_under(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        view: Some(narrow),
-                        ..Default::default()
-                    },
-                    LoreGlobalArgs {
-                        dry_run: 1,
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, recorded) = fixture
+            .sync_under(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    view: Some(narrow),
+                    ..Default::default()
+                },
+                LoreGlobalArgs {
+                    dry_run: 1,
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to report the view change");
-            assert_eq!(
-                recorded.realized().files_deleted,
-                3,
-                "a dry run counts the deletes it would make"
-            );
-            assert_eq!(
-                (
-                    fixture.working_file(DROPPED).as_deref(),
-                    fixture.stored_view(),
-                ),
-                (Some(DROPPED_CONTENT), None),
-                "the tree and the instance's view are left as they stand"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to report the view change");
+        assert_eq!(
+            recorded.realized().files_deleted,
+            3,
+            "a dry run counts the deletes it would make"
+        );
+        assert_eq!(
+            (
+                fixture.working_file(DROPPED).as_deref(),
+                fixture.stored_view(),
+            ),
+            (Some(DROPPED_CONTENT), None),
+            "the tree and the instance's view are left as they stand"
+        );
+    }))
+    .await;
 }
 
 /// A narrowing that would delete a locally modified file is refused, and the refusal leaves the
@@ -1275,46 +1239,44 @@ async fn a_narrowing_refused_for_local_modifications_leaves_the_view_alone() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
-            let local = b"edited locally, and longer than the revision holds";
-            test_file_write(fixture.working(DROPPED).as_path(), local);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
+        let local = b"edited locally, and longer than the revision holds";
+        test_file_write(fixture.working(DROPPED).as_path(), local);
 
-            let (result, recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        view: Some(narrow),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    view: Some(narrow),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            let error = result.expect_err("A narrowing does not delete local work");
-            assert!(
-                error.is_local_modifications(),
-                "the refusal names the local modification: {error}"
-            );
-            assert_eq!(
-                (
-                    fixture.working_file(DROPPED).as_deref(),
-                    fixture.working_file(ALSO_DROPPED).as_deref(),
-                    fixture.stored_view(),
-                    recorded.realized(),
-                ),
-                (
-                    Some(local.as_slice()),
-                    Some(ALSO_DROPPED_CONTENT),
-                    None,
-                    Realized::default()
-                ),
-                "nothing is carried, since the changes are verified before any of them is realized"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let error = result.expect_err("A narrowing does not delete local work");
+        assert!(
+            error.is_local_modifications(),
+            "the refusal names the local modification: {error}"
+        );
+        assert_eq!(
+            (
+                fixture.working_file(DROPPED).as_deref(),
+                fixture.working_file(ALSO_DROPPED).as_deref(),
+                fixture.stored_view(),
+                recorded.realized(),
+            ),
+            (
+                Some(local.as_slice()),
+                Some(ALSO_DROPPED_CONTENT),
+                None,
+                Realized::default()
+            ),
+            "nothing is carried, since the changes are verified before any of them is realized"
+        );
+    }))
+    .await;
 }
 
 /// A widening over a local file holding exactly what the target view would write there carries
@@ -1324,34 +1286,32 @@ async fn a_widening_adopts_a_local_file_holding_the_incoming_content() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            let (result, recorded) = fixture.widen_over_a_local_file(DROPPED_CONTENT).await;
+        let (result, recorded) = fixture.widen_over_a_local_file(DROPPED_CONTENT).await;
 
-            result.expect("Failed to widen the view over a file holding the incoming content");
-            assert_eq!(
-                (
-                    fixture.working_file(DROPPED).as_deref(),
-                    fixture.working_file(ALSO_DROPPED).as_deref(),
-                    fixture.stored_view().as_deref(),
-                ),
-                (Some(DROPPED_CONTENT), Some(ALSO_DROPPED_CONTENT), Some("")),
-                "the file stands where it was and the rest of the view is materialized around it"
-            );
-            assert_eq!(
-                recorded.realized(),
-                Realized {
-                    files_written: 1,
-                    bytes_written: ALSO_DROPPED_CONTENT.len() as u64,
-                    files_deleted: 0,
-                },
-                "only the path holding nothing yet is written"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to widen the view over a file holding the incoming content");
+        assert_eq!(
+            (
+                fixture.working_file(DROPPED).as_deref(),
+                fixture.working_file(ALSO_DROPPED).as_deref(),
+                fixture.stored_view().as_deref(),
+            ),
+            (Some(DROPPED_CONTENT), Some(ALSO_DROPPED_CONTENT), Some("")),
+            "the file stands where it was and the rest of the view is materialized around it"
+        );
+        assert_eq!(
+            recorded.realized(),
+            Realized {
+                files_written: 1,
+                bytes_written: ALSO_DROPPED_CONTENT.len() as u64,
+                files_deleted: 0,
+            },
+            "only the path holding nothing yet is written"
+        );
+    }))
+    .await;
 }
 
 /// A widening that would overwrite a local file is refused, and the refusal leaves the instance
@@ -1362,36 +1322,34 @@ async fn a_widening_refused_for_a_local_file_leaves_the_view_alone() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let local = b"written locally while the path was out of view";
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let local = b"written locally while the path was out of view";
 
-            let (result, recorded) = fixture.widen_over_a_local_file(local).await;
+        let (result, recorded) = fixture.widen_over_a_local_file(local).await;
 
-            let error = result.expect_err("A widening does not overwrite local work");
-            assert!(
-                error.is_local_modifications(),
-                "the refusal names the local modification: {error}"
-            );
-            assert_eq!(
-                (
-                    fixture.working_file(DROPPED).as_deref(),
-                    fixture.working_file(ALSO_DROPPED),
-                    fixture.stored_view().as_deref(),
-                    recorded.realized(),
-                ),
-                (
-                    Some(local.as_slice()),
-                    None,
-                    Some(EXCLUDE_DROPPED),
-                    Realized::default()
-                ),
-                "nothing is carried and the instance stands under the view it was left under"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let error = result.expect_err("A widening does not overwrite local work");
+        assert!(
+            error.is_local_modifications(),
+            "the refusal names the local modification: {error}"
+        );
+        assert_eq!(
+            (
+                fixture.working_file(DROPPED).as_deref(),
+                fixture.working_file(ALSO_DROPPED),
+                fixture.stored_view().as_deref(),
+                recorded.realized(),
+            ),
+            (
+                Some(local.as_slice()),
+                None,
+                Some(EXCLUDE_DROPPED),
+                Realized::default()
+            ),
+            "nothing is carried and the instance stands under the view it was left under"
+        );
+    }))
+    .await;
 }
 
 impl Fixture {
@@ -1440,45 +1398,43 @@ async fn a_directory_holding_a_local_file_survives_the_narrowing() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
-            // Named with the extension the ignore filter carries a rule for, so nothing reports
-            // it and nothing would stage it either.
-            let local = format!(
-                "{DROPPED_DIRECTORY}/local{}",
-                lore_revision::repository::TEMP_FILE_EXTENSION
-            );
-            test_file_write(fixture.working(&local).as_path(), b"local work");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let narrow = fixture.view_file(NARROW_VIEW, &[EXCLUDE_DROPPED]);
+        // Named with the extension the ignore filter carries a rule for, so nothing reports
+        // it and nothing would stage it either.
+        let local = format!(
+            "{DROPPED_DIRECTORY}/local{}",
+            lore_revision::repository::TEMP_FILE_EXTENSION
+        );
+        test_file_write(fixture.working(&local).as_path(), b"local work");
 
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        view: Some(narrow),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    view: Some(narrow),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to narrow the view");
-            assert_eq!(
-                (
-                    fixture.working_file(DROPPED),
-                    fixture.working_file(ALSO_DROPPED),
-                    fixture.working_file(&local).as_deref(),
-                ),
-                (None, None, Some(b"local work".as_slice())),
-                "the tracked files leave the view and the local file stays"
-            );
-            assert!(
-                fixture.working(DROPPED_DIRECTORY).is_dir(),
-                "the directory is kept for the file it still holds"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to narrow the view");
+        assert_eq!(
+            (
+                fixture.working_file(DROPPED),
+                fixture.working_file(ALSO_DROPPED),
+                fixture.working_file(&local).as_deref(),
+            ),
+            (None, None, Some(b"local work".as_slice())),
+            "the tracked files leave the view and the local file stays"
+        );
+        assert!(
+            fixture.working(DROPPED_DIRECTORY).is_dir(),
+            "the directory is kept for the file it still holds"
+        );
+    }))
+    .await;
 }
 
 /// A widening to a view whose re-inclusion opens with a wildcard creates no directory that view
@@ -1489,23 +1445,21 @@ async fn a_widening_creates_no_directory_the_target_view_excludes() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
 
-            fixture.under_reaching_view().await;
+        fixture.under_reaching_view().await;
 
-            assert_eq!(
-                (
-                    fixture.working_file(KEPT).as_deref(),
-                    fixture.working(DROPPED_DIRECTORY).exists(),
-                ),
-                (Some(KEPT_CONTENT), false),
-                "the re-included file stays and the excluded directory is not created"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (
+                fixture.working_file(KEPT).as_deref(),
+                fixture.working(DROPPED_DIRECTORY).exists(),
+            ),
+            (Some(KEPT_CONTENT), false),
+            "the re-included file stays and the excluded directory is not created"
+        );
+    }))
+    .await;
 }
 
 /// A narrowing to a view whose re-inclusion opens with a wildcard leaves no directory that view
@@ -1515,31 +1469,29 @@ async fn a_narrowing_leaves_no_directory_the_target_view_excludes() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.commit_empty_directory().await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.commit_empty_directory().await;
 
-            fixture
-                .change_view(
-                    fixture.instance.repository.clone(),
-                    REACHING_VIEW,
-                    REACHING_RULES,
-                )
-                .await;
+        fixture
+            .change_view(
+                fixture.instance.repository.clone(),
+                REACHING_VIEW,
+                REACHING_RULES,
+            )
+            .await;
 
-            assert_eq!(
-                (
-                    fixture.working_file(KEPT).as_deref(),
-                    fixture.working(DROPPED_DIRECTORY).exists(),
-                    fixture.working(VACANT).exists(),
-                ),
-                (Some(KEPT_CONTENT), false, false),
-                "the re-included file stays and the excluded directories are removed"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (
+                fixture.working_file(KEPT).as_deref(),
+                fixture.working(DROPPED_DIRECTORY).exists(),
+                fixture.working(VACANT).exists(),
+            ),
+            (Some(KEPT_CONTENT), false, false),
+            "the re-included file stays and the excluded directories are removed"
+        );
+    }))
+    .await;
 }
 
 /// A widening from a view whose re-inclusion opens with a wildcard creates the committed empty
@@ -1549,28 +1501,26 @@ async fn a_widening_creates_an_empty_directory_the_source_view_excludes() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.commit_empty_directory().await;
-            fixture.under_reaching_view().await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.commit_empty_directory().await;
+        fixture.under_reaching_view().await;
 
-            fixture
-                .change_view(fixture.reopened(), WIDE_VIEW, &[])
-                .await;
+        fixture
+            .change_view(fixture.reopened(), WIDE_VIEW, &[])
+            .await;
 
-            assert_eq!(
-                (
-                    fixture.working_file(DROPPED).as_deref(),
-                    fixture.working(DROPPED_EMPTY).is_dir(),
-                    fixture.working(VACANT).is_dir(),
-                ),
-                (Some(DROPPED_CONTENT), true, true),
-                "what enters the view is written, the empty directories included"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (
+                fixture.working_file(DROPPED).as_deref(),
+                fixture.working(DROPPED_EMPTY).is_dir(),
+                fixture.working(VACANT).is_dir(),
+            ),
+            (Some(DROPPED_CONTENT), true, true),
+            "what enters the view is written, the empty directories included"
+        );
+    }))
+    .await;
 }
 
 /// A reset under a view whose re-inclusion opens with a wildcard creates no directory that view
@@ -1580,34 +1530,32 @@ async fn a_reset_creates_no_directory_the_view_excludes() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.commit_empty_directory().await;
-            fixture.under_reaching_view().await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.commit_empty_directory().await;
+        fixture.under_reaching_view().await;
 
-            lore_revision::file::reset::reset(
-                fixture.reopened(),
-                &fixture.instance.write_token,
-                LoreArray::from_vec(vec![LoreString::from(&fixture.instance.path)]),
-                LoreString::default(),
-                ResetOptions::default(),
-            )
-            .await
-            .expect("Failed to reset");
-
-            assert_eq!(
-                (
-                    fixture.working_file(KEPT).as_deref(),
-                    fixture.working(DROPPED_DIRECTORY).exists(),
-                    fixture.working(VACANT).exists(),
-                ),
-                (Some(KEPT_CONTENT), false, false),
-                "the re-included file stays and the excluded directories are not created"
-            );
-        }))
+        lore_revision::file::reset::reset(
+            fixture.reopened(),
+            &fixture.instance.write_token,
+            LoreArray::from_vec(vec![LoreString::from(&fixture.instance.path)]),
+            LoreString::default(),
+            ResetOptions::default(),
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to reset");
+
+        assert_eq!(
+            (
+                fixture.working_file(KEPT).as_deref(),
+                fixture.working(DROPPED_DIRECTORY).exists(),
+                fixture.working(VACANT).exists(),
+            ),
+            (Some(KEPT_CONTENT), false, false),
+            "the re-included file stays and the excluded directories are not created"
+        );
+    }))
+    .await;
 }
 
 /// A sync to a revision adding below a directory a view excludes, under a view whose
@@ -1617,34 +1565,32 @@ async fn a_revision_change_creates_no_directory_the_view_excludes() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let second = fixture.second_revision().await;
-            fixture.under_reaching_view().await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let second = fixture.second_revision().await;
+        fixture.under_reaching_view().await;
 
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.reopened(),
-                    SyncOptions {
-                        revision: Some(second.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.reopened(),
+                SyncOptions {
+                    revision: Some(second.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to sync to the second revision");
-            assert_eq!(
-                (
-                    fixture.working_file(KEPT).as_deref(),
-                    fixture.working(DROPPED_DIRECTORY).exists(),
-                ),
-                (Some(KEPT_REWRITTEN), false),
-                "the re-included file is rewritten and the excluded directory is not created"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to sync to the second revision");
+        assert_eq!(
+            (
+                fixture.working_file(KEPT).as_deref(),
+                fixture.working(DROPPED_DIRECTORY).exists(),
+            ),
+            (Some(KEPT_REWRITTEN), false),
+            "the re-included file is rewritten and the excluded directory is not created"
+        );
+    }))
+    .await;
 }
 
 /// `stage --scan` under a view whose re-inclusion opens with a wildcard stages the delete of
@@ -1654,48 +1600,46 @@ async fn a_scanning_stage_deletes_no_directory_the_view_excludes() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.commit_empty_directory().await;
-            fixture.under_reaching_view().await;
-            let repository = fixture.reopened();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.commit_empty_directory().await;
+        fixture.under_reaching_view().await;
+        let repository = fixture.reopened();
 
-            let staged = lore_revision::file::stage::stage(
-                repository.clone(),
-                &fixture.instance.write_token,
-                LoreArray::from_vec(vec![LoreString::from(&fixture.instance.path)]),
-                StageOptions {
-                    scan: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to stage");
-
-            let state = lore_revision::state::State::deserialize(repository.clone(), staged)
-                .await
-                .expect("Failed to deserialize the staged state");
-            for path in [
-                DROPPED_DIRECTORY,
-                DROPPED_EMPTY,
-                VACANT,
-                DROPPED,
-                ALSO_DROPPED,
-            ] {
-                let node = state
-                    .find_node(repository.clone(), path)
-                    .await
-                    .expect("the tree holds the path");
-                assert!(
-                    !NodeFlags::from_bits_retain(node.flags).contains(NodeFlags::StagedDelete),
-                    "{path} is not staged for deletion, flags {:x}",
-                    node.flags
-                );
-            }
-        }))
+        let staged = lore_revision::file::stage::stage(
+            repository.clone(),
+            &fixture.instance.write_token,
+            LoreArray::from_vec(vec![LoreString::from(&fixture.instance.path)]),
+            StageOptions {
+                scan: true,
+                ..Default::default()
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage");
+
+        let state = lore_revision::state::State::deserialize(repository.clone(), staged)
+            .await
+            .expect("Failed to deserialize the staged state");
+        for path in [
+            DROPPED_DIRECTORY,
+            DROPPED_EMPTY,
+            VACANT,
+            DROPPED,
+            ALSO_DROPPED,
+        ] {
+            let node = state
+                .find_node(repository.clone(), path)
+                .await
+                .expect("the tree holds the path");
+            assert!(
+                !NodeFlags::from_bits_retain(node.flags).contains(NodeFlags::StagedDelete),
+                "{path} is not staged for deletion, flags {:x}",
+                node.flags
+            );
+        }
+    }))
+    .await;
 }
 
 /// A staging walk under a view whose re-inclusion opens with a wildcard reports the delete of
@@ -1705,30 +1649,28 @@ async fn a_staging_walk_deletes_no_directory_the_view_excludes() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.commit_empty_directory().await;
-            fixture.under_reaching_view().await;
-            let repository = fixture.reopened();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.commit_empty_directory().await;
+        fixture.under_reaching_view().await;
+        let repository = fixture.reopened();
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes = test_scan_with_intent(
-                repository,
-                staged,
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes = test_scan_with_intent(
+            repository,
+            staged,
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            assert_eq!(
-                test_reported(&changes),
-                Vec::<(String, String)>::new(),
-                "nothing the view excludes is reported deleted"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            test_reported(&changes),
+            Vec::<(String, String)>::new(),
+            "nothing the view excludes is reported deleted"
+        );
+    }))
+    .await;
 }
 
 /// A widening to another revision creates the empty directory that revision holds where the
@@ -1739,51 +1681,49 @@ async fn a_widening_to_another_revision_creates_the_empty_directory_it_holds() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let (filled, emptied) = fixture.filled_then_emptied().await;
-            fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(filled.to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .0
-                .expect("Failed to sync to the filled revision");
-            fixture
-                .change_view(fixture.reopened(), REACHING_VIEW, REACHING_RULES)
-                .await;
-            let wide = fixture.view_file(WIDE_VIEW, &[]);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let (filled, emptied) = fixture.filled_then_emptied().await;
+        fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(filled.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .0
+            .expect("Failed to sync to the filled revision");
+        fixture
+            .change_view(fixture.reopened(), REACHING_VIEW, REACHING_RULES)
+            .await;
+        let wide = fixture.view_file(WIDE_VIEW, &[]);
 
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.reopened(),
-                    SyncOptions {
-                        revision: Some(emptied.to_string()),
-                        view: Some(wide),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.reopened(),
+                SyncOptions {
+                    revision: Some(emptied.to_string()),
+                    view: Some(wide),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to widen to the emptied revision");
-            let repository = fixture.reopened();
-            let (current, staged) = test_anchor_states(&repository).await;
-            assert_eq!(
-                (
-                    fixture.working(VACANT).is_dir(),
-                    test_reported(&test_scan(repository, staged, current).await),
-                ),
-                (true, Vec::new()),
-                "the empty directory is created and a scan finds nothing missing"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to widen to the emptied revision");
+        let repository = fixture.reopened();
+        let (current, staged) = test_anchor_states(&repository).await;
+        assert_eq!(
+            (
+                fixture.working(VACANT).is_dir(),
+                test_reported(&test_scan(repository, staged, current).await),
+            ),
+            (true, Vec::new()),
+            "the empty directory is created and a scan finds nothing missing"
+        );
+    }))
+    .await;
 }
 
 /// A narrowing to another revision removes an empty directory the target view excludes, though
@@ -1793,36 +1733,34 @@ async fn a_narrowing_to_another_revision_leaves_no_directory_the_target_view_exc
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            let (filled, _emptied) = fixture.filled_then_emptied().await;
-            let reaching = fixture.view_file(REACHING_VIEW, REACHING_RULES);
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        let (filled, _emptied) = fixture.filled_then_emptied().await;
+        let reaching = fixture.view_file(REACHING_VIEW, REACHING_RULES);
 
-            let (result, _recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(filled.to_string()),
-                        view: Some(reaching),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, _recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(filled.to_string()),
+                    view: Some(reaching),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to narrow to the filled revision");
-            assert_eq!(
-                (
-                    fixture.working_file(KEPT).as_deref(),
-                    fixture.working(DROPPED_DIRECTORY).exists(),
-                    fixture.working(VACANT).exists(),
-                ),
-                (Some(KEPT_CONTENT), false, false),
-                "the re-included file stays and the excluded directories are removed"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to narrow to the filled revision");
+        assert_eq!(
+            (
+                fixture.working_file(KEPT).as_deref(),
+                fixture.working(DROPPED_DIRECTORY).exists(),
+                fixture.working(VACANT).exists(),
+            ),
+            (Some(KEPT_CONTENT), false, false),
+            "the re-included file stays and the excluded directories are removed"
+        );
+    }))
+    .await;
 }
 
 /// A narrowing to a view whose re-inclusion opens with a wildcard counts the directory it leaves
@@ -1832,43 +1770,41 @@ async fn a_narrowing_counts_the_directory_it_removes_as_a_delete() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            const CONFIG: &str = "Game/Saved/Config/a.ini";
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            std::fs::remove_file(fixture.working(ALSO_DROPPED)).expect("Delete failed");
-            std::fs::remove_dir_all(fixture.working("keep")).expect("Delete failed");
-            std::fs::create_dir_all(fixture.working("Game/Saved/Config"))
-                .expect("Create directory failed");
-            test_file_write(fixture.working(CONFIG).as_path(), b"kept");
-            test_commit_tree(&fixture.instance, "Config").await;
-            let view = fixture.view_file(REACHING_VIEW, &["/*", "!*/Saved/Config/"]);
-            let revision = fixture.anchor().await;
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        const CONFIG: &str = "Game/Saved/Config/a.ini";
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        std::fs::remove_file(fixture.working(ALSO_DROPPED)).expect("Delete failed");
+        std::fs::remove_dir_all(fixture.working("keep")).expect("Delete failed");
+        std::fs::create_dir_all(fixture.working("Game/Saved/Config"))
+            .expect("Create directory failed");
+        test_file_write(fixture.working(CONFIG).as_path(), b"kept");
+        test_commit_tree(&fixture.instance, "Config").await;
+        let view = fixture.view_file(REACHING_VIEW, &["/*", "!*/Saved/Config/"]);
+        let revision = fixture.anchor().await;
 
-            let (result, recorded) = fixture
-                .sync(
-                    fixture.instance.repository.clone(),
-                    SyncOptions {
-                        revision: Some(revision.to_string()),
-                        view: Some(view),
-                        ..Default::default()
-                    },
-                )
-                .await;
+        let (result, recorded) = fixture
+            .sync(
+                fixture.instance.repository.clone(),
+                SyncOptions {
+                    revision: Some(revision.to_string()),
+                    view: Some(view),
+                    ..Default::default()
+                },
+            )
+            .await;
 
-            result.expect("Failed to narrow the view");
-            assert_eq!(
-                (
-                    fixture.working(DROPPED_DIRECTORY).exists(),
-                    fixture.working_file(CONFIG).is_some(),
-                    recorded.deletes(),
-                ),
-                (false, true, (2, 2)),
-                "the file and the directory it empties are both counted, done and in total"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        result.expect("Failed to narrow the view");
+        assert_eq!(
+            (
+                fixture.working(DROPPED_DIRECTORY).exists(),
+                fixture.working_file(CONFIG).is_some(),
+                recorded.deletes(),
+            ),
+            (false, true, (2, 2)),
+            "the file and the directory it empties are both counted, done and in total"
+        );
+    }))
+    .await;
 }
 
 /// A narrowing keeps a directory the target view excludes that still holds a local file once
@@ -1878,36 +1814,34 @@ async fn a_narrowing_keeps_an_excluded_directory_holding_a_local_file() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::create(immutable_store, mutable_store).await;
-            fixture.commit_empty_directory().await;
-            // Named with the extension the ignore filter carries a rule for, so nothing reports
-            // it and nothing would stage it either.
-            let local = format!(
-                "{DROPPED_DIRECTORY}/local{}",
-                lore_revision::repository::TEMP_FILE_EXTENSION
-            );
-            test_file_write(fixture.working(&local).as_path(), b"local work");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::create(immutable_store, mutable_store).await;
+        fixture.commit_empty_directory().await;
+        // Named with the extension the ignore filter carries a rule for, so nothing reports
+        // it and nothing would stage it either.
+        let local = format!(
+            "{DROPPED_DIRECTORY}/local{}",
+            lore_revision::repository::TEMP_FILE_EXTENSION
+        );
+        test_file_write(fixture.working(&local).as_path(), b"local work");
 
-            fixture
-                .change_view(
-                    fixture.instance.repository.clone(),
-                    REACHING_VIEW,
-                    REACHING_RULES,
-                )
-                .await;
+        fixture
+            .change_view(
+                fixture.instance.repository.clone(),
+                REACHING_VIEW,
+                REACHING_RULES,
+            )
+            .await;
 
-            assert_eq!(
-                (
-                    fixture.working_file(&local).as_deref(),
-                    fixture.working_file(DROPPED),
-                    fixture.working(DROPPED_EMPTY).exists(),
-                ),
-                (Some(b"local work".as_slice()), None, false),
-                "the local file and its directory stay, and the tracked content goes"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (
+                fixture.working_file(&local).as_deref(),
+                fixture.working_file(DROPPED),
+                fixture.working(DROPPED_EMPTY).exists(),
+            ),
+            (Some(b"local work".as_slice()), None, false),
+            "the local file and its directory stay, and the tracked content goes"
+        );
+    }))
+    .await;
 }

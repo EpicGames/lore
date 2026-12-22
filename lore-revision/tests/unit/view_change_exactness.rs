@@ -27,7 +27,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Hash;
 use lore_revision::change::FileAction;
 use lore_revision::change::NodeChange;
@@ -496,69 +495,66 @@ async fn the_routing_matrix_holds_for_every_subject() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let fixture = Fixture::build(immutable_store, mutable_store, &Tree::matrix()).await;
-            let rules = subject_rules();
-            let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let fixture = Fixture::build(immutable_store, mutable_store, &Tree::matrix()).await;
+        let rules = subject_rules();
+        let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
 
-            let admitted =
-                test_reported(&fixture.changes(fixture.view(&[]), fixture.view(&[])).await);
-            let leaving = test_reported(
-                &fixture
-                    .changes(fixture.view(&[]), fixture.view(&rules))
-                    .await,
-            );
-            let entering = test_reported(
-                &fixture
-                    .changes(fixture.view(&rules), fixture.view(&[]))
-                    .await,
-            );
-            let neither = test_reported(
-                &fixture
-                    .changes(fixture.view(&rules), fixture.view(&rules))
-                    .await,
-            );
+        let admitted = test_reported(&fixture.changes(fixture.view(&[]), fixture.view(&[])).await);
+        let leaving = test_reported(
+            &fixture
+                .changes(fixture.view(&[]), fixture.view(&rules))
+                .await,
+        );
+        let entering = test_reported(
+            &fixture
+                .changes(fixture.view(&rules), fixture.view(&[]))
+                .await,
+        );
+        let neither = test_reported(
+            &fixture
+                .changes(fixture.view(&rules), fixture.view(&rules))
+                .await,
+        );
 
-            assert_eq!(
-                neither,
-                Vec::<(String, String)>::new(),
-                "a subject neither view admits stands on disk under neither, so a walk has \
+        assert_eq!(
+            neither,
+            Vec::<(String, String)>::new(),
+            "a subject neither view admits stands on disk under neither, so a walk has \
                      nothing to say about it however the revisions moved it"
-            );
+        );
 
-            for case in MATRIX {
-                for (movement, changes, records) in [
-                    ("both views admit it", &admitted, case.admitted),
-                    ("the to view drops it", &leaving, case.leaving),
-                    ("the from view dropped it", &entering, case.entering),
-                ] {
-                    assert_eq!(
-                        records_for(changes, case.subject),
-                        expected(records),
-                        "{}, where {movement}",
-                        case.movement
-                    );
-                }
-            }
-
-            for (movement, changes) in [
-                ("both views admit them", &admitted),
-                ("the to view drops them", &leaving),
-                ("the from view dropped them", &entering),
+        for case in MATRIX {
+            for (movement, changes, records) in [
+                ("both views admit it", &admitted, case.admitted),
+                ("the to view drops it", &leaving, case.leaving),
+                ("the from view dropped it", &entering, case.entering),
             ] {
-                let stray: Vec<&(String, String)> = changes
-                    .iter()
-                    .filter(|(_, path)| MATRIX.iter().all(|case| !below(path, case.subject)))
-                    .collect();
-                assert!(
-                    stray.is_empty(),
-                    "a walk where {movement} named something no subject holds: {stray:?}"
+                assert_eq!(
+                    records_for(changes, case.subject),
+                    expected(records),
+                    "{}, where {movement}",
+                    case.movement
                 );
             }
-        }))
-        .await
-        .expect("Test task failed");
+        }
+
+        for (movement, changes) in [
+            ("both views admit them", &admitted),
+            ("the to view drops them", &leaving),
+            ("the from view dropped them", &entering),
+        ] {
+            let stray: Vec<&(String, String)> = changes
+                .iter()
+                .filter(|(_, path)| MATRIX.iter().all(|case| !below(path, case.subject)))
+                .collect();
+            assert!(
+                stray.is_empty(),
+                "a walk where {movement} named something no subject holds: {stray:?}"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A tree in two revisions: what the first holds, and what the second does to it.
@@ -775,45 +771,43 @@ async fn a_generated_view_change_carries_the_materialized_set_exactly() {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
-                let (tree, mut rng) = Tree::drawn(seed);
-                let fixture = Fixture::build(immutable_store, mutable_store, &tree).await;
-                mode_changes_are_recorded(&fixture, &tree, seed).await;
-                let mut moved = 0;
+        in_place(LORE_CONTEXT.scope(execution, async move {
+            let (tree, mut rng) = Tree::drawn(seed);
+            let fixture = Fixture::build(immutable_store, mutable_store, &tree).await;
+            mode_changes_are_recorded(&fixture, &tree, seed).await;
+            let mut moved = 0;
 
-                for (label, from_rules, to_rules) in tree.view_pairs(&mut rng) {
-                    let from_rules: Vec<&str> = from_rules.iter().map(String::as_str).collect();
-                    let to_rules: Vec<&str> = to_rules.iter().map(String::as_str).collect();
-                    let from = fixture.view(&from_rules);
-                    let to = fixture.view(&to_rules);
+            for (label, from_rules, to_rules) in tree.view_pairs(&mut rng) {
+                let from_rules: Vec<&str> = from_rules.iter().map(String::as_str).collect();
+                let to_rules: Vec<&str> = to_rules.iter().map(String::as_str).collect();
+                let from = fixture.view(&from_rules);
+                let to = fixture.view(&to_rules);
 
-                    let (before, after) = fixture.materialized(&from, &to).await;
-                    let changes = fixture.changes(from, to).await;
-                    let (carried, redundant) = applied(&before, &changes);
-                    moved += usize::from(before != after);
-
-                    assert!(
-                        redundant.is_empty(),
-                        "seed {seed}, {label}: {redundant:?}, from {from_rules:?} to \
-                             {to_rules:?}"
-                    );
-                    let disagreed = difference(&carried, &after);
-                    assert!(
-                        disagreed.is_empty(),
-                        "seed {seed}, {label}: the change set must leave the tree holding \
-                             what the to view materializes of the newer revision, from \
-                             {from_rules:?} to {to_rules:?}: {disagreed:?}"
-                    );
-                }
+                let (before, after) = fixture.materialized(&from, &to).await;
+                let changes = fixture.changes(from, to).await;
+                let (carried, redundant) = applied(&before, &changes);
+                moved += usize::from(before != after);
 
                 assert!(
-                    moved > 0,
-                    "seed {seed} drew a tree its view pairs materialize identically, which \
-                         states nothing about a view change"
+                    redundant.is_empty(),
+                    "seed {seed}, {label}: {redundant:?}, from {from_rules:?} to \
+                             {to_rules:?}"
                 );
-            }))
-            .await
-            .expect("Test task failed");
+                let disagreed = difference(&carried, &after);
+                assert!(
+                    disagreed.is_empty(),
+                    "seed {seed}, {label}: the change set must leave the tree holding \
+                             what the to view materializes of the newer revision, from \
+                             {from_rules:?} to {to_rules:?}: {disagreed:?}"
+                );
+            }
+
+            assert!(
+                moved > 0,
+                "seed {seed} drew a tree its view pairs materialize identically, which \
+                         states nothing about a view change"
+            );
+        }))
+        .await;
     }
 }

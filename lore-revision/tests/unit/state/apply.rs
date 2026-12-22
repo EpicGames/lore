@@ -36,6 +36,7 @@ use crate::helper::in_memory::branch_id;
 use crate::helper::in_memory::commit;
 use crate::helper::in_memory::file;
 use crate::helper::in_memory::revision_state;
+use crate::helper::in_place;
 use crate::helper::test_store_create;
 
 const KELVIN: &str = "\u{212A}.txt";
@@ -500,15 +501,14 @@ fn outcome(diff: &DiffResult) -> (Vec<String>, Vec<(String, String)>) {
 /// Runs `test` against a repository of its own.
 async fn run<F, Fut>(test: F)
 where
-    F: FnOnce(Arc<RepositoryContext>) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send,
+    F: FnOnce(Arc<RepositoryContext>) -> Fut,
+    Fut: Future<Output = ()>,
 {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         test(in_memory::repository(immutable, mutable)).await;
     }))
-    .await
-    .expect("Task failed");
+    .await;
 }
 
 /// A file renamed only in case takes its new name and the content the rename comes with.

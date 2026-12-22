@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::BytesMut;
-use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
@@ -34,6 +33,7 @@ use tokio::sync::mpsc;
 use crate::fs::filesystem_provider::test_store_create;
 use crate::helper::default_repository_creation_args;
 use crate::helper::in_memory;
+use crate::helper::in_place;
 
 /// Past the directory budget the walk enters each subdirectory where it finds it, and resumes its
 /// parent once it is left, so the files arrive in the tree's depth-first order. `node_add`
@@ -46,7 +46,7 @@ async fn a_walk_past_the_budget_enters_each_subdirectory_where_it_finds_it() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Making test stores");
 
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let fixture = WalkFixture::new(root, immutable_store, mutable_store).await;
         let c = fixture.add(ROOT_NODE, directory("c"), "c").await;
         let c1 = fixture.add(c, file("c1.bin"), "c1.bin").await;
@@ -84,8 +84,7 @@ async fn a_walk_past_the_budget_enters_each_subdirectory_where_it_finds_it() {
             "each directory holding a file must be counted once"
         );
     }))
-    .await
-    .expect("Test task failed");
+    .await;
 }
 
 /// An unresolved conflict in a directory the walk entered past the budget stops the walk: the
@@ -97,7 +96,7 @@ async fn a_failure_past_the_budget_stops_the_walk() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Making test stores");
 
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let fixture = WalkFixture::new(root, immutable_store, mutable_store).await;
         fixture.add(ROOT_NODE, file("after.bin"), "after.bin").await;
         let a = fixture.add(ROOT_NODE, directory("a"), "a").await;
@@ -123,8 +122,7 @@ async fn a_failure_past_the_budget_stops_the_walk() {
             "the walk must send nothing after the conflict"
         );
     }))
-    .await
-    .expect("Test task failed");
+    .await;
 }
 
 /// A commit from a link's mount commits the staged file outside it with the content it was
@@ -137,7 +135,7 @@ async fn a_commit_from_a_mount_takes_the_staged_content_outside_it() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Making test stores");
 
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let fixture = WalkFixture::new(root, immutable_store, mutable_store).await;
         let staged = stored(file("s.bin"));
         let (mounted, settings) = fixture.subtree_beside(staged, "s.bin").await;
@@ -157,8 +155,7 @@ async fn a_commit_from_a_mount_takes_the_staged_content_outside_it() {
             "the mounted file must be committed from the working tree"
         );
     }))
-    .await
-    .expect("Test task failed");
+    .await;
 }
 
 /// A commit from two mounts of one linked tree commits the file staged under each from the working
@@ -170,7 +167,7 @@ async fn a_commit_from_several_mounts_commits_each_once() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Making test stores");
 
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let fixture = WalkFixture::new(root, immutable_store, mutable_store).await;
         let assets = fixture.add(ROOT_NODE, directory("assets"), "assets").await;
         let config = fixture.add(ROOT_NODE, directory("config"), "config").await;
@@ -197,8 +194,7 @@ async fn a_commit_from_several_mounts_commits_each_once() {
             "each file must be committed once"
         );
     }))
-    .await
-    .expect("Test task failed");
+    .await;
 }
 
 /// Outside a link's mount the commit refuses an unresolved conflict, a file or a link whose
@@ -247,7 +243,7 @@ async fn refused_outside_a_mount(outside: Outside) -> CommitError {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Making test stores");
 
-    lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+    in_place(LORE_CONTEXT.scope(execution, async move {
         let fixture = WalkFixture::new(root, immutable_store, mutable_store).await;
         let node = match outside {
             Outside::Conflict | Outside::DeletedMount => stored(file("s.bin")),
@@ -286,7 +282,6 @@ async fn refused_outside_a_mount(outside: Outside) -> CommitError {
             .expect_err("the commit must refuse the node outside the mount")
     }))
     .await
-    .expect("Test task failed")
 }
 
 /// A staged tree, and what a walk of it with no directory budget reports to.

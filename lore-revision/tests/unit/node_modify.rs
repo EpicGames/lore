@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
@@ -68,60 +67,58 @@ async fn node_rewrite_rewrites_content_and_keeps_the_file_id() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let tempdir = generate_tempdir();
-            let repository = test_repository(tempdir.path(), mutable_store).await;
-            let state = State::new();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let tempdir = generate_tempdir();
+        let repository = test_repository(tempdir.path(), mutable_store).await;
+        let state = State::new();
 
-            let original_file_id = file_id();
-            let node_id = state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    node("data.bin", NodeFlags::File, address(1, original_file_id)),
-                    "data.bin",
-                )
-                .await
-                .expect("adding the file must succeed");
+        let original_file_id = file_id();
+        let node_id = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                node("data.bin", NodeFlags::File, address(1, original_file_id)),
+                "data.bin",
+            )
+            .await
+            .expect("adding the file must succeed");
 
-            state
-                .node_rewrite(
-                    &repository,
-                    node_id,
-                    &Content {
-                        mode: 0o600,
-                        size: 4096,
-                        address: address(2, Context::default()),
-                    },
-                    Rewrite::Plain,
-                )
-                .await
-                .expect("modifying a file must succeed");
+        state
+            .node_rewrite(
+                &repository,
+                node_id,
+                &Content {
+                    mode: 0o600,
+                    size: 4096,
+                    address: address(2, Context::default()),
+                },
+                Rewrite::Plain,
+            )
+            .await
+            .expect("modifying a file must succeed");
 
-            let modified = state
-                .node(repository.clone(), node_id)
-                .await
-                .expect("the modified node must read back");
-            assert_eq!(modified.mode, 0o600, "mode must take the new value");
-            assert_eq!(modified.size, 4096, "size must take the new value");
-            assert_eq!(
-                modified.address.hash,
-                Hash::from_u64(2),
-                "content hash must take the new value"
-            );
-            assert_eq!(
-                modified.address.context, original_file_id,
-                "a zero context must preserve the file id rather than clear it"
-            );
-            assert_eq!(
-                modified.name_hash,
-                hash_string("data.bin"),
-                "modify must not disturb the node's name"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let modified = state
+            .node(repository.clone(), node_id)
+            .await
+            .expect("the modified node must read back");
+        assert_eq!(modified.mode, 0o600, "mode must take the new value");
+        assert_eq!(modified.size, 4096, "size must take the new value");
+        assert_eq!(
+            modified.address.hash,
+            Hash::from_u64(2),
+            "content hash must take the new value"
+        );
+        assert_eq!(
+            modified.address.context, original_file_id,
+            "a zero context must preserve the file id rather than clear it"
+        );
+        assert_eq!(
+            modified.name_hash,
+            hash_string("data.bin"),
+            "modify must not disturb the node's name"
+        );
+    }))
+    .await;
 }
 
 /// A caller that does supply a file id is recording a different identity for
@@ -131,48 +128,46 @@ async fn node_rewrite_takes_a_supplied_file_id() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let tempdir = generate_tempdir();
-            let repository = test_repository(tempdir.path(), mutable_store).await;
-            let state = State::new();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let tempdir = generate_tempdir();
+        let repository = test_repository(tempdir.path(), mutable_store).await;
+        let state = State::new();
 
-            let node_id = state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    node("data.bin", NodeFlags::File, address(1, file_id())),
-                    "data.bin",
-                )
-                .await
-                .expect("adding the file must succeed");
+        let node_id = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                node("data.bin", NodeFlags::File, address(1, file_id())),
+                "data.bin",
+            )
+            .await
+            .expect("adding the file must succeed");
 
-            let replacement = file_id();
-            state
-                .node_rewrite(
-                    &repository,
-                    node_id,
-                    &Content {
-                        mode: 0o644,
-                        size: 10,
-                        address: address(2, replacement),
-                    },
-                    Rewrite::Plain,
-                )
-                .await
-                .expect("modifying a file must succeed");
+        let replacement = file_id();
+        state
+            .node_rewrite(
+                &repository,
+                node_id,
+                &Content {
+                    mode: 0o644,
+                    size: 10,
+                    address: address(2, replacement),
+                },
+                Rewrite::Plain,
+            )
+            .await
+            .expect("modifying a file must succeed");
 
-            let modified = state
-                .node(repository.clone(), node_id)
-                .await
-                .expect("the modified node must read back");
-            assert_eq!(
-                modified.address.context, replacement,
-                "a supplied file id must replace the existing one"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let modified = state
+            .node(repository.clone(), node_id)
+            .await
+            .expect("the modified node must read back");
+        assert_eq!(
+            modified.address.context, replacement,
+            "a supplied file id must replace the existing one"
+        );
+    }))
+    .await;
 }
 
 /// A directory's size and address are derived at commit and a link's address
@@ -182,65 +177,63 @@ async fn node_rewrite_refuses_a_directory_and_a_link() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let tempdir = generate_tempdir();
-            let repository = test_repository(tempdir.path(), mutable_store).await;
-            let state = State::new();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let tempdir = generate_tempdir();
+        let repository = test_repository(tempdir.path(), mutable_store).await;
+        let state = State::new();
 
-            let directory = state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    node("dir", NodeFlags::NoFlags, Address::default()),
-                    "dir",
-                )
-                .await
-                .expect("adding the directory must succeed");
-            let link = state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    node("link", NodeFlags::Link, address(3, file_id())),
-                    "link",
-                )
-                .await
-                .expect("adding the link must succeed");
+        let directory = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                node("dir", NodeFlags::NoFlags, Address::default()),
+                "dir",
+            )
+            .await
+            .expect("adding the directory must succeed");
+        let link = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                node("link", NodeFlags::Link, address(3, file_id())),
+                "link",
+            )
+            .await
+            .expect("adding the link must succeed");
 
-            for (node_id, kind) in [(directory, "directory"), (link, "link")] {
-                let before = state
-                    .node(repository.clone(), node_id)
-                    .await
-                    .expect("the node must read back before the attempt");
-                let refused = state
-                    .node_rewrite(
-                        &repository,
-                        node_id,
-                        &Content {
-                            mode: 0o600,
-                            size: 4096,
-                            address: address(9, Context::default()),
-                        },
-                        Rewrite::Plain,
-                    )
-                    .await;
-                assert!(
-                    refused.is_err(),
-                    "a {kind} must not be modifiable, got {refused:?}"
-                );
-                let after = state
-                    .node(repository.clone(), node_id)
-                    .await
-                    .expect("the node must read back after the attempt");
-                assert_eq!(
-                    (after.mode, after.size, after.address),
-                    (before.mode, before.size, before.address),
-                    "a refused modify must leave the {kind} untouched"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+        for (node_id, kind) in [(directory, "directory"), (link, "link")] {
+            let before = state
+                .node(repository.clone(), node_id)
+                .await
+                .expect("the node must read back before the attempt");
+            let refused = state
+                .node_rewrite(
+                    &repository,
+                    node_id,
+                    &Content {
+                        mode: 0o600,
+                        size: 4096,
+                        address: address(9, Context::default()),
+                    },
+                    Rewrite::Plain,
+                )
+                .await;
+            assert!(
+                refused.is_err(),
+                "a {kind} must not be modifiable, got {refused:?}"
+            );
+            let after = state
+                .node(repository.clone(), node_id)
+                .await
+                .expect("the node must read back after the attempt");
+            assert_eq!(
+                (after.mode, after.size, after.address),
+                (before.mode, before.size, before.address),
+                "a refused modify must leave the {kind} untouched"
+            );
+        }
+    }))
+    .await;
 }
 
 /// A discarded slot carries neither the file nor the link flag, so it reads
@@ -251,31 +244,69 @@ async fn node_rewrite_refuses_a_deleted_node() {
     let (_immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let tempdir = generate_tempdir();
-            let repository = test_repository(tempdir.path(), mutable_store).await;
-            let state = State::new();
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let tempdir = generate_tempdir();
+        let repository = test_repository(tempdir.path(), mutable_store).await;
+        let state = State::new();
 
-            let node_id = state
-                .node_add(
-                    repository.clone(),
-                    ROOT_NODE,
-                    node("data.bin", NodeFlags::File, address(1, file_id())),
-                    "data.bin",
-                )
-                .await
-                .expect("adding the file must succeed");
+        let node_id = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                node("data.bin", NodeFlags::File, address(1, file_id())),
+                "data.bin",
+            )
+            .await
+            .expect("adding the file must succeed");
 
-            let block_index = NodeBlock::index(node_id);
-            let block = state
-                .block(repository.clone(), block_index)
-                .await
-                .expect("the block must be readable");
-            block
-                .write_for_tests()
-                .discard_node(block_index, Node::index(node_id));
+        let block_index = NodeBlock::index(node_id);
+        let block = state
+            .block(repository.clone(), block_index)
+            .await
+            .expect("the block must be readable");
+        block
+            .write_for_tests()
+            .discard_node(block_index, Node::index(node_id));
 
+        let refused = state
+            .node_rewrite(
+                &repository,
+                node_id,
+                &Content {
+                    mode: 0o600,
+                    size: 4096,
+                    address: address(2, Context::default()),
+                },
+                Rewrite::Plain,
+            )
+            .await;
+        let reason = refused
+            .expect_err("a deleted node must not be modifiable")
+            .to_string();
+        // Discarding clears the file flag, so the kind check would refuse
+        // this too — but as "not a file", which would send a caller
+        // looking for a type error instead of a deleted node.
+        assert!(
+            reason.contains("deleted"),
+            "a deleted node must be refused as deleted, got {reason:?}"
+        );
+    }))
+    .await;
+}
+
+/// The root is the tree itself, not a leaf, and the invalid sentinel names
+/// no node at all. Both are refused before any block is read.
+#[tokio::test]
+async fn node_rewrite_refuses_the_root_and_the_invalid_sentinel() {
+    let (_immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let tempdir = generate_tempdir();
+        let repository = test_repository(tempdir.path(), mutable_store).await;
+        let state = State::new();
+
+        for (node_id, label) in [(ROOT_NODE, "root"), (INVALID_NODE, "invalid sentinel")] {
             let refused = state
                 .node_rewrite(
                     &repository,
@@ -288,60 +319,18 @@ async fn node_rewrite_refuses_a_deleted_node() {
                     Rewrite::Plain,
                 )
                 .await;
-            let reason = refused
-                .expect_err("a deleted node must not be modifiable")
-                .to_string();
-            // Discarding clears the file flag, so the kind check would refuse
-            // this too — but as "not a file", which would send a caller
-            // looking for a type error instead of a deleted node.
+            let Err(error) = refused else {
+                panic!("the {label} must not be modifiable");
+            };
+            let reason = error.to_string();
+            // Both are refused before a block is read: the root would
+            // otherwise fall through to the kind check, and the sentinel
+            // to a block index that names nothing.
             assert!(
-                reason.contains("deleted"),
-                "a deleted node must be refused as deleted, got {reason:?}"
+                reason.contains("does not name a modifiable node"),
+                "the {label} must be refused as unmodifiable, got {reason:?}"
             );
-        }))
-        .await
-        .expect("Test task failed");
-}
-
-/// The root is the tree itself, not a leaf, and the invalid sentinel names
-/// no node at all. Both are refused before any block is read.
-#[tokio::test]
-async fn node_rewrite_refuses_the_root_and_the_invalid_sentinel() {
-    let (_immutable_store, mutable_store, execution) =
-        test_store_create().await.expect("Failed to create stores");
-
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution, async move {
-            let tempdir = generate_tempdir();
-            let repository = test_repository(tempdir.path(), mutable_store).await;
-            let state = State::new();
-
-            for (node_id, label) in [(ROOT_NODE, "root"), (INVALID_NODE, "invalid sentinel")] {
-                let refused = state
-                    .node_rewrite(
-                        &repository,
-                        node_id,
-                        &Content {
-                            mode: 0o600,
-                            size: 4096,
-                            address: address(2, Context::default()),
-                        },
-                        Rewrite::Plain,
-                    )
-                    .await;
-                let Err(error) = refused else {
-                    panic!("the {label} must not be modifiable");
-                };
-                let reason = error.to_string();
-                // Both are refused before a block is read: the root would
-                // otherwise fall through to the kind check, and the sentinel
-                // to a block index that names nothing.
-                assert!(
-                    reason.contains("does not name a modifiable node"),
-                    "the {label} must be refused as unmodifiable, got {reason:?}"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+        }
+    }))
+    .await;
 }

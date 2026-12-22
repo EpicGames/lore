@@ -3,7 +3,6 @@
 #![allow(clippy::disallowed_methods)] // Test fixture writes; not subject to repository write-token discipline.
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime;
 use lore_revision::change::FileAction;
 use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
 use lore_revision::fs::filesystem_provider::StageIntent;
@@ -22,70 +21,67 @@ async fn a_staging_walk_records_an_add_with_its_identity() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
 
-            let contents = b"#!/bin/sh\necho staged";
-            let script = fixture.path.join("script.sh");
-            test_file_write(&script, contents);
-            #[cfg(target_family = "unix")]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                    .expect("Failed to set the executable bit");
-            }
+        let contents = b"#!/bin/sh\necho staged";
+        let script = fixture.path.join("script.sh");
+        test_file_write(&script, contents);
+        #[cfg(target_family = "unix")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("Failed to set the executable bit");
+        }
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let added = changes
-                .iter()
-                .find(|change| change.path().as_str() == "script.sh")
-                .expect("the walk must report the new file");
-            assert_eq!(FileAction::Add, added.action);
+        let added = changes
+            .iter()
+            .find(|change| change.path().as_str() == "script.sh")
+            .expect("the walk must report the new file");
+        assert_eq!(FileAction::Add, added.action);
 
-            let node = staged
-                .node(repository.clone(), added.to.mapping.node)
-                .await
-                .expect("the staged node must read back");
-            let flags = NodeFlags::from_bits_retain(node.flags);
-            assert!(
-                flags.contains(NodeFlags::StagedAdd),
-                "a staged add must record the action, flags {:x}",
-                node.flags
-            );
-            assert!(
-                flags.contains(NodeFlags::DirtyAdd),
-                "a staged add is dirty too, flags {:x}",
-                node.flags
-            );
-            assert_eq!(
-                contents.len() as u64,
-                node.size,
-                "the node must record the size the file was measured with"
-            );
-            assert!(
-                !node.address.context.is_zero(),
-                "a staged file node must carry an identity"
-            );
-            #[cfg(target_family = "unix")]
-            assert_eq!(
-                lore_revision::node::NodeFileMode::Executable.bits(),
-                node.mode & lore_revision::node::NodeFileMode::Executable.bits(),
-                "the node must record the mode the file was measured with"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let node = staged
+            .node(repository.clone(), added.to.mapping.node)
+            .await
+            .expect("the staged node must read back");
+        let flags = NodeFlags::from_bits_retain(node.flags);
+        assert!(
+            flags.contains(NodeFlags::StagedAdd),
+            "a staged add must record the action, flags {:x}",
+            node.flags
+        );
+        assert!(
+            flags.contains(NodeFlags::DirtyAdd),
+            "a staged add is dirty too, flags {:x}",
+            node.flags
+        );
+        assert_eq!(
+            contents.len() as u64,
+            node.size,
+            "the node must record the size the file was measured with"
+        );
+        assert!(
+            !node.address.context.is_zero(),
+            "a staged file node must carry an identity"
+        );
+        #[cfg(target_family = "unix")]
+        assert_eq!(
+            lore_revision::node::NodeFileMode::Executable.bits(),
+            node.mode & lore_revision::node::NodeFileMode::Executable.bits(),
+            "the node must record the mode the file was measured with"
+        );
+    }))
+    .await;
 }
 
 /// A marking walk records the action without the staged one, which is what separates
@@ -96,45 +92,42 @@ async fn a_marking_walk_records_no_staged_action() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
 
-            test_file_write(&fixture.path.join("script.sh"), b"marked only");
+        test_file_write(&fixture.path.join("script.sh"), b"marked only");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
 
-            let added = changes
-                .iter()
-                .find(|change| change.path().as_str() == "script.sh")
-                .expect("the walk must report the new file");
-            let node = staged
-                .node(repository.clone(), added.to.mapping.node)
-                .await
-                .expect("the marked node must read back");
-            let flags = NodeFlags::from_bits_retain(node.flags);
-            assert!(
-                flags.contains(NodeFlags::DirtyAdd),
-                "a marked add records the dirty action, flags {:x}",
-                node.flags
-            );
-            assert!(
-                !flags.contains(NodeFlags::StagedAdd),
-                "a marked add records no staged action, flags {:x}",
-                node.flags
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let added = changes
+            .iter()
+            .find(|change| change.path().as_str() == "script.sh")
+            .expect("the walk must report the new file");
+        let node = staged
+            .node(repository.clone(), added.to.mapping.node)
+            .await
+            .expect("the marked node must read back");
+        let flags = NodeFlags::from_bits_retain(node.flags);
+        assert!(
+            flags.contains(NodeFlags::DirtyAdd),
+            "a marked add records the dirty action, flags {:x}",
+            node.flags
+        );
+        assert!(
+            !flags.contains(NodeFlags::StagedAdd),
+            "a marked add records no staged action, flags {:x}",
+            node.flags
+        );
+    }))
+    .await;
 }
 
 /// A repository whose ignore filter holds `ignore` and whose view holds `view`, so a walk has
@@ -323,23 +316,21 @@ async fn walk_after_removal(
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = repository_holding(immutable_store, mutable_store, ignore, paths).await;
-            let repository = fixture.repository.clone();
-            force_commit_fixture(&fixture).await;
-            std::fs::remove_dir_all(fixture.path.join(removed)).expect("Remove directory failed");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = repository_holding(immutable_store, mutable_store, ignore, paths).await;
+        let repository = fixture.repository.clone();
+        force_commit_fixture(&fixture).await;
+        std::fs::remove_dir_all(fixture.path.join(removed)).expect("Remove directory failed");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes =
-                test_scan_with_intent(repository.clone(), staged.clone(), current, intent).await;
-            (
-                carries(&repository, &staged, probes, flag).await,
-                test_reported(&changes),
-            )
-        }))
-        .await
-        .expect("Test task failed")
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes =
+            test_scan_with_intent(repository.clone(), staged.clone(), current, intent).await;
+        (
+            carries(&repository, &staged, probes, flag).await,
+            test_reported(&changes),
+        )
+    }))
+    .await
 }
 
 /// The deletes `reported` names, in order of path.
@@ -440,44 +431,41 @@ async fn a_marking_walk_reports_a_tracked_file_the_ignore_file_names() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                repository_holding(immutable_store, mutable_store, &["*.log"], &["debug.log"])
-                    .await;
-            let repository = fixture.repository.clone();
-            force_commit_fixture(&fixture).await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture =
+            repository_holding(immutable_store, mutable_store, &["*.log"], &["debug.log"]).await;
+        let repository = fixture.repository.clone();
+        force_commit_fixture(&fixture).await;
 
-            test_file_write(&fixture.path.join("debug.log"), b"modified since");
-            test_file_write(&fixture.path.join("new.log"), b"never tracked");
+        test_file_write(&fixture.path.join("debug.log"), b"modified since");
+        test_file_write(&fixture.path.join("new.log"), b"never tracked");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged,
-                current,
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged,
+            current,
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
 
-            let tracked = changes
+        let tracked = changes
+            .iter()
+            .find(|change| change.path().as_str() == "debug.log")
+            .expect("the walk must report the tracked file");
+        assert_eq!(FileAction::Keep, tracked.action);
+        assert!(
+            tracked.flags.is_dirty(),
+            "the tracked file must be reported modified"
+        );
+        assert!(
+            !changes
                 .iter()
-                .find(|change| change.path().as_str() == "debug.log")
-                .expect("the walk must report the tracked file");
-            assert_eq!(FileAction::Keep, tracked.action);
-            assert!(
-                tracked.flags.is_dirty(),
-                "the tracked file must be reported modified"
-            );
-            assert!(
-                !changes
-                    .iter()
-                    .any(|change| change.path().as_str() == "new.log"),
-                "an untracked file the ignore file names must stay out"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+                .any(|change| change.path().as_str() == "new.log"),
+            "an untracked file the ignore file names must stay out"
+        );
+    }))
+    .await;
 }
 
 /// A marking walk enters a tracked directory the ignore file names and asks below it whether
@@ -488,54 +476,52 @@ async fn a_marking_walk_reports_what_the_tree_tracks_below_a_directory_the_ignor
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let tracked = [
-                "build/tracked.txt",
-                "build/sub/deep.txt",
-                "build/hidden/x.txt",
-                "src/a.txt",
-            ];
-            let fixture = test_repository_excluding(
-                immutable_store,
-                mutable_store,
-                RepositoryId::from(uuid::Uuid::now_v7()),
-                &["/build/"],
-                &["/build/hidden/"],
-            )
-            .await;
-            write_paths(&fixture, &tracked);
-            let repository = fixture.repository.clone();
-            force_commit_fixture(&fixture).await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let tracked = [
+            "build/tracked.txt",
+            "build/sub/deep.txt",
+            "build/hidden/x.txt",
+            "src/a.txt",
+        ];
+        let fixture = test_repository_excluding(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            &["/build/"],
+            &["/build/hidden/"],
+        )
+        .await;
+        write_paths(&fixture, &tracked);
+        let repository = fixture.repository.clone();
+        force_commit_fixture(&fixture).await;
 
-            for path in tracked {
-                test_file_write(&fixture.path.join(path), b"modified since");
-            }
-            write_paths(&fixture, &["build/new.txt", "build/sub/new.txt"]);
+        for path in tracked {
+            test_file_write(&fixture.path.join(path), b"modified since");
+        }
+        write_paths(&fixture, &["build/new.txt", "build/sub/new.txt"]);
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged,
-                current,
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged,
+            current,
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
 
-            let mut reported = test_reported(&changes);
-            reported.sort();
-            assert_eq!(
-                reported,
-                [
-                    ("M".to_string(), "build/sub/deep.txt".to_string()),
-                    ("M".to_string(), "build/tracked.txt".to_string()),
-                    ("M".to_string(), "src/a.txt".to_string()),
-                ],
-                "the tracked files outside the view's exclusion are reported, and nothing else"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let mut reported = test_reported(&changes);
+        reported.sort();
+        assert_eq!(
+            reported,
+            [
+                ("M".to_string(), "build/sub/deep.txt".to_string()),
+                ("M".to_string(), "build/tracked.txt".to_string()),
+                ("M".to_string(), "src/a.txt".to_string()),
+            ],
+            "the tracked files outside the view's exclusion are reported, and nothing else"
+        );
+    }))
+    .await;
 }
 
 /// Ignore rules excluding `Engine` and re-including every `Build` directory below it, by a
@@ -623,26 +609,24 @@ async fn a_scanning_stage_keeps_an_excluded_directory_only_for_content_below_it(
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = repository_holding(
-                immutable_store,
-                mutable_store,
-                REACHING_IGNORE,
-                REACHING_PATHS,
-            )
-            .await;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = repository_holding(
+            immutable_store,
+            mutable_store,
+            REACHING_IGNORE,
+            REACHING_PATHS,
+        )
+        .await;
 
-            let (state, added) = scanning_stage(&fixture, "").await;
+        let (state, added) = scanning_stage(&fixture, "").await;
 
-            assert_eq!(
-                (held_directories(&fixture.repository, &state).await, added),
-                (vec![false, true], 4),
-                "the directory holding only an excluded file is neither staged nor counted"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (held_directories(&fixture.repository, &state).await, added),
+            (vec![false, true], 4),
+            "the directory holding only an excluded file is neither staged nor counted"
+        );
+    }))
+    .await;
 }
 
 /// `stage --scan` naming a new directory the filter excludes stages it, and the new directories
@@ -652,36 +636,34 @@ async fn a_scanning_stage_of_a_named_excluded_directory_stages_it_only_for_conte
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let mut staged = Vec::new();
-            for (paths, target) in [
-                (&REACHING_PATHS[..1], NEW_DIRECTORIES[0]),
-                (REACHING_PATHS, "Engine/Source"),
-            ] {
-                let fixture = repository_holding(
-                    immutable_store.clone(),
-                    mutable_store.clone(),
-                    REACHING_IGNORE,
-                    paths,
-                )
-                .await;
-                let (state, added) = scanning_stage(&fixture, target).await;
-                let held = state
-                    .find_node_link(fixture.repository.clone(), "Engine")
-                    .await
-                    .is_ok();
-                staged.push((held, added));
-            }
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let mut staged = Vec::new();
+        for (paths, target) in [
+            (&REACHING_PATHS[..1], NEW_DIRECTORIES[0]),
+            (REACHING_PATHS, "Engine/Source"),
+        ] {
+            let fixture = repository_holding(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                REACHING_IGNORE,
+                paths,
+            )
+            .await;
+            let (state, added) = scanning_stage(&fixture, target).await;
+            let held = state
+                .find_node_link(fixture.repository.clone(), "Engine")
+                .await
+                .is_ok();
+            staged.push((held, added));
+        }
 
-            assert_eq!(
-                staged,
-                [(false, 0), (true, 4)],
-                "the directories are staged and counted only above what is staged"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            staged,
+            [(false, 0), (true, 4)],
+            "the directories are staged and counted only above what is staged"
+        );
+    }))
+    .await;
 }
 
 /// A directory a scan marked as new that the filter excludes is discarded by `stage --scan`
@@ -692,45 +674,43 @@ async fn a_scanning_stage_discards_an_excluded_directory_a_scan_marked() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                repository_holding(immutable_store, mutable_store, REACHING_IGNORE, &["top"]).await;
-            force_commit_fixture(&fixture).await;
-            write_paths(&fixture, REACHING_PATHS);
-            let repository = fixture.repository.clone();
-            let (current, staged) = test_anchor_states(&repository).await;
-            test_scan_with_intent(
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture =
+            repository_holding(immutable_store, mutable_store, REACHING_IGNORE, &["top"]).await;
+        force_commit_fixture(&fixture).await;
+        write_paths(&fixture, REACHING_PATHS);
+        let repository = fixture.repository.clone();
+        let (current, staged) = test_anchor_states(&repository).await;
+        test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current.clone(),
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
+        staged.reparent_onto(current.revision());
+        let marked = staged
+            .serialize(
                 repository.clone(),
-                staged.clone(),
-                current.clone(),
-                FilesystemDiffIntent::MarkDirty,
+                repository.try_write_token().expect("A writable repository"),
             )
-            .await;
-            staged.reparent_onto(current.revision());
-            let marked = staged
-                .serialize(
-                    repository.clone(),
-                    repository.try_write_token().expect("A writable repository"),
-                )
-                .await
-                .expect("Failed to serialize the marked state");
-            lore_revision::instance::store_staged_anchor(&repository, marked)
-                .await
-                .expect("Failed to store the staged anchor");
-            std::fs::remove_dir_all(fixture.path.join("Engine/Source/Runtime/Build"))
-                .expect("Remove directory failed");
+            .await
+            .expect("Failed to serialize the marked state");
+        lore_revision::instance::store_staged_anchor(&repository, marked)
+            .await
+            .expect("Failed to store the staged anchor");
+        std::fs::remove_dir_all(fixture.path.join("Engine/Source/Runtime/Build"))
+            .expect("Remove directory failed");
 
-            let (state, added) = scanning_stage(&fixture, "").await;
+        let (state, added) = scanning_stage(&fixture, "").await;
 
-            assert_eq!(
-                (held_directories(&fixture.repository, &state).await, added),
-                (vec![false, false], 0),
-                "no directory holding nothing to stage is staged or counted"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (held_directories(&fixture.repository, &state).await, added),
+            (vec![false, false], 0),
+            "no directory holding nothing to stage is staged or counted"
+        );
+    }))
+    .await;
 }
 
 /// `stage --scan` and a marking walk keep a directory the filter excludes whose add a forced
@@ -740,63 +720,57 @@ async fn a_scanning_stage_keeps_a_forced_add_below_an_excluded_directory() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            const FORCED: &str = "Engine/Docs/readme.md";
-            let fixture =
-                repository_holding(immutable_store, mutable_store, REACHING_IGNORE, &[FORCED])
-                    .await;
-            LORE_CONTEXT
-                .scope(
-                    forced_execution(),
-                    lore_revision::file::stage::stage(
-                        fixture.repository.clone(),
-                        &fixture.write_token,
-                        lore_revision::interface::LoreArray::from_vec(vec![
-                            lore_revision::interface::LoreString::from(&fixture.path.join(FORCED)),
-                        ]),
-                        lore_revision::stage::StageOptions::default(),
-                    ),
-                )
-                .await
-                .expect("Failed to stage the file under force");
-
-            let (current, _) = test_anchor_states(&fixture.repository).await;
-            let staged_revision =
-                lore_revision::instance::load_staged_revision(&fixture.repository)
-                    .await
-                    .expect("Failed to load the staged anchor")
-                    .expect("A forced stage anchors a staged state");
-            let marked = lore_revision::state::State::deserialize(
-                fixture.repository.clone(),
-                staged_revision,
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        const FORCED: &str = "Engine/Docs/readme.md";
+        let fixture =
+            repository_holding(immutable_store, mutable_store, REACHING_IGNORE, &[FORCED]).await;
+        LORE_CONTEXT
+            .scope(
+                forced_execution(),
+                lore_revision::file::stage::stage(
+                    fixture.repository.clone(),
+                    &fixture.write_token,
+                    lore_revision::interface::LoreArray::from_vec(vec![
+                        lore_revision::interface::LoreString::from(&fixture.path.join(FORCED)),
+                    ]),
+                    lore_revision::stage::StageOptions::default(),
+                ),
             )
             .await
-            .expect("Failed to deserialize the staged state");
-            test_scan_with_intent(
-                fixture.repository.clone(),
-                marked.clone(),
-                current,
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
-            let (scanned, _) = scanning_stage(&fixture, "").await;
+            .expect("Failed to stage the file under force");
 
-            let mut staged = Vec::new();
-            for state in [marked, scanned] {
-                let node = state.find_node(fixture.repository.clone(), FORCED).await;
-                staged.push(node.is_ok_and(|node| {
-                    NodeFlags::from_bits_retain(node.flags).contains(NodeFlags::StagedAdd)
-                }));
-            }
-            assert_eq!(
-                staged,
-                [true, true],
-                "the forced add stays staged through a marking walk and a scanning stage"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let (current, _) = test_anchor_states(&fixture.repository).await;
+        let staged_revision = lore_revision::instance::load_staged_revision(&fixture.repository)
+            .await
+            .expect("Failed to load the staged anchor")
+            .expect("A forced stage anchors a staged state");
+        let marked =
+            lore_revision::state::State::deserialize(fixture.repository.clone(), staged_revision)
+                .await
+                .expect("Failed to deserialize the staged state");
+        test_scan_with_intent(
+            fixture.repository.clone(),
+            marked.clone(),
+            current,
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
+        let (scanned, _) = scanning_stage(&fixture, "").await;
+
+        let mut staged = Vec::new();
+        for state in [marked, scanned] {
+            let node = state.find_node(fixture.repository.clone(), FORCED).await;
+            staged.push(node.is_ok_and(|node| {
+                NodeFlags::from_bits_retain(node.flags).contains(NodeFlags::StagedAdd)
+            }));
+        }
+        assert_eq!(
+            staged,
+            [true, true],
+            "the forced add stays staged through a marking walk and a scanning stage"
+        );
+    }))
+    .await;
 }
 
 /// A forced `stage --scan` stages a new empty directory the view excludes, as it leaves nothing
@@ -806,59 +780,55 @@ async fn a_forced_scanning_stage_keeps_an_excluded_empty_directory() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            const SCRATCH: &str = "Engine/Scratch";
-            let mut staged_adds = Vec::new();
-            for target in ["", SCRATCH] {
-                let fixture = test_repository_excluding(
-                    immutable_store.clone(),
-                    mutable_store.clone(),
-                    RepositoryId::from(uuid::Uuid::now_v7()),
-                    &[],
-                    &["/Engine/"],
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        const SCRATCH: &str = "Engine/Scratch";
+        let mut staged_adds = Vec::new();
+        for target in ["", SCRATCH] {
+            let fixture = test_repository_excluding(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                RepositoryId::from(uuid::Uuid::now_v7()),
+                &[],
+                &["/Engine/"],
+            )
+            .await;
+            write_paths(&fixture, &["Engine/Scratch/"]);
+
+            let staged = LORE_CONTEXT
+                .scope(
+                    forced_execution(),
+                    lore_revision::file::stage::stage(
+                        fixture.repository.clone(),
+                        &fixture.write_token,
+                        lore_revision::interface::LoreArray::from_vec(vec![
+                            lore_revision::interface::LoreString::from(&fixture.path.join(target)),
+                        ]),
+                        lore_revision::stage::StageOptions {
+                            scan: true,
+                            ..Default::default()
+                        },
+                    ),
                 )
-                .await;
-                write_paths(&fixture, &["Engine/Scratch/"]);
-
-                let staged = LORE_CONTEXT
-                    .scope(
-                        forced_execution(),
-                        lore_revision::file::stage::stage(
-                            fixture.repository.clone(),
-                            &fixture.write_token,
-                            lore_revision::interface::LoreArray::from_vec(vec![
-                                lore_revision::interface::LoreString::from(
-                                    &fixture.path.join(target),
-                                ),
-                            ]),
-                            lore_revision::stage::StageOptions {
-                                scan: true,
-                                ..Default::default()
-                            },
-                        ),
-                    )
+                .await
+                .expect("Failed to stage under force");
+            let state =
+                lore_revision::state::State::deserialize(fixture.repository.clone(), staged)
                     .await
-                    .expect("Failed to stage under force");
-                let state =
-                    lore_revision::state::State::deserialize(fixture.repository.clone(), staged)
-                        .await
-                        .expect("Failed to deserialize the staged state");
+                    .expect("Failed to deserialize the staged state");
 
-                let node = state.find_node(fixture.repository.clone(), SCRATCH).await;
-                staged_adds.push(node.is_ok_and(|node| {
-                    NodeFlags::from_bits_retain(node.flags).contains(NodeFlags::StagedAdd)
-                }));
-            }
+            let node = state.find_node(fixture.repository.clone(), SCRATCH).await;
+            staged_adds.push(node.is_ok_and(|node| {
+                NodeFlags::from_bits_retain(node.flags).contains(NodeFlags::StagedAdd)
+            }));
+        }
 
-            assert_eq!(
-                staged_adds,
-                [true, true],
-                "the excluded empty directory is staged"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            staged_adds,
+            [true, true],
+            "the excluded empty directory is staged"
+        );
+    }))
+    .await;
 }
 
 /// `stage --scan` deletes a directory the working tree lost that the filter excludes along with
@@ -868,39 +838,37 @@ async fn a_scanning_stage_deletes_an_excluded_directory_with_its_content() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = repository_holding(
-                immutable_store,
-                mutable_store,
-                REACHING_IGNORE,
-                &["Engine/Source/Runtime/Build/build.cs"],
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = repository_holding(
+            immutable_store,
+            mutable_store,
+            REACHING_IGNORE,
+            &["Engine/Source/Runtime/Build/build.cs"],
+        )
+        .await;
+        force_commit_fixture(&fixture).await;
+        std::fs::remove_dir_all(fixture.path.join("Engine")).expect("Remove directory failed");
+
+        let (state, _) = scanning_stage(&fixture, "").await;
+
+        assert_eq!(
+            carries(
+                &fixture.repository,
+                &state,
+                &[
+                    "Engine",
+                    "Engine/Source",
+                    "Engine/Source/Runtime",
+                    "Engine/Source/Runtime/Build/build.cs",
+                ],
+                NodeFlags::StagedDelete,
             )
-            .await;
-            force_commit_fixture(&fixture).await;
-            std::fs::remove_dir_all(fixture.path.join("Engine")).expect("Remove directory failed");
-
-            let (state, _) = scanning_stage(&fixture, "").await;
-
-            assert_eq!(
-                carries(
-                    &fixture.repository,
-                    &state,
-                    &[
-                        "Engine",
-                        "Engine/Source",
-                        "Engine/Source/Runtime",
-                        "Engine/Source/Runtime/Build/build.cs",
-                    ],
-                    NodeFlags::StagedDelete,
-                )
-                .await,
-                [true; 4],
-                "the excluded directories are deleted with what they held"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+            .await,
+            [true; 4],
+            "the excluded directories are deleted with what they held"
+        );
+    }))
+    .await;
 }
 
 /// `stage --scan` deletes a committed empty directory the ignore file names where the working
@@ -911,35 +879,33 @@ async fn a_scanning_stage_deletes_a_tracked_empty_directory_the_ignore_file_name
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = repository_holding(
-                immutable_store,
-                mutable_store,
-                REACHING_IGNORE,
-                &["Engine/Empty/", "Engine/Source/Runtime/Build/build.cs"],
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = repository_holding(
+            immutable_store,
+            mutable_store,
+            REACHING_IGNORE,
+            &["Engine/Empty/", "Engine/Source/Runtime/Build/build.cs"],
+        )
+        .await;
+        force_commit_fixture(&fixture).await;
+        std::fs::remove_dir_all(fixture.path.join("Engine/Empty"))
+            .expect("Remove directory failed");
+
+        let (state, _) = scanning_stage(&fixture, "").await;
+
+        assert_eq!(
+            carries(
+                &fixture.repository,
+                &state,
+                &["Engine/Empty"],
+                NodeFlags::StagedDelete
             )
-            .await;
-            force_commit_fixture(&fixture).await;
-            std::fs::remove_dir_all(fixture.path.join("Engine/Empty"))
-                .expect("Remove directory failed");
-
-            let (state, _) = scanning_stage(&fixture, "").await;
-
-            assert_eq!(
-                carries(
-                    &fixture.repository,
-                    &state,
-                    &["Engine/Empty"],
-                    NodeFlags::StagedDelete
-                )
-                .await,
-                [true],
-                "the tracked empty directory is deleted"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+            .await,
+            [true],
+            "the tracked empty directory is deleted"
+        );
+    }))
+    .await;
 }
 
 /// A marking walk keeps a new directory the filter excludes only for what it marks below it,
@@ -949,40 +915,38 @@ async fn a_marking_walk_keeps_an_excluded_directory_only_for_content_below_it() 
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = repository_holding(
-                immutable_store,
-                mutable_store,
-                REACHING_IGNORE,
-                REACHING_PATHS,
-            )
-            .await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = repository_holding(
+            immutable_store,
+            mutable_store,
+            REACHING_IGNORE,
+            REACHING_PATHS,
+        )
+        .await;
+        let repository = fixture.repository.clone();
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
 
-            assert_eq!(
-                held_directories(&repository, &staged).await,
-                [false, true],
-                "the directory holding only an excluded file is not marked"
-            );
-            let reported = test_reported(&changes);
-            assert!(
-                !reported.contains(&("A".to_string(), NEW_DIRECTORIES[0].to_string()))
-                    && reported.contains(&("A".to_string(), NEW_DIRECTORIES[1].to_string())),
-                "only the kept directory is reported, reported {reported:?}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            held_directories(&repository, &staged).await,
+            [false, true],
+            "the directory holding only an excluded file is not marked"
+        );
+        let reported = test_reported(&changes);
+        assert!(
+            !reported.contains(&("A".to_string(), NEW_DIRECTORIES[0].to_string()))
+                && reported.contains(&("A".to_string(), NEW_DIRECTORIES[1].to_string())),
+            "only the kept directory is reported, reported {reported:?}"
+        );
+    }))
+    .await;
 }
 
 /// A marking walk discards a directory the filter excludes that an earlier marking walk added,
@@ -992,50 +956,48 @@ async fn a_marking_walk_discards_an_excluded_directory_an_earlier_walk_marked() 
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = repository_holding(
-                immutable_store,
-                mutable_store,
-                REACHING_IGNORE,
-                REACHING_PATHS,
-            )
-            .await;
-            let repository = fixture.repository.clone();
-            let (current, staged) = test_anchor_states(&repository).await;
-            test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current.clone(),
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
-            std::fs::remove_dir_all(fixture.path.join("Engine/Source/Runtime/Build"))
-                .expect("Remove directory failed");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = repository_holding(
+            immutable_store,
+            mutable_store,
+            REACHING_IGNORE,
+            REACHING_PATHS,
+        )
+        .await;
+        let repository = fixture.repository.clone();
+        let (current, staged) = test_anchor_states(&repository).await;
+        test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current.clone(),
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
+        std::fs::remove_dir_all(fixture.path.join("Engine/Source/Runtime/Build"))
+            .expect("Remove directory failed");
 
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
 
-            assert_eq!(
-                (
-                    held_directories(&repository, &staged).await,
-                    staged
-                        .find_node_link(repository.clone(), "Engine")
-                        .await
-                        .is_ok(),
-                    test_reported(&changes),
-                ),
-                (vec![false, false], false, Vec::new()),
-                "no directory holding nothing to mark is held or reported"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert_eq!(
+            (
+                held_directories(&repository, &staged).await,
+                staged
+                    .find_node_link(repository.clone(), "Engine")
+                    .await
+                    .is_ok(),
+                test_reported(&changes),
+            ),
+            (vec![false, false], false, Vec::new()),
+            "no directory holding nothing to mark is held or reported"
+        );
+    }))
+    .await;
 }
 
 /// A node the walk already marked keeps its dirty action, and a staging walk over it
@@ -1047,46 +1009,43 @@ async fn staging_a_file_a_scan_already_marked_records_the_staged_action() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            test_file_write(&fixture.path.join("script.sh"), b"scanned first");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        test_file_write(&fixture.path.join("script.sh"), b"scanned first");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current.clone(),
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current.clone(),
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let added = changes
-                .iter()
-                .find(|change| change.path().as_str() == "script.sh")
-                .expect("the walk must report the file the scan marked");
-            let node = staged
-                .node(repository.clone(), added.to.mapping.node)
-                .await
-                .expect("the staged node must read back");
-            let flags = NodeFlags::from_bits_retain(node.flags);
-            assert!(
-                flags.contains(NodeFlags::StagedAdd),
-                "a scan's mark must not suppress the staged action, flags {:x}",
-                node.flags
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let added = changes
+            .iter()
+            .find(|change| change.path().as_str() == "script.sh")
+            .expect("the walk must report the file the scan marked");
+        let node = staged
+            .node(repository.clone(), added.to.mapping.node)
+            .await
+            .expect("the staged node must read back");
+        let flags = NodeFlags::from_bits_retain(node.flags);
+        assert!(
+            flags.contains(NodeFlags::StagedAdd),
+            "a scan's mark must not suppress the staged action, flags {:x}",
+            node.flags
+        );
+    }))
+    .await;
 }
 
 /// A rename the walk reports has to leave a staged move behind it: the walk matches a
@@ -1099,74 +1058,71 @@ async fn a_staged_rename_of_unchanged_content_settles_the_move() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let write_token = &fixture.write_token;
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let write_token = &fixture.write_token;
 
-            let contents = b"unchanged content";
-            test_file_write(&fixture.path.join("Script.sh"), contents);
-            lore_revision::file::stage::stage(
-                repository.clone(),
-                write_token,
-                lore_revision::interface::LoreArray::from_vec(vec![
-                    lore_revision::interface::LoreString::from(&fixture.path),
-                ]),
-                lore_revision::stage::StageOptions {
-                    scan: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("Failed to stage the fixture");
-            lore_revision::commit::commit_boxed(
-                repository.clone(),
-                write_token,
-                lore_revision::commit::CommitOptions {
-                    message: String::new(),
-                    link_messages: std::collections::HashMap::new(),
-                    link: None,
-                    layer_messages: std::collections::HashMap::new(),
-                    layer: None,
-                },
-            )
-            .await
-            .expect("Failed to commit the fixture");
-
-            std::fs::rename(
-                fixture.path.join("Script.sh"),
-                fixture.path.join("script.sh"),
-            )
-            .expect("Failed to rename the fixture");
-
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
-
-            let moved = changes
-                .iter()
-                .find(|change| change.action == FileAction::Move)
-                .expect("the walk must report the rename");
-            let node = staged
-                .node(repository.clone(), moved.from.mapping.node)
-                .await
-                .expect("the renamed node must read back");
-            let flags = NodeFlags::from_bits_retain(node.flags);
-            assert!(
-                flags.contains(NodeFlags::StagedMove),
-                "a reported move must be settled as one, flags {:x}",
-                node.flags
-            );
-        }))
+        let contents = b"unchanged content";
+        test_file_write(&fixture.path.join("Script.sh"), contents);
+        lore_revision::file::stage::stage(
+            repository.clone(),
+            write_token,
+            lore_revision::interface::LoreArray::from_vec(vec![
+                lore_revision::interface::LoreString::from(&fixture.path),
+            ]),
+            lore_revision::stage::StageOptions {
+                scan: true,
+                ..Default::default()
+            },
+        )
         .await
-        .expect("Test task failed");
+        .expect("Failed to stage the fixture");
+        lore_revision::commit::commit_boxed(
+            repository.clone(),
+            write_token,
+            lore_revision::commit::CommitOptions {
+                message: String::new(),
+                link_messages: std::collections::HashMap::new(),
+                link: None,
+                layer_messages: std::collections::HashMap::new(),
+                layer: None,
+            },
+        )
+        .await
+        .expect("Failed to commit the fixture");
+
+        std::fs::rename(
+            fixture.path.join("Script.sh"),
+            fixture.path.join("script.sh"),
+        )
+        .expect("Failed to rename the fixture");
+
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
+
+        let moved = changes
+            .iter()
+            .find(|change| change.action == FileAction::Move)
+            .expect("the walk must report the rename");
+        let node = staged
+            .node(repository.clone(), moved.from.mapping.node)
+            .await
+            .expect("the renamed node must read back");
+        let flags = NodeFlags::from_bits_retain(node.flags);
+        assert!(
+            flags.contains(NodeFlags::StagedMove),
+            "a reported move must be settled as one, flags {:x}",
+            node.flags
+        );
+    }))
+    .await;
 }
 
 /// Stage and commit the whole fixture, so the tree holds a committed base for the walk
@@ -1222,52 +1178,49 @@ async fn a_staged_file_replaced_by_a_directory_settles_both() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
 
-            test_file_write(&fixture.path.join("thing"), b"a file first");
-            commit_fixture(&fixture).await;
+        test_file_write(&fixture.path.join("thing"), b"a file first");
+        commit_fixture(&fixture).await;
 
-            std::fs::remove_file(fixture.path.join("thing")).expect("Remove file failed");
-            std::fs::create_dir_all(fixture.path.join("thing")).expect("Create directory failed");
-            test_file_write(&fixture.path.join("thing/inner.txt"), b"content below");
+        std::fs::remove_file(fixture.path.join("thing")).expect("Remove file failed");
+        std::fs::create_dir_all(fixture.path.join("thing")).expect("Create directory failed");
+        test_file_write(&fixture.path.join("thing/inner.txt"), b"content below");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let displaced = staged
-                .find_node_link(repository.clone(), "thing")
-                .await
-                .expect("the tree must hold the committed file")
-                .node;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let displaced = staged
+            .find_node_link(repository.clone(), "thing")
+            .await
+            .expect("the tree must hold the committed file")
+            .node;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let flags = staged_flags(&repository, &staged, displaced).await;
-            assert!(
-                flags.contains(NodeFlags::StagedDelete),
-                "the displaced file must be staged for delete, flags {flags:?}"
-            );
+        let flags = staged_flags(&repository, &staged, displaced).await;
+        assert!(
+            flags.contains(NodeFlags::StagedDelete),
+            "the displaced file must be staged for delete, flags {flags:?}"
+        );
 
-            let inner = changes
-                .iter()
-                .find(|change| change.path().as_str() == "thing/inner.txt")
-                .expect("the walk must descend into the directory that replaced the file");
-            assert_eq!(FileAction::Add, inner.action);
-            let flags = staged_flags(&repository, &staged, inner.to.mapping.node).await;
-            assert!(
-                flags.contains(NodeFlags::StagedAdd),
-                "content below the replacement must be staged, flags {flags:?}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let inner = changes
+            .iter()
+            .find(|change| change.path().as_str() == "thing/inner.txt")
+            .expect("the walk must descend into the directory that replaced the file");
+        assert_eq!(FileAction::Add, inner.action);
+        let flags = staged_flags(&repository, &staged, inner.to.mapping.node).await;
+        assert!(
+            flags.contains(NodeFlags::StagedAdd),
+            "content below the replacement must be staged, flags {flags:?}"
+        );
+    }))
+    .await;
 }
 
 /// A staged replacement sits in the tree beside the node it displaced, both spelled the
@@ -1279,53 +1232,50 @@ async fn staging_a_replacement_twice_replaces_it_once() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
 
-            test_file_write(&fixture.path.join("thing"), b"a file first");
-            commit_fixture(&fixture).await;
+        test_file_write(&fixture.path.join("thing"), b"a file first");
+        commit_fixture(&fixture).await;
 
-            std::fs::remove_file(fixture.path.join("thing")).expect("Remove file failed");
-            std::fs::create_dir_all(fixture.path.join("thing")).expect("Create directory failed");
-            test_file_write(&fixture.path.join("thing/inner.txt"), b"content below");
+        std::fs::remove_file(fixture.path.join("thing")).expect("Remove file failed");
+        std::fs::create_dir_all(fixture.path.join("thing")).expect("Create directory failed");
+        test_file_write(&fixture.path.join("thing/inner.txt"), b"content below");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current.clone(),
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
-            let replacement = staged
-                .find_node_link(repository.clone(), "thing")
-                .await
-                .expect("the walk must mint the replacement")
-                .node;
+        let (current, staged) = test_anchor_states(&repository).await;
+        test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current.clone(),
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
+        let replacement = staged
+            .find_node_link(repository.clone(), "thing")
+            .await
+            .expect("the walk must mint the replacement")
+            .node;
 
-            test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let after = staged
-                .find_node_link(repository.clone(), "thing")
-                .await
-                .expect("the replacement must still be there")
-                .node;
-            assert_eq!(
-                replacement, after,
-                "the second pass must claim the replacement, not the node it displaced"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let after = staged
+            .find_node_link(repository.clone(), "thing")
+            .await
+            .expect("the replacement must still be there")
+            .node;
+        assert_eq!(
+            replacement, after,
+            "the second pass must claim the replacement, not the node it displaced"
+        );
+    }))
+    .await;
 }
 
 /// A directory the file system replaced with a file stages the whole displaced subtree
@@ -1336,75 +1286,70 @@ async fn a_staged_directory_replaced_by_a_file_settles_both() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
 
-            std::fs::create_dir_all(fixture.path.join("thing")).expect("Create directory failed");
-            test_file_write(&fixture.path.join("thing/inner.txt"), b"content below");
-            commit_fixture(&fixture).await;
+        std::fs::create_dir_all(fixture.path.join("thing")).expect("Create directory failed");
+        test_file_write(&fixture.path.join("thing/inner.txt"), b"content below");
+        commit_fixture(&fixture).await;
 
-            std::fs::remove_dir_all(fixture.path.join("thing")).expect("Remove directory failed");
-            test_file_write(&fixture.path.join("thing"), b"a file now");
+        std::fs::remove_dir_all(fixture.path.join("thing")).expect("Remove directory failed");
+        test_file_write(&fixture.path.join("thing"), b"a file now");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let displaced = staged
-                .find_node_link(repository.clone(), "thing")
-                .await
-                .expect("the tree must hold the committed directory")
-                .node;
-            let displaced_child = staged
-                .find_node_link(repository.clone(), "thing/inner.txt")
-                .await
-                .expect("the tree must hold the committed file below it")
-                .node;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let displaced = staged
+            .find_node_link(repository.clone(), "thing")
+            .await
+            .expect("the tree must hold the committed directory")
+            .node;
+        let displaced_child = staged
+            .find_node_link(repository.clone(), "thing/inner.txt")
+            .await
+            .expect("the tree must hold the committed file below it")
+            .node;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let flags = staged_flags(&repository, &staged, displaced).await;
-            assert!(
-                flags.contains(NodeFlags::StagedDelete),
-                "the displaced directory must be staged for delete, flags {flags:?}"
-            );
-            let flags = staged_flags(&repository, &staged, displaced_child).await;
-            assert!(
-                flags.contains(NodeFlags::StagedDelete),
-                "the whole displaced subtree must be staged for delete, flags {flags:?}"
-            );
+        let flags = staged_flags(&repository, &staged, displaced).await;
+        assert!(
+            flags.contains(NodeFlags::StagedDelete),
+            "the displaced directory must be staged for delete, flags {flags:?}"
+        );
+        let flags = staged_flags(&repository, &staged, displaced_child).await;
+        assert!(
+            flags.contains(NodeFlags::StagedDelete),
+            "the whole displaced subtree must be staged for delete, flags {flags:?}"
+        );
 
-            let added = changes
-                .iter()
-                .find(|change| {
-                    change.path().as_str() == "thing" && change.action == FileAction::Add
-                })
-                .expect("the walk must report the file that replaced the directory");
-            let node = staged
-                .node(repository.clone(), added.to.mapping.node)
-                .await
-                .expect("the replacement must read back");
-            let flags = NodeFlags::from_bits_retain(node.flags);
-            assert!(
-                flags.contains(NodeFlags::StagedAdd),
-                "the replacement must be staged as an add, flags {flags:?}"
-            );
-            assert!(
-                node.is_file(),
-                "the replacement must take the type the file system holds, flags {flags:?}"
-            );
-            assert!(
-                !node.address.context.is_zero(),
-                "a staged file node must carry an identity"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let added = changes
+            .iter()
+            .find(|change| change.path().as_str() == "thing" && change.action == FileAction::Add)
+            .expect("the walk must report the file that replaced the directory");
+        let node = staged
+            .node(repository.clone(), added.to.mapping.node)
+            .await
+            .expect("the replacement must read back");
+        let flags = NodeFlags::from_bits_retain(node.flags);
+        assert!(
+            flags.contains(NodeFlags::StagedAdd),
+            "the replacement must be staged as an add, flags {flags:?}"
+        );
+        assert!(
+            node.is_file(),
+            "the replacement must take the type the file system holds, flags {flags:?}"
+        );
+        assert!(
+            !node.address.context.is_zero(),
+            "a staged file node must carry an identity"
+        );
+    }))
+    .await;
 }
 
 /// Force reports what the view leaves out, all the way down a subtree it is reporting
@@ -1416,54 +1361,54 @@ async fn force_reports_an_excluded_path_under_a_deleted_subtree() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture = test_repository_excluding(
-                immutable_store,
-                mutable_store,
-                repository_id,
-                &["thing/hidden.txt"],
-                &[],
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_excluding(
+            immutable_store,
+            mutable_store,
+            repository_id,
+            &["thing/hidden.txt"],
+            &[],
+        )
+        .await;
+        let repository = fixture.repository.clone();
+        std::fs::create_dir_all(fixture.path.join("thing")).expect("Create directory failed");
+        test_file_write(&fixture.path.join("thing/shown.txt"), b"in view");
+        test_file_write(&fixture.path.join("thing/hidden.txt"), b"out of view");
+        force_commit_fixture(&fixture).await;
+
+        // A file where the directory was, so the whole subtree is reported deleted
+        // through the change hierarchy rather than through the walk.
+        std::fs::remove_dir_all(fixture.path.join("thing")).expect("Remove directory failed");
+        test_file_write(&fixture.path.join("thing"), b"a file now");
+
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes = LORE_CONTEXT
+            .scope(
+                forced_execution(),
+                test_scan_with_intent(
+                    repository.clone(),
+                    staged,
+                    current,
+                    FilesystemDiffIntent::Stage(StageIntent::default()),
+                ),
             )
             .await;
-            let repository = fixture.repository.clone();
-            std::fs::create_dir_all(fixture.path.join("thing")).expect("Create directory failed");
-            test_file_write(&fixture.path.join("thing/shown.txt"), b"in view");
-            test_file_write(&fixture.path.join("thing/hidden.txt"), b"out of view");
-            force_commit_fixture(&fixture).await;
 
-            // A file where the directory was, so the whole subtree is reported deleted
-            // through the change hierarchy rather than through the walk.
-            std::fs::remove_dir_all(fixture.path.join("thing")).expect("Remove directory failed");
-            test_file_write(&fixture.path.join("thing"), b"a file now");
-
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes = LORE_CONTEXT
-                .scope(
-                    forced_execution(),
-                    test_scan_with_intent(
-                        repository.clone(),
-                        staged,
-                        current,
-                        FilesystemDiffIntent::Stage(StageIntent::default()),
-                    ),
-                )
-                .await;
-
-            for path in ["thing/shown.txt", "thing/hidden.txt"] {
-                assert!(
-                    changes.iter().any(|change| change.path().as_str() == path
+        for path in ["thing/shown.txt", "thing/hidden.txt"] {
+            assert!(
+                changes
+                    .iter()
+                    .any(|change| change.path().as_str() == path
                         && change.action == FileAction::Delete),
-                    "a forced walk must report {path} as deleted, reported {:?}",
-                    changes
-                        .iter()
-                        .map(|change| (change.path().as_str(), change.action))
-                        .collect::<Vec<_>>()
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+                "a forced walk must report {path} as deleted, reported {:?}",
+                changes
+                    .iter()
+                    .map(|change| (change.path().as_str(), change.action))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }))
+    .await;
 }
 
 /// A node already carrying its staged action is left alone, so staging the same tree
@@ -1474,45 +1419,42 @@ async fn staging_a_tree_twice_settles_it_once() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            test_file_write(&fixture.path.join("script.sh"), b"staged once");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        test_file_write(&fixture.path.join("script.sh"), b"staged once");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let first = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current.clone(),
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
-            assert!(
-                first
-                    .iter()
-                    .any(|change| change.path().as_str() == "script.sh"),
-                "the first pass must stage the file"
-            );
+        let (current, staged) = test_anchor_states(&repository).await;
+        let first = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current.clone(),
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
+        assert!(
+            first
+                .iter()
+                .any(|change| change.path().as_str() == "script.sh"),
+            "the first pass must stage the file"
+        );
 
-            let second = test_scan_with_intent(
-                repository.clone(),
-                staged,
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
-            assert!(
-                !second
-                    .iter()
-                    .any(|change| change.path().as_str() == "script.sh"),
-                "a node already staged must not be staged again, reported {:?}",
-                second.iter().map(|c| c.path().as_str()).collect::<Vec<_>>()
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let second = test_scan_with_intent(
+            repository.clone(),
+            staged,
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
+        assert!(
+            !second
+                .iter()
+                .any(|change| change.path().as_str() == "script.sh"),
+            "a node already staged must not be staged again, reported {:?}",
+            second.iter().map(|c| c.path().as_str()).collect::<Vec<_>>()
+        );
+    }))
+    .await;
 }
 
 /// A file the tree holds staged for delete and the file system still has is taken back:
@@ -1523,65 +1465,62 @@ async fn staging_a_file_the_tree_holds_deleted_takes_the_delete_back() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
 
-            let script = fixture.path.join("script.sh");
-            test_file_write(&script, b"committed");
-            commit_fixture(&fixture).await;
+        let script = fixture.path.join("script.sh");
+        test_file_write(&script, b"committed");
+        commit_fixture(&fixture).await;
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let node_id = staged
-                .find_node_link(repository.clone(), "script.sh")
-                .await
-                .expect("the tree must hold the committed file")
-                .node;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let node_id = staged
+            .find_node_link(repository.clone(), "script.sh")
+            .await
+            .expect("the tree must hold the committed file")
+            .node;
 
-            std::fs::remove_file(&script).expect("Remove file failed");
-            test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current.clone(),
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
-            let flags = staged_flags(&repository, &staged, node_id).await;
-            assert!(
-                flags.contains(NodeFlags::StagedDelete),
-                "the fixture must stage the delete first, flags {flags:?}"
-            );
+        std::fs::remove_file(&script).expect("Remove file failed");
+        test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current.clone(),
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
+        let flags = staged_flags(&repository, &staged, node_id).await;
+        assert!(
+            flags.contains(NodeFlags::StagedDelete),
+            "the fixture must stage the delete first, flags {flags:?}"
+        );
 
-            test_file_write(&script, b"back again");
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        test_file_write(&script, b"back again");
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let flags = staged_flags(&repository, &staged, node_id).await;
-            assert!(
-                !flags.contains(NodeFlags::StagedDelete),
-                "the delete must be taken back, flags {flags:?}"
-            );
-            assert!(
-                flags.contains(NodeFlags::StagedModify),
-                "the file must be settled as a modification, flags {flags:?}"
-            );
-            assert!(
-                changes
-                    .iter()
-                    .any(|change| change.path().as_str() == "script.sh"
-                        && change.action == FileAction::Add),
-                "the file must be reported back"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let flags = staged_flags(&repository, &staged, node_id).await;
+        assert!(
+            !flags.contains(NodeFlags::StagedDelete),
+            "the delete must be taken back, flags {flags:?}"
+        );
+        assert!(
+            flags.contains(NodeFlags::StagedModify),
+            "the file must be settled as a modification, flags {flags:?}"
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.path().as_str() == "script.sh"
+                    && change.action == FileAction::Add),
+            "the file must be reported back"
+        );
+    }))
+    .await;
 }
 
 /// Force stages what the working copy already matches, the directory included: the user
@@ -1593,8 +1532,7 @@ async fn force_stages_what_the_working_copy_already_matches() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
                 let fixture =
                     test_repository_create(immutable_store, mutable_store, repository_id).await;
                 let repository = fixture.repository.clone();
@@ -1643,9 +1581,7 @@ async fn force_stages_what_the_working_copy_already_matches() {
                         "what force staged must be reported, missing {path}"
                     );
                 }
-            }))
-            .await
-            .expect("Test task failed");
+            })).await;
 }
 
 /// A staged modification records the size the file was measured with. The mode is left to
@@ -1656,45 +1592,42 @@ async fn a_staged_modification_records_what_the_file_carries() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
 
-            let script = fixture.path.join("script.sh");
-            test_file_write(&script, b"short");
-            commit_fixture(&fixture).await;
+        let script = fixture.path.join("script.sh");
+        test_file_write(&script, b"short");
+        commit_fixture(&fixture).await;
 
-            let grown = b"a good deal longer than the committed content";
-            test_file_write(&script, grown);
+        let grown = b"a good deal longer than the committed content";
+        test_file_write(&script, grown);
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let node_id = staged
-                .find_node_link(repository.clone(), "script.sh")
-                .await
-                .expect("the tree must hold the file")
-                .node;
-            let node = staged
-                .node(repository.clone(), node_id)
-                .await
-                .expect("the staged node must read back");
-            assert_eq!(
-                grown.len() as u64,
-                node.size,
-                "the node must record the size the file was measured with"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let node_id = staged
+            .find_node_link(repository.clone(), "script.sh")
+            .await
+            .expect("the tree must hold the file")
+            .node;
+        let node = staged
+            .node(repository.clone(), node_id)
+            .await
+            .expect("the staged node must read back");
+        assert_eq!(
+            grown.len() as u64,
+            node.size,
+            "the node must record the size the file was measured with"
+        );
+    }))
+    .await;
 }
 
 /// The executable bit is part of what a file is, so a change to it alone is a
@@ -1709,57 +1642,54 @@ async fn a_mode_change_alone_is_a_modification() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
 
-            let script = fixture.path.join("script.sh");
-            test_file_write(&script, b"#!/bin/sh\necho unchanged");
-            commit_fixture(&fixture).await;
+        let script = fixture.path.join("script.sh");
+        test_file_write(&script, b"#!/bin/sh\necho unchanged");
+        commit_fixture(&fixture).await;
 
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("Failed to set the executable bit");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("Failed to set the executable bit");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let marked = test_scan_with_intent(
-                repository.clone(),
-                staged,
-                current,
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
-            assert!(
-                marked
-                    .iter()
-                    .any(|change| change.path().as_str() == "script.sh"),
-                "a marking walk must report the file the chmod changed, reported {:?}",
-                marked.iter().map(|c| c.path().as_str()).collect::<Vec<_>>()
-            );
+        let (current, staged) = test_anchor_states(&repository).await;
+        let marked = test_scan_with_intent(
+            repository.clone(),
+            staged,
+            current,
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
+        assert!(
+            marked
+                .iter()
+                .any(|change| change.path().as_str() == "script.sh"),
+            "a marking walk must report the file the chmod changed, reported {:?}",
+            marked.iter().map(|c| c.path().as_str()).collect::<Vec<_>>()
+        );
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let node_id = staged
-                .find_node_link(repository.clone(), "script.sh")
-                .await
-                .expect("the tree must hold the committed file")
-                .node;
-            test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let node_id = staged
+            .find_node_link(repository.clone(), "script.sh")
+            .await
+            .expect("the tree must hold the committed file")
+            .node;
+        test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let flags = staged_flags(&repository, &staged, node_id).await;
-            assert!(
-                flags.contains(NodeFlags::StagedModify),
-                "a mode change must be settled as a modification, flags {flags:?}"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let flags = staged_flags(&repository, &staged, node_id).await;
+        assert!(
+            flags.contains(NodeFlags::StagedModify),
+            "a mode change must be settled as a modification, flags {flags:?}"
+        );
+    }))
+    .await;
 }
 
 /// Staging leaves alone a copy a conflicted merge left beside a file while a merge conflict
@@ -1769,44 +1699,41 @@ async fn staging_leaves_a_merge_copy_alone() {
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (fixture, current, staged) =
-                staged_conflict_at(immutable_store, mutable_store, &["script.sh"], "script.sh")
-                    .await;
-            let repository = fixture.repository.clone();
-            let copy = format!("script.sh{}", lore_revision::repository::THEIRS_SUFFIX);
-            test_file_write(&fixture.path.join(&copy), b"their version");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (fixture, current, staged) =
+            staged_conflict_at(immutable_store, mutable_store, &["script.sh"], "script.sh").await;
+        let repository = fixture.repository.clone();
+        let copy = format!("script.sh{}", lore_revision::repository::THEIRS_SUFFIX);
+        test_file_write(&fixture.path.join(&copy), b"their version");
 
-            let staged_changes = test_scan_with_intent(
-                repository.clone(),
-                staged,
-                current.clone(),
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
-            assert!(
-                !staged_changes
-                    .iter()
-                    .any(|change| change.path().as_str() == copy),
-                "staging must leave the merge copy alone"
-            );
+        let staged_changes = test_scan_with_intent(
+            repository.clone(),
+            staged,
+            current.clone(),
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
+        assert!(
+            !staged_changes
+                .iter()
+                .any(|change| change.path().as_str() == copy),
+            "staging must leave the merge copy alone"
+        );
 
-            let (_, staged) = test_anchor_states(&repository).await;
-            let marked = test_scan_with_intent(
-                repository.clone(),
-                staged,
-                current,
-                FilesystemDiffIntent::MarkDirty,
-            )
-            .await;
-            assert!(
-                marked.iter().any(|change| change.path().as_str() == copy),
-                "a marking walk must report what the working tree holds"
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let (_, staged) = test_anchor_states(&repository).await;
+        let marked = test_scan_with_intent(
+            repository.clone(),
+            staged,
+            current,
+            FilesystemDiffIntent::MarkDirty,
+        )
+        .await;
+        assert!(
+            marked.iter().any(|change| change.path().as_str() == copy),
+            "a marking walk must report what the working tree holds"
+        );
+    }))
+    .await;
 }
 
 /// A path-scoped staging walk creates the ancestors its target needs, and those have
@@ -1818,47 +1745,42 @@ async fn a_staged_nested_path_settles_the_ancestors_it_creates() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
 
-            std::fs::create_dir_all(fixture.path.join("new-dir")).expect("Create directory failed");
-            test_file_write(&fixture.path.join("new-dir/file.txt"), b"nested");
+        std::fs::create_dir_all(fixture.path.join("new-dir")).expect("Create directory failed");
+        test_file_write(&fixture.path.join("new-dir/file.txt"), b"nested");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            test_scan_path_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                Some(
-                    lore_revision::util::path::RelativePath::new_from_initial_path(
-                        "new-dir/file.txt",
-                    )
+        let (current, staged) = test_anchor_states(&repository).await;
+        test_scan_path_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            Some(
+                lore_revision::util::path::RelativePath::new_from_initial_path("new-dir/file.txt")
                     .expect("path"),
-                ),
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+            ),
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let directory = staged
-                .find_node_link(repository.clone(), "new-dir")
-                .await
-                .expect("the walk must create the ancestor");
-            let node = staged
-                .node(repository.clone(), directory.node)
-                .await
-                .expect("the ancestor must read back");
-            let flags = NodeFlags::from_bits_retain(node.flags);
-            assert!(
-                flags.contains(NodeFlags::Staged),
-                "an ancestor a staging walk creates must be staged, flags {:x}",
-                node.flags
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let directory = staged
+            .find_node_link(repository.clone(), "new-dir")
+            .await
+            .expect("the walk must create the ancestor");
+        let node = staged
+            .node(repository.clone(), directory.node)
+            .await
+            .expect("the ancestor must read back");
+        let flags = NodeFlags::from_bits_retain(node.flags);
+        assert!(
+            flags.contains(NodeFlags::Staged),
+            "an ancestor a staging walk creates must be staged, flags {:x}",
+            node.flags
+        );
+    }))
+    .await;
 }
 
 /// A staging walk records a tracked file it finds changed as both staged and dirty
@@ -1869,47 +1791,44 @@ async fn a_staging_walk_records_a_modify_staged_and_dirty() {
         test_store_create().await.expect("Failed to create stores");
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let fixture =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
-            let repository = fixture.repository.clone();
-            let file = fixture.path.join("tracked.txt");
-            test_file_write(&file, b"committed");
-            test_commit_tree(&fixture, "Seed").await;
-            test_file_write(&file, b"changed since the commit");
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let file = fixture.path.join("tracked.txt");
+        test_file_write(&file, b"committed");
+        test_commit_tree(&fixture, "Seed").await;
+        test_file_write(&file, b"changed since the commit");
 
-            let (current, staged) = test_anchor_states(&repository).await;
-            let changes = test_scan_with_intent(
-                repository.clone(),
-                staged.clone(),
-                current,
-                FilesystemDiffIntent::Stage(StageIntent::default()),
-            )
-            .await;
+        let (current, staged) = test_anchor_states(&repository).await;
+        let changes = test_scan_with_intent(
+            repository.clone(),
+            staged.clone(),
+            current,
+            FilesystemDiffIntent::Stage(StageIntent::default()),
+        )
+        .await;
 
-            let modified = changes
-                .iter()
-                .find(|change| change.path().as_str() == "tracked.txt")
-                .expect("the walk must report the changed file");
-            let node = staged
-                .node(repository.clone(), modified.from.mapping.node)
-                .await
-                .expect("the staged node must read back");
-            let flags = NodeFlags::from_bits_retain(node.flags);
-            assert!(
-                flags.contains(NodeFlags::StagedModify),
-                "the staged action, flags {:x}",
-                node.flags
-            );
-            assert!(
-                flags.contains(NodeFlags::DirtyModify),
-                "the dirty action beside it, flags {:x}",
-                node.flags
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        let modified = changes
+            .iter()
+            .find(|change| change.path().as_str() == "tracked.txt")
+            .expect("the walk must report the changed file");
+        let node = staged
+            .node(repository.clone(), modified.from.mapping.node)
+            .await
+            .expect("the staged node must read back");
+        let flags = NodeFlags::from_bits_retain(node.flags);
+        assert!(
+            flags.contains(NodeFlags::StagedModify),
+            "the staged action, flags {:x}",
+            node.flags
+        );
+        assert!(
+            flags.contains(NodeFlags::DirtyModify),
+            "the dirty action beside it, flags {:x}",
+            node.flags
+        );
+    }))
+    .await;
 }
 
 /// A forced staging walk leaves out the copies a conflicted merge left beside a file while a
@@ -1920,71 +1839,69 @@ async fn a_forced_staging_walk_leaves_out_the_merge_copies_of_a_staged_merge_con
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let (fixture, current, staged) = staged_conflict_at(
-                immutable_store,
-                mutable_store,
-                &["conflicted.txt", "plain.txt"],
-                "conflicted.txt",
-            )
-            .await;
-            let repository = fixture.repository.clone();
-            let suffixes = lore_revision::repository::MERGE_ARTIFACT_SUFFIXES;
-            write_paths(&fixture, &["conflicted.txt~base/inner.txt"]);
-            for owner in ["conflicted.txt", "plain.txt"] {
-                for suffix in suffixes {
-                    let path = format!("{owner}{suffix}");
-                    if path != "conflicted.txt~base" {
-                        write_paths(&fixture, &[&path]);
-                    }
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let (fixture, current, staged) = staged_conflict_at(
+            immutable_store,
+            mutable_store,
+            &["conflicted.txt", "plain.txt"],
+            "conflicted.txt",
+        )
+        .await;
+        let repository = fixture.repository.clone();
+        let suffixes = lore_revision::repository::MERGE_ARTIFACT_SUFFIXES;
+        write_paths(&fixture, &["conflicted.txt~base/inner.txt"]);
+        for owner in ["conflicted.txt", "plain.txt"] {
+            for suffix in suffixes {
+                let path = format!("{owner}{suffix}");
+                if path != "conflicted.txt~base" {
+                    write_paths(&fixture, &[&path]);
                 }
             }
+        }
 
-            let changes = LORE_CONTEXT
-                .scope(
-                    forced_execution(),
-                    test_scan_with_intent(
-                        repository.clone(),
-                        staged.clone(),
-                        current,
-                        FilesystemDiffIntent::Stage(StageIntent::default()),
-                    ),
-                )
-                .await;
+        let changes = LORE_CONTEXT
+            .scope(
+                forced_execution(),
+                test_scan_with_intent(
+                    repository.clone(),
+                    staged.clone(),
+                    current,
+                    FilesystemDiffIntent::Stage(StageIntent::default()),
+                ),
+            )
+            .await;
 
-            let mut added: Vec<&str> = changes
-                .iter()
-                .filter(|change| change.action == FileAction::Add)
-                .map(|change| change.path().as_str())
-                .collect();
-            added.sort_unstable();
-            assert_eq!(
-                added,
-                [
-                    "conflicted.txt~base",
-                    "conflicted.txt~base/inner.txt",
-                    "plain.txt~base",
-                    "plain.txt~mine",
-                    "plain.txt~theirs"
-                ]
+        let mut added: Vec<&str> = changes
+            .iter()
+            .filter(|change| change.action == FileAction::Add)
+            .map(|change| change.path().as_str())
+            .collect();
+        added.sort_unstable();
+        assert_eq!(
+            added,
+            [
+                "conflicted.txt~base",
+                "conflicted.txt~base/inner.txt",
+                "plain.txt~base",
+                "plain.txt~mine",
+                "plain.txt~theirs"
+            ]
+        );
+        for suffix in [
+            lore_revision::repository::MINE_SUFFIX,
+            lore_revision::repository::THEIRS_SUFFIX,
+        ] {
+            let copy = format!("conflicted.txt{suffix}");
+            assert!(
+                staged
+                    .find_node(repository.clone(), &copy)
+                    .await
+                    .is_err_and(|err| err.is_node_not_found()),
+                "the staged tree holds {copy}"
             );
-            for suffix in [
-                lore_revision::repository::MINE_SUFFIX,
-                lore_revision::repository::THEIRS_SUFFIX,
-            ] {
-                let copy = format!("conflicted.txt{suffix}");
-                assert!(
-                    staged
-                        .find_node(repository.clone(), &copy)
-                        .await
-                        .is_err_and(|err| err.is_node_not_found()),
-                    "the staged tree holds {copy}"
-                );
-            }
-        }))
-        .await
-        .expect("Test task failed");
+        }
+    }))
+    .await;
 }
 
 /// A forced staging walk leaves a committed file named as a merge copy of a file whose merge
@@ -1994,45 +1911,43 @@ async fn a_forced_staging_walk_leaves_a_committed_file_named_as_a_merge_copy_alo
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    runtime()
-        .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-            let copy = format!("conflicted.txt{}", lore_revision::repository::MINE_SUFFIX);
-            let (fixture, current, staged) = staged_conflict_at(
-                immutable_store,
-                mutable_store,
-                &["conflicted.txt", &copy],
-                "conflicted.txt",
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let copy = format!("conflicted.txt{}", lore_revision::repository::MINE_SUFFIX);
+        let (fixture, current, staged) = staged_conflict_at(
+            immutable_store,
+            mutable_store,
+            &["conflicted.txt", &copy],
+            "conflicted.txt",
+        )
+        .await;
+        let repository = fixture.repository.clone();
+        test_file_write(&fixture.path.join(&copy), b"the merge's copy");
+
+        let changes = LORE_CONTEXT
+            .scope(
+                forced_execution(),
+                test_scan_with_intent(
+                    repository.clone(),
+                    staged.clone(),
+                    current,
+                    FilesystemDiffIntent::Stage(StageIntent::default()),
+                ),
             )
             .await;
-            let repository = fixture.repository.clone();
-            test_file_write(&fixture.path.join(&copy), b"the merge's copy");
 
-            let changes = LORE_CONTEXT
-                .scope(
-                    forced_execution(),
-                    test_scan_with_intent(
-                        repository.clone(),
-                        staged.clone(),
-                        current,
-                        FilesystemDiffIntent::Stage(StageIntent::default()),
-                    ),
-                )
-                .await;
-
-            assert!(
-                !changes.iter().any(|change| change.path().as_str() == copy),
-                "the walk reports {copy}"
-            );
-            let node = staged
-                .find_node(repository.clone(), &copy)
-                .await
-                .expect("The staged tree holds the committed file");
-            assert!(
-                !node.is_staged(),
-                "{copy} is staged, flags {:x}",
-                node.flags
-            );
-        }))
-        .await
-        .expect("Test task failed");
+        assert!(
+            !changes.iter().any(|change| change.path().as_str() == copy),
+            "the walk reports {copy}"
+        );
+        let node = staged
+            .find_node(repository.clone(), &copy)
+            .await
+            .expect("The staged tree holds the committed file");
+        assert!(
+            !node.is_staged(),
+            "{copy} is staged, flags {:x}",
+            node.flags
+        );
+    }))
+    .await;
 }
