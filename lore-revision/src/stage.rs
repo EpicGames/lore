@@ -33,7 +33,9 @@ use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::hash;
 use crate::infer::ConflictMarkers;
 use crate::interface::LoreArray;
@@ -2782,7 +2784,7 @@ async fn stage_node_below(
 
 /// Stage the given nodes as merged. Requires all paths to be repository relative paths.
 pub(crate) async fn stage_merge_path(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_stage: Arc<State>,
     state_merge: Arc<State>,
@@ -6870,7 +6872,7 @@ impl MountResolve {
             landed.absorb(conflicts);
         }
         if !repository.is_link() {
-            Box::pin(std::mem::take(&mut landed).realize())
+            Box::pin(std::mem::take(&mut landed).realize(token))
                 .await
                 .forward::<StageError>("Failed to write the resolved links' conflicts")?;
         }
@@ -6990,10 +6992,12 @@ impl LinkedMountResolves {
 
     /// Pins at `signature`, on `link_branch`, the mounts of `link_repository` in `state`, the
     /// staged state of `repository`, that pinned `pinned`, realizing them where settling replaced a
-    /// side the working tree holds, and then writes the conflicts the links settling landed leave.
+    /// side the working tree holds, and then writes the conflicts the links settling landed leave,
+    /// under `token`, the write token of the instance's repository.
     pub(crate) async fn repin_and_realize(
         self,
         operation: &Arc<InstanceOperationImpl>,
+        token: &RepositoryWriteToken,
         (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
         (link_repository, link_branch): (RepositoryId, BranchId),
         (pinned, signature): (Hash, Hash),
@@ -7010,7 +7014,7 @@ impl LinkedMountResolves {
         .await
         .forward::<StageError>("Failed to update link pin")?;
         self.landed
-            .realize()
+            .realize(token)
             .await
             .forward::<StageError>("Failed to write the conflicts of the resolved links")
     }
@@ -7289,7 +7293,7 @@ async fn refuse_losing_local_work(
         node: node_id,
     };
     let mut changes = state::diff_filesystem_subtree(
-        operation,
+        operation.read_operation(),
         side.clone(),
         side,
         shown.clone(),
@@ -7328,7 +7332,7 @@ pub(crate) async fn stage_from_parent_revision(
     paths: LoreArray<LoreString>,
     merge_parent: MergeParent,
 ) -> Result<(), StageError> {
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(&repository, token, async |operation| {
         stage_from_parent_revision_in_operation(
             operation,
             repository.clone(),
@@ -8702,6 +8706,7 @@ async fn stage_link_groups(
             .forward::<StageError>("Failed to serialize link state")?;
         Box::pin(group.mount_resolves.repin_and_realize(
             &operation,
+            token,
             (&repository, &state),
             (group.link_context.id, group.link_branch),
             (pinned, new_link_sig),
@@ -8800,7 +8805,7 @@ pub(crate) async fn stage_from_parent_state(
         .into_parts();
 
     let mut changes = state::diff_filesystem_subtree(
-        &operation,
+        operation.read_operation(),
         NodeMapping {
             repository: repository_target.clone(),
             state: state_target.clone(),

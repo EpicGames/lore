@@ -15,7 +15,9 @@ use crate::file::node_outside_links;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreArray;
 use crate::interface::LoreString;
 use crate::layer;
@@ -297,9 +299,12 @@ async fn resolve_shared_prefixes(
         return Ok(checked.map_or_else(Arc::default, Arc::from));
     }
 
-    let resolved =
-        crate::util::fs::resolve_prefixes(operation, repository.require_path()?, shared_ancestors)
-            .await;
+    let resolved = crate::util::fs::resolve_prefixes(
+        operation.read_operation(),
+        repository.require_path()?,
+        shared_ancestors,
+    )
+    .await;
     lore_debug!(
         "Resolved {} of {} shared ancestor prefixes",
         resolved.len(),
@@ -1093,7 +1098,7 @@ pub async fn stage(
 
     // One filesystem operation covers the whole stage: a layer or link at a subpath
     // is a subtree of the same filesystem and takes the operation its parent holds.
-    let walked = with_operation(repository.file_system(), async |operation| {
+    let walked = with_write_operation(&repository, token, async |operation| {
         let diff_discarded = operation.holds_state()
             && !options.scan
             && mark_through_provider_diff(
@@ -1861,7 +1866,7 @@ async fn mark_children_moved(
 /// One ticker covers the whole run rather than one per path, so the progress reported is
 /// periodic in time rather than in paths.
 async fn stage_merge_paths(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     state_stage: &Arc<State>,
     state_merge: &Arc<State>,
@@ -1935,7 +1940,7 @@ pub async fn stage_merge(
     let stats = Arc::new(StageStats::default());
     // One operation covers every path: one per path would freeze a filesystem per path.
     // Nothing is written: the conflict is recorded in the staged state.
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         stage_merge_paths(
             &operation,
             &repository,
@@ -2111,7 +2116,7 @@ pub async fn stage_move(
     let mut parent_options = options;
     parent_options.no_children = true;
 
-    let parent_link = with_operation(repository.file_system(), async |operation| {
+    let parent_link = with_write_operation(&repository, token, async |operation| {
         let to_info = operation
             .file_info(&to_path)
             .await

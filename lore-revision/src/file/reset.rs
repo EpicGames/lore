@@ -31,8 +31,11 @@ use crate::fs::filesystem_provider::DirectoryListing;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::create_empty_directory;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_read_operation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::hash::hash_string;
 use crate::hash::hash_string_bytes;
 use crate::interface::LoreArray;
@@ -958,7 +961,7 @@ pub async fn reset(
     let modified_times = Arc::new(crate::state::RecordedModifiedTimes::default());
     // One operation covers the whole reset: it resolves the case each path is held in and
     // writes every file, and one opened per file would freeze a filesystem per file.
-    let result = with_operation(repository.file_system(), async |operation| {
+    let result = with_write_operation(&repository, token, async |operation| {
         let paths = walk_paths_returning_moves(
             &operation,
             &repository,
@@ -1139,6 +1142,7 @@ async fn store_staged_tree(
 /// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path excluded by filters |
 pub async fn reset_to_last_merged(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     paths: LoreArray<LoreString>,
     branch: LoreString,
     merge_side: ResetMergeSide,
@@ -1239,13 +1243,10 @@ pub async fn reset_to_last_merged(
     let tracker = link::LinkTracker::new();
     let producer_tracker = tracker.clone();
     let branch_id = branch.id;
-    let token = repository
-        .try_write_token()
-        .ok_or_else(|| ResetError::from(WriteRequired))?;
 
     let modified_times = Arc::new(crate::state::RecordedModifiedTimes::default());
     // One operation covers the whole reset, as it does for a reset to a named revision.
-    let result = with_operation(repository.file_system(), async |operation| {
+    let result = with_write_operation(&repository, token, async |operation| {
         let paths = Box::pin(last_merged_targets(
             &operation,
             &repository,
@@ -1661,7 +1662,7 @@ async fn move_entry(
 /// Names in `err` whether the working tree holds the path it failed on, which separates a path
 /// the user misspelled from one the reset could not apply.
 async fn wrap_path_error(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     relative_path: &RelativePath,
     err: ResetError,
 ) -> Result<(), ResetError> {
@@ -3385,7 +3386,7 @@ async fn file_on_the_way(
 /// refusal names that path as a walk's failure does. It checks for a cancel before each hit.
 /// Cold.
 async fn refuse_files_over_mounts(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     hits: &[FileOverMount<'_>],
 ) -> Result<(), ResetError> {
     for hit in hits {
@@ -3464,7 +3465,7 @@ async fn refuse_files_over_mounts_before_reset(
     if hits.is_empty() {
         return Ok(());
     }
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         refuse_files_over_mounts(&operation, &hits).await
     })
     .await

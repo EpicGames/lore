@@ -566,6 +566,10 @@ impl Clone for RepositoryRuntimeSettings {
 ///
 /// Tokens are stored as `Option<…>` on `RepositoryContext`; leaf write
 /// sites fetch via `repository.try_write_token().ok_or(WriteRequired)?`.
+/// The helpers that begin a write operation on the working tree
+/// ([`begin_write_operation`](crate::fs::filesystem_provider::begin_write_operation),
+/// [`with_write_operation`](crate::fs::filesystem_provider::with_write_operation))
+/// take the token as an argument, not from the context.
 #[must_use]
 pub enum RepositoryWriteToken {
     Client(Arc<tokio::sync::OwnedMutexGuard<()>>),
@@ -623,15 +627,24 @@ impl RepositoryWriteToken {
     ///
     /// Safe to expose: `share` does not circumvent the mutex (the guard is
     /// still held exactly once, just refcounted) and `acquire` and
-    /// `try_acquire` are the only ways to mint a fresh client token. The
-    /// intended uses are the multi-context setup of `lore clone` and integration tests
-    /// that mint a single token and hand siblings to the setup context(s)
-    /// plus the final test context.
+    /// `try_acquire` are the only ways to mint a fresh client token. A share
+    /// is for a holder that needs a token of its own while another keeps the
+    /// original, such as each context `lore clone` constructs in sequence.
     pub fn share(&self) -> Self {
         match self {
             Self::Client(guard) => Self::Client(guard.clone()),
             Self::Server => Self::Server,
             Self::InMemory => Self::InMemory,
+        }
+    }
+
+    /// Whether `other` has the same authority as this token. For a [`Client`](Self::Client) token,
+    /// they must be shares of the same guard. For other tokens, they must be the same kind.
+    pub fn is_same_authority(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Client(guard), Self::Client(other)) => Arc::ptr_eq(guard, other),
+            (Self::Server, Self::Server) | (Self::InMemory, Self::InMemory) => true,
+            (Self::Client(_) | Self::Server | Self::InMemory, _) => false,
         }
     }
 }
@@ -1519,6 +1532,17 @@ impl RepositoryContext {
     #[must_use]
     pub fn try_write_token(&self) -> Option<&RepositoryWriteToken> {
         self.write_token.as_ref()
+    }
+
+    /// In builds with debug assertions, if this context holds a write token, asserts that `token`
+    /// and the held token represent the same authority
+    /// ([`RepositoryWriteToken::is_same_authority`]).
+    pub(crate) fn debug_assert_write_token(&self, token: &RepositoryWriteToken) {
+        debug_assert!(
+            self.try_write_token()
+                .is_none_or(|held| held.is_same_authority(token)),
+            "the write token passed is not the authority the repository holds"
+        );
     }
 
     pub fn file_system(&self) -> Arc<dyn FilesystemProvider> {

@@ -364,6 +364,7 @@ pub(crate) async fn restore(
     let stats = Arc::new(sync::SyncRealizeStats::default());
     sync::realize_changes(
         repository.clone(),
+        token,
         Arc::new(changes.clone()),
         Some(state_staged.clone()),
         true, /* No changes on disk */

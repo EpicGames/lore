@@ -92,7 +92,7 @@ pub(crate) async fn amend_revision(
     token: &RepositoryWriteToken,
     options: AmendRevisionOptions,
 ) -> Result<Hash, AmendRevisionError> {
-    complete_interrupted_commit(&repository)
+    complete_interrupted_commit(&repository, token)
         .await
         .forward::<AmendRevisionError>("completing an interrupted commit")?;
 

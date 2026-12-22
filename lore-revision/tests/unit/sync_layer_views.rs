@@ -723,6 +723,7 @@ impl Fixture {
                     Some(branch_id) => {
                         reset::reset_to_last_merged(
                             repository.clone(),
+                            &self.instance.write_token,
                             paths,
                             LoreString::from(branch_id.to_string().as_str()),
                             ResetMergeSide::Resolved,

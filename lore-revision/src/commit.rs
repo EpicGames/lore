@@ -39,7 +39,8 @@ use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::HoldOptions;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::hold;
 use crate::immutable;
 use crate::infer::ConflictMarkers;
@@ -607,7 +608,7 @@ pub fn commit_boxed(
 /// removes the copies that merge left beside the file.
 ///
 /// A provider that holds its state is handed each revision the instance's repository commits
-/// ([`InstanceOperation::committed`]), and is refused a commit of a link alone or of a layer,
+/// ([`InstanceWriteOperation::committed`]), and is refused a commit of a link alone or of a layer,
 /// which would make a revision current that it is not handed.
 ///
 /// A commit of this instance cut short before its anchors reached disk is finished first, through
@@ -620,10 +621,14 @@ pub(crate) async fn commit_with_metadata(
     options: CommitOptions,
     entries: MetadataEntries,
 ) -> Result<Hash, CommitError> {
-    complete_interrupted_commit(&repository).await?;
-    with_operation(repository.file_system(), async |operation| {
+    complete_interrupted_commit(&repository, token).await?;
+    with_write_operation(&repository, token, async |operation| {
         Box::pin(commit_with_metadata_in_operation(
-            &operation, repository, token, options, &entries,
+            &operation,
+            repository.clone(),
+            token,
+            options,
+            &entries,
         ))
         .await
     })
@@ -922,7 +927,7 @@ async fn commit_staged_with_layers(
         && signature != current_revision
         && (!dirty_paths.is_empty() || !carried.is_empty())
         && let Err(error) = crate::file::dirty::dirty_relative_paths_in_operation(
-            operation,
+            operation.read_operation(),
             repository.clone(),
             dirty_paths,
             Some(&carried),
@@ -2422,6 +2427,7 @@ pub(crate) async fn clear_commit_intent(
 /// and the cleared intent.
 pub(crate) async fn complete_interrupted_commit(
     repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
 ) -> Result<(), CommitError> {
     let intent = crate::instance::load_commit_intent(repository)
         .await
@@ -2429,7 +2435,7 @@ pub(crate) async fn complete_interrupted_commit(
     if intent.is_zero() {
         return Ok(());
     }
-    Box::pin(complete_commit_cut_short(repository, intent)).await
+    Box::pin(complete_commit_cut_short(repository, token, intent)).await
 }
 
 /// What a non-zero commit intent names.
@@ -2466,6 +2472,7 @@ enum CutShort {
 /// on disk ([`clear_commit_intent`]).
 async fn complete_commit_cut_short(
     repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     intent: Hash,
 ) -> Result<(), CommitError> {
     let dry_run = execution_context().globals().dry_run();
@@ -2523,7 +2530,7 @@ async fn complete_commit_cut_short(
 
     let _writes = no_cancel();
     lore_info!("Completing the interrupted commit of revision {intent}");
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(repository, token, async |operation| {
         if operation.holds_state() {
             operation
                 .hold_state(
@@ -2544,7 +2551,7 @@ async fn complete_commit_cut_short(
             return Ok(());
         };
         let rebased = state::rebase_staged_state_in(
-            &operation,
+            operation.read_operation(),
             repository.clone(),
             staged,
             intent,
@@ -3386,11 +3393,11 @@ pub(crate) async fn rehash_tree_in_operation(
     let modified_times = Arc::new(RecordedModifiedTimes::below(
         crate::state::read_clock_floor(&repository).await,
     ));
-    let rehashed = with_operation(repository.file_system(), async |operation| {
+    let rehashed = with_write_operation(&repository, &token, async |operation| {
         commit_files_and_rehash(
             operation,
             repository.clone(),
-            token,
+            token.share(),
             state,
             BasedOn::FirstParent,
             vec![(RelativePath::new(), ROOT_NODE)],
@@ -6715,8 +6722,8 @@ fn excluded_by_the_view(repository: &RepositoryContext, path: &RelativePath) -> 
         .excludes_tree(path, false, FilterMode::View)
 }
 
-/// Commits one file node, recording the modified time it read the file at and telling the
-/// operation what it stored ([`InstanceOperation::stored`]). A file whose content is taken from the
+/// Commits one file node, recording the modified time it read the file at and telling the operation
+/// what it stored ([`InstanceWriteOperation::stored`]). A file whose content is taken from the
 /// staged node ([`takes_staged_content`], [`keeps_committed_content`]) records and tells nothing. A
 /// file the working tree no longer holds at its spelling, a directory standing there or nothing,
 /// is otherwise answered as gone ([`gone_file`]), for [`commit_gone`], which refuses one held under
@@ -8608,7 +8615,7 @@ async fn apply_merge_carry(
         && !paths.is_empty()
     {
         crate::file::dirty::dirty_relative_paths_in_operation(
-            operation,
+            operation.read_operation(),
             repository.clone(),
             paths,
             None,

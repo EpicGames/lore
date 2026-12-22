@@ -220,6 +220,16 @@ where
         .expect("Test task failed");
 }
 
+/// For a repository opened for writing, returns the write token `repository` holds.
+#[allow(dead_code)]
+pub fn write_token(
+    repository: &lore_revision::repository::RepositoryContext,
+) -> &lore_revision::repository::RepositoryWriteToken {
+    repository
+        .try_write_token()
+        .expect("The repository was opened for writing")
+}
+
 /// A context over `instance`, holding its write token, whose view holds `globs` and whose ignore
 /// slot is empty, a leading `!` re-including as it does in a view file.
 ///

@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::errors::*;
 use crate::event;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::lore::Address;
 use crate::node::NodeFlags;
 use crate::repository::RepositoryContext;
@@ -159,9 +159,9 @@ pub(crate) async fn obliterate_file(
         .into());
     }
 
-    obliterate_address(repository.clone(), node.address).await?;
+    obliterate_address(repository.clone(), token, node.address).await?;
 
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(&repository, token, async |operation| {
         operation
             .remove_recursive(&relative_path)
             .await
@@ -213,13 +213,19 @@ pub fn obliterate_file_boxed(
 }
 
 /// Obliterates `address` on the remote, then in the local store. A remote that refuses the caller
-/// or fails the request fails the obliterate with the local content in place. A remote that does
-/// not hold the address counts as obliterated, so an obliterate that failed after the remote's
-/// half completes when run again. A remote that can't be reached keeps its copy.
+/// or fails the request makes the obliterate fail without removing local content. A remote that
+/// does not hold the address counts as obliterated. An obliterate that fails after remote removal
+/// therefore completes on retry. An unreachable remote keeps its copy. `token` is the
+/// repository's write token, taken as an argument so a caller without one does not compile. In
+/// builds with debug assertions, where the context holds its own token, this asserts that `token`
+/// is the same authority as that token before any removal
+/// ([`RepositoryContext::debug_assert_write_token`]).
 pub(crate) async fn obliterate_address(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     address: Address,
 ) -> Result<(), ObliterateError> {
+    repository.debug_assert_write_token(token);
     impact::warn(&repository, address).await;
 
     let stats = Arc::new(StoreObliterateStats::default());
@@ -265,7 +271,8 @@ pub(crate) async fn obliterate_address(
 /// Boxed version of [`obliterate_address`] for cross-crate use.
 pub fn obliterate_address_boxed(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     address: Address,
-) -> crate::BoxFuture<'static, Result<(), ObliterateError>> {
-    Box::pin(obliterate_address(repository, address))
+) -> crate::BoxFuture<'_, Result<(), ObliterateError>> {
+    Box::pin(obliterate_address(repository, token, address))
 }

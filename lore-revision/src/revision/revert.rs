@@ -282,8 +282,9 @@ pub fn revert_boxed(
 
 pub fn revert_abort_boxed(
     repository: Arc<RepositoryContext>,
-) -> crate::BoxFuture<'static, Result<(), MergeError>> {
-    Box::pin(merge_abort(repository, MergeType::Revert))
+    token: &RepositoryWriteToken,
+) -> crate::BoxFuture<'_, Result<(), MergeError>> {
+    Box::pin(merge_abort(repository, token, MergeType::Revert))
 }
 
 pub(crate) async fn revert_restart(

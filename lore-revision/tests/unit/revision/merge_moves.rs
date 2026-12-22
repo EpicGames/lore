@@ -1431,6 +1431,7 @@ async fn staged_onto(instance: &Instance, onto: Hash, revision: Hash, merge: boo
     let staged = revision_state(instance, onto.revision()).await;
     sync::realize_changes(
         instance.repository.clone(),
+        &instance.write_token,
         Arc::new(changes),
         Some(staged.clone()),
         true,

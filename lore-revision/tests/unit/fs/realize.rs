@@ -205,7 +205,7 @@ async fn verify_action(
     let verdict = Box::pin(verify_filesystem(
         &mut change,
         repository.clone(),
-        operation,
+        operation.read_operation().clone(),
         NodeMapping::root(repository.clone(), current.state.clone()),
         false,
         false,
@@ -939,7 +939,7 @@ async fn verify_relocation(
     Box::pin(verify_filesystem(
         &mut change,
         repository.clone(),
-        operation,
+        operation.read_operation().clone(),
         NodeMapping::root(repository.clone(), current.state.clone()),
         relocation.forward_changes,
         relocation.realizes_every_change,
@@ -1249,7 +1249,7 @@ async fn verify_change_on(
     let verdict = Box::pin(verify_filesystem(
         &mut change,
         repository.clone(),
-        operation,
+        operation.read_operation().clone(),
         NodeMapping::root(repository.clone(), current.clone()),
         false,
         false,
@@ -3043,7 +3043,7 @@ async fn a_merge_deleting_a_directory_keeps_an_edited_case_variant_of_an_ignored
             refused |= Box::pin(verify_filesystem(
                 &mut change,
                 repository.clone(),
-                operation,
+                operation.read_operation().clone(),
                 NodeMapping::root(repository.clone(), state.clone()),
                 false,
                 false,
@@ -3316,7 +3316,7 @@ async fn a_deleted_directory_check_stops_once_the_sync_is_refused() {
             Box::pin(verify_filesystem(
                 &mut change,
                 repository.clone(),
-                operation,
+                operation.read_operation().clone(),
                 root.clone(),
                 false,
                 false,

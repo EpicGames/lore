@@ -23,11 +23,12 @@ use crate::filter::FilterInstance;
 use crate::filter::FilterMode;
 use crate::find;
 use crate::find::FindError;
-use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::hold;
 use crate::fs::realize::realize_state;
 use crate::history;
@@ -635,6 +636,8 @@ async fn store_confirmed_latest(
 /// branch and revision, the modified times, the staged anchor, the view file, and the latest of the
 /// branch and of each link it moves. A sync with no change to make records its latest with no
 /// cancel too.
+///
+/// [`FilesystemProvider::holds_state`]: crate::fs::filesystem_provider::FilesystemProvider::holds_state
 pub(crate) async fn sync(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1063,8 +1066,8 @@ pub(crate) async fn sync(
     let cache_state = state_target.clone();
     let state_synced = state_target.clone();
     let state_synced_from = state_current.clone();
-    let file_system = repository_current.file_system();
-    let _tail = with_operation::<_, SyncError, _>(file_system, async |operation| {
+    let instance = &repository_current;
+    let _tail = with_write_operation::<_, SyncError, _>(instance, token, async |operation| {
         let cache_task = lore_spawn!(async move {
             // Ignore errors during caching
             let _ = cache_state.cache_fragments(cache_repository, false).await;
@@ -1090,7 +1093,7 @@ pub(crate) async fn sync(
         if !layers.is_empty() {
             Box::pin(sync_layers(
                 operation.clone(),
-                repository_current,
+                repository_current.clone(),
                 repository.clone(),
                 token,
                 layers,
@@ -1140,7 +1143,7 @@ pub(crate) async fn sync(
 
             state::rebase_staged_anchor(
                 repository.clone(),
-                &operation,
+                operation.read_operation(),
                 revision,
                 force && !view_change,
                 true,
@@ -1446,7 +1449,7 @@ async fn sync_layers(
 
             if rebases
                 && let Some(staged) = state::rebase_staged_state_in(
-                    &operation,
+                    operation.read_operation(),
                     layer_repository_target.clone(),
                     layer.staged,
                     layer_revision,
@@ -1501,17 +1504,18 @@ fn discard_modified_times<T>((result, modified_times): (T, RecordedModifiedTimes
     result
 }
 
-/// Runs `callback` against a filesystem operation, returning its result alongside the
-/// modified times the operation collected.
+/// Runs `callback` against a filesystem operation that `token` authorizes, returning its result
+/// alongside the modified times the operation collected.
 ///
 /// The times are only true once the revision the operation realized is the current one, so a
 /// caller that advances the current revision stores them and every other caller discards
 /// them.
 async fn shim_with_operation<T>(
-    filesystem: Arc<dyn FilesystemProvider>,
+    repository: &RepositoryContext,
+    token: &RepositoryWriteToken,
     callback: impl AsyncFnOnce(Arc<InstanceOperationImpl>) -> T,
-) -> Result<(T, RecordedModifiedTimes), FsError> {
-    with_operation(filesystem, async |operation| {
+) -> Result<(T, RecordedModifiedTimes), SyncError> {
+    with_write_operation(repository, token, async |operation| {
         let result = callback(operation.clone()).await;
         Ok((result, operation.take_modified_times()))
     })
@@ -1627,15 +1631,16 @@ impl LoreRevisionSyncProgressEventData {
 
 pub async fn realize_changes(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     changes: Arc<Vec<NodeChange>>,
     state_stage: Option<Arc<State>>,
     dry_run: bool,
     merge_current: Option<Arc<State>>,
     stats: Arc<SyncRealizeStats>,
 ) -> Result<(), SyncError> {
-    shim_with_operation(repository.file_system(), async |operation| {
+    shim_with_operation(&repository, token, async |operation| {
         crate::fs::realize::realize_changes(
-            repository,
+            repository.clone(),
             operation,
             changes,
             &[],
@@ -1656,6 +1661,7 @@ pub async fn realize_changes(
 #[allow(clippy::too_many_arguments)]
 pub async fn realize_conflicts(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     state_base: Arc<State>,
     state_from: Arc<State>,
     state_to: Arc<State>,
@@ -1665,9 +1671,9 @@ pub async fn realize_conflicts(
     stats: Arc<SyncRealizeStats>,
     merge_type: MergeType,
 ) -> Result<(), SyncError> {
-    shim_with_operation(repository.file_system(), async |operation| {
+    shim_with_operation(&repository, token, async |operation| {
         crate::fs::realize::realize_conflicts(
-            repository,
+            repository.clone(),
             operation,
             state_base,
             state_from,
@@ -1685,7 +1691,7 @@ pub async fn realize_conflicts(
 }
 
 /// Whether the working tree holds any of the copies a conflicted merge left beside `path`.
-pub async fn exist_merge_artifacts(operation: &InstanceOperationImpl, path: &RelativePath) -> bool {
+pub async fn exist_merge_artifacts(operation: &InstanceReadOperation, path: &RelativePath) -> bool {
     for suffix in MERGE_ARTIFACT_SUFFIXES {
         let artifact = path.append_into_buf(suffix).freeze();
         if operation

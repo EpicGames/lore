@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: MIT
 //! Lookups and commands whose remote refuses the caller fail with the refusal.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::FutureExt;
 use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthenticated;
@@ -63,6 +66,7 @@ use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::repository::MountKind;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::revision::ResolveSearchLocation;
 use lore_revision::revision::history::require_remote_latest;
 use lore_revision::revision::restore::RestoreOptions;
@@ -275,21 +279,40 @@ pub(crate) async fn connected(
     )
 }
 
-/// An admin service that answers every obliterate with its error.
-struct FailingAdmin(ProtocolError);
+/// An admin service that counts every obliterate call it receives and returns `error` for each.
+struct FailingAdmin {
+    error: ProtocolError,
+    obliterates: AtomicUsize,
+}
+
+impl FailingAdmin {
+    fn new(error: ProtocolError) -> Arc<Self> {
+        Arc::new(Self {
+            error,
+            obliterates: AtomicUsize::new(0),
+        })
+    }
+}
 
 #[async_trait]
 impl Admin for FailingAdmin {
     async fn obliterate(&self, _: Address) -> Result<(), ProtocolError> {
-        Err(self.0.clone())
+        self.obliterates.fetch_add(1, Ordering::Relaxed);
+        Err(self.error.clone())
     }
 }
 
 /// A connection whose admin service answers every obliterate with `error`, and whose other services
 /// refuse the caller's connect.
 fn failing_admin(error: ProtocolError) -> Arc<Connection> {
+    admin_connection(FailingAdmin::new(error))
+}
+
+/// A connection whose admin service is `admin`, and whose other services refuse the caller's
+/// connect.
+fn admin_connection(admin: Arc<FailingAdmin>) -> Arc<Connection> {
     Connection::detached_protocol(Arc::new(RefusingProtocol {
-        admin: Some(Arc::new(FailingAdmin(error))),
+        admin: Some(admin),
         ..RefusingProtocol::default()
     }))
 }
@@ -1546,6 +1569,12 @@ fn obliterated() -> Address {
 /// A context over `remote`, for a repository of its own, holding `payload` at [`obliterated`].
 async fn context_holding(remote: RemoteState, payload: &Bytes) -> Arc<RepositoryContext> {
     let repository = context_with_remote(RepositoryId::from(uuid::Uuid::now_v7()), remote).await;
+    store_obliterated(&repository, payload).await;
+    repository
+}
+
+/// Stores `payload` at [`obliterated`] in the local store of `repository`.
+async fn store_obliterated(repository: &RepositoryContext, payload: &Bytes) {
     repository
         .immutable_store()
         .put(
@@ -1561,7 +1590,6 @@ async fn context_holding(remote: RemoteState, payload: &Bytes) -> Arc<Repository
         )
         .await
         .expect("storing the content to obliterate");
-    repository
 }
 
 /// An obliterate asks the remote before it changes the local store, so a remote that refuses the
@@ -1583,6 +1611,7 @@ async fn a_refused_obliterate_keeps_the_local_content() {
 
             let error = lore_revision::file::obliterate::obliterate_address_boxed(
                 repository.clone(),
+                &token_of(&repository),
                 address,
             )
             .await
@@ -1613,6 +1642,7 @@ async fn obliterating_content_the_remote_lacks_removes_the_local_content() {
 
         lore_revision::file::obliterate::obliterate_address_boxed(
             repository.clone(),
+            &token_of(&repository),
             obliterated(),
         )
         .await
@@ -1624,6 +1654,42 @@ async fn obliterating_content_the_remote_lacks_removes_the_local_content() {
             .await
             .expect_err("the local content is obliterated");
         assert!(held.is_address_not_found(), "{held:?}");
+    }))
+    .await;
+}
+
+/// An obliterate with a write token that is not the same authority as the one its context holds
+/// fails the debug assertion before it asks the remote or changes the local store.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn an_obliterate_under_another_authority_than_its_context_holds_keeps_the_content() {
+    Box::pin(with_execution(async {
+        let payload = Bytes::from_static(b"payload");
+        let admin = FailingAdmin::new(ProtocolError::from(NotFound));
+        let repository = context_holding(
+            RemoteState::Connected(admin_connection(admin.clone())),
+            &payload,
+        )
+        .await;
+        let temp_dir = TempDir::new("lore-obliterate-other-token-");
+        let other = RepositoryWriteToken::acquire(temp_dir.path()).await;
+
+        let outcome = AssertUnwindSafe(obliterate::obliterate_address_boxed(
+            repository.clone(),
+            &other,
+            obliterated(),
+        ))
+        .catch_unwind()
+        .await;
+
+        assert!(outcome.is_err(), "the assertion fails the obliterate");
+        assert_eq!(admin.obliterates.load(Ordering::Relaxed), 0);
+        let held = repository
+            .immutable_store()
+            .get(repository.id, obliterated())
+            .await
+            .expect("the local content is kept");
+        assert_eq!(held.payload.as_ref(), Some(&payload));
     }))
     .await;
 }
@@ -2048,8 +2114,11 @@ async fn a_refused_read_of_a_revision_a_last_merged_reset_walks_fails_the_comman
             let file = tempdir.path().join("file.txt");
             let before = std::fs::read(&file).ok();
 
+            let reopened = reopened(&repository, &tempdir, Err(refusal()));
+            let token = token_of(&reopened);
             let reset = reset::reset_to_last_merged(
-                reopened(&repository, &tempdir, Err(refusal())),
+                reopened,
+                &token,
                 path_arguments(tempdir.path(), &["file.txt"]),
                 LoreString::from(branch::DEFAULT_DEFAULT_NAME),
                 ResetMergeSide::default(),

@@ -1194,7 +1194,7 @@ fn reset_to_last_merged_local(
         callback,
         args,
         reset,
-        move |repository, _token, args| {
+        move |repository, token, args| async move {
             let options = ResetOptions {
                 purge: args.purge != 0,
                 single_node: false,
@@ -1202,11 +1202,13 @@ fn reset_to_last_merged_local(
 
             file::reset::reset_to_last_merged(
                 repository,
+                &token,
                 args.paths,
                 args.branch,
                 ResetMergeSide::from_u32(args.merge_side),
                 options,
             )
+            .await
         },
     ))
 }
@@ -1390,7 +1392,8 @@ async fn obliterate_impl(
             })
         })?;
 
-        lore_revision::file::obliterate::obliterate_address_boxed(repository, address).await?;
+        lore_revision::file::obliterate::obliterate_address_boxed(repository, token, address)
+            .await?;
     } else {
         let path = args.path.to_string();
 

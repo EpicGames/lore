@@ -37,7 +37,9 @@ use crate::filter::FilterMode;
 use crate::find;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize;
 use crate::infer::ConflictMarkers;
 use crate::interface::LoreArray;
@@ -898,8 +900,10 @@ async fn links_the_diff_replaces(
 }
 
 /// Check the pins a repository's merge carries onto links not merged in their own right against
-/// the working tree, which materializes the repository at `mount`, refusing where a local
-/// modification would be overwritten. `left_out` names the links the merge carries no pin to.
+/// the working tree, which materializes the repository at the mount `held` names, refusing where a
+/// local modification would be overwritten. `held` also names the write token of the instance's
+/// repository, and the pins are not checked against the working tree where it is `None`.
+/// `left_out` names the links the merge carries no pin to.
 /// Returns the rows both sides moved, which the merge carries no pin to either, and whether it
 /// carries a pin.
 ///
@@ -911,7 +915,7 @@ async fn check_link_pins(
     current_branch: BranchId,
     (state_base, state_source): (&Arc<State>, &Arc<State>),
     (left_out, chosen): (&[NodeID], &[NodeID]),
-    mount: Option<&Mount>,
+    held: Option<(&Mount, &RepositoryWriteToken)>,
 ) -> Result<(Vec<link::LinkPinConflict>, bool), MergeError> {
     let link::LinkPinClassification {
         mut planned,
@@ -928,7 +932,7 @@ async fn check_link_pins(
     .await
     .forward::<MergeError>("comparing link pins with the merged branch")?;
     let carries = !planned.is_empty();
-    let Some(mount) = mount else {
+    let Some((mount, token)) = held else {
         return Ok((conflicts, carries));
     };
     planned.retain_mut(|planned| {
@@ -938,7 +942,7 @@ async fn check_link_pins(
             .is_some()
     });
     if !planned.is_empty() {
-        with_operation(repository.file_system(), async |operation| {
+        with_write_operation(repository, token, async |operation| {
             link::verify_link_pins(&operation, repository, &planned)
                 .await
                 .forward::<MergeError>("checking link pins against the working tree")
@@ -1393,7 +1397,7 @@ async fn merge_start_link(
         branch,
         &holder_ids,
         &mut reached,
-        LinkCheck::WorkingTree(&scope),
+        LinkCheck::WorkingTree(&scope, token),
     )
     .await?;
     check_merge_metadata(
@@ -1514,7 +1518,7 @@ async fn merge_start_link(
         )
         .await?,
     )
-    .realize()
+    .realize(token)
     .await?;
 
     // Don't set merge parents/flags here — the parent repo is not being
@@ -3122,7 +3126,7 @@ async fn merge_start_all(
         branch,
         &[repository.id],
         &mut reached,
-        LinkCheck::WorkingTree(&scope),
+        LinkCheck::WorkingTree(&scope, token),
     )
     .await?;
     // Planned after the links merged in their own right, so that a link an added repository holds
@@ -3134,7 +3138,7 @@ async fn merge_start_all(
         &[repository.id],
         Some(&Mount::root()),
         &mut reached,
-        LinkCheck::WorkingTree(&scope),
+        LinkCheck::WorkingTree(&scope, token),
     )
     .await?;
     let root = NodeMapping::root(repository.clone(), state_current.clone());
@@ -3167,7 +3171,7 @@ async fn merge_start_all(
         current_branch,
         (&state_base, &state_source),
         (&left_out, &chosen),
-        Some(&Mount::root()),
+        Some((&Mount::root(), token)),
     )
     .await?;
     check_merge_metadata(
@@ -3313,8 +3317,8 @@ fn kept_by_the_merge(eligible: &EligibleLink, removed: &HashSet<NodeID>) -> bool
 /// folders links replaced in.
 #[derive(Clone, Copy)]
 enum LinkCheck<'a> {
-    /// The working tree, which holds the links.
-    WorkingTree(&'a carry::CarryScope),
+    /// The working tree, which holds the links, with the write token for the instance's repository.
+    WorkingTree(&'a carry::CarryScope, &'a RepositoryWriteToken),
     /// Nothing: the working tree holds the links only once the merge lands the repository holding
     /// them.
     Landing(&'a carry::CarryScope),
@@ -3326,7 +3330,7 @@ impl<'a> LinkCheck<'a> {
     /// What the links a merge brings in are checked against.
     fn landing(self) -> Self {
         match self {
-            Self::WorkingTree(scope) => Self::Landing(scope),
+            Self::WorkingTree(scope, _) => Self::Landing(scope),
             check => check,
         }
     }
@@ -3334,7 +3338,7 @@ impl<'a> LinkCheck<'a> {
     /// The scope a branch merge carries the folders links replaced in, `None` for `merge into`.
     fn scope(self) -> Option<&'a carry::CarryScope> {
         match self {
-            Self::WorkingTree(scope) | Self::Landing(scope) => Some(scope),
+            Self::WorkingTree(scope, _) | Self::Landing(scope) => Some(scope),
             Self::Commit => None,
         }
     }
@@ -3349,7 +3353,7 @@ impl<'a> LinkCheck<'a> {
     fn settlement(self) -> LinkSettlement {
         match self {
             Self::Commit => LinkSettlement::Tree,
-            Self::WorkingTree(_) | Self::Landing(_) => LinkSettlement::CarryingFolders,
+            Self::WorkingTree(..) | Self::Landing(_) => LinkSettlement::CarryingFolders,
         }
     }
 }
@@ -3608,7 +3612,7 @@ async fn plan_link_merges(
                 link_path,
             ));
         }
-        if matches!(check, LinkCheck::WorkingTree(_)) {
+        if matches!(check, LinkCheck::WorkingTree(..)) {
             // The carries were checked at the first mount; they write at every one.
             Box::pin(
                 nested
@@ -3669,7 +3673,7 @@ fn keep_mount(
     if let Some(path) = eligible
         .mount
         .clone()
-        .filter(|_| matches!(check, LinkCheck::WorkingTree(_)))
+        .filter(|_| matches!(check, LinkCheck::WorkingTree(..)))
     {
         mounts
             .entry(eligible.link_context.id)
@@ -3850,7 +3854,7 @@ async fn check_link_merge(
     let current = eligible
         .mount
         .clone()
-        .filter(|_| matches!(check, LinkCheck::WorkingTree(_)))
+        .filter(|_| matches!(check, LinkCheck::WorkingTree(..)))
         .map(|path| NodeMapping {
             repository: eligible.link_context.clone(),
             state: link_state.clone(),
@@ -4139,9 +4143,10 @@ async fn plan_nested_link_merges(
             .iter()
             .map(|planned| planned.eligible.link_reference.local_node),
     );
-    let held = mount
-        .as_ref()
-        .filter(|_| matches!(check, LinkCheck::WorkingTree(_)));
+    let held = match check {
+        LinkCheck::WorkingTree(_, token) => mount.as_ref().map(|mount| (mount, token)),
+        LinkCheck::Landing(_) | LinkCheck::Commit => None,
+    };
     let (conflicts, carries) = check_link_pins(
         link_context,
         link_state,
@@ -4155,7 +4160,9 @@ async fn plan_nested_link_merges(
     // mount or another mount of the repository the caller checks.
     let unheld: Vec<String> = conflicts
         .iter()
-        .filter(|conflict| held.is_none_or(|mount| mount.spell_str(&conflict.link_path).is_none()))
+        .filter(|conflict| {
+            held.is_none_or(|(mount, _)| mount.spell_str(&conflict.link_path).is_none())
+        })
         .map(|conflict| conflict.link_path.clone())
         .collect();
     if check.is_commit() && !unheld.is_empty() {
@@ -5349,10 +5356,11 @@ impl LandedConflicts {
         self.0.extend(other.0);
     }
 
-    /// Writes each conflict where the working tree shows it.
-    pub(crate) async fn realize(self) -> Result<(), MergeError> {
+    /// Uses `token`, the write token for the instance's repository, to write each conflict where
+    /// the working tree shows it.
+    pub(crate) async fn realize(self, token: &RepositoryWriteToken) -> Result<(), MergeError> {
         for pending in &self.0 {
-            realize_link_conflicts(pending).await?;
+            realize_link_conflicts(pending, token).await?;
         }
         Ok(())
     }
@@ -5719,7 +5727,7 @@ async fn finalize_link_conflict_state(
         )
         .await?,
     )
-    .realize()
+    .realize(token)
     .await?;
 
     conflict_state
@@ -5859,7 +5867,10 @@ async fn record_link_merge_state(
 ///
 /// The link's `RepositoryContext` shares its `path` with the parent, so absolute paths resolve
 /// below the mount while state block lookups stay in the link.
-async fn realize_link_conflicts(pending: &PendingConflictRealize) -> Result<(), MergeError> {
+async fn realize_link_conflicts(
+    pending: &PendingConflictRealize,
+    token: &RepositoryWriteToken,
+) -> Result<(), MergeError> {
     let mount_path = RelativePath::from_str(&pending.link_path)
         .internal_with(|| format!("link not found: {}", pending.link_path))?;
     let context = match &pending.context {
@@ -5867,6 +5878,7 @@ async fn realize_link_conflicts(pending: &PendingConflictRealize) -> Result<(), 
         PendingConflicts::Carried(conflicts) => {
             return carry::realize_carried_at(
                 &pending.link_context,
+                token,
                 (&mount_path, &pending.link_node),
                 conflicts,
             )
@@ -5884,6 +5896,7 @@ async fn realize_link_conflicts(pending: &PendingConflictRealize) -> Result<(), 
     );
     sync::realize_conflicts(
         pending.link_context.clone(),
+        token,
         context.state_base.clone(),
         context.state_from.clone(),
         context.state_to.clone(),
@@ -6124,7 +6137,7 @@ async fn finalize_main_merge(
             )
             .await?,
         )
-        .realize()
+        .realize(token)
         .await?;
         state_staged.set_merge_conflict();
     }
@@ -6701,7 +6714,7 @@ fn verify_working_tree<'a>(
     changes: &'a mut [NodeChange],
     conflicts: &'a mut [(NodeChange, NodeChange)],
 ) -> impl Future<Output = Result<(), MergeError>> + 'a {
-    with_operation(repository.file_system(), async move |operation| {
+    with_read_operation(repository.file_system(), async move |operation| {
         verify_diff_against_filesystem(
             &operation,
             &current.repository,
@@ -6730,7 +6743,7 @@ fn verify_link_working_tree<'a>(
     current: &'a NodeMapping,
     diff: &'a PreparedDiff,
 ) -> impl Future<Output = Result<(), MergeError>> + 'a {
-    with_operation(repository.file_system(), async move |operation| {
+    with_read_operation(repository.file_system(), async move |operation| {
         let mount = Mount::of_link(
             &current.repository,
             &current.state,
@@ -6760,7 +6773,7 @@ fn verify_link_working_tree<'a>(
 /// `current` stands, below the link's mount. A change outside the subtree the link exposes has
 /// nothing on disk to verify. `resumed` is the staged state of the merge this one resumes.
 async fn verify_diff_against_filesystem(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     current: &NodeMapping,
     resumed: Option<&Arc<State>>,
@@ -6845,7 +6858,7 @@ fn spell_from_mount<C: std::borrow::Borrow<NodeChange>>(
 /// the merge this one resumes, holds there where it holds one: a resolution an earlier pass
 /// staged in the link is no local change.
 async fn verify_spelled_diff(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     current: &NodeMapping,
     resumed: Option<&Arc<State>>,
@@ -6917,7 +6930,7 @@ async fn verify_spelled_diff(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn verify_changes_against_filesystem<'a>(
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceReadOperation>,
     repository: &'a Arc<RepositoryContext>,
     current: &'a NodeMapping,
     mut changes: Vec<&'a mut NodeChange>,
@@ -7432,10 +7445,10 @@ async fn apply_prepared_diff(
 
     // One operation covers the whole diff: every path it verifies and realizes is in the
     // same filesystem, and one opened per change would freeze and thaw it once per file.
-    let (changes, conflicts) = with_operation(repository.file_system(), async |operation| {
+    let (changes, conflicts) = with_write_operation(&repository, token, async |operation| {
         if let Some(current) = &current {
             verify_diff_against_filesystem(
-                &operation,
+                operation.read_operation(),
                 &repository,
                 current,
                 resumed.as_ref(),
@@ -8170,7 +8183,7 @@ pub async fn branch_merge_abort(
         // empty) and retries `merge_abort` idempotently.
     }
 
-    merge_abort(repository, MergeType::BranchMerge).await
+    merge_abort(repository, token, MergeType::BranchMerge).await
 }
 
 /// Abort a single linked repository merge by restoring the link pin to its pre-merge state.
@@ -8502,7 +8515,7 @@ async fn roll_back_link_merge_at(
 
     // The link pins on the way were realized before the staged states holding them were stored,
     // so mounts that serve from the stored states are described again now.
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(repository, token, async |operation| {
         for mount in chain
             .levels
             .iter()
@@ -8768,7 +8781,7 @@ async fn merge_abort_ignore_links(
 
     // Full abort first, then replay just the link pin updates as normal
     // staged changes (no merge flags).
-    merge_abort(repository.clone(), MergeType::BranchMerge).await?;
+    merge_abort(repository.clone(), token, MergeType::BranchMerge).await?;
     let _replaying = no_cancel();
 
     if !resolved.is_empty() {
@@ -8834,6 +8847,7 @@ async fn merge_abort_ignore_links(
 /// cancel.
 pub async fn merge_abort(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     merge_type: MergeType,
 ) -> Result<(), MergeError> {
     let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
@@ -8906,7 +8920,7 @@ pub async fn merge_abort(
     let _aborting = no_cancel();
     // One operation covers the abort: the merge artifacts it removes and the changes it
     // reverts are in the same working tree.
-    let modified_times = with_operation(repository.file_system(), async |operation| {
+    let modified_times = with_write_operation(&repository, token, async |operation| {
         if !dry_run {
             for change in changes.iter() {
                 sync::unlink_merge_artifacts(&operation, change.path()).await;
@@ -9094,7 +9108,7 @@ pub async fn apply_restart_diff(
         check_cancelled()?;
         let _applying = no_cancel();
         // One operation covers the restart, as it covers a whole diff application.
-        with_operation(repository.file_system(), async |operation| {
+        with_write_operation(&repository, token, async |operation| {
             restart_reset_conflicts(&operation, &repository, &conflicts, dry_run).await?;
             realize_diff_over_filesystem(RealizeDiff {
                 operation: &operation,
@@ -9820,6 +9834,7 @@ async fn pin_touched_links(
             .forward::<MergeError>("serializing link state")?;
         Box::pin(touched.mount_resolves.repin_and_realize(
             operation,
+            token,
             (repository, state),
             (link_repository, touched.link_branch),
             (pinned, signature),
@@ -10023,7 +10038,7 @@ pub async fn merge_resolve(
         None
     } else {
         Some(
-            with_operation(repository.file_system(), async |operation| {
+            with_write_operation(&repository, token, async |operation| {
                 let mounts = resolve_paths(
                     &operation,
                     &repository,
@@ -10520,7 +10535,7 @@ async fn settle_link_pins(
 
     let realizes = matches!(realize, link::LinkPinRealize::WorkingTree);
     if realizes {
-        with_operation(repository.file_system(), async |operation| {
+        with_write_operation(repository, token, async |operation| {
             for (link_path, row, mount) in &chosen {
                 link::verify_resolved_link_pin(
                     &operation,
@@ -10588,7 +10603,7 @@ async fn settle_link_pins(
         .forward::<MergeError>("staging the merged link's settled rows")?;
     }
     if realizes {
-        with_operation(repository.file_system(), async |operation| {
+        with_write_operation(repository, token, async |operation| {
             for change in changes.drain(..) {
                 link::realize_link_pin_change_in_operation(
                     &operation,
@@ -11443,6 +11458,7 @@ async fn commit_link_merge_into(
     let changes = Arc::new(diff.changes);
     sync::realize_changes(
         link_context.clone(),
+        token,
         changes.clone(),
         Some(state_new.clone()),
         true,                       /* No changes on disk */
@@ -11860,6 +11876,7 @@ pub async fn merge_into(
     let stats = Arc::new(sync::SyncRealizeStats::default());
     sync::realize_changes(
         repository.clone(),
+        token,
         Arc::new(changes.clone()),
         Some(state_staged.clone()),
         true,                       /* No changes on disk */

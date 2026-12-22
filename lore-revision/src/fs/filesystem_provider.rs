@@ -56,6 +56,7 @@ use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::repository::RepositoryContext;
+use crate::repository::RepositoryWriteToken;
 use crate::state::ChangeStream;
 use crate::state::FilesystemDiffStats;
 use crate::state::LayerMountInfo;
@@ -468,8 +469,8 @@ pub trait FilesystemProvider: Send + Sync + 'static {
     /// every repository mounted in it: a link or layer at a subpath is a subtree of the
     /// same filesystem and takes the operation its parent already holds.
     ///
-    /// The provider checks no authority to write: [`begin_write_operation`] does, for the
-    /// repository whose working tree the operation changes.
+    /// The provider checks no authority to write: [`begin_write_operation`] asks for the write
+    /// token of the repository whose working tree the operation changes.
     ///
     /// # Implementation notes
     ///
@@ -632,19 +633,21 @@ pub(crate) fn lore_directory_within<'a>(
     })
 }
 
-/// Begins a write operation on the working tree of `repository`, which must hold its
-/// repository's write token: the authority to change the working tree. A context opened for a
-/// command that only reads holds none and is refused with `WriteRequired`, which `E` declares.
-pub async fn begin_write_operation<E>(
+/// Begins a write operation on the working tree of `repository`. `token` is the repository's
+/// write token, which grants authority to change the working tree. The function requires it as
+/// an argument so a caller without one does not compile. If `repository` holds its own token,
+/// builds with debug assertions assert that `token` is the same authority as that token
+/// ([`RepositoryWriteToken::is_same_authority`]). The returned operation does not borrow the
+/// token, so the caller must keep the token for as long as it uses the operation.
+pub fn begin_write_operation<E>(
     repository: &RepositoryContext,
-) -> Result<Arc<InstanceOperationImpl>, E>
+    token: &RepositoryWriteToken,
+) -> impl Future<Output = Result<Arc<InstanceOperationImpl>, E>> + use<E>
 where
-    E: ErrorSet + From<WriteRequired>,
+    E: ErrorSet,
 {
-    if repository.try_write_token().is_none() {
-        return Err(WriteRequired.into());
-    }
-    begin_unchecked_operation(repository.file_system()).await
+    repository.debug_assert_write_token(token);
+    begin_unchecked_operation(repository.file_system())
 }
 
 /// Begins an operation on `filesystem`, checking no authority to write.
@@ -696,23 +699,28 @@ where
     }
 }
 
-/// Runs `work` inside one write operation on the working tree of `repository`
-/// ([`begin_write_operation`]), finalizing it whether or not the work succeeded so a failure
-/// never leaves a filesystem frozen.
+/// Runs `work` in one write operation on the working tree of `repository`. The `token`
+/// authorizes the operation as it does for [`begin_write_operation`]. The function finalizes
+/// the operation whether or not the work succeeds, so a failure never leaves a filesystem
+/// frozen. The future borrows the token for its entire lifetime, which extends past the finalize.
+/// This prevents the caller from dropping the token while the operation runs. The future stores
+/// nothing for the token.
 ///
 /// The finalize is told what the work wrote, which the operation records as each write is asked
 /// for, and whether the work failed ([`InstanceReadOperation::fail`]). The work's error is
 /// reported ahead of a finalize failure, being the one that explains the run.
-pub fn with_write_operation<T, E, F>(
-    repository: &RepositoryContext,
+pub fn with_write_operation<'r, 't, T, E, F>(
+    repository: &'r RepositoryContext,
+    token: &'t RepositoryWriteToken,
     work: F,
-) -> impl Future<Output = Result<T, E>>
+) -> impl Future<Output = Result<T, E>> + use<'r, 't, T, E, F>
 where
-    E: ErrorSet + From<WriteRequired>,
+    E: ErrorSet,
     F: AsyncFnOnce(Arc<InstanceOperationImpl>) -> Result<T, E>,
 {
+    repository.debug_assert_write_token(token);
     run_in_operation(
-        move || begin_write_operation::<E>(repository),
+        move || begin_unchecked_operation::<E>(repository.file_system()),
         Arc::clone,
         work,
     )
@@ -738,7 +746,7 @@ where
 
 /// Runs `work` inside one filesystem operation, finalizing it as [`with_write_operation`] does.
 ///
-/// Checks no authority to write, which [`with_write_operation`] does.
+/// Takes no write token, which [`with_write_operation`] requires.
 pub fn with_operation<T, E, F>(
     filesystem: Arc<dyn FilesystemProvider>,
     work: F,

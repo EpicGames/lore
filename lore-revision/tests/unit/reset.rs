@@ -1735,9 +1735,7 @@ async fn reset_to_revision(
 ) -> Result<(), lore_revision::file::reset::ResetError> {
     reset::reset(
         repository.clone(),
-        repository
-            .try_write_token()
-            .expect("The repository was opened for writing"),
+        write_token(repository),
         path_arguments(root, paths),
         LoreString::from(target.revision().to_string().as_str()),
         ResetOptions::default(),
@@ -1832,9 +1830,7 @@ async fn commit_tree(
     stage_paths(repository, root, &["."], true, false).await;
     let revision = commit::commit_boxed(
         repository.clone(),
-        repository
-            .try_write_token()
-            .expect("The repository was opened for writing"),
+        write_token(repository),
         CommitOptions::new(message.to_string()),
     )
     .await
@@ -1866,11 +1862,6 @@ async fn a_reset_to_a_merged_in_revision_finds_the_staged_file_by_its_path() {
         let root = tempdir.to_path_buf();
         let path = |relative: &str| root.join(relative);
         let read = |relative: &str| std::fs::read(path(relative)).expect("Failed to read file");
-        let token = || {
-            repository
-                .try_write_token()
-                .expect("The repository was opened for writing")
-        };
         let anchor = async || {
             lore_revision::instance::load_current_anchor_boxed(&repository)
                 .await
@@ -1898,7 +1889,7 @@ async fn a_reset_to_a_merged_in_revision_finds_the_staged_file_by_its_path() {
                 test_execution_with(LoreGlobalArgs::default().set_offline()),
                 Box::pin(branch::merge::merge_start(
                     repository.clone(),
-                    token(),
+                    write_token(&repository),
                     main_branch,
                     branch::merge::MergeStartOptions {
                         message: "Merge main".to_string(),
@@ -1929,6 +1920,7 @@ async fn a_reset_to_a_merged_in_revision_finds_the_staged_file_by_its_path() {
             [
                 reset::reset_to_last_merged(
                     repository.clone(),
+                    write_token(&repository),
                     path_arguments(&root, &["lib.txt"]),
                     LoreString::from(branch::DEFAULT_DEFAULT_NAME),
                     ResetMergeSide::ParentOther,
@@ -1950,7 +1942,7 @@ async fn a_reset_to_a_merged_in_revision_finds_the_staged_file_by_its_path() {
 
         file::unstage::unstage(
             repository.clone(),
-            token(),
+            write_token(&repository),
             path_arguments(&root, &["lib.txt"]),
             Default::default(),
         )
@@ -2292,6 +2284,7 @@ async fn a_reset_to_the_last_merge_undoes_a_dirty_move() {
 
             reset::reset_to_last_merged(
                 repository.clone(),
+                write_token(&repository),
                 path_arguments(&root, named),
                 LoreString::from(branch::DEFAULT_DEFAULT_NAME),
                 ResetMergeSide::Resolved,
@@ -2339,6 +2332,7 @@ async fn a_reset_to_the_last_merge_from_a_branch_created_from_the_current_one_re
                 .expect("Dirty failed");
             reset::reset_to_last_merged(
                 repository.clone(),
+                write_token(&repository),
                 path_arguments(&root, &[relative]),
                 LoreString::from(branch),
                 ResetMergeSide::Resolved,
@@ -2390,9 +2384,7 @@ async fn a_reset_to_the_last_merge_from_a_branch_created_from_the_current_one_re
                 test_execution_with(LoreGlobalArgs::default().set_offline()),
                 Box::pin(branch::merge::merge_start(
                     repository.clone(),
-                    repository
-                        .try_write_token()
-                        .expect("The repository was opened for writing"),
+                    write_token(&repository),
                     feature_branch,
                     branch::merge::MergeStartOptions {
                         message: "Merge feature".to_string(),
@@ -2430,6 +2422,7 @@ async fn a_reset_to_the_last_merge_from_a_branch_no_merge_can_have_come_from_is_
         let reset = async |branch: &str| {
             reset::reset_to_last_merged(
                 repository.clone(),
+                write_token(&repository),
                 path_arguments(&root, &["a.txt"]),
                 LoreString::from(branch),
                 ResetMergeSide::Resolved,
@@ -2514,6 +2507,7 @@ async fn a_reset_to_the_last_merge_on_a_line_that_left_before_the_branch_point_r
         for relative in ["seed.txt", "b.txt"] {
             reset::reset_to_last_merged(
                 repository.clone(),
+                write_token(&repository),
                 path_arguments(&root, &[relative]),
                 LoreString::from("feature"),
                 ResetMergeSide::Resolved,
@@ -2570,9 +2564,7 @@ async fn a_reset_to_the_last_merge_gives_a_dirty_move_one_result_whichever_order
                     test_execution_with(LoreGlobalArgs::default().set_offline()),
                     Box::pin(branch::merge::merge_start(
                         repository.clone(),
-                        repository
-                            .try_write_token()
-                            .expect("The repository was opened for writing"),
+                        write_token(&repository),
                         main_branch,
                         branch::merge::MergeStartOptions {
                             message: "Merge main".to_string(),
@@ -2599,6 +2591,7 @@ async fn a_reset_to_the_last_merge_gives_a_dirty_move_one_result_whichever_order
 
             reset::reset_to_last_merged(
                 repository.clone(),
+                write_token(&repository),
                 path_arguments(&root, &named),
                 LoreString::from(branch::DEFAULT_DEFAULT_NAME),
                 ResetMergeSide::Resolved,
@@ -2658,9 +2651,7 @@ async fn a_dry_run_reset_leaves_the_marks_it_would_clear() {
                 dry_run(),
                 reset::reset(
                     repository.clone(),
-                    repository
-                        .try_write_token()
-                        .expect("The repository was opened for writing"),
+                    write_token(&repository),
                     path_arguments(&root, &["seed.txt"]),
                     LoreString::default(),
                     ResetOptions::default(),
@@ -2673,6 +2664,7 @@ async fn a_dry_run_reset_leaves_the_marks_it_would_clear() {
                 dry_run(),
                 reset::reset_to_last_merged(
                     repository.clone(),
+                    write_token(&repository),
                     path_arguments(&root, &["seed.txt"]),
                     LoreString::from(branch::DEFAULT_DEFAULT_NAME),
                     ResetMergeSide::Resolved,
@@ -4160,6 +4152,7 @@ async fn a_reset_to_the_last_merge_cancelled_in_its_walk_of_history_fails_as_can
                 cancellable_test_execution(call),
                 reset::reset_to_last_merged(
                     repository.clone(),
+                    write_token(&repository),
                     path_arguments(&root, &["a.txt"]),
                     LoreString::from(branch::DEFAULT_DEFAULT_NAME),
                     ResetMergeSide::Resolved,
@@ -4249,6 +4242,7 @@ async fn a_reset_to_the_last_merge_cancelled_between_two_paths_fails_as_cancelle
                 cancellable_test_execution(call),
                 reset::reset_to_last_merged(
                     repository.clone(),
+                    write_token(&repository),
                     path_arguments(&root, &named),
                     LoreString::from(branch::DEFAULT_DEFAULT_NAME),
                     ResetMergeSide::Resolved,

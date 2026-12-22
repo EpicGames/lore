@@ -22,7 +22,7 @@ use crate::filter::FilterMode;
 use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreArray;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
@@ -326,7 +326,7 @@ async fn unstage_parent(
     // One operation covers the unstaging and storing what it leaves staged: an SWFS instance
     // serves links from what is stored when the operation finalizes, so a link whose repin is
     // unstaged has to be stored by then (ADR-00042).
-    let signature = with_operation(repository.file_system(), async |operation| {
+    let signature = with_write_operation(&repository, token, async |operation| {
         unstage_each_path(UnstagePaths {
             operation: &operation,
             repository: &repository,
@@ -456,7 +456,7 @@ async fn unstage_from_layer(
 
     // One operation covers the unstaging and storing the layer's staged state, as in
     // [`unstage_parent`]: an SWFS instance serves links from what is stored when it finalizes.
-    let signature = with_operation(repository.file_system(), async |operation| {
+    let signature = with_write_operation(&repository, token, async |operation| {
         for remain in remains {
             check_cancelled()?;
             Box::pin(unstage_path(

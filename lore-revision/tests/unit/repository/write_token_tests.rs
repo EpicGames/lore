@@ -138,3 +138,46 @@ async fn trying_for_a_write_token_another_command_holds_takes_nothing() {
         "and held by the token taken"
     );
 }
+
+struct ServerMarker;
+impl lore_revision::repository::ServerContext for ServerMarker {}
+
+/// A client token and its shares have the same authority. No other token has that authority,
+/// including a token for another path. A server or in-memory token has the same authority as
+/// every token of its kind and no token of another kind.
+#[tokio::test]
+async fn a_write_token_is_the_same_authority_as_its_shares_and_its_kind_alone() {
+    let temp_dir = lore_base::test_util::TempDir::new("lore-write-token-same-");
+    let other_dir = lore_base::test_util::TempDir::new("lore-write-token-other-");
+    let client = RepositoryWriteToken::acquire(&temp_dir).await;
+    let share = client.share();
+    let other_path = RepositoryWriteToken::acquire(&other_dir).await;
+    let server = RepositoryWriteToken::server(&ServerMarker);
+    let in_memory = crate::helper::in_memory::token();
+
+    assert!(client.is_same_authority(&share), "a share");
+    assert!(share.is_same_authority(&client), "the token a share is of");
+    assert!(
+        !client.is_same_authority(&other_path),
+        "a token of another path"
+    );
+    assert!(!client.is_same_authority(&server), "a server token");
+    assert!(!client.is_same_authority(&in_memory), "an in-memory token");
+    assert!(
+        server.is_same_authority(&RepositoryWriteToken::server(&ServerMarker)),
+        "another server token"
+    );
+    assert!(
+        in_memory.is_same_authority(&crate::helper::in_memory::token()),
+        "another in-memory token"
+    );
+    assert!(
+        !server.is_same_authority(&in_memory),
+        "server and in-memory"
+    );
+    assert!(!server.is_same_authority(&client), "server and client");
+    assert!(
+        !in_memory.is_same_authority(&client),
+        "in-memory and client"
+    );
+}

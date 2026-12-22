@@ -1,0 +1,12 @@
+error[E0505]: cannot move out of `token` because it is borrowed
+  --> tests/compile_fail/write_operation_borrows_token.rs:16:10
+   |
+13 |     token: RepositoryWriteToken,
+   |     ----- binding `token` declared here
+14 | ) {
+15 |     let run = with_write_operation(repository, &token, async |_operation| Ok::<_, FsError>(()));
+   |                                                ------ borrow of `token` occurs here
+16 |     drop(token);
+   |          ^^^^^ move out of `token` occurs here
+17 |     let _ = run.await;
+   |             --- borrow later used here

@@ -6869,14 +6869,16 @@ mod resolve_through_the_remote {
     /// branch lookup, and with `BranchNotFound` where the remote cannot be reached.
     #[tokio::test]
     async fn file_reset_to_last_merged_fails_with_a_refused_branch_lookup() {
-        let differing = codes_that_differ(branch_not_found(), |repository, _| {
+        let differing = codes_that_differ(branch_not_found(), |repository, _| async move {
             lore_revision::file::reset::reset_to_last_merged(
                 repository,
+                &in_memory::token(),
                 LoreArray::default(),
                 LoreString::from("refused"),
                 ResetMergeSide::default(),
                 ResetOptions::default(),
             )
+            .await
         })
         .await;
         assert!(differing.is_empty(), "{differing:#?}");
@@ -6891,6 +6893,7 @@ mod resolve_through_the_remote {
                 instance_whose_connect_fails(ProtocolError::from(Cancelled)).await;
             lore_revision::file::reset::reset_to_last_merged(
                 repository,
+                &in_memory::token(),
                 LoreArray::default(),
                 LoreString::from("refused"),
                 ResetMergeSide::default(),

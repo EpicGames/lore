@@ -1670,12 +1670,11 @@ async fn stage_as_merged(fixture: &CountingRepository, files: &[&str]) {
 /// make a revision current that the provider is not handed.
 #[tokio::test]
 async fn a_commit_of_a_link_or_a_layer_alone_is_refused_on_a_provider_holding_its_state() {
-    let dir = lore_base::test_util::TempDir::new("lore-commit-test-");
     let filesystem = Arc::new(TestFilesystemProvider::holding_state());
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             let repository = test_repository(filesystem.clone()).await;
-            let token = RepositoryWriteToken::acquire(dir.path()).await;
+            let token = crate::helper::write_token(&repository);
             for (options, what) in [
                 (
                     CommitOptions {
@@ -1692,7 +1691,7 @@ async fn a_commit_of_a_link_or_a_layer_alone_is_refused_on_a_provider_holding_it
                     "commit a layer",
                 ),
             ] {
-                let refused = commit_staged(&repository, &token, options).await;
+                let refused = commit_staged(&repository, token, options).await;
                 assert!(
                     matches!(&refused, Err(CommitError::InvalidArguments(error))
                         if error.reason == hold::refused(what).reason),

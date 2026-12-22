@@ -12,8 +12,9 @@ use crate::errors::*;
 use crate::event;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::set_file_to_node;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::immutable;
 use crate::interface::LoreString;
 use crate::lore::Address;
@@ -104,7 +105,8 @@ pub struct WriteAddressOptions {}
 /// filesystem writes must hold a `RepositoryWriteToken`. The output
 /// destination of `write_{file,address}` is the only thing they mutate, so
 /// the discipline reduces to: token present, OR destination outside the
-/// repository working directory.
+/// repository working directory. A destination the working tree holds is then
+/// written through a write operation, which takes the same token.
 #[lore_macro::test_pub]
 fn check_destination_access(
     repository_path: &Path,
@@ -257,7 +259,8 @@ pub(crate) async fn write_file(
 
     check_cancelled()?;
     if let Some(tracked) = &tracked {
-        with_operation(repository.file_system(), async |operation| {
+        let token = token.ok_or(WriteRequired)?;
+        with_write_operation(&repository, token, async |operation| {
             require_free_destination(
                 operation
                     .file_info(tracked)
@@ -350,7 +353,8 @@ pub async fn write_address(
 
     check_cancelled()?;
     if let Some(tracked) = &tracked {
-        with_operation::<_, WriteError, _>(repository.file_system(), async |operation| {
+        let token = token.ok_or(WriteRequired)?;
+        with_write_operation::<_, WriteError, _>(&repository, token, async |operation| {
             require_free_destination(
                 operation
                     .file_info(tracked)

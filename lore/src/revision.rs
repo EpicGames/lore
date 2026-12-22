@@ -1319,7 +1319,9 @@ fn cherry_pick_abort_local(
         callback,
         args,
         cherry_pick_abort,
-        move |repository, _token, _args| revision::cherry_pick::cherry_pick_abort_boxed(repository),
+        move |repository, token, _args| async move {
+            revision::cherry_pick::cherry_pick_abort_boxed(repository, &token).await
+        },
     ))
 }
 
@@ -1636,7 +1638,9 @@ fn revert_abort_local(
         callback,
         args,
         revert_abort,
-        move |repository, _token, _args| revision::revert::revert_abort_boxed(repository),
+        move |repository, token, _args| async move {
+            revision::revert::revert_abort_boxed(repository, &token).await
+        },
     ))
 }
 

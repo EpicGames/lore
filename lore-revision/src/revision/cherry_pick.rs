@@ -296,15 +296,17 @@ pub fn cherry_pick_boxed(
 
 pub(crate) async fn cherry_pick_abort(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
 ) -> Result<(), MergeError> {
-    merge_abort(repository, MergeType::CherryPick).await
+    merge_abort(repository, token, MergeType::CherryPick).await
 }
 
 /// Boxed version of [`cherry_pick_abort`] for cross-crate use.
 pub fn cherry_pick_abort_boxed(
     repository: Arc<RepositoryContext>,
-) -> crate::BoxFuture<'static, Result<(), MergeError>> {
-    Box::pin(cherry_pick_abort(repository))
+    token: &RepositoryWriteToken,
+) -> crate::BoxFuture<'_, Result<(), MergeError>> {
+    Box::pin(cherry_pick_abort(repository, token))
 }
 
 pub(crate) async fn cherry_pick_restart(

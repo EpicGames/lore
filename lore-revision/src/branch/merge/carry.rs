@@ -29,7 +29,7 @@ use crate::event;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize;
 use crate::immutable;
 use crate::link;
@@ -1455,7 +1455,7 @@ async fn carry_into_repository(
             // The main repository's links are realized already, so their conflicts are written
             // with the carry, ahead of the conflicts of the merges the merge lands.
             if holder.is_root() {
-                realize_carried_at(&link_context, (&at, &link_node), &conflicts).await?;
+                realize_carried_at(&link_context, token, (&at, &link_node), &conflicts).await?;
             } else {
                 pending.push(PendingConflictRealize {
                     link_context: link_context.clone(),
@@ -1469,10 +1469,12 @@ async fn carry_into_repository(
     Ok((true, pending))
 }
 
-/// Writes `conflicts`, which a carry staged, below the mount at `path` of the link `link_node` to
-/// the repository they are staged in, where the view includes them.
+/// Writes `conflicts`, which a carry staged in the linked repository, in the working tree below
+/// the mount at `path` of the link `link_node`, where the view includes them. `token` is the
+/// write token for the instance's repository.
 pub(super) async fn realize_carried_at(
     link_context: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     (path, link_node): (&RelativePath, &Node),
     conflicts: &CarriedConflicts,
 ) -> Result<(), MergeError> {
@@ -1489,7 +1491,7 @@ pub(super) async fn realize_carried_at(
         &conflicts.conflicts,
     )
     .await?;
-    realize_carried_conflicts(link_context, &at).await
+    realize_carried_conflicts(link_context, token, &at).await
 }
 
 /// Each of `conflicts`, staged in `link_state` of the linked repository, at its path in the
@@ -1861,12 +1863,13 @@ async fn stage_node(
 /// branch holds none.
 async fn realize_carried_conflicts(
     repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     conflicts: &[(RelativePath, &CarriedConflict)],
 ) -> Result<(), MergeError> {
     if conflicts.is_empty() {
         return Ok(());
     }
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(repository, token, async |operation| {
         for (path, conflict) in conflicts {
             realize_sides(&operation, path, conflict).await?;
             match &conflict.marked {

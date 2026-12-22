@@ -35,6 +35,8 @@ use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::filesystem_provider::MeasuredNode;
 use crate::hash;
@@ -245,7 +247,7 @@ pub async fn realize_state(
             state_target.revision_number()
         );
         let mut changes = state::diff_filesystem_subtree(
-            &operation,
+            operation.read_operation(),
             NodeMapping {
                 repository: repository_target.clone(),
                 state: state_target.clone(),
@@ -509,7 +511,7 @@ pub fn verify_filesystem_for_changes(
                 let filter_mode = args.options.filter_mode;
                 let change = change.clone();
                 let repository_current = args.repository_current.clone();
-                let operation = args.operation.clone();
+                let operation = args.operation.read_operation().clone();
                 let current = args.current.clone();
                 let stats = stats.clone();
                 let incoming = incoming.clone();
@@ -675,7 +677,7 @@ async fn incoming_address(change: &NodeChange) -> crate::lore::Address {
 /// an earlier revision matches neither that nor the incoming content while still being content
 /// the change accounts for.
 async fn holds_the_replaced_content(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     change: &NodeChange,
     file_size: u64,
     measured: Option<crate::lore::Address>,
@@ -765,7 +767,7 @@ fn changes_in_dependency_set(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn modification_against_measured_node<'a>(
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     change: &'a NodeChange,
     current: &'a NodeMapping,
@@ -882,7 +884,7 @@ fn modification_against_measured_node<'a>(
 /// Runs only for a change that relocates a file, a cold path its caller boxes: inline, the two
 /// comparisons would make the verify of every change as large as their own.
 async fn moved_file_holds_local_work(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     change: &NodeChange,
     current: &NodeMapping,
@@ -1052,7 +1054,7 @@ async fn verify_mount(
     mount: &RelativePath,
     deletes: bool,
     shown: Option<MountedTree>,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     filter: &Filter,
     root: Option<&Path>,
     held: &[&str],
@@ -1160,7 +1162,7 @@ async fn verify_mounts(
             change.path(),
             change.action == change::FileAction::Delete,
             shown,
-            &args.operation,
+            args.operation.read_operation(),
             &change.from.mapping.repository.filter,
             args.repository_current.path(),
             held,
@@ -1181,7 +1183,7 @@ async fn verify_mounts(
 /// [`verify_mount`] does against the link `current` holds there, or `staged`, the staged state of
 /// the merge it resumes, where that holds one ([`mount_shown`]), the merge forwarding nothing.
 pub(crate) async fn verify_merge_mounts(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     current: &NodeMapping,
     staged: Option<&NodeMapping>,
     replacing: &[NodeChange],
@@ -1222,7 +1224,7 @@ pub(crate) async fn verify_mount_replacement(
         mount,
         false,
         shown,
-        operation,
+        operation.read_operation(),
         &repository.filter,
         repository.path(),
         &[],
@@ -1380,7 +1382,7 @@ async fn incoming_tree_meets(
 /// removal leaves in place stands where `incoming` writes. A file `held` names is the incoming
 /// revision's own.
 async fn refuse_kept_entries_in_the_way(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     filter: &Filter,
     root: Option<&Path>,
     mount: &RelativePath,
@@ -1456,7 +1458,7 @@ struct MountListing {
 
 impl MountListing {
     async fn read(
-        operation: &InstanceOperationImpl,
+        operation: &InstanceReadOperation,
         directory: &RelativePath,
     ) -> Result<Self, FsError> {
         let mut listing = operation.read_directory(directory).await?;
@@ -1499,7 +1501,7 @@ impl MountListing {
 /// the node spelled as it, or for none. The walk holds one listing per level of the directories it
 /// walks.
 struct MountWalk<'a> {
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceReadOperation,
     filter: &'a Filter,
     root: Option<&'a Path>,
     held: &'a [&'a str],
@@ -1513,7 +1515,7 @@ impl<'a> MountWalk<'a> {
     /// the change set leaves there, lowercase and sorted, and `root` is the working tree's, to tell
     /// a nested repository by.
     async fn new(
-        operation: &'a InstanceOperationImpl,
+        operation: &'a InstanceReadOperation,
         filter: &'a Filter,
         root: Option<&'a Path>,
         mount: &RelativePath,
@@ -1890,7 +1892,7 @@ fn held_content_verdict(change: &NodeChange, held: u16) -> Verdict {
 /// the change's own path holds nothing to measure until the rename has run; where the source holds
 /// no file the rename has carried it already and `measured` is what answers.
 async fn mode_is_the_working_tree_own(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     change: &NodeChange,
     measured: &crate::fs::filesystem_provider::FileModifiedCheck,
 ) -> Result<bool, SyncError> {
@@ -2182,7 +2184,7 @@ async fn open_deleted_link(delete: &NodeChange) -> Option<(NodeID, crate::link::
 /// content.
 #[lore_macro::test_pub]
 async fn holds_local_work(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     change: &NodeChange,
     incoming: Option<&IncomingChanges>,
 ) -> Result<bool, SyncError> {
@@ -2445,7 +2447,7 @@ async fn holds_the_tracked_content(
 /// Whether the file of `size` bytes at `path` holds the content of `node`, which `repository`
 /// holds. A comparison that fails holds nothing.
 async fn holds_content_of(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: Arc<RepositoryContext>,
     node: &Node,
     path: &RelativePath,
@@ -2700,7 +2702,7 @@ pub enum Verdict {
 pub async fn verify_filesystem(
     change: &mut NodeChange,
     repository: Arc<RepositoryContext>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     current: NodeMapping,
     forward_changes: bool,
     realizes_every_change: bool,
@@ -3077,7 +3079,7 @@ pub async fn verify_filesystem(
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn refuse_local_work_below<'a>(
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceReadOperation,
     change: &'a NodeChange,
     mut directory_changes: state::ChangeStream<state::FilesystemDiffStats>,
     stats: &'a SyncVerifyStats,
@@ -3857,7 +3859,7 @@ fn delete_below(
 /// working tree holds at its path and what the revision holds there.
 ///
 /// Runs only where a sync is refused, a cold path its caller boxes.
-async fn report_local_work(operation: &InstanceOperationImpl, change: &NodeChange) {
+async fn report_local_work(operation: &InstanceReadOperation, change: &NodeChange) {
     let path = change.path();
     let revision = if change.from.mapping.node.is_valid_node_id() {
         match change.from.get_node().await {
@@ -4967,7 +4969,7 @@ async fn realize_moved_mount(
 ///
 /// [`InstanceReadOperation::check_respelling`]: crate::fs::filesystem_provider::InstanceReadOperation::check_respelling
 async fn respelling_meets_local_work(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     change: &NodeChange,
 ) -> Result<bool, SyncError> {
     let clashes = match operation
@@ -4995,7 +4997,7 @@ async fn respelling_meets_local_work(
 /// directory, holds at `below` in it. A path the revision holds no file at, and a comparison that
 /// fails, hold nothing.
 async fn holds_mapped_content(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     directory: &NodeMapping,
     below: &str,
     path: &RelativePath,

@@ -133,3 +133,62 @@ async fn a_write_at_an_offset_past_the_first_revision_fails_with_the_trace_of_th
     })
     .await;
 }
+
+/// A write into the working tree through a context that holds no token of its own uses the
+/// token the caller passes.
+#[tokio::test]
+async fn a_write_into_the_working_tree_through_a_context_holding_no_token_takes_the_token_passed() {
+    use crate::helper::RepositoryContextCreationArgsExt;
+
+    let (immutable_store, mutable_store, execution) = crate::helper::test_store_create()
+        .await
+        .expect("Failed to create stores");
+
+    #[allow(clippy::disallowed_methods)]
+    lore_base::runtime::runtime()
+        .spawn(
+            lore_base::runtime::LORE_CONTEXT.scope(execution, async move {
+                let instance = crate::helper::test_repository_create(
+                    immutable_store.clone(),
+                    mutable_store.clone(),
+                    lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
+                )
+                .await;
+                crate::helper::test_file_write(&instance.path.join("file.txt"), b"first");
+                let first = crate::helper::test_commit_tree(&instance, "first")
+                    .await
+                    .revision();
+                let holding_none =
+                    std::sync::Arc::new(lore_revision::repository::RepositoryContext::new(
+                        crate::helper::default_repository_creation_args(
+                            immutable_store,
+                            mutable_store,
+                        )
+                        .with_path(&instance.path)
+                        .with_id(instance.repository.id)
+                        .with_instance_id(instance.repository.instance_id),
+                    ));
+                assert!(holding_none.try_write_token().is_none());
+                let destination = instance.path.join("copy.txt");
+
+                lore_revision::file::write::write_file_boxed(
+                    holding_none,
+                    Some(&instance.write_token),
+                    instance.path.join("file.txt").display().to_string(),
+                    destination.display().to_string(),
+                    lore_revision::file::write::WriteFileOptions {
+                        revision: Some(first.to_string()),
+                    },
+                )
+                .await
+                .expect("The write succeeded");
+
+                assert_eq!(
+                    std::fs::read(&destination).expect("The destination was written"),
+                    b"first"
+                );
+            }),
+        )
+        .await
+        .expect("Test task failed");
+}
