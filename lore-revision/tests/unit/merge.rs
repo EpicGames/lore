@@ -247,6 +247,46 @@ async fn a_dry_run_writes_nothing() {
     );
 }
 
+/// A side holding a byte that is not valid UTF-8 past the first 4 KiB is a conflict,
+/// not a lossy merge: nothing is written, so the byte is never rewritten as U+FFFD.
+#[tokio::test]
+async fn a_merge_with_a_non_utf8_byte_past_the_first_4_kib_conflicts() {
+    let dir = lore_base::test_util::TempDir::new("lore-merge-test-");
+    let mut prefix = Vec::new();
+    for i in 0..600 {
+        prefix.extend_from_slice(format!("line {i}\n").as_bytes());
+    }
+    let mut base = prefix.clone();
+    base.extend_from_slice(b"caf\xe9\nend\n");
+    let mut mine = prefix.clone();
+    mine.extend_from_slice(b"caf\xe9\nend\n");
+    mine[0] = b'L'; // edit the first line only
+    let mut theirs = prefix;
+    theirs.extend_from_slice(b"caf\xe9\nEND\n");
+    std::fs::write(dir.path().join("base"), &base).expect("write base");
+    std::fs::write(dir.path().join("mine"), &mine).expect("write mine");
+    std::fs::write(dir.path().join("theirs"), &theirs).expect("write theirs");
+    let operation = os_operation(dir.path()).await;
+    let token = RepositoryWriteToken::acquire(dir.path()).await;
+
+    let conflicted = merge3_text_in_operation(
+        &operation,
+        &relative("base"),
+        &relative("mine"),
+        &relative("theirs"),
+        &relative("result"),
+        MergeTextMode::Write(&token),
+    )
+    .await
+    .expect("the merge must run");
+
+    assert!(conflicted);
+    assert!(
+        !dir.path().join("result").exists(),
+        "nothing must be written"
+    );
+}
+
 /// By the exact rules, text both sides edited on different lines merges as it is, a byte order
 /// mark included.
 #[test]
