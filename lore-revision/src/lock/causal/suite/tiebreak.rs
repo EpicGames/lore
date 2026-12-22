@@ -3,11 +3,13 @@
 //! The oldest-wins tiebreak of [`reserve_all`] against a store under test.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use lore_base::retry::Retry;
 use lore_base::types::Context;
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
+use tokio::sync::watch;
 
 use super::ALICE;
 use super::Harness;
@@ -22,8 +24,12 @@ use crate::lock::causal::Chain;
 use crate::lock::causal::Reservation;
 use crate::lock::causal::ReservationFailure;
 use crate::lock::causal::TransactionId;
+use crate::lock::causal::transaction::Bounds;
+use crate::lock::causal::transaction::GaveUp;
 use crate::lock::causal::transaction::Reserve;
 use crate::lock::causal::transaction::Reserved;
+use crate::lock::causal::transaction::Transaction;
+use crate::lock::causal::transaction::cancel;
 use crate::lock::causal::transaction::reserve_all;
 use crate::lore::BranchId;
 use crate::lore::Hash;
@@ -40,9 +46,108 @@ fn backoff() -> Retry {
     lore_base::retry::retry_with_jitter(1, 4, 2_000, 1.0)
 }
 
+/// [`backoff`], and a deadline past the length of any test.
+fn bounds() -> Bounds {
+    bounds_with(backoff())
+}
+
+/// `backoff`, and a deadline past the length of any test.
+fn bounds_with(backoff: Retry) -> Bounds {
+    Bounds {
+        backoff,
+        deadline: Duration::from_secs(600),
+    }
+}
+
+/// What a test keeps of an outcome [`reserve_all`] delivers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delivered {
+    /// The key was reserved, finding this chain.
+    Reserved(Chain),
+    /// The lock that holds the key: its transaction and branch, and whether it is confirmed.
+    Held {
+        transaction: TransactionId,
+        branch: BranchId,
+        confirmed: bool,
+    },
+    /// The store failed.
+    Failed,
+}
+
+impl Delivered {
+    fn of(outcome: &Result<Chain, ReservationFailure>) -> Self {
+        match outcome {
+            Ok(chain) => Self::Reserved(*chain),
+            Err(ReservationFailure::Conflict(conflict)) => Self::Held {
+                transaction: conflict.holder.transaction,
+                branch: conflict.holder.branch,
+                confirmed: conflict.holder.confirmed,
+            },
+            Err(ReservationFailure::Store(_)) => Self::Failed,
+        }
+    }
+}
+
+/// Runs [`reserve_all`] over `entries`, and returns how it ended with each delivery in order.
+pub async fn reserve_and_record<S: Reserve + ?Sized>(
+    store: &S,
+    transaction: &mut Transaction,
+    entries: &[Reservation],
+) -> (Result<Reserved, LockError>, Vec<(usize, Delivered)>) {
+    let mut delivered = Vec::new();
+    let reserved = reserve_all(store, transaction, entries, |index, outcome| {
+        delivered.push((index, Delivered::of(outcome)));
+        std::future::ready(())
+    })
+    .await;
+    (reserved, delivered)
+}
+
+/// A transaction of `holder` for [`ALICE`] in the scene's scope, under [`bounds`].
+fn transaction(scene: &Scene, id: TransactionId, holder: BranchId) -> Transaction {
+    Transaction::new(
+        id,
+        holder,
+        ALICE.into(),
+        scene.repository,
+        scene.scope,
+        bounds(),
+    )
+}
+
+/// Runs [`reserve_all`] over `entries`, and returns how it ended with the last outcome delivered
+/// for each entry.
+async fn reserve_entries<S: Reserve + ?Sized>(
+    store: &S,
+    transaction: &mut Transaction,
+    entries: &[Reservation],
+) -> (Reserved, Vec<Option<Delivered>>) {
+    let (reserved, deliveries) = reserve_and_record(store, transaction, entries).await;
+    let mut delivered = vec![None; entries.len()];
+    for (index, outcome) in deliveries {
+        delivered[index] = Some(outcome);
+    }
+    (reserved.expect("reserving succeeds"), delivered)
+}
+
 /// A store that hands the runtime back before each reservation, so that transactions run
-/// together on one thread take their keys in turn.
-struct Interleaved<'a>(&'a dyn CausalLockStore);
+/// together on one thread take their keys in turn, and counts the reservations it starts.
+struct Interleaved<'a>(&'a dyn CausalLockStore, watch::Sender<usize>);
+
+impl<'a> Interleaved<'a> {
+    fn new(store: &'a dyn CausalLockStore) -> Self {
+        Self(store, watch::Sender::new(0))
+    }
+
+    /// Waits until the store has started `count` reservations.
+    async fn started(&self, count: usize) {
+        let mut started = self.1.subscribe();
+        started
+            .wait_for(|started| *started >= count)
+            .await
+            .expect("the store outlives its waiters");
+    }
+}
 
 impl Reserve for Interleaved<'_> {
     async fn reserve_one<'a>(
@@ -54,6 +159,7 @@ impl Reserve for Interleaved<'_> {
         scope: Context,
         entry: &'a Reservation,
     ) -> Result<Chain, ReservationFailure> {
+        self.1.send_modify(|started| *started += 1);
         tokio::task::yield_now().await;
         self.0
             .reserve_one(transaction, holder, owner, repository, scope, entry)
@@ -76,17 +182,18 @@ fn ascending(scene: &Scene) -> Vec<Reservation> {
     entries
 }
 
-/// Fails the test unless every outcome is a grant or a confirmed lock: an unconfirmed
-/// reservation is for the tiebreak to settle.
-fn assert_settled_by_tiebreak(outcomes: &[Result<Chain, ReservationFailure>]) {
-    for outcome in outcomes {
+/// Fails the test unless every entry has an outcome that is a grant or a confirmed lock: an
+/// unconfirmed reservation is for the tiebreak to settle.
+fn assert_settled_by_tiebreak(delivered: &[Option<Delivered>]) {
+    for outcome in delivered {
         match outcome {
-            Ok(_) => {}
-            Err(ReservationFailure::Conflict(conflict)) => assert!(
-                conflict.holder.confirmed,
+            Some(Delivered::Reserved(_)) => {}
+            Some(Delivered::Held { confirmed, .. }) => assert!(
+                *confirmed,
                 "a conflict with an unconfirmed reservation was left to the caller"
             ),
-            Err(ReservationFailure::Store(error)) => panic!("the store failed: {error:?}"),
+            Some(Delivered::Failed) => panic!("the store failed"),
+            None => panic!("an entry has no outcome"),
         }
     }
 }
@@ -96,37 +203,25 @@ fn assert_settled_by_tiebreak(outcomes: &[Result<Chain, ReservationFailure>]) {
 async fn complete(
     store: &Interleaved<'_>,
     scene: &Scene,
-    transaction: TransactionId,
+    id: TransactionId,
     holder: BranchId,
     entries: &[Reservation],
 ) {
-    let owner: Arc<str> = ALICE.into();
     for _ in 0..ACQUISITION_LIMIT {
-        let reserved = reserve_all(
-            store,
-            transaction,
-            holder,
-            &owner,
-            scene.repository,
-            scene.scope,
-            entries,
-            backoff(),
-        )
-        .await
-        .expect("reserving succeeds");
-        let Reserved::Settled { outcomes, held } = reserved else {
-            panic!("a transaction gave up");
-        };
-        assert_settled_by_tiebreak(&outcomes);
+        let mut transaction = transaction(scene, id, holder);
+        let (reserved, delivered) = reserve_entries(store, &mut transaction, entries).await;
+        assert_eq!(reserved, Reserved::Settled, "a transaction gave up");
+        assert_settled_by_tiebreak(&delivered);
+        let held: Vec<(Hash, bool)> = transaction.held(entries).collect();
         if held.len() == entries.len() {
             let entries: Vec<(Hash, Option<Hash>)> =
                 held.iter().map(|(key, _)| (*key, None)).collect();
             let keys: Vec<Hash> = held.iter().map(|(key, _)| *key).collect();
-            store.0.confirm(transaction, &entries).await.unwrap();
+            store.0.confirm(id, &entries).await.unwrap();
             store.0.release(holder, Some(ALICE), &keys).await.unwrap();
             return;
         }
-        store.0.cancel(transaction, &held).await.unwrap();
+        cancel(store, &mut transaction, entries).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     panic!("a transaction never held every key");
@@ -136,8 +231,7 @@ async fn complete(
 /// first, meet on each other's reservations; the older takes every key each round and the newer
 /// ends with the older's confirmed locks.
 pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harness: &dyn Harness) {
-    let store = Interleaved(harness.store());
-    let owner: Arc<str> = ALICE.into();
+    let store = Interleaved::new(harness.store());
     for round in 0..8 {
         let scene = Scene::new();
         let older_entries = ascending(&scene);
@@ -145,37 +239,21 @@ pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harne
         newer_entries.reverse();
         let older = TransactionId::now();
         let newer = TransactionId::now();
+        let mut older_transaction = transaction(&scene, older, scene.a);
+        let mut newer_transaction = transaction(&scene, newer, scene.b);
 
         let run_older = async {
-            let reserved = reserve_all(
-                &store,
-                older,
-                scene.a,
-                &owner,
-                scene.repository,
-                scene.scope,
-                &older_entries,
-                backoff(),
-            )
-            .await
-            .expect("reserving succeeds");
-            if let Reserved::Settled { held, .. } = &reserved {
-                let entries: Vec<(Hash, Option<Hash>)> =
-                    held.iter().map(|(key, _)| (*key, None)).collect();
+            let reserved = reserve_entries(&store, &mut older_transaction, &older_entries).await;
+            if reserved.0 == Reserved::Settled {
+                let entries: Vec<(Hash, Option<Hash>)> = older_transaction
+                    .held(&older_entries)
+                    .map(|(key, _)| (key, None))
+                    .collect();
                 store.0.confirm(older, &entries).await.unwrap();
             }
             reserved
         };
-        let run_newer = reserve_all(
-            &store,
-            newer,
-            scene.b,
-            &owner,
-            scene.repository,
-            scene.scope,
-            &newer_entries,
-            backoff(),
-        );
+        let run_newer = reserve_entries(&store, &mut newer_transaction, &newer_entries);
         let (older_reserved, newer_reserved) = if round % 2 == 0 {
             futures::join!(run_older, run_newer)
         } else {
@@ -183,22 +261,58 @@ pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harne
             (older_reserved, newer_reserved)
         };
 
-        let Reserved::Settled { outcomes, held } = older_reserved else {
-            panic!("the older transaction gave up in round {round}");
-        };
-        assert!(outcomes.iter().all(Result::is_ok), "round {round}");
-        assert_eq!(held.len(), KEYS);
-        let Reserved::Settled { outcomes, held } = newer_reserved.expect("reserving succeeds")
-        else {
-            panic!("the newer transaction gave up in round {round}");
-        };
-        assert!(held.is_empty(), "round {round}");
-        assert!(outcomes.iter().all(|outcome| matches!(
+        let (reserved, delivered) = older_reserved;
+        assert_eq!(reserved, Reserved::Settled, "round {round}");
+        assert!(
+            delivered
+                .iter()
+                .all(|outcome| matches!(outcome, Some(Delivered::Reserved(_)))),
+            "round {round}"
+        );
+        assert_eq!(older_transaction.held(&older_entries).count(), KEYS);
+        let (reserved, delivered) = newer_reserved;
+        assert_eq!(reserved, Reserved::Settled, "round {round}");
+        assert_eq!(
+            newer_transaction.held(&newer_entries).count(),
+            0,
+            "round {round}"
+        );
+        assert!(delivered.iter().all(|outcome| matches!(
             outcome,
-            Err(ReservationFailure::Conflict(conflict))
-                if conflict.holder.transaction == older && conflict.holder.confirmed
+            Some(Delivered::Held { transaction, confirmed: true, .. }) if *transaction == older
         )));
     }
+}
+
+/// Transactions keep arriving over the same keys while earlier ones still run, each newer than
+/// every one before it, and arriving once the store has started a quarter of [`KEYS`] reservations
+/// for each arrival before it, so every transaction overlaps others for most of its run; each still
+/// holds every key in time.
+pub async fn tiebreak_sustained_overlap_starves_no_transaction(harness: &dyn Harness) {
+    let store = Interleaved::new(harness.store());
+    let scene = Scene::new();
+    let entries = ascending(&scene);
+    let arrivals = (0..16).map(|arrival| {
+        let (store, scene, entries) = (&store, &scene, &entries);
+        async move {
+            store.started(arrival * KEYS / 4).await;
+            complete(
+                store,
+                scene,
+                TransactionId::now(),
+                random_context(),
+                entries,
+            )
+            .await;
+        }
+    });
+    futures::future::join_all(arrivals).await;
+
+    let held = store
+        .0
+        .holders(&entries.iter().map(|entry| entry.key).collect::<Vec<_>>())
+        .await;
+    assert!(held.unwrap().iter().all(Option::is_none));
 }
 
 /// A transaction whose entries list one key twice reserves it both times, and holds it under one
@@ -207,34 +321,23 @@ pub async fn reserve_all_reserves_a_key_listed_twice(harness: &dyn Harness) {
     let scene = Scene::new();
     let file = scene.file();
     let entry = reservation(&file);
-    let transaction = TransactionId::now();
+    let id = TransactionId::now();
+    let mut transaction = transaction(&scene, id, scene.a);
 
-    let reserved = reserve_all(
-        harness.store(),
-        transaction,
-        scene.a,
-        &ALICE.into(),
-        scene.repository,
-        scene.scope,
-        &[entry, entry],
-        backoff(),
-    )
-    .await
-    .expect("reserving succeeds");
+    let (reserved, delivered) =
+        reserve_entries(harness.store(), &mut transaction, &[entry, entry]).await;
 
-    let Reserved::Settled { outcomes, .. } = reserved else {
-        panic!("the transaction gave up");
-    };
-    assert!(
-        outcomes
-            .iter()
-            .all(|outcome| matches!(outcome, Ok(Chain::None))),
-        "both entries are reserved: {outcomes:?}"
+    assert_eq!(reserved, Reserved::Settled);
+    assert_eq!(
+        delivered,
+        [
+            Some(Delivered::Reserved(Chain::None)),
+            Some(Delivered::Reserved(Chain::None))
+        ],
+        "both entries are reserved"
     );
     let holders = harness.store().holders(&[file.key]).await.unwrap();
-    assert!(
-        matches!(&holders[..], [Some(lock)] if lock.transaction == transaction && !lock.confirmed)
-    );
+    assert!(matches!(&holders[..], [Some(lock)] if lock.transaction == id && !lock.confirmed));
 }
 
 /// A transaction holds each key it reserved with whether the reservation found a chain or a
@@ -266,55 +369,53 @@ pub async fn reserve_all_holds_each_key_with_whether_it_found_a_chain(harness: &
         .await
         .unwrap();
 
-    let reserved = reserve_all(
-        store,
-        TransactionId::now(),
-        scene.a,
-        &ALICE.into(),
-        scene.repository,
-        scene.scope,
-        &[
-            reservation(&chained),
-            reservation(&pending),
-            reservation(&fresh),
-        ],
-        backoff(),
-    )
-    .await
-    .expect("reserving succeeds");
+    let entries = [
+        reservation(&chained),
+        reservation(&pending),
+        reservation(&fresh),
+    ];
+    let mut transaction = transaction(&scene, TransactionId::now(), scene.a);
 
-    let Reserved::Settled { held, .. } = reserved else {
-        panic!("the transaction gave up");
-    };
+    let (reserved, _) = reserve_entries(store, &mut transaction, &entries).await;
+
+    assert_eq!(reserved, Reserved::Settled);
     assert_eq!(
-        held,
+        transaction.held(&entries).collect::<Vec<_>>(),
         [(chained.key, true), (pending.key, true), (fresh.key, false)]
     );
 }
 
 /// A transaction that meets a newer transaction's reservation and runs out of backoff while it
-/// waits cancels what it holds and gives up, leaving the newer reservation in place.
+/// waits cancels what it holds and gives up, leaving the newer reservation in place, and reports
+/// the key it waited on as held by the newer transaction.
 pub async fn reserve_all_gives_up_holding_nothing_once_its_backoff_runs_out(harness: &dyn Harness) {
     let scene = Scene::new();
     let [k1, k2] = [scene.file(), scene.file()];
     let older = TransactionId::now();
     let newer = TransactionId::now();
     reserve(harness, &scene, newer, scene.b, ALICE, &[k2]).await;
-
-    let reserved = reserve_all(
-        harness.store(),
+    let mut transaction = Transaction::new(
         older,
         scene.a,
-        &ALICE.into(),
+        ALICE.into(),
         scene.repository,
         scene.scope,
-        &[reservation(&k1), reservation(&k2)],
-        lore_base::retry::retry(1, 1, 1),
-    )
-    .await
-    .expect("reserving succeeds");
+        bounds_with(lore_base::retry::retry(1, 1, 1)),
+    );
 
-    assert!(matches!(reserved, Reserved::GaveUp), "{reserved:?}");
+    let (reserved, delivered) = reserve_entries(
+        harness.store(),
+        &mut transaction,
+        &[reservation(&k1), reservation(&k2)],
+    )
+    .await;
+
+    assert_eq!(reserved, Reserved::GaveUp(GaveUp::Backoff));
+    assert!(matches!(
+        &delivered[1],
+        Some(Delivered::Held { transaction, branch, confirmed: false })
+            if *transaction == newer && *branch == scene.b
+    ));
     assert_eq!(holder(harness, &k1).await, None);
     assert!(!harness.has_item(k1.key).await);
     assert!(matches!(
@@ -326,7 +427,7 @@ pub async fn reserve_all_gives_up_holding_nothing_once_its_backoff_runs_out(harn
 /// Eight transactions race for the same keys, each until it has held them all, the newest
 /// started first.
 async fn eight_transactions_complete(harness: &dyn Harness, shuffled: bool) {
-    let store = Interleaved(harness.store());
+    let store = Interleaved::new(harness.store());
     let scene = Scene::new();
     let sorted = ascending(&scene);
     let racers: Vec<(TransactionId, BranchId, Vec<Reservation>)> = (0..8u64)
@@ -339,9 +440,12 @@ async fn eight_transactions_complete(harness: &dyn Harness, shuffled: bool) {
         })
         .collect();
 
-    futures::future::join_all(racers.iter().rev().map(|(transaction, holder, entries)| {
-        complete(&store, &scene, *transaction, *holder, entries)
-    }))
+    futures::future::join_all(
+        racers
+            .iter()
+            .rev()
+            .map(|(id, holder, entries)| complete(&store, &scene, *id, *holder, entries)),
+    )
     .await;
 
     let held = store

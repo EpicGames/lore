@@ -5,6 +5,7 @@ use lore_base::types::LockData;
 use lore_base::types::LockResource;
 use lore_error_set::prelude::*;
 
+use crate::errors::Cancelled;
 use crate::errors::InvalidArguments;
 use crate::errors::LockNotFound;
 use crate::errors::LockNotOwned;
@@ -21,10 +22,11 @@ pub mod util;
 /// What a lock store can fail with. [`InvalidArguments`] is a request the store refuses,
 /// [`LockNotFound`] a lock that doesn't exist and [`LockNotOwned`] one another owner holds.
 /// [`SlowDown`] is a store that sheds a call under load, and [`Unavailable`] one that couldn't be
-/// reached, didn't answer in time or failed on its side: a retry can clear either. Any other
-/// failure is internal.
+/// reached, didn't answer in time or failed on its side: a retry can clear either. [`Cancelled`]
+/// is a call that stopped at its caller's cancel. Any other failure is internal.
 #[error_set]
 pub enum LockError {
+    Cancelled,
     InvalidArguments,
     LockNotFound,
     LockNotOwned,

@@ -115,6 +115,7 @@ use lore_revision::lock::causal::HeldFilter;
 use lore_revision::lock::causal::HeldLock;
 use lore_revision::lock::causal::HeldRange;
 use lore_revision::lock::causal::HeldStream;
+use lore_revision::lock::causal::IN_FLIGHT;
 use lore_revision::lock::causal::KeyStream;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
@@ -178,13 +179,6 @@ pub const SCOPE_INDEX: &str = "scope";
 /// How many shards each index partition key spreads over.
 #[lore_macro::test_pub]
 const SHARDS: u8 = 64;
-
-/// How many writes or shard listings one operation keeps in flight at most.
-///
-/// It bounds what a listing holds: at most this many index pages, of up to a megabyte each, and
-/// the items read for them.
-#[lore_macro::test_pub]
-const IN_FLIGHT: usize = 32;
 
 /// How many keys one batch read asks for at most, in requests of [`BATCH_GET_ITEM_MAX_COUNT`]
 /// that run together.
@@ -1166,7 +1160,8 @@ impl DynamoDbQuery for ScopeQuery {
 }
 
 /// What `shard` streams for each of the [`SHARDS`] shards, merged as it arrives, at most
-/// [`IN_FLIGHT`] shards at once.
+/// [`IN_FLIGHT`] shards at once. A listing so holds at most that many index pages, of up to a
+/// megabyte each, and the items read for them.
 #[lore_macro::test_pub]
 fn every_shard<S>(mut shard: impl FnMut(u8) -> S + Send) -> impl Stream<Item = S::Item> + Send
 where

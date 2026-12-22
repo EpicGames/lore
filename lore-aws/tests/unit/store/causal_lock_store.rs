@@ -41,7 +41,6 @@ use lore_aws::store::causal_lock_store::DynamoDbCausalLockStore;
 use lore_aws::store::causal_lock_store::HELD_PK;
 use lore_aws::store::causal_lock_store::HELD_SK;
 use lore_aws::store::causal_lock_store::HeldQuery;
-use lore_aws::store::causal_lock_store::IN_FLIGHT;
 use lore_aws::store::causal_lock_store::READ_WINDOW;
 use lore_aws::store::causal_lock_store::SCOPE_PK;
 use lore_aws::store::causal_lock_store::SCOPE_SK;
@@ -60,6 +59,7 @@ use lore_revision::lock::causal::FileKey;
 use lore_revision::lock::causal::HeldFilter;
 use lore_revision::lock::causal::HeldLock;
 use lore_revision::lock::causal::HeldRange;
+use lore_revision::lock::causal::IN_FLIGHT;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::LockHolder;
@@ -415,6 +415,36 @@ async fn a_throttled_reservation_is_slow_down() {
         ),
         "found {outcome:?}"
     );
+}
+
+/// A reservation the table sheds is sent again on the store's back-off ladder, and takes the key
+/// once the table applies it. Paused time, so the ladder isn't slept through.
+#[tokio::test(start_paused = true)]
+async fn a_shed_reservation_is_retried_on_the_ladder_until_the_table_applies_it() {
+    const SHED: usize = 2;
+    let key: Hash = rand::random();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let mut dynamodb = MockDynamoDb::default();
+    dynamodb.expect_update_item().returning(move |_, _, _| {
+        if counted.fetch_add(1, Ordering::Relaxed) < SHED {
+            return Err(service_failure(
+                DynamoErrorCode::ProvisionedThroughputExceededException,
+                ErrorPayload::None,
+            ));
+        }
+        Ok(UpdateItemOutput {
+            attributes: Some(with_chain(entry_item(key), &latest())),
+            request_id: None,
+        })
+    });
+
+    let chain = reserve(&store(dynamodb), TransactionId::now(), key)
+        .await
+        .expect("the key is reserved");
+
+    assert_eq!(chain, Chain::Latest(latest()));
+    assert_eq!(calls.load(Ordering::Relaxed), SHED + 1);
 }
 
 /// A reservation the table can't serve, by a 5xx answer, a failed connection or a spent budget, is

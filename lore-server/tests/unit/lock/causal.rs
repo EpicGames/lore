@@ -21,8 +21,11 @@ use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
 use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lock::causal::metrics::Operation;
 use lore_revision::lock::causal::suite::Harness;
+use lore_revision::lock::causal::transaction::Bounds;
+use lore_revision::lock::causal::transaction::GaveUp;
 use lore_revision::lock::causal::transaction::Reserve;
 use lore_revision::lock::causal::transaction::Reserved;
+use lore_revision::lock::causal::transaction::Transaction;
 use lore_revision::lock::causal::transaction::reserve_all;
 use lore_revision::lore::RepositoryId;
 use lore_server::lock::causal::CausalStore;
@@ -199,6 +202,21 @@ fn reservation_of(key: Hash) -> Reservation {
     }
 }
 
+/// A transaction `id` of a fresh branch for alice in `scope` of `repository`, with one backoff.
+fn transaction_in(repository: RepositoryId, scope: Context, id: TransactionId) -> Transaction {
+    Transaction::new(
+        id,
+        Context::from(uuid::Uuid::new_v4()),
+        "alice".into(),
+        repository,
+        scope,
+        Bounds {
+            backoff: lore_base::retry::retry(1, 1, 1),
+            ..Bounds::default()
+        },
+    )
+}
+
 /// A key whose reservation the store fails keeps the failure as its outcome, and the transaction
 /// reserves the keys after it without holding the failed one: a key that names a backfill marker
 /// fails in the local store.
@@ -212,31 +230,32 @@ async fn reserve_all_keeps_a_failed_key_as_its_outcome_and_reserves_the_rest() {
         std::array::from_fn(|_| entry_key(repository, scope, Context::from(uuid::Uuid::new_v4())));
     store.mark_backfill_complete(repository).await.unwrap();
 
+    let entries = [
+        reservation_of(first),
+        reservation_of(backfill_key(repository)),
+        reservation_of(last),
+    ];
+    let mut transaction = transaction_in(repository, scope, TransactionId::now());
+    let mut failed = [None; 3];
+
     let reserved = reserve_all(
         &CausalStore::Local(Arc::clone(&harness.store)),
-        TransactionId::now(),
-        Context::from(uuid::Uuid::new_v4()),
-        &"alice".into(),
-        repository,
-        scope,
-        &[
-            reservation_of(first),
-            reservation_of(backfill_key(repository)),
-            reservation_of(last),
-        ],
-        lore_base::retry::retry(1, 1, 1),
+        &mut transaction,
+        &entries,
+        |index, outcome| {
+            failed[index] = Some(matches!(outcome, Err(ReservationFailure::Store(_))));
+            std::future::ready(())
+        },
     )
     .await
     .unwrap();
 
-    let Reserved::Settled { outcomes, held } = reserved else {
-        panic!("the transaction settles: {reserved:?}");
-    };
-    assert!(matches!(
-        &outcomes[..],
-        [Ok(_), Err(ReservationFailure::Store(_)), Ok(_)]
-    ));
-    assert_eq!(held, [(first, false), (last, false)]);
+    assert_eq!(reserved, Reserved::Settled);
+    assert_eq!(failed, [Some(false), Some(true), Some(false)]);
+    assert_eq!(
+        transaction.held(&entries).collect::<Vec<_>>(),
+        [(first, false), (last, false)]
+    );
 }
 
 /// A store behind the trait reserves every key through `reserve_all` and cancels them, through
@@ -249,32 +268,26 @@ async fn reserve_all_reserves_and_cancels_through_a_plugin_store() {
     let scope = Context::from(uuid::Uuid::new_v4());
     let keys: [Hash; 2] =
         std::array::from_fn(|_| entry_key(repository, scope, Context::from(uuid::Uuid::new_v4())));
-    let transaction = TransactionId::now();
+    let id = TransactionId::now();
+    let entries = keys.map(reservation_of);
+    let mut transaction = transaction_in(repository, scope, id);
 
-    let reserved = reserve_all(
-        &store,
-        transaction,
-        Context::from(uuid::Uuid::new_v4()),
-        &"alice".into(),
-        repository,
-        scope,
-        &keys.map(reservation_of),
-        lore_base::retry::retry(1, 1, 1),
-    )
+    let reserved = reserve_all(&store, &mut transaction, &entries, |_, _| {
+        std::future::ready(())
+    })
     .await
     .unwrap();
 
-    let Reserved::Settled { held, .. } = reserved else {
-        panic!("the transaction settles: {reserved:?}");
-    };
+    assert_eq!(reserved, Reserved::Settled);
+    let held: Vec<(Hash, bool)> = transaction.held(&entries).collect();
     assert_eq!(held, keys.map(|key| (key, false)));
     let holders = store.holders(&keys).await.unwrap();
     assert!(
         holders
             .iter()
-            .all(|lock| matches!(lock, Some(lock) if lock.transaction == transaction))
+            .all(|lock| matches!(lock, Some(lock) if lock.transaction == id))
     );
-    store.cancel(transaction, &held).await.unwrap();
+    store.cancel(id, &held).await.unwrap();
     assert!(
         store
             .holders(&keys)
@@ -306,20 +319,18 @@ async fn reserve_all_cancels_nothing_while_it_holds_nothing() {
     );
     assert!(outcome.is_ok());
 
+    let mut transaction = transaction_in(repository, scope, newer);
+
     let reserved = reserve_all(
         &CausalStore::Local(Arc::clone(&harness.store)),
-        newer,
-        Context::from(uuid::Uuid::new_v4()),
-        &"alice".into(),
-        repository,
-        scope,
+        &mut transaction,
         &[reservation_of(key)],
-        lore_base::retry::retry(1, 1, 1),
+        |_, _| std::future::ready(()),
     )
     .await
     .unwrap();
 
-    assert!(matches!(reserved, Reserved::GaveUp), "{reserved:?}");
+    assert_eq!(reserved, Reserved::GaveUp(GaveUp::Backoff));
     assert_eq!(
         recorder.histogram_count_where("test.store.latency", "operation", "cancel"),
         0

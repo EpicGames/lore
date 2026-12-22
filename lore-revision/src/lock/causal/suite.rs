@@ -81,6 +81,7 @@ macro_rules! causal_lock_store_suite {
             pending_mark_reads_as_pending_and_seeding_clears_it,
             cancel_keeps_the_chain_or_mark_its_reservation_found,
             cancel_keeps_a_chain_or_mark_written_after_its_reservation,
+            cancel_keeps_a_chain_or_mark_its_reservation_found_when_told_it_found_none,
             cancel_leaves_another_reservation_and_a_confirmed_lock_either_way,
             cancel_drops_only_its_transactions_reservations_at_ten_keys,
             cancel_drops_only_its_transactions_reservations_at_ten_thousand_keys,
@@ -103,6 +104,7 @@ macro_rules! causal_lock_store_suite {
             reserve_all_holds_each_key_with_whether_it_found_a_chain,
             reserve_all_gives_up_holding_nothing_once_its_backoff_runs_out,
             tiebreak_two_overlapping_transactions_converge_oldest_winning,
+            tiebreak_sustained_overlap_starves_no_transaction,
             tiebreak_eight_transactions_complete_in_ascending_order,
             tiebreak_eight_transactions_complete_in_random_order,
         );
@@ -1264,6 +1266,55 @@ pub async fn cancel_keeps_a_chain_or_mark_written_after_its_reservation(harness:
     );
     assert_eq!(chain(harness, &scene, &marked).await, Chain::Pending);
     let mut listed = keys(&[seeded, marked]);
+    listed.sort();
+    assert_eq!(scope_entries(harness, &scene).await, listed);
+}
+
+/// A cancel told that the reservations of a key with a chain and of one with a pending mark found
+/// neither, as a transaction cancels a key whose reservation was in flight, keeps the chain and the
+/// mark and removes only the lock.
+pub async fn cancel_keeps_a_chain_or_mark_its_reservation_found_when_told_it_found_none(
+    harness: &dyn Harness,
+) {
+    let scene = Scene::new();
+    let [chained, pending] = [scene.file(), scene.file()];
+    seed(harness, &scene, std::slice::from_ref(&chained), latest(1)).await;
+    let store = harness.store();
+    store
+        .mark_pending(
+            scene.repository,
+            scene.scope,
+            std::slice::from_ref(&pending),
+        )
+        .await
+        .unwrap();
+    let transaction = TransactionId::now();
+    let chains = reserve(
+        harness,
+        &scene,
+        transaction,
+        scene.a,
+        ALICE,
+        &[chained, pending],
+    )
+    .await;
+    assert_eq!(chains, [Chain::Latest(latest(1)), Chain::Pending]);
+
+    store
+        .cancel(transaction, &[(chained.key, false), (pending.key, false)])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.holders(&keys(&[chained, pending])).await.unwrap(),
+        [None, None]
+    );
+    assert_eq!(
+        chain(harness, &scene, &chained).await,
+        Chain::Latest(latest(1))
+    );
+    assert_eq!(chain(harness, &scene, &pending).await, Chain::Pending);
+    let mut listed = keys(&[chained, pending]);
     listed.sort();
     assert_eq!(scope_entries(harness, &scene).await, listed);
 }

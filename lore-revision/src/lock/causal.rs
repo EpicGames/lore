@@ -38,6 +38,10 @@ pub const DEFAULT_RESERVATION_MS: u64 = 30_000;
 /// [`CausalLockStore::renew`].
 pub const DEFAULT_LOCK_LEASE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// How many store calls a multi-key operation of a causal lock store, or a transaction's
+/// reservations, keep in flight at most.
+pub const IN_FLIGHT: usize = 32;
+
 /// The key of the item that carries `file`'s lock and latest entry in `scope` of `repository`.
 pub fn entry_key(repository: RepositoryId, scope: Context, file: Context) -> Hash {
     hash::hash_function_three_args_slice(
@@ -151,7 +155,7 @@ impl Clock {
 }
 
 /// A change to an unmergeable file that landed without the protocol's approval.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OffProtocol {
     /// The revision that carried the change.
     pub revision: Hash,
@@ -162,7 +166,7 @@ pub struct OffProtocol {
 }
 
 /// A file's latest entry in a scope: its chain latest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Latest {
     /// The revision that produced the content.
     pub revision: Hash,
@@ -175,7 +179,7 @@ pub struct Latest {
 }
 
 /// A key's chain state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Chain {
     /// The key holds no latest entry and no pending mark.
     None,

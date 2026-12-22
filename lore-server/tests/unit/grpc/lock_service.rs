@@ -297,35 +297,42 @@ mod lock {
         assert_eq!(refused.code(), Code::OutOfRange);
     }
 
-    /// A lock the store can't serve, because it is unavailable, is answered with the retryable
-    /// `UNAVAILABLE`.
+    /// A lock the store fails is answered with the code of the store's error: the retryable
+    /// `UNAVAILABLE` for a store that is unavailable, and `CANCELLED` for a store that stops at the
+    /// request's cancellation.
     #[tokio::test]
-    async fn a_lock_on_an_unavailable_store_is_answered_unavailable() {
-        let mut lock_store = store::with_limit(None);
-        lock_store
-            .expect_lock_resources()
-            .return_once(|_, _, _| Err(lore_base::error::Unavailable.into()));
-        let lock_service = lock_service_forwarding(
-            lock_store,
-            Arc::new(AllowAllRepositoryAuthorizer),
-            RpcFlags {
-                lock_lock: false,
-                ..every_rpc()
-            },
-            MockLockClient::new(),
-        );
-
-        let refused = lock_service
-            .lock(from_caller(
-                LockRequest {
-                    resources: one_resource(),
+    async fn a_lock_the_store_fails_is_answered_with_the_code_of_its_error() {
+        let cases: [(fn() -> lore_revision::lock::LockError, Code); 2] = [
+            (|| lore_base::error::Unavailable.into(), Code::Unavailable),
+            (|| lore_base::error::Cancelled.into(), Code::Cancelled),
+        ];
+        for (error, code) in cases {
+            let mut lock_store = store::with_limit(None);
+            lock_store
+                .expect_lock_resources()
+                .return_once(move |_, _, _| Err(error()));
+            let lock_service = lock_service_forwarding(
+                lock_store,
+                Arc::new(AllowAllRepositoryAuthorizer),
+                RpcFlags {
+                    lock_lock: false,
+                    ..every_rpc()
                 },
-                random::<RepositoryId>(),
-            ))
-            .await
-            .expect_err("an unavailable store fails the lock");
+                MockLockClient::new(),
+            );
 
-        assert_eq!(refused.code(), Code::Unavailable);
+            let refused = lock_service
+                .lock(from_caller(
+                    LockRequest {
+                        resources: one_resource(),
+                    },
+                    random::<RepositoryId>(),
+                ))
+                .await
+                .expect_err("a failed store fails the lock");
+
+            assert_eq!(refused.code(), code, "{refused:?}");
+        }
     }
 }
 

@@ -468,6 +468,7 @@ async fn lock_as_user(
 /// The status a failed lock store call answers.
 pub(crate) fn handle_lock_error(error: LockError) -> Status {
     match error {
+        LockError::Cancelled(_) => Status::cancelled(error.to_string()),
         LockError::LockNotFound(_) => Status::not_found(error.to_string()),
         LockError::LockNotOwned(_) => Status::failed_precondition(error.to_string()),
         LockError::SlowDown(_) => Status::resource_exhausted(error.to_string()),
