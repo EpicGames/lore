@@ -165,7 +165,7 @@ pub(crate) fn attribute_kind(attributes: u32) -> StatKind {
 /// intervals since 1601, or `None` where `SystemTime` cannot hold it.
 #[lore_macro::test_pub]
 #[cfg(target_family = "windows")]
-fn system_time(intervals: u64) -> Option<SystemTime> {
+pub(crate) fn system_time(intervals: u64) -> Option<SystemTime> {
     const INTERVALS_BEFORE_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
     const INTERVALS_PER_SECOND: u64 = 10_000_000;
 

@@ -239,31 +239,19 @@ fn mount_id(_path: &Path) -> Option<u64> {
 /// The volume that holds `path`, which exists.
 #[cfg(target_family = "windows")]
 pub fn volume_of(path: &Path) -> io::Result<Volume> {
-    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
-
-    let root = windows::volume_root(path)?;
-    let mut filesystem = vec![0u16; 64];
-    // SAFETY: `root` is NUL-terminated and every buffer holds the length given.
-    let done = unsafe {
-        GetVolumeInformationW(
-            root.as_ptr(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            filesystem.as_mut_ptr(),
-            filesystem.len() as u32,
-        )
-    };
-    if done == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let (root, filesystem) = windows::filesystem(path)?;
     Ok(Volume {
         id: windows::volume_serial(path)?,
-        filesystem: windows::text(&filesystem),
+        filesystem,
         mount_point: PathBuf::from(windows::text(&root)),
     })
+}
+
+/// The name of the file system of the volume that holds `path`, which exists, such as `NTFS`, as
+/// [`volume_of`] reads it, without opening `path`.
+#[cfg(target_family = "windows")]
+pub fn filesystem_of(path: &Path) -> io::Result<String> {
+    windows::filesystem(path).map(|(_, filesystem)| filesystem)
 }
 
 /// The locality of the volume that holds `path`, which exists: whether its drive is local by
@@ -414,6 +402,31 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
         Ok(root)
+    }
+
+    /// The root of the volume that holds `path`, NUL-terminated, and the name of its file system.
+    pub(super) fn filesystem(path: &Path) -> io::Result<(Vec<u16>, String)> {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+        let root = volume_root(path)?;
+        let mut filesystem = vec![0u16; 64];
+        // SAFETY: `root` is NUL-terminated and every buffer holds the length given.
+        let done = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                filesystem.as_mut_ptr(),
+                filesystem.len() as u32,
+            )
+        };
+        if done == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((root, text(&filesystem)))
     }
 
     /// The serial number of the volume that holds `path`, as `entry::file_id` reads it: 64 bits

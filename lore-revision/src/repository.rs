@@ -490,6 +490,10 @@ pub struct RepositoryRuntimeSettings {
     pub direct_file_write: AtomicBool,
     /// Write every file at its own path, with no temporary file, whatever `direct_file_write` says
     pub write_in_place: AtomicBool,
+    /// Set the time of last write of each file of one fragment a read writes on its handle, in
+    /// place of reading it there: the working tree lies on a volume that settles that time when the
+    /// handle closes, as `ReFS` does on Windows
+    pub stamp_written_time: AtomicBool,
     /// Prefetch a sync target's tree in bulk, from `[sync] prefetch_tree`
     pub prefetch_tree: AtomicBool,
 }
@@ -501,6 +505,7 @@ impl Default for RepositoryRuntimeSettings {
             disable_cache: AtomicBool::new(true),
             direct_file_write: AtomicBool::new(false),
             write_in_place: AtomicBool::new(false),
+            stamp_written_time: AtomicBool::new(false),
             prefetch_tree: AtomicBool::new(false),
         }
     }
@@ -513,6 +518,7 @@ impl Clone for RepositoryRuntimeSettings {
             disable_cache: AtomicBool::new(self.disable_cache.load(Ordering::Relaxed)),
             direct_file_write: AtomicBool::new(self.direct_file_write.load(Ordering::Relaxed)),
             write_in_place: AtomicBool::new(self.write_in_place.load(Ordering::Relaxed)),
+            stamp_written_time: AtomicBool::new(self.stamp_written_time.load(Ordering::Relaxed)),
             prefetch_tree: AtomicBool::new(self.prefetch_tree.load(Ordering::Relaxed)),
         }
     }
@@ -532,6 +538,10 @@ impl Clone for RepositoryRuntimeSettings {
         );
         self.write_in_place.store(
             source.write_in_place.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.stamp_written_time.store(
+            source.stamp_written_time.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
         self.prefetch_tree.store(
@@ -1785,6 +1795,18 @@ impl RepositoryContext {
         self.settings
             .write_in_place
             .store(in_place, Ordering::Relaxed);
+    }
+
+    /// See [`RepositoryRuntimeSettings::stamp_written_time`].
+    pub fn stamp_written_time(&self) -> bool {
+        self.settings.stamp_written_time.load(Ordering::Relaxed)
+    }
+
+    /// See [`RepositoryRuntimeSettings::stamp_written_time`].
+    pub fn set_stamp_written_time(&self, stamp: bool) {
+        self.settings
+            .stamp_written_time
+            .store(stamp, Ordering::Relaxed);
     }
 
     pub fn prefetch_tree(&self) -> bool {
@@ -4249,6 +4271,10 @@ fn finish_open(
         repository.set_disable_upload(true);
 
         repository.set_disable_cache(cache_disabled(global, &config));
+        #[cfg(target_family = "windows")]
+        let reads_volume = repository.try_write_token().is_some()
+            && !config.vfs_type().is_virtual()
+            && !global.dry_run();
         let config_file = config.file.unwrap_or_default();
         repository.set_direct_file_write(config_file.direct_write.unwrap_or_default());
         repository.set_prefetch_tree(
@@ -4264,6 +4290,10 @@ fn finish_open(
         }
 
         let repository = Arc::new(repository);
+        #[cfg(target_family = "windows")]
+        if reads_volume {
+            repository.set_stamp_written_time(volume_settles_written_time_at_close(path).await);
+        }
 
         // Instance registration and lazy anchor migrations only run in write-mode
         // contexts — read-only commands shouldn't mutate persistent state during
@@ -4277,6 +4307,34 @@ fn finish_open(
         }
 
         Ok(repository)
+    }
+}
+
+/// Whether the volume that holds the working tree at `path` settles the time of last write of a
+/// file when its handle closes, rather than when the file is written, as `ReFS` does, a Dev Drive
+/// included: a time read on the open handle can then differ from the one the file keeps by a tick
+/// of the system clock, so the working tree's writes set the time on the handle instead
+/// ([`RepositoryRuntimeSettings::stamp_written_time`]). Any other file system, NTFS among them,
+/// and a volume that cannot be read answer no, and the writes read the time on the handle. The
+/// volume of the working tree's root answers for the whole tree, a volume mounted inside it
+/// included.
+#[cfg(target_family = "windows")]
+async fn volume_settles_written_time_at_close(path: &Path) -> bool {
+    match lore_io::IoDriver::global()
+        .filesystem_of(path.to_path_buf())
+        .await
+    {
+        Ok(filesystem) => {
+            lore_debug!("The working tree {} is on {filesystem}", path.display());
+            filesystem.eq_ignore_ascii_case("ReFS")
+        }
+        Err(err) => {
+            lore_debug!(
+                "Reading the file system of the working tree {} failed: {err}",
+                path.display()
+            );
+            false
+        }
     }
 }
 

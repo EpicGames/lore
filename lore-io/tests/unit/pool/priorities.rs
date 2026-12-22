@@ -644,6 +644,28 @@ async fn each_psync_operation_queues_as_its_kind() {
             }),
         ),
         (
+            "a stamped whole-file write",
+            Kind::Write,
+            run(|| {
+                driver.write_file_bytes_stamped(
+                    path("stamped"),
+                    Bytes::from_static(b"stamped"),
+                    false,
+                )
+            }),
+        ),
+        (
+            "a stamped unbuffered whole-file write",
+            Kind::Write,
+            run(|| {
+                driver.write_file_bytes_unbuffered_stamped(
+                    path("unbuffered-stamped"),
+                    Bytes::from_static(b"unbuffered stamped"),
+                    false,
+                )
+            }),
+        ),
+        (
             "a segmented write",
             Kind::Write,
             run(|| {
@@ -726,11 +748,18 @@ async fn each_psync_operation_queues_as_its_kind() {
         ),
     ]);
     #[cfg(target_family = "windows")]
-    operations.push((
-        "a padded write",
-        Kind::Write,
-        run(|| unbuffered.write_padded_at(vec![vec![6u8; 8]], 0)),
-    ));
+    operations.extend([
+        (
+            "a padded write",
+            Kind::Write,
+            run(|| unbuffered.write_padded_at(vec![vec![6u8; 8]], 0)),
+        ),
+        (
+            "a read of the file system's name",
+            Kind::Read,
+            run(|| driver.filesystem_of(path("file"))),
+        ),
+    ]);
 
     for (what, kind, operation) in operations.drain(..) {
         let before = queued_on_this_thread();

@@ -527,11 +527,11 @@ async fn working_executable(repository: &Arc<RepositoryContext>, path: &Relative
     let absolute = path
         .to_absolute_path(repository.require_path().expect("working tree"))
         .expect("a path below the root");
-    let metadata = lore_io::IoDriver::global()
-        .metadata(absolute)
+    let stat = lore_io::IoDriver::global()
+        .stat(absolute)
         .await
-        .expect("working file metadata");
-    util::fs::file_is_executable(&metadata)
+        .expect("working file stat");
+    util::fs::mode_executable_observed(stat.mode) == Some(true)
 }
 
 /// Marks the working file at `path` executable behind the repository's back, which is what a

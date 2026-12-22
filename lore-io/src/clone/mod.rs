@@ -70,6 +70,8 @@ pub use volume::Space;
 pub use volume::Volume;
 #[cfg(all(feature = "test-util", target_family = "windows"))]
 pub use volume::drive_type_is_local;
+#[cfg(target_family = "windows")]
+pub use volume::filesystem_of;
 pub use volume::locality_of;
 #[cfg(all(
     feature = "test-util",

@@ -35,11 +35,11 @@ const FILE_MODE_ALL_EXEC: u32 = 0o111;
 /// As [`set_executable`], logging a failure as a warning rather than returning it.
 pub async fn metadata_set_executable(
     path: impl AsRef<Path>,
-    metadata: Option<&Metadata>,
+    stat: Option<&lore_io::Stat>,
     executable: bool,
 ) {
     let path = path.as_ref();
-    if let Err(err) = set_executable(path, metadata, executable).await {
+    if let Err(err) = set_executable(path, stat, executable).await {
         lore_warn!(
             "Failed to set the executable bit of {}: {err}",
             path.display()
@@ -52,7 +52,7 @@ pub async fn metadata_set_executable(
 #[cfg(target_family = "windows")]
 pub async fn set_executable(
     _path: impl AsRef<Path>,
-    _metadata: Option<&Metadata>,
+    _stat: Option<&lore_io::Stat>,
     _executable: bool,
 ) -> std::io::Result<()> {
     Ok(())
@@ -60,23 +60,24 @@ pub async fn set_executable(
 
 /// Gives the file at `path` the executable bit `executable` asks for, for user, group and
 /// others, where the user's bit differs from it: the bit a revision stores, read as
-/// [`file_is_executable`] reads it. The mode comes from `metadata`, or from a stat of `path`
-/// where `metadata` is `None`.
+/// [`mode_executable_observed`] reads it. The mode comes from `stat`, or from a stat of `path`
+/// where `stat` is `None` or holds no mode.
 #[cfg(not(target_family = "windows"))]
 pub async fn set_executable(
     path: impl AsRef<Path>,
-    metadata: Option<&Metadata>,
+    stat: Option<&lore_io::Stat>,
     executable: bool,
 ) -> std::io::Result<()> {
     let path = path.as_ref();
-    let permissions = match metadata {
-        Some(metadata) => executable_permissions(metadata, executable),
-        None => executable_permissions(
-            &lore_io::IoDriver::global().metadata(path).await?,
-            executable,
-        ),
+    let mode = match stat.and_then(|stat| stat.mode) {
+        Some(mode) => mode,
+        None => lore_io::IoDriver::global()
+            .metadata(path)
+            .await?
+            .permissions()
+            .mode(),
     };
-    match permissions {
+    match executable_permissions(mode, executable) {
         Some(permissions) => {
             lore_io::IoDriver::global()
                 .set_permissions(path, permissions)
@@ -86,21 +87,19 @@ pub async fn set_executable(
     }
 }
 
-/// The permissions that give a file with `metadata` the executable bit `executable` asks for,
-/// for user, group and others, or `None` where the user's bit already matches.
+/// The permissions that give a file whose permission bits are `mode` the executable bit
+/// `executable` asks for, for user, group and others, or `None` where the user's bit already
+/// matches.
 #[cfg(not(target_family = "windows"))]
-fn executable_permissions(metadata: &Metadata, executable: bool) -> Option<std::fs::Permissions> {
-    if file_is_executable(metadata) == executable {
+fn executable_permissions(mode: u32, executable: bool) -> Option<std::fs::Permissions> {
+    if mode_executable_observed(Some(mode)) == Some(executable) {
         return None;
     }
-    let mut permissions = metadata.permissions();
-    let mode = permissions.mode();
-    permissions.set_mode(if executable {
+    Some(std::fs::Permissions::from_mode(if executable {
         mode | FILE_MODE_ALL_EXEC
     } else {
         mode & !FILE_MODE_ALL_EXEC
-    });
-    Some(permissions)
+    }))
 }
 
 /// The mode to store on a node whose mode is `previous`: the observed executable bit
@@ -147,16 +146,6 @@ pub fn modified_millis(modified: Option<std::time::SystemTime>) -> u64 {
 /// no bits to read.
 pub fn mode_executable_observed(mode: Option<u32>) -> Option<bool> {
     mode.map(|mode| mode & FILE_MODE_USER_EXEC != 0)
-}
-
-#[cfg(target_family = "windows")]
-pub fn file_is_executable(_metadata: &Metadata) -> bool {
-    false
-}
-
-#[cfg(target_family = "unix")]
-pub fn file_is_executable(metadata: &Metadata) -> bool {
-    (metadata.permissions().mode() & FILE_MODE_USER_EXEC) != 0
 }
 
 /// The case each directory prefix is held in on disk, resolved once for the

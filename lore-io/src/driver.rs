@@ -18,9 +18,11 @@
 //!
 //! The operations every backend runs the same way go to the psync backend directly, outside the
 //! backend surface, and a backend cannot override them: `write_file_segments_atomic`,
-//! `write_file_segments`, `set_len`, `empty`, `next_data`, `is_at_raw`, `remove_dir_all_keeping`,
-//! `names_one_entry`, `symlink_stat_pair` and `compare_symlinks` run on the syscall pool, and
-//! `remove_dir_all_in_background` on a thread of its own.
+//! `write_file_segments`, `write_file_bytes_unbuffered`, `write_file_bytes_stamped`,
+//! `write_file_bytes_unbuffered_stamped`, `set_len`, `empty`, `next_data`, `is_at_raw`,
+//! `remove_dir_all_keeping`, `names_one_entry`, `filesystem_of`, `symlink_stat_pair` and
+//! `compare_symlinks` run on the syscall pool, and `remove_dir_all_in_background` on a thread of
+//! its own.
 //!
 //! There is no trait, and none is needed to make that complete: adding a variant to
 //! [`DriverInner`] makes every match here non-exhaustive, and filling those arms in requires
@@ -512,6 +514,17 @@ impl IoDriver {
         PsyncDriver.names_one_entry(from.into(), to.into()).await
     }
 
+    /// The name of the file system on the volume that holds `path`, such as `NTFS` or `ReFS`,
+    /// read with `GetVolumePathNameW` and `GetVolumeInformationW`, which open no file.
+    ///
+    /// Takes the path by value so a caller building one for the call hands it over rather than
+    /// having it copied. Every backend runs this on the syscall pool, so it goes there directly,
+    /// as [`Self::names_one_entry`] does.
+    #[cfg(target_family = "windows")]
+    pub async fn filesystem_of(&self, path: impl Into<PathBuf>) -> std::io::Result<String> {
+        PsyncDriver.filesystem_of(path.into()).await
+    }
+
     /// `from` and `to` described as [`Self::symlink_stat`] describes them, neither followed, and
     /// whether the two are one entry, read in one job on the syscall pool, which takes both paths
     /// in one allocation. `to` is read first, and a path names nothing where its
@@ -857,10 +870,15 @@ impl IoDriver {
         check_whole_file_len(data.len())?;
         let path = path.as_ref().to_path_buf();
         match &*self.inner {
-            DriverInner::Psync(driver) => driver
-                .write_file_bytes(path, data, durable, false)
+            DriverInner::Psync(_) => {
+                PsyncDriver::write_file_bytes(
+                    path,
+                    data,
+                    durable,
+                    crate::unbuffered::write_file_queried,
+                )
                 .await
-                .map(|(metadata, _)| metadata),
+            }
             #[cfg(target_os = "linux")]
             DriverInner::Uring(driver) => driver.write_file_bytes(path, data, durable).await,
             #[cfg(target_family = "windows")]
@@ -887,9 +905,56 @@ impl IoDriver {
         durable: bool,
     ) -> std::io::Result<(std::fs::Metadata, bool)> {
         check_whole_file_len(data.len())?;
-        PsyncDriver
-            .write_file_bytes(path.as_ref().to_path_buf(), data, durable, true)
-            .await
+        PsyncDriver::write_file_bytes(
+            path.as_ref().to_path_buf(),
+            data,
+            durable,
+            crate::unbuffered::write_file_unbuffered_queried,
+        )
+        .await
+    }
+
+    /// Writes `data` as the entire contents of `path` as [`Self::write_file_bytes`] does, for a
+    /// volume that settles the time of a write when the handle closes, as `ReFS` does: on Windows
+    /// the file's time of last write is set on its handle in place of being read there, so the
+    /// answer holds the time the file keeps once closed. Elsewhere it answers what
+    /// [`Self::write_file_bytes`] reads.
+    ///
+    /// Every backend runs this on the syscall pool, so it goes there directly, as
+    /// [`Self::write_file_segments_atomic`] does.
+    pub async fn write_file_bytes_stamped(
+        &self,
+        path: impl AsRef<Path>,
+        data: Bytes,
+        durable: bool,
+    ) -> std::io::Result<crate::Stat> {
+        check_whole_file_len(data.len())?;
+        PsyncDriver::write_file_bytes(
+            path.as_ref().to_path_buf(),
+            data,
+            durable,
+            crate::unbuffered::write_file_stamped,
+        )
+        .await
+    }
+
+    /// Writes `data` as the entire contents of `path` as [`Self::write_file_bytes_unbuffered`]
+    /// does, with the time of last write set as [`Self::write_file_bytes_stamped`] sets it.
+    /// Answers what is known of the file and whether it was written unbuffered.
+    pub async fn write_file_bytes_unbuffered_stamped(
+        &self,
+        path: impl AsRef<Path>,
+        data: Bytes,
+        durable: bool,
+    ) -> std::io::Result<(crate::Stat, bool)> {
+        check_whole_file_len(data.len())?;
+        PsyncDriver::write_file_bytes(
+            path.as_ref().to_path_buf(),
+            data,
+            durable,
+            crate::unbuffered::write_file_unbuffered_stamped,
+        )
+        .await
     }
 
     pub(crate) async fn read_at_raw(

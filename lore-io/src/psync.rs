@@ -177,26 +177,17 @@ impl PsyncDriver {
             .await
     }
 
-    /// Writes `data` as the whole contents of `path` in one job: through the file cache, or
-    /// with `unbuffered` as [`crate::unbuffered::write_file`] writes it, answering whether it
-    /// wrote it unbuffered.
-    pub(crate) async fn write_file_bytes(
-        &self,
+    /// Submits a job to the pool that writes `data` as the whole contents of `path` with `write`,
+    /// one of the whole-file writes of [`crate::unbuffered`], and answers the pool's task, which
+    /// answers what `write` answers. The job is submitted at the call, before the task is first
+    /// polled.
+    pub(crate) fn write_file_bytes<T: Send + 'static>(
         path: PathBuf,
         data: Bytes,
         durable: bool,
-        unbuffered: bool,
-    ) -> std::io::Result<(std::fs::Metadata, bool)> {
-        SyscallPool::global()
-            .submit_write(move || {
-                if unbuffered {
-                    crate::unbuffered::write_file(&path, &data, durable)
-                } else {
-                    crate::unbuffered::write_file_cached(&path, &data, durable)
-                        .map(|metadata| (metadata, false))
-                }
-            })
-            .await
+        write: fn(&std::path::Path, &[u8], bool) -> std::io::Result<T>,
+    ) -> SyscallTask<std::io::Result<T>> {
+        SyscallPool::global().submit_write(move || write(&path, &data, durable))
     }
 
     pub(crate) async fn open_read_head(
@@ -357,6 +348,13 @@ impl PsyncDriver {
     pub(crate) async fn holds_name_exactly(&self, path: PathBuf) -> Option<bool> {
         SyscallPool::global()
             .submit_read(move || holds_name_exactly_impl(&path))
+            .await
+    }
+
+    #[cfg(target_family = "windows")]
+    pub(crate) async fn filesystem_of(&self, path: PathBuf) -> std::io::Result<String> {
+        SyscallPool::global()
+            .submit_read(move || crate::clone::filesystem_of(&path))
             .await
     }
 

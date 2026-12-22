@@ -278,7 +278,7 @@ pub(crate) async fn write_file(
         // Checked only here: the tracked destination is written through a filesystem
         // operation, which writes nothing in a dry run.
         if !execution_context().globals().dry_run() {
-            let written_metadata = immutable::read_into_file(
+            let written = immutable::read_into_file(
                 link_repository.clone(),
                 node.address,
                 destination.as_path(),
@@ -289,20 +289,20 @@ pub(crate) async fn write_file(
             .forward::<WriteError>("Failed to write file")?
             .1;
 
-            // Taken from the write where it captured one on the open handle. The multi-fragment
-            // path surfaces none, since the handle travels through the defragment pipeline, so
-            // that case is the one that still asks.
-            let metadata = match written_metadata {
-                Some(metadata) => metadata,
+            // Taken from the write where it answered one. The multi-fragment path answers none,
+            // since the handle travels through the defragment pipeline, so that case is the one
+            // that still asks.
+            let stat = match written {
+                Some(stat) => stat,
                 None => lore_io::IoDriver::global()
-                    .metadata(destination.as_path())
+                    .stat(destination.as_path())
                     .await
                     .internal("Failed to write file")?,
             };
 
             util::fs::metadata_set_executable(
                 destination.as_path(),
-                Some(&metadata),
+                Some(&stat),
                 node.mode & NodeFileMode::Executable == NodeFileMode::Executable,
             )
             .await;

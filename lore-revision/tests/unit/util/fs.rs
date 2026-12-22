@@ -750,11 +750,12 @@ async fn a_file_whose_user_bit_already_matches_is_left_as_it_is() {
                     .expect("set the file's mode");
                 let before = std::fs::metadata(&path).expect("stat the file");
                 wait_for_change_time_past(temp.path(), &before);
+                let stat = lore_io::Stat::from(&before);
 
                 set_executable(&path, None, true)
                     .await
                     .expect("set the bit");
-                set_executable(&path, Some(&before), true)
+                set_executable(&path, Some(&stat), true)
                     .await
                     .expect("set the bit");
                 let kept = std::fs::metadata(&path).expect("stat the file");
@@ -765,7 +766,7 @@ async fn a_file_whose_user_bit_already_matches_is_left_as_it_is() {
                     "a matching user bit leaves the file untouched"
                 );
 
-                set_executable(&path, Some(&before), false)
+                set_executable(&path, Some(&stat), false)
                     .await
                     .expect("clear the bit");
                 let changed = std::fs::metadata(&path).expect("stat the file");

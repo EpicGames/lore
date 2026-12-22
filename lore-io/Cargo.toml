@@ -46,6 +46,9 @@ windows-sys = { workspace = true, features = [
     # backend issues with it, the reparse-point controls the clone copies a link or junction
     # with, and the sparse and region controls of the hole calls.
     "Win32_System_Ioctl",
+    # `GetSystemTimeAsFileTime`, the clock the file system stamps writes with, which a whole-file
+    # write sets on a file it writes to a volume that settles that time when the handle closes.
+    "Win32_System_SystemInformation",
     # For IO_REPARSE_TAG_MOUNT_POINT, which tells a directory that a rename would move without
     # the files it leads to.
     "Win32_System_SystemServices",

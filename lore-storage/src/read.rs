@@ -1685,8 +1685,8 @@ impl Drop for TemporaryFile {
 /// starting at its first byte. `None` writes the whole content, which is what sizing the file
 /// to `size_content` used to mean.
 ///
-/// Returns the fragment header along with the file's metadata when the write
-/// path captures it on the open handle (single-fragment direct write). Callers
+/// Returns the fragment header along with what the write left at the file when the write
+/// answers it ([`write_all_to_file`], a single fragment's write). Callers
 /// that need a stat regardless of path can fall back to a separate metadata
 /// query when `None` is returned (the multi-fragment defragment path doesn't
 /// surface metadata yet — the file handle moves through the pipeline).
@@ -1702,7 +1702,7 @@ pub fn read_into_file(
     range: Option<Range<usize>>,
     options: ReadOptions,
     remote_session: Option<Arc<StorageSession>>,
-) -> impl Future<Output = Result<(Fragment, Option<std::fs::Metadata>), StorageError>> {
+) -> impl Future<Output = Result<(Fragment, Option<lore_io::Stat>), StorageError>> {
     async move {
         let _count_permit = file_count_limit_acquire()
             .await
@@ -1739,8 +1739,8 @@ pub fn read_into_file(
 /// [`read_into_file`] that follows the load, and the half [`read_resolved_into_file`] reaches
 /// through a resolve rather than through an address.
 ///
-/// A single fragment's payload is already in `buffer` and goes out in one whole-file write, whose
-/// open handle answers the metadata the caller gets back. A fragment list streams through the
+/// A single fragment's payload is already in `buffer` and goes out in one whole-file write, which
+/// answers what it left there ([`write_all_to_file`]). A fragment list streams through the
 /// defragment pipeline into a file emptied and sized to the range up front, so each leaf lands at
 /// its own offset and peak memory follows the leaf rather than the content — and no metadata comes
 /// back, because the handle moves into the pipeline. A hole is left unwritten, and every leaf is
@@ -1778,7 +1778,7 @@ fn write_root_to_file(
     range: Option<Range<usize>>,
     options: ReadOptions,
     remote_session: Option<Arc<StorageSession>>,
-) -> impl Future<Output = Result<Option<std::fs::Metadata>, StorageError>> {
+) -> impl Future<Output = Result<Option<lore_io::Stat>, StorageError>> {
     async move {
         if range
             .as_ref()
@@ -1950,14 +1950,7 @@ fn write_root_to_file(
             let mut create_parent = options.create_parent;
             let metadata = loop {
                 let directory_missing = {
-                    let err = match write_all_to_file(
-                        path,
-                        buffer.clone(),
-                        options.sync_data,
-                        options.writes_unbuffered(),
-                    )
-                    .await
-                    {
+                    let err = match write_all_to_file(path, buffer.clone(), options).await {
                         Ok(meta) => break meta,
                         Err(err) => err,
                     };
@@ -2079,51 +2072,71 @@ fn create_parent_directory(path: &Path) -> impl Future<Output = Result<(), Stora
     }
 }
 
-/// Writes `buffer` as the whole contents of `path` and returns the resulting metadata.
+/// Writes `buffer` as the whole contents of `path` and returns what the write left there.
 ///
-/// One driver dispatch covers open, write, optional sync and stat, so the caller needs no
-/// separate stat round-trip and the metadata comes off the open handle rather than from a second
-/// path resolve. The whole-file operation refuses anything above `lore_io::WHOLE_FILE_LIMIT`,
-/// which the content written here cannot reach: an unfragmented fragment's content is bounded by
-/// `FRAGMENT_SIZE_THRESHOLD`. With `unbuffered` the file is written past the file cache
-/// ([`lore_io::IoDriver::write_file_bytes_unbuffered`]).
-pub async fn write_all_to_file(
+/// One driver dispatch covers open, write, optional sync and the read of the file's state, or the
+/// set of its time, so the caller needs no separate stat round-trip and the answer comes off the
+/// open handle rather than from a second path resolve. The whole-file operation refuses anything
+/// above `lore_io::WHOLE_FILE_LIMIT`, which the content written here cannot reach: an unfragmented
+/// fragment's content is bounded by `FRAGMENT_SIZE_THRESHOLD`. `options` says how: synced with
+/// `sync_data`, past the file cache where it writes unbuffered
+/// ([`lore_io::IoDriver::write_file_bytes_unbuffered`]), and with the time of last write set on
+/// the handle where it stamps the written time ([`lore_io::IoDriver::write_file_bytes_stamped`]).
+///
+/// Not an `async fn`, which would hold the whole of `options` for the write rather than the three
+/// settings it reads.
+pub fn write_all_to_file(
     path: impl AsRef<Path>,
     buffer: Bytes,
-    sync_data: bool,
-    unbuffered: bool,
-) -> Result<std::fs::Metadata, std::io::Error> {
+    options: ReadOptions,
+) -> impl Future<Output = Result<lore_io::Stat, std::io::Error>> {
     let path = path.as_ref().to_path_buf();
-    let buffer_len = buffer.len();
+    let (unbuffered, stamped, sync_data) = (
+        options.writes_unbuffered(),
+        options.stamps_written_time(),
+        options.sync_data,
+    );
+    async move {
+        let buffer_len = buffer.len();
 
-    // Reissued while the open fails transiently: a reader of this path grants no write access
-    // for as long as it is open, so on Windows a write landing on a file being hashed or
-    // fragmented waits for that scan rather than failing the materialization.
-    let (metadata, written_unbuffered) = crate::fs_util::retry_transient(|| {
-        let path = path.clone();
-        let buffer = buffer.clone();
-        async move {
-            let driver = lore_io::IoDriver::global();
-            if unbuffered {
-                driver
-                    .write_file_bytes_unbuffered(path, buffer, sync_data)
-                    .await
-            } else {
-                driver
-                    .write_file_bytes(path, buffer, sync_data)
-                    .await
-                    .map(|metadata| (metadata, false))
+        // Reissued while the open fails transiently: a reader of this path grants no write access
+        // for as long as it is open, so on Windows a write landing on a file being hashed or
+        // fragmented waits for that scan rather than failing the materialization.
+        let (stat, written_unbuffered) = crate::fs_util::retry_transient(|| {
+            let path = path.clone();
+            let buffer = buffer.clone();
+            async move {
+                let driver = lore_io::IoDriver::global();
+                match (unbuffered, stamped) {
+                    (false, false) => driver
+                        .write_file_bytes(path, buffer, sync_data)
+                        .await
+                        .map(|metadata| (lore_io::Stat::from(&metadata), false)),
+                    (true, false) => driver
+                        .write_file_bytes_unbuffered(path, buffer, sync_data)
+                        .await
+                        .map(|(metadata, unbuffered)| (lore_io::Stat::from(&metadata), unbuffered)),
+                    (false, true) => driver
+                        .write_file_bytes_stamped(path, buffer, sync_data)
+                        .await
+                        .map(|stat| (stat, false)),
+                    (true, true) => {
+                        driver
+                            .write_file_bytes_unbuffered_stamped(path, buffer, sync_data)
+                            .await
+                    }
+                }
             }
+        })
+        .await?;
+        if unbuffered && !written_unbuffered {
+            log_unbuffered_fallback(&path, &"the volume refused it");
         }
-    })
-    .await?;
-    if unbuffered && !written_unbuffered {
-        log_unbuffered_fallback(&path, &"the volume refused it");
+
+        lore_base::lore_trace!("Wrote {} bytes to {}", buffer_len, path.display());
+
+        Ok(stat)
     }
-
-    lore_base::lore_trace!("Wrote {} bytes to {}", buffer_len, path.display());
-
-    Ok(metadata)
 }
 
 /// Logs that `path`, refused an unbuffered write for `reason`, is written through the file cache,

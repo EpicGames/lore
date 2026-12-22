@@ -3167,27 +3167,30 @@ def test_scan_answers_from_instance_records(new_lore_repo):
 @pytest.mark.smoke
 def test_clone_and_sync_record_times_in_the_instance(new_lore_repo):
     """A clone records the times of the files it writes in the new instance's records, and so
-    does a sync, so the scan after either hashes nothing.
+    does a sync, so the scan after either hashes nothing. The clone writes many files, so that a
+    record missing the time a volume gives a file as it closes, a clock tick later, shows in the
+    scan.
     """
     repo: Lore = new_lore_repo()
-    file_count = 8
-    write_random_files(repo, "cloned", file_count)
+    cloned_count = 300
+    changed_count = 8
+    write_random_files(repo, "cloned", cloned_count)
     repo.stage(scan=True, offline=True)
     repo.commit("Seed", offline=True)
     repo.push()
 
     clone = repo.clone()
     assert os.path.exists(os.path.join(clone.dot_path(), "records", "no-store"))
-    assert_scan_answers_from_records(clone, file_count)
+    assert_scan_answers_from_records(clone, cloned_count)
 
-    write_random_files(repo, "cloned", file_count)
-    write_random_files(repo, "synced", file_count)
+    write_random_files(repo, "cloned", changed_count)
+    write_random_files(repo, "synced", changed_count)
     repo.stage(scan=True, offline=True)
     repo.commit("Change", offline=True)
     repo.push()
 
     clone.sync()
-    assert_scan_answers_from_records(clone, 2 * file_count)
+    assert_scan_answers_from_records(clone, cloned_count + changed_count)
 
 
 @pytest.mark.own_vfs("copies an instance's directory, where a virtual clone keeps its .lore outside its mount")

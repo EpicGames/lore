@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Writes that bypass the file cache. On Windows they go through handles opened with
+//! Writes that bypass the file cache, and the whole-file writes the driver runs, past the file cache
+//! or through it. On Windows an unbuffered write goes through a handle opened with
 //! `FILE_FLAG_NO_BUFFERING`, from memory, offsets and lengths aligned to
 //! [`UNBUFFERED_ALIGNMENT`](crate::UNBUFFERED_ALIGNMENT), so the data goes to the device during the
 //! write and the file holds no cache pages afterwards. Elsewhere the same calls write through the
@@ -59,31 +60,33 @@ pub(crate) fn open_flags(options: &crate::OpenOptions) -> u32 {
 }
 
 /// Writes `data` as the whole contents of `path`, created or truncated, with `durable` syncs it,
-/// and answers its metadata, as the cached whole-file write does, and whether it wrote it
-/// unbuffered. On Windows the file is opened unbuffered, `data` is copied into this thread's
-/// aligned buffer ([`write_padded_at`]) and written with its padding in one write, and the end of
-/// the file is then set to the length of `data`. A refused open or write ([`unbuffered_refused`])
-/// is counted ([`unbuffered_fallbacks`]) and the file written through the file cache, as it is
-/// elsewhere.
-pub(crate) fn write_file(
+/// and answers what `written` answers for the file before its handle closes, as the cached
+/// whole-file write does, and whether it wrote it unbuffered. On Windows the file is opened
+/// unbuffered, `data` is copied into this thread's aligned buffer ([`write_padded_at`]) and written
+/// with its padding in one write, and the end of the file is then set to the length of `data`. A
+/// refused open or write ([`unbuffered_refused`]) is counted ([`unbuffered_fallbacks`]) and the file
+/// written through the file cache, as it is elsewhere.
+pub(crate) fn write_file<T>(
     path: &Path,
     data: &[u8],
     durable: bool,
-) -> std::io::Result<(std::fs::Metadata, bool)> {
+    written: impl Fn(&std::fs::File, u64) -> std::io::Result<T>,
+) -> std::io::Result<(T, bool)> {
     #[cfg(target_family = "windows")]
-    match write_file_unbuffered(path, data, durable) {
+    match write_file_unbuffered(path, data, durable, &written) {
         Err(err) if unbuffered_refused(&err) => record_unbuffered_fallback(),
-        written => return written.map(|metadata| (metadata, true)),
+        answered => return answered.map(|answer| (answer, true)),
     }
-    write_file_cached(path, data, durable).map(|metadata| (metadata, false))
+    write_file_cached(path, data, durable, written).map(|answer| (answer, false))
 }
 
 /// Writes `data` as the whole contents of `path` through the file cache. See [`write_file`].
-pub(crate) fn write_file_cached(
+pub(crate) fn write_file_cached<T>(
     path: &Path,
     data: &[u8],
     durable: bool,
-) -> std::io::Result<std::fs::Metadata> {
+    written: impl Fn(&std::fs::File, u64) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     use std::io::Write;
 
     let mut file = crate::file::OpenOptions::new()
@@ -97,15 +100,107 @@ pub(crate) fn write_file_cached(
     if durable {
         file.sync_data()?;
     }
-    file.metadata()
+    written(&file, data.len() as u64)
 }
 
-#[cfg(target_family = "windows")]
-fn write_file_unbuffered(
+/// Writes `data` as the whole contents of `path` through the file cache, and answers its metadata
+/// read on the open handle: [`crate::IoDriver::write_file_bytes`] on every backend.
+pub(crate) fn write_file_queried(
     path: &Path,
     data: &[u8],
     durable: bool,
 ) -> std::io::Result<std::fs::Metadata> {
+    write_file_cached(path, data, durable, queried)
+}
+
+/// Writes `data` as the whole contents of `path` as [`write_file`] does, and answers its metadata
+/// read on the open handle: [`crate::IoDriver::write_file_bytes_unbuffered`].
+pub(crate) fn write_file_unbuffered_queried(
+    path: &Path,
+    data: &[u8],
+    durable: bool,
+) -> std::io::Result<(std::fs::Metadata, bool)> {
+    write_file(path, data, durable, queried)
+}
+
+/// Writes `data` as the whole contents of `path` through the file cache, and answers what
+/// [`stamped`] answers: [`crate::IoDriver::write_file_bytes_stamped`].
+pub(crate) fn write_file_stamped(
+    path: &Path,
+    data: &[u8],
+    durable: bool,
+) -> std::io::Result<crate::Stat> {
+    write_file_cached(path, data, durable, stamped)
+}
+
+/// Writes `data` as the whole contents of `path` as [`write_file`] does, and answers what
+/// [`stamped`] answers: [`crate::IoDriver::write_file_bytes_unbuffered_stamped`].
+pub(crate) fn write_file_unbuffered_stamped(
+    path: &Path,
+    data: &[u8],
+    durable: bool,
+) -> std::io::Result<(crate::Stat, bool)> {
+    write_file(path, data, durable, stamped)
+}
+
+/// The metadata of the file a whole-file write wrote, read on its open handle.
+pub(crate) fn queried(file: &std::fs::File, _len: u64) -> std::io::Result<std::fs::Metadata> {
+    file.metadata()
+}
+
+/// What is known of the file a whole-file write wrote, `len` bytes long, on a volume that settles
+/// the time of a write when the handle closes, as `ReFS` does, where a time read on the open handle
+/// can differ from the one the file keeps. On Windows its time of last write is set on the handle
+/// ([`stamp`]) in place of reading it there, and the file keeps that time once closed. A volume that
+/// refuses the time has it read on the handle instead. The set follows a durable write's sync, so
+/// after a power loss the file can carry another time, which costs a later scan a hash of it.
+/// Elsewhere what [`queried`] reads.
+pub(crate) fn stamped(file: &std::fs::File, len: u64) -> std::io::Result<crate::Stat> {
+    #[cfg(target_family = "windows")]
+    if let Some(stat) = stamp(file, len) {
+        return Ok(stat);
+    }
+    #[cfg(not(target_family = "windows"))]
+    let _ = len;
+    file.metadata().map(|metadata| crate::Stat::from(&metadata))
+}
+
+/// Sets the time of last write of `file`, `len` bytes long, on its handle to the system clock the
+/// file system stamps writes with, and answers what is then known of it without a query. That
+/// coarse clock, rather than the precise one, gives the file the time the file system would have
+/// given it, on the scale of the times it gives later writes. `None` where the volume refuses the
+/// time, or where `SystemTime` cannot hold the clock's time.
+#[cfg(target_family = "windows")]
+fn stamp(file: &std::fs::File, len: u64) -> Option<crate::Stat> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+
+    let mut now = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `now` is writable for the time the call fills in.
+    unsafe { GetSystemTimeAsFileTime(&raw mut now) };
+    let modified = crate::stat::system_time(
+        (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime),
+    )?;
+    file.set_modified(modified).ok()?;
+    Some(crate::Stat {
+        kind: crate::StatKind::File,
+        len,
+        modified: Some(modified),
+        mode: None,
+        reparse_point: false,
+    })
+}
+
+#[cfg(target_family = "windows")]
+fn write_file_unbuffered<T>(
+    path: &Path,
+    data: &[u8],
+    durable: bool,
+    written: impl Fn(&std::fs::File, u64) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     #[cfg(feature = "test-util")]
     test_util::refuse(path, test_util::Refusal::Open)?;
     let file = crate::file::OpenOptions::new()
@@ -127,7 +222,7 @@ fn write_file_unbuffered(
     if durable {
         file.sync_data()?;
     }
-    file.metadata()
+    written(&file, data.len() as u64)
 }
 
 /// The largest write [`write_padded_at`] makes from the aligned buffer a pool thread keeps between

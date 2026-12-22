@@ -643,10 +643,11 @@ impl InstanceOperation for OsOperation {
         }
     }
 
-    /// Takes the mode for the executable bit from the metadata the write captured, or from a
-    /// stat by path where the write captured none, and stats the file by path for the
-    /// [`FileInfo`] it answers: the write takes its metadata on the open handle, and a
-    /// filesystem that settles the stamp at close gives the file a later time.
+    /// Takes the mode for the executable bit from what the write answered, or from a stat by
+    /// path where the write answered nothing, and stats the file by path for the [`FileInfo`] it
+    /// answers: the write reads the time on the open handle unless it stamps it
+    /// ([`lore_storage::ReadOptions::stamps_written_time`]), and a filesystem that settles the
+    /// time at close can give a file whose time the write read a later one.
     ///
     /// The directory above the file is created where the write finds it missing, so a file
     /// written into a directory that is there costs no call on that directory.
@@ -679,7 +680,7 @@ impl InstanceOperation for OsOperation {
         let options = immutable::read_options_from_repository(&repository);
         let (fragment, metadata) =
             write_addressed_content(repository, address, &path, options).await?;
-        Ok((fragment, metadata.as_ref().map(FileInfo::from_metadata)))
+        Ok((fragment, metadata.as_ref().map(FileInfo::from_stat)))
     }
 
     async fn copy_file(
@@ -905,7 +906,7 @@ fn write_addressed_content(
     address: Address,
     path: &Path,
     options: lore_storage::ReadOptions,
-) -> impl Future<Output = Result<(Fragment, Option<std::fs::Metadata>), FsError>> {
+) -> impl Future<Output = Result<(Fragment, Option<lore_io::Stat>), FsError>> {
     immutable::read_into_file(repository, address, path, None, options)
         .map(|written| written.forward_any::<FsError>("Failed to read file"))
 }

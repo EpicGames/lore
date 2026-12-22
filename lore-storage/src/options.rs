@@ -228,6 +228,12 @@ pub struct ReadOptions {
     /// read ([`resume_write`](Self::resume_write)) writes its temporary file sparse whatever this
     /// says.
     pub sparse_write: bool,
+    /// Write a file of one fragment as [`lore_io::IoDriver::write_file_bytes_stamped`] or
+    /// [`lore_io::IoDriver::write_file_bytes_unbuffered_stamped`] writes it, which set its time of
+    /// last write on the handle in place of reading it there, for a working tree on a volume that
+    /// settles that time when the handle closes, as `ReFS` does ([`Self::stamps_written_time`])
+    #[cfg(target_family = "windows")]
+    pub stamp_written_time: bool,
     /// Resume a file read from what its file already holds. A read through a temporary file of a
     /// range of at least [`RESUME_WRITE_MIN_LEN`] keeps it when the read fails or stops, and resumes
     /// from a temporary file that a read of the same content and range left at the same path; any
@@ -277,6 +283,8 @@ impl Default for ReadOptions {
             direct_write: false,
             write_in_place: false,
             sparse_write: false,
+            #[cfg(target_family = "windows")]
+            stamp_written_time: false,
             resume_write: false,
             resume_held: false,
             sync_data: false,
@@ -295,6 +303,19 @@ impl ReadOptions {
     /// [`crate::defragment::open_file_write`] describes.
     pub fn writes_unbuffered(&self) -> bool {
         cfg!(target_family = "windows") && self.direct_write && !self.sparse_write
+    }
+
+    /// Whether a read into a file sets the time of last write of a file of one fragment on its
+    /// handle: `stamp_written_time` on Windows, and never elsewhere, where no volume asks for it.
+    pub fn stamps_written_time(&self) -> bool {
+        #[cfg(target_family = "windows")]
+        {
+            self.stamp_written_time
+        }
+        #[cfg(not(target_family = "windows"))]
+        {
+            false
+        }
     }
 
     /// Whether a read into a file writes a fragment list at its own path, with no temporary file:

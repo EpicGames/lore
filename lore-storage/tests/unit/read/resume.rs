@@ -208,7 +208,7 @@ async fn read_resuming(
     address: Address,
     target: &Path,
     range: Option<Range<usize>>,
-) -> Result<(Fragment, Option<std::fs::Metadata>), StorageError> {
+) -> Result<(Fragment, Option<lore_io::Stat>), StorageError> {
     read_into_file(
         store,
         partition(),

@@ -5,6 +5,7 @@ use lore_base::test_util::TempDir;
 use lore_io::AlignedBuf;
 use lore_io::IoDriver;
 use lore_io::OpenOptions;
+use lore_io::StatKind;
 use lore_io::UNBUFFERED_ALIGNMENT;
 use lore_io::unbuffered::test_util::Refusal;
 use lore_io::unbuffered::test_util::refuse_unbuffered;
@@ -108,6 +109,60 @@ async fn a_refused_unbuffered_whole_file_write_goes_through_the_file_cache() {
             assert!(unbuffered_fallbacks() > before, "{name}");
         }
     }
+}
+
+/// A whole-file write that sets the time of last write on its handle, through the file cache or
+/// unbuffered, holds exactly its content and answers what a stat by path and a listing of its
+/// directory read of the file once it is closed: its kind, its length and the time it keeps.
+#[tokio::test]
+async fn a_stamped_whole_file_write_answers_what_the_closed_file_holds() {
+    let dir = TempDir::new("lore-io-stamped-whole-");
+    let mut answered = std::collections::HashMap::new();
+    for len in LENGTHS {
+        let content = pattern(len);
+        let cached = dir.child(&format!("cached-{len}"));
+        let stat = IoDriver::global()
+            .write_file_bytes_stamped(&cached, Bytes::from(content.clone()), false)
+            .await
+            .expect("write the file through the file cache");
+        answered.insert(format!("cached-{len}"), (cached, stat, content.clone()));
+        let unbuffered = dir.child(&format!("unbuffered-{len}"));
+        let (stat, written_unbuffered) = IoDriver::global()
+            .write_file_bytes_unbuffered_stamped(&unbuffered, Bytes::from(content.clone()), true)
+            .await
+            .expect("write the file unbuffered");
+        assert_eq!(written_unbuffered, cfg!(target_family = "windows"), "{len}");
+        answered.insert(format!("unbuffered-{len}"), (unbuffered, stat, content));
+    }
+
+    for (name, (path, stat, content)) in &answered {
+        assert_eq!(stat.kind, StatKind::File, "{name}");
+        assert_eq!(stat.len, content.len() as u64, "{name}");
+        let by_path = IoDriver::global()
+            .stat(path)
+            .await
+            .expect("stat the file by path");
+        assert_eq!(*stat, by_path, "{name}");
+        assert_eq!(&std::fs::read(path).expect("read back"), content, "{name}");
+    }
+    let mut listing = IoDriver::global()
+        .read_dir(dir.path())
+        .await
+        .expect("list the directory");
+    let mut listed = 0;
+    while let Some(entry) = listing.next().await {
+        let entry = entry.expect("read the listing");
+        let name = entry.file_name.to_string_lossy().into_owned();
+        let (_, stat, _) = &answered[&name];
+        let held = entry.metadata.expect("the listing describes the file");
+        assert_eq!(
+            (held.len, held.modified),
+            (stat.len, stat.modified),
+            "{name}"
+        );
+        listed += 1;
+    }
+    assert_eq!(listed, answered.len());
 }
 
 /// A file opened unbuffered takes aligned writes of padded buffers, and its end set to the
