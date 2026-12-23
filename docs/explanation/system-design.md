@@ -680,6 +680,61 @@ older version has written. Data committed to a Lore repository today remains rea
 future Lore release - the format may grow with new fields, opcodes, or compression options, but old
 payloads stay intelligible to new code. Data written into Lore does not age out.
 
+#### 6.8 Cancellation
+
+A host that embeds Lore needs to stop a call it started, such as a sync the user abandons, and keep
+working in the same process. Every call, synchronous or asynchronous, takes a *cancel token* the
+same way: the caller passes the token with the call and cancels the token from any thread. One token
+can cover several calls, such as the calls of one job. A token stays canceled, so a call that starts
+with a canceled token completes at once as canceled, unless it's one of the calls below that ignore
+a cancel.
+
+**A cancel is a request.** The library never abandons a call midway. A canceled call stops at the
+next point the library has chosen as safe, lets the work in flight finish, and runs the steps that
+leave the instance consistent. How long a cancel takes depends on that work, not on the work left.
+It then ends as every call ends: its `COMPLETE` event reports it as canceled, and `END` follows as
+its last event. A call that finished first, or was past its last point to stop, reports its normal
+status. So *canceled* always means the operation didn't run to its end. Stopping this way keeps
+`COMPLETE` meaning for a canceled call what it means for any other: the call's own work has ended,
+and the caller can reuse the memory it lent the call. A call that sets up a notification
+subscription is the exception: notifications keep arriving after its `COMPLETE`, and its callback
+stays in use until `END`.
+
+**A cancel leaves what a crash leaves.** On disk and on the remote, a canceled call gives the
+guarantee Lore gives when a process dies partway through an operation (§16): the stores are intact,
+and the records Lore keeps for an instance are consistent. Records that belong together, such as
+those that publish a commit, are written in one indivisible step. A cancel waits for a step that has
+started. Within the process, the next call finds what a new process started at that point would
+find.
+
+A call that stops at a cancel has one of three outcomes. A read-only query or read has *no effect* a
+later call can observe. A call that changes the working tree, the instance or a store can stop
+*partway*: a canceled sync can leave a working tree that holds files of both revisions. A batch
+call, such as a storage call, is *partial and reported*: its per-item events report each item's
+outcome. Lore doesn't finish a canceled call for the caller, and doesn't undo it. A working tree
+can't be rolled back the way a database rolls back a transaction, and a crash or a failed call can
+already leave every state a cancel leaves.
+
+**The server never sees a cancel.** If a cancel comes before a call sends a request that changes the
+remote, the call stops without sending it. Once the request is sent, the call waits for the answer
+and records it, so a cancel never loses an answer that arrives. A call can stop between two such
+requests, except where they belong together and run as one indivisible step.
+
+**Some calls ignore a cancel.** A short, bounded call that would leave something worse if stopped
+partway runs to its end whatever its token says. The call that closes a handle is one. So a host can
+make its cleanup calls with the token of the job it canceled.
+
+**A relayed call is canceled through the service.** A call that the Lore *service process*, the
+long-running `lore` process that carries out calls for the other processes on a machine, runs for a
+client is canceled the same way. The client passes the cancel on to the service, which cancels the
+call there, and the call's remaining events travel back to the client as before. The client
+completes the call only when the service has.
+
+**Shutdown stops calls the same way.** `lore_shutdown` has the library refuse new calls from the
+moment it starts. It cancels every running call and ends every notification subscription, then waits
+a bounded time for all the calls to end. Where a call is still running at the bound, shutdown
+doesn't end the library and says so, and the caller can call it again.
+
 ### 7. Content-Addressed Immutable Storage
 
 The immutable store is the foundation that everything else in Lore is built on.
@@ -1135,9 +1190,6 @@ mostly unchanged trees on a new base rewrites very little storage; only the pare
 change. Third, the branch's latest-pointer advance is atomic: a long-running rebase produces all
 its revisions in the immutable store first and flips the latest pointer in a single conditional
 put at the end.
-
-Not all of these operations are fully implemented in the canonical implementation today; the
-data model supports each of them, but some are still on the roadmap.
 
 ### 11. Metadata
 
