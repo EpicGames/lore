@@ -10,11 +10,16 @@
 //! fail with `WriteRequired`.
 use std::sync::Arc;
 
+use lore_base::error::NoRemote;
+use lore_revision::lore::RepositoryId;
 use lore_revision::repository::LockSharing;
+use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::repository::get_or_create_repository_lock;
+use lore_revision::test_util::context_built;
 use lore_storage::local::store_lock::StoreHold;
+use lore_transport::ProtocolError;
 
 use crate::helper::default_repository_creation_args;
 
@@ -117,6 +122,72 @@ async fn a_context_without_command_locks_holds_no_repository_lock() {
     .expect("a later command takes the lock while the copy lives")
     .expect("the repository lock is taken again");
     drop(unlocked);
+}
+
+/// A context for the repository a layer or a link mounts holds a write token of the same authority
+/// where the context it is built from holds one, and holds none where that context holds none.
+/// Each is checked from a parent whose remote is settled and from one whose connect has not run,
+/// the two ways [`RepositoryContext::to_layer_context`] and [`RepositoryContext::to_link_context`]
+/// build it.
+#[tokio::test]
+async fn a_layer_or_link_context_holds_a_write_token_where_the_context_it_is_built_from_does() {
+    let temp_dir = lore_base::test_util::TempDir::new("lore-write-token-mounted-");
+    let token = RepositoryWriteToken::acquire(&temp_dir).await;
+    let pending = || {
+        RemoteState::Pending(futures::FutureExt::shared(futures::FutureExt::boxed(
+            async { Err(ProtocolError::from(NoRemote)) },
+        )))
+    };
+    let parents = [
+        (
+            "settled, writable",
+            true,
+            context_built(RemoteState::Offline, |context| {
+                context.with_write_token(token.share())
+            })
+            .await,
+        ),
+        (
+            "connecting, writable",
+            true,
+            context_built(pending(), |context| context.with_write_token(token.share())).await,
+        ),
+        (
+            "settled, read-only",
+            false,
+            context_built(RemoteState::Offline, |context| context).await,
+        ),
+        (
+            "connecting, read-only",
+            false,
+            context_built(pending(), |context| context).await,
+        ),
+    ];
+    let mounted = RepositoryId::from(uuid::Uuid::now_v7());
+
+    for (parent_kind, writable, parent) in parents {
+        assert_eq!(
+            parent.try_write_token().is_some(),
+            writable,
+            "a {parent_kind} parent"
+        );
+        let layer = parent.to_layer_context(mounted).await;
+        let link = parent.to_link_context(mounted).await;
+        for (child_kind, child) in [("layer", &layer), ("link", &link)] {
+            let held = child.try_write_token();
+            if writable {
+                assert!(
+                    held.is_some_and(|held| held.is_same_authority(&token)),
+                    "the {child_kind} context of a {parent_kind} parent"
+                );
+            } else {
+                assert!(
+                    held.is_none(),
+                    "the {child_kind} context of a {parent_kind} parent"
+                );
+            }
+        }
+    }
 }
 
 /// Trying for the write token takes nothing while another command holds it, and takes it once

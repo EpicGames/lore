@@ -21,9 +21,9 @@ use crate::change::NodeChange;
 use crate::errors::*;
 use crate::event;
 use crate::filter::FilterMode;
-use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize::VerifiedChanges;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreNodeStagedAction;
@@ -2934,7 +2934,13 @@ pub async fn propagate_link_levels(
             .forward::<LinkError>("Failed to serialize linked state")?;
 
         if i == 0 && matches!(realize, LinkPinRealize::WorkingTree) {
-            Box::pin(stage_level_pin(level, &child_repository, new_signature)).await?;
+            Box::pin(stage_level_pin(
+                level,
+                &child_repository,
+                token,
+                new_signature,
+            ))
+            .await?;
             continue;
         }
         repin_link_node(
@@ -2956,12 +2962,13 @@ pub async fn propagate_link_levels(
     drain_promoted_moves(top_repository, top_state).await
 }
 
-/// Stages `new_signature` as the pin of `level`'s link, a link of the instance's own repository,
-/// realizing the change at its mount. Boxed by its caller, which takes it only for a merge or its
-/// abort.
+/// Stages `new_signature` as the pin of `level`'s link in the instance's own repository.
+/// It uses `token`, that repository's write token, to realize the change at the link's mount.
+/// The caller boxes it and takes it only for a merge or its abort.
 async fn stage_level_pin(
     level: &LinkChainLevel,
     child_repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     new_signature: Hash,
 ) -> Result<(), LinkError> {
     let repository = &level.repository;
@@ -2988,7 +2995,7 @@ async fn stage_level_pin(
         new_signature,
         level.stored_branch,
         LinkMountSource::SamePath,
-        LinkPinRealize::WorkingTree,
+        LinkPinWrite::WorkingTree(token),
     )
     .await
     .map(drop)
@@ -3354,6 +3361,7 @@ async fn unstages_settled_mount(
 /// `link_state` mounted there. `paths` are below the mount.
 pub async fn restore_link_paths_from_state(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     link_context: Arc<RepositoryContext>,
     link_path: RelativePath,
     link_state: Arc<State>,
@@ -3364,7 +3372,7 @@ pub async fn restore_link_paths_from_state(
         return Ok(());
     }
 
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(&repository, token, async |operation| {
         for link_relative in paths {
             let mount_path = link_path.join(link_relative.as_str());
             sync::unlink_merge_artifacts(&operation, &mount_path).await;
@@ -3784,33 +3792,35 @@ struct LinkPinDiff {
 /// [`realize_link_pin_change_in_operation`] instead.
 pub async fn realize_link_pin_change(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     link_context: Arc<RepositoryContext>,
     pin_change: LinkPinRealizeTarget,
 ) -> Result<(), LinkError> {
     if repository.file_system().holds_state() {
-        return with_operation(repository.file_system(), async |operation| {
+        return with_write_operation(&repository, token, async |operation| {
             serve_link_pin(&operation, &link_context, pin_change).await
         })
         .await;
     }
     let pin = ResolvedLinkPin::resolve(&link_context, pin_change).await?;
-    realize_resolved_link_pin(repository, link_context, &pin).await
+    realize_resolved_link_pin(repository, token, link_context, &pin).await
 }
 
 /// [`realize_link_pin_change`] for a pin already read against both revisions.
 pub(crate) async fn realize_resolved_link_pin(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     link_context: Arc<RepositoryContext>,
     pin: &ResolvedLinkPin,
 ) -> Result<(), LinkError> {
     if repository.file_system().holds_state() {
-        return with_operation(repository.file_system(), async |operation| {
+        return with_write_operation(&repository, token, async |operation| {
             serve_resolved_link_pin(&operation, pin).await
         })
         .await;
     }
     let diff = link_pin_diff(&link_context, pin).await?;
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(&repository.clone(), token, async |operation| {
         realize_link_pin_diff(
             &operation,
             repository,
@@ -4725,11 +4735,39 @@ pub async fn update_link_pin_by_path(
 }
 
 /// Whether a pin change also updates the working tree at the mount path.
+///
+/// A function that holds the write token takes or stores this choice. A function with no token of
+/// its own takes [`LinkPinWrite`] instead. A token holder that has this choice as a value passes it
+/// to such a function with [`Self::with_token`].
 #[derive(Clone, Copy)]
 pub enum LinkPinRealize {
     /// Realize the content delta on disk.
     WorkingTree,
     /// Leave the working tree alone.
+    StateOnly,
+}
+
+impl LinkPinRealize {
+    /// Pairs this choice with `token`, the write token for the repository whose working tree
+    /// [`Self::WorkingTree`] changes.
+    pub fn with_token(self, token: &RepositoryWriteToken) -> LinkPinWrite<'_> {
+        match self {
+            Self::WorkingTree => LinkPinWrite::WorkingTree(token),
+            Self::StateOnly => LinkPinWrite::StateOnly,
+        }
+    }
+}
+
+/// [`LinkPinRealize`] with the write token needed to realize a pin in the working tree.
+///
+/// A function that holds no write token of its own takes this form. This lets it change the
+/// working tree only with the token its caller provides.
+#[derive(Clone, Copy)]
+pub enum LinkPinWrite<'a> {
+    /// Realize the content delta on disk, under the write token of the repository whose working
+    /// tree it changes.
+    WorkingTree(&'a RepositoryWriteToken),
+    /// Do not change the working tree.
     StateOnly,
 }
 
@@ -4749,19 +4787,24 @@ pub async fn stage_link_pin(
     new_signature: Hash,
     new_branch: BranchId,
     mount_source: LinkMountSource,
-    realize: LinkPinRealize,
+    realize: LinkPinWrite<'_>,
 ) -> Result<NodeID, LinkError> {
     // Only the working tree honours the view; the staged state takes the pin wherever the link
     // stands.
     let in_view = !repository
         .filter
         .excludes_tree(&link_path, true, FilterMode::View);
-    let realize_here = in_view
-        && matches!(realize, LinkPinRealize::WorkingTree)
-        && can_read(&repository, link_context.id);
+    let realize_token = match realize {
+        LinkPinWrite::WorkingTree(token) if in_view && can_read(&repository, link_context.id) => {
+            Some(token)
+        }
+        LinkPinWrite::WorkingTree(_) | LinkPinWrite::StateOnly => None,
+    };
     let node_target = match mount_source {
-        LinkMountSource::Node(node) if !realize_here => node,
-        LinkMountSource::SamePath if !realize_here && link_node.mounts_root() => ROOT_NODE,
+        LinkMountSource::Node(node) if realize_token.is_none() => node,
+        LinkMountSource::SamePath if realize_token.is_none() && link_node.mounts_root() => {
+            ROOT_NODE
+        }
         mount_source => {
             let pin = ResolvedLinkPin::resolve(
                 link_context,
@@ -4774,8 +4817,9 @@ pub async fn stage_link_pin(
                 },
             )
             .await?;
-            if realize_here {
-                realize_resolved_link_pin(repository.clone(), link_context.clone(), &pin).await?;
+            if let Some(token) = realize_token {
+                realize_resolved_link_pin(repository.clone(), token, link_context.clone(), &pin)
+                    .await?;
             }
             pin.node_target
         }
@@ -5887,7 +5931,7 @@ pub async fn apply_link_pins(
     repository: Arc<RepositoryContext>,
     state_staged: &Arc<State>,
     planned: Vec<PlannedLinkPin>,
-    realize: LinkPinRealize,
+    realize: LinkPinWrite<'_>,
 ) -> Result<Vec<CarriedLinkPin>, LinkError> {
     let mut carried = Vec::new();
     for planned_pin in planned {
@@ -5975,7 +6019,7 @@ pub async fn apply_resolved_link_pin(
     link_path: &str,
     chosen: LinkReference,
     chosen_mount: NodeID,
-    realize: LinkPinRealize,
+    realize: LinkPinWrite<'_>,
 ) -> Result<(), LinkError> {
     let resolved = resolve_link_at_path(state_staged, repository.clone(), link_path).await?;
     let current = resolved
@@ -6009,7 +6053,7 @@ pub async fn stage_link_row(
     current: &LinkReference,
     chosen: &LinkReference,
     mount_source: LinkMountSource,
-    realize: LinkPinRealize,
+    realize: LinkPinWrite<'_>,
 ) -> Result<NodeID, LinkError> {
     if current.stores_same(chosen)
         && matches!(mount_source, LinkMountSource::Node(mount) if mount == link_node.child)
@@ -6055,7 +6099,7 @@ pub async fn merge_link_pins(
     staged_branch: BranchId,
     state_incoming: &Arc<State>,
     resolution: LinkPinResolution,
-    realize: LinkPinRealize,
+    realize: LinkPinWrite<'_>,
     skip_nodes: &[NodeID],
 ) -> Result<Vec<CarriedLinkPin>, LinkError> {
     let classification = classify_link_pins(

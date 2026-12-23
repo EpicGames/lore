@@ -12,6 +12,7 @@ use crate::change::NodeChange;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::immutable;
 use crate::immutable::ImmutableError;
 use crate::infer::infer_is_diffable;

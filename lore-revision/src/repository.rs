@@ -5707,6 +5707,7 @@ async fn layer_branch_switch(
             let modified_times = match Box::pin(layer::sync(
                 layer_repository.clone(),
                 layer_repository.clone(),
+                token,
                 layer_current,
                 layer_target,
                 mount_path.clone(),

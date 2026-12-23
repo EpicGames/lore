@@ -45,6 +45,8 @@ use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::HoldOptions;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::begin_write_operation;
 use crate::fs::filesystem_provider::match_node_executable;
 use crate::fs::filesystem_provider::set_file_to_node;
 use crate::fs::hold;
@@ -1345,6 +1347,8 @@ pub async fn clone(
     // keeps the per-path write mutex held end-to-end without re-acquiring it
     // — a re-acquire attempt would deadlock, since the guard is non-reentrant.
     let write_token = unless_cancelled(RepositoryWriteToken::acquire(path)).await?;
+    // The working tree's write operation takes this share, as `write_token` moves into the setup.
+    let clone_token = write_token.share();
 
     let repository_id = repository_data.id;
     let no_tracking = options.no_tracking;
@@ -1427,6 +1431,7 @@ pub async fn clone(
     let held = repository.clone();
     let result = clone_into(
         repository,
+        &clone_token,
         remote,
         default_branch_id,
         prefetch_result,
@@ -1530,6 +1535,7 @@ async fn clone_writing_held_back(
 #[allow(clippy::too_many_arguments)]
 async fn clone_into(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     remote: Arc<lore_transport::Connection>,
     default_branch: crate::lore::BranchId,
     prefetched_branch: Result<Option<branch::BranchStatus>, CloneError>,
@@ -1635,9 +1641,7 @@ async fn clone_into(
 
     let stats = Arc::new(CloneStats::default());
 
-    let begun = repository
-        .file_system()
-        .begin_operation()
+    let begun = begin_write_operation::<CloneError>(&repository, token)
         .await
         .forward::<CloneError>("Starting the file operation of cloning");
     let operation = match begun {

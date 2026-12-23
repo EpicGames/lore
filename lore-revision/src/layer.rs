@@ -18,7 +18,8 @@ use crate::find;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreString;
 use crate::link;
 use crate::lore::BranchId;
@@ -493,7 +494,7 @@ pub async fn add(
     // The mount directory and the files cloned under it are in the same filesystem, so one
     // operation covers both, and the layer is saved before it finalizes: an SWFS instance serves
     // layers from the configuration it finds then (ADR-00042).
-    with_operation::<_, LayerError, _>(layer_repository.file_system(), async |operation| {
+    with_write_operation::<_, LayerError, _>(&layer_repository, token, async |operation| {
         operation
             .create_dir_all(&mount_path)
             .await
@@ -653,7 +654,7 @@ pub async fn remove(
     // The walk reads the same files the removal then deletes, so one operation covers both, and
     // the layer is taken out of the configuration before it finalizes: an SWFS instance serves
     // layers from the configuration it finds then (ADR-00042).
-    with_operation(repository.file_system(), async |operation| {
+    with_write_operation(&repository, token, async |operation| {
         walk_layer_subtree(
             &operation,
             layer_repository.clone(),
@@ -943,17 +944,18 @@ pub fn list_staged_boxed(
 ///
 /// `repository_current` is the layer context the mount stands under, which is `repository_target`
 /// itself for a sync carrying the mount between revisions under one view.
+#[allow(clippy::too_many_arguments)]
 pub async fn sync(
     repository_current: Arc<RepositoryContext>,
     repository_target: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     state_current: Arc<State>,
     state_target: Arc<State>,
     mount_path: RelativePath,
     source_path: RelativePath,
     options: SyncOptions,
 ) -> Result<RecordedModifiedTimes, LayerError> {
-    let filesystem = repository_target.file_system();
-    with_operation(filesystem, async |operation| {
+    with_write_operation(&repository_target.clone(), token, async |operation| {
         sync_in_operation(
             operation.clone(),
             repository_current,
@@ -1029,7 +1031,7 @@ pub(crate) async fn sync_in_operation(
             state_target.revision_number()
         );
         let mut changes = state::diff_filesystem_subtree(
-            &operation,
+            operation.read_operation(),
             NodeMapping {
                 repository: target.mapping.repository,
                 state: target.mapping.state,

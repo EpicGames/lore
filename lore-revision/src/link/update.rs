@@ -11,7 +11,7 @@ use crate::errors::LinkNotFound;
 use crate::event;
 use crate::find;
 use crate::find::HistoryPosition;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreFileAction;
 use crate::link;
 use crate::link::LoreLinkChangeEventData;
@@ -223,7 +223,7 @@ pub(crate) async fn update(
 
     // The staged state is stored before the operation that realizes the new pin finalizes: an
     // SWFS instance serves the link from what is stored then (ADR-00042).
-    with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
+    with_write_operation::<_, LinkError, _>(&repository, token, async |operation| {
         let verified = link::verify_resolved_link_pins(&operation, &pins).await?;
         link::propagate_link_chain(&chain, token, link::LinkPinRealize::StateOnly).await?;
         state_staged.reparent_onto(state_current.revision());

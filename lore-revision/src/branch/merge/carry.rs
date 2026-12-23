@@ -1431,7 +1431,7 @@ async fn carry_into_repository(
             signature,
             row.branch,
             link::LinkMountSource::SamePath,
-            realize,
+            realize.with_token(token),
         )
         .await
         .forward_with::<MergeError, _>(|| format!("pinning the link at {}", holder.shown(path)))?;

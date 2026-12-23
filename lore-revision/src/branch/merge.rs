@@ -1485,7 +1485,7 @@ async fn merge_start_link(
         link_signature,
         link_reference.branch,
         link::LinkMountSource::SamePath,
-        chain.innermost_realize(),
+        chain.innermost_realize().with_token(token),
     )
     .await
     .forward_with::<MergeError, _>(|| format!("staging link pin for {link_path}"))?;
@@ -1500,7 +1500,7 @@ async fn merge_start_link(
             link_signature,
             sibling.branch,
             link::LinkMountSource::SamePath,
-            chain.innermost_realize(),
+            chain.innermost_realize().with_token(token),
         )
         .await
         .forward_with::<MergeError, _>(|| format!("staging link pin for {sibling_path}"))?;
@@ -4575,7 +4575,7 @@ async fn carry_link_pins(
             link_context.clone(),
             state,
             planned,
-            link::LinkPinRealize::StateOnly,
+            link::LinkPinWrite::StateOnly,
         )
         .await
         .forward::<MergeError>("carrying link pins from the merged branch")?;
@@ -4629,7 +4629,7 @@ async fn stage_nested_link_pin(
         signature,
         link.link_reference.branch,
         link::LinkMountSource::SamePath,
-        link::LinkPinRealize::StateOnly,
+        link::LinkPinWrite::StateOnly,
     )
     .await
     .forward_with::<MergeError, _>(|| {
@@ -5458,7 +5458,7 @@ async fn pin_landed_mounts(
     link_context: &Arc<RepositoryContext>,
     landed: &[LandedMount<'_>],
     pin: Hash,
-    realize: link::LinkPinRealize,
+    realize: link::LinkPinWrite<'_>,
 ) -> Result<(), MergeError> {
     for LandedMount { mount, node, .. } in landed {
         if mount.link_reference.signature == pin {
@@ -5612,7 +5612,7 @@ async fn land_incoming_links(
         link_context,
         &landed,
         pin,
-        realize,
+        realize.with_token(write.token),
     )
     .await?;
     let Some((staged_on, context)) = merged else {
@@ -5709,7 +5709,7 @@ async fn finalize_link_conflict_state(
             merged.new_signature,
             merged.link_reference.branch,
             link::LinkMountSource::SamePath,
-            merged.realize,
+            merged.realize.with_token(token),
         )
         .await
         .forward_with::<MergeError, _>(|| {
@@ -6074,7 +6074,7 @@ async fn finalize_main_merge(
                 merged.new_signature,
                 merged.link_reference.branch,
                 link::LinkMountSource::SamePath,
-                merged.realize,
+                merged.realize.with_token(token),
             )
             .await
             .forward_with::<MergeError, _>(|| {
@@ -6168,7 +6168,7 @@ async fn finalize_main_merge(
             repository.clone(),
             &state_staged,
             planned,
-            link::LinkPinRealize::WorkingTree,
+            link::LinkPinWrite::WorkingTree(token),
         )
         .await
         .forward::<MergeError>("carrying link pins from the merged branch")?;
@@ -7877,6 +7877,7 @@ fn merged_pin(entries: &[LinkMergeEntry], entry: &LinkMergeEntry, current: Hash)
 /// ([`restore_rolled_back_conflicts`]).
 async fn roll_back_link_merge(
     repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     state_staged: &Arc<State>,
     link: &HeldLink,
     entry: &LinkMergeEntry,
@@ -7892,12 +7893,13 @@ async fn roll_back_link_merge(
         &link.link_reference,
         &entry.base,
         mount_source,
-        link::LinkPinRealize::WorkingTree,
+        link::LinkPinWrite::WorkingTree(token),
     )
     .await
     .forward_with::<MergeError, _>(|| format!("staging link pin for {}", link.link_path))?;
     restore_rolled_back_conflicts(
         repository,
+        token,
         (repository, state_staged),
         link,
         entry,
@@ -7914,6 +7916,7 @@ async fn roll_back_link_merge(
 /// The rollback's state diff leaves conflict markers, sidecars and the side a resolve kept on disk.
 async fn restore_rolled_back_conflicts(
     repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     (holder, holder_state): (&Arc<RepositoryContext>, &Arc<State>),
     link: &HeldLink,
     entry: &LinkMergeEntry,
@@ -7932,6 +7935,7 @@ async fn restore_rolled_back_conflicts(
     .forward::<MergeError>("reading the rolled-back link")?;
     restore_conflicted_paths(
         repository,
+        token,
         &link.link_context,
         &link.mount,
         (merged_link_state, link.link_node.child),
@@ -7971,6 +7975,7 @@ async fn add_rollback_row(
 /// that the merge merged. Each side is a state of the linked repository, with its node mounted.
 async fn restore_conflicted_paths(
     repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     link_context: &Arc<RepositoryContext>,
     mount: &RelativePath,
     (merged, merged_node): (Arc<State>, NodeID),
@@ -7989,6 +7994,7 @@ async fn restore_conflicted_paths(
     .files;
     link::restore_link_paths_from_state(
         repository.clone(),
+        token,
         link_context.clone(),
         mount.clone(),
         base.clone(),
@@ -8024,6 +8030,7 @@ async fn restore_conflicted_paths(
         .forward::<MergeError>("reading the rolled-back nested link")?;
         Box::pin(restore_conflicted_paths(
             repository,
+            token,
             &nested.link_context,
             &nested.mount,
             (nested_merged, nested.node),
@@ -8149,6 +8156,7 @@ pub async fn branch_merge_abort(
             }
             roll_back_link_merge(
                 &repository,
+                token,
                 &state_staged,
                 r,
                 entry,
@@ -8461,7 +8469,7 @@ async fn roll_back_link_merge_at(
         &link.link_reference,
         &entry.base,
         mount_source,
-        chain.innermost_realize(),
+        chain.innermost_realize().with_token(token),
     )
     .await
     .forward_with::<MergeError, _>(|| format!("staging link pin for {link_path}"))?;
@@ -8481,6 +8489,7 @@ async fn roll_back_link_merge_at(
         .forward_with::<MergeError, _>(|| format!("staging the links holding {link_path}"))?;
     restore_rolled_back_conflicts(
         repository,
+        token,
         (holder, holder_state),
         &link,
         &entry,
@@ -8654,7 +8663,7 @@ async fn settle_emptied_levels(
                 &link_reference,
                 &row.base,
                 link::LinkMountSource::SamePath,
-                link::LinkPinRealize::StateOnly,
+                link::LinkPinWrite::StateOnly,
             )
             .await
             .forward_with::<MergeError, _>(|| format!("staging link pin for {path}"))?;
@@ -8820,7 +8829,7 @@ async fn merge_abort_ignore_links(
                 &current_ref,
                 &r.link_reference,
                 link::LinkMountSource::Node(r.link_node.child),
-                link::LinkPinRealize::WorkingTree,
+                link::LinkPinWrite::WorkingTree(token),
             )
             .await
             .forward_with::<MergeError, _>(|| format!("restoring link pin for {}", r.link_path))?;
@@ -10570,7 +10579,7 @@ async fn settle_link_pins(
             &link_path,
             row,
             mount,
-            realize,
+            realize.with_token(token),
         )
         .await
         .forward::<MergeError>("applying the resolved link pin")?;
@@ -10586,7 +10595,7 @@ async fn settle_link_pins(
             signature,
             branch,
             link::LinkMountSource::SamePath,
-            link::LinkPinRealize::StateOnly,
+            link::LinkPinWrite::StateOnly,
         )
         .await
         .forward::<MergeError>("staging the merged link's settled rows")?;
@@ -10991,7 +11000,7 @@ async fn merge_into_link(
         current_link.link_reference.signature,
         current_link.link_reference.branch,
         link::LinkMountSource::Node(current_link.link_node.child),
-        link::LinkPinRealize::StateOnly,
+        link::LinkPinWrite::StateOnly,
     )
     .await
     .forward::<MergeError>("updating link pin")?;
@@ -11636,7 +11645,7 @@ async fn land_incoming_links_into(
             &into.link_context,
             &landed,
             into.pin,
-            link::LinkPinRealize::StateOnly,
+            link::LinkPinWrite::StateOnly,
         )
         .await?;
         landed_links
@@ -11897,7 +11906,7 @@ pub async fn merge_into(
             branch,
             &state_current,
             link::LinkPinResolution::Incoming,
-            link::LinkPinRealize::StateOnly,
+            link::LinkPinWrite::StateOnly,
             &[],
         )
         .await

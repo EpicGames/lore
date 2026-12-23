@@ -8,6 +8,7 @@ use super::LinkError;
 use crate::errors::LocalModifications;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::realize::open_mounted_tree;
 use crate::link;
 use crate::link::LinkFlags;

@@ -1874,7 +1874,7 @@ async fn staging_a_pin_refuses_a_revision_holding_a_file_at_the_mounted_folder()
                 new,
                 BranchId::default(),
                 LinkMountSource::SamePath,
-                LinkPinRealize::StateOnly,
+                LinkPinWrite::StateOnly,
             )
             .await
             .expect_err("bar is no folder of the new revision");

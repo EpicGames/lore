@@ -2352,6 +2352,7 @@ async fn a_clone_cancelled_in_its_tail_records_the_branch_and_succeeds() {
 
                 let result = clone_into(
                     repository.clone(),
+                    crate::helper::write_token(&repository),
                     remote.0.clone(),
                     failing_start_branch(),
                     Ok(Some(branch::BranchStatus {
@@ -2889,6 +2890,7 @@ async fn clone_failing_after_holding_back(
 
             let result = clone_into(
                 repository.clone(),
+                crate::helper::write_token(&repository),
                 lore_transport::Connection::detached(Vec::new()),
                 BranchId::default(),
                 prefetched_branch,
@@ -3017,6 +3019,7 @@ async fn cloning_that_fails_returns_once_its_removal_of_lost_registrations_has_e
 
             let result = clone_into(
                 repository.clone(),
+                crate::helper::write_token(&repository),
                 lore_transport::Connection::detached(Vec::new()),
                 BranchId::default(),
                 Ok(Some(branch::BranchStatus {
@@ -3079,8 +3082,10 @@ async fn clone_with_invalid_metadata(
     .hash;
     let mut repository_path_guard = RepositoryCloneGuard::new(root.path(), false);
     let mut dot_directory_guard = RepositoryCloneGuard::new(root.path(), false);
+    let token = crate::helper::write_token(&repository).share();
     let mut cloning = Box::pin(clone_into(
         repository,
+        &token,
         lore_transport::Connection::detached(vec![remote.clone()]),
         BranchId::default(),
         Ok(Some(branch::BranchStatus {
@@ -3326,6 +3331,7 @@ async fn clone_with_failing_start(
 
     let result = clone_into(
         repository.clone(),
+        crate::helper::write_token(repository),
         lore_transport::Connection::detached(Vec::new()),
         failing_start_branch(),
         Ok(Some(branch::BranchStatus {

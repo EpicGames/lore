@@ -17,7 +17,8 @@ use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreFileAction;
 use crate::layer;
 use crate::link;
@@ -370,7 +371,7 @@ pub async fn add(
     // an SWFS instance serves the link from what is stored when the operation finalizes, so the
     // link has to be stored by then, or its files are written onto the mount as local changes
     // (ADR-00042).
-    with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
+    with_write_operation::<_, LinkError, _>(&repository, token, async |operation| {
         let mount = check_link_mount(&operation, &clone_path).await?;
 
         let outcome = match branching {

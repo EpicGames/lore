@@ -619,8 +619,8 @@ State is rebuilt at every mount.
   (`FuseDirectoryListing`), as an ordinary instance's walk does, so a symlink is never a change
   (`versioned_on_a_working_tree`). A path naming one holds nothing for the operation's reads
   (`FuseOperation::located`); sync and merge verification and stage ask whether one stands there
-  (`InstanceOperationImpl::unversioned_symlink_at_or_above` and `unversioned_symlink_at`,
-  `fs/filesystem_provider.rs`).
+  (`unversioned_symlink_at_or_above` and `unversioned_symlink_at`, inherent methods of
+  `InstanceReadOperation`, `fs/filesystem_provider.rs`).
 - **Removed nodes.** Asked to mark, the diff settles a node the tree no longer holds as
   `lore file dirty` settles it (`Settling::settle_delete`), but for a staged add it keeps at a path
   the revision lacks: the diff marks it `Dirty`, and `lore file dirty` leaves it as it stands. A
@@ -677,11 +677,11 @@ State is rebuilt at every mount.
   directory above a flipped file stays dirty until a commit. A dry run and a plain `lore status`,
   which holds no write token, leave the files local.
 - **Commit.** As it stores each file it read, a commit tells the operation it read its files
-  through the address, size and mode it stored and the time it read (`InstanceOperation::stored`),
+  through the address, size and mode it stored and the time it read (`InstanceWriteOperation::stored`),
   on a dry run too.
   Once the revision is stored, made current and flushed, before its staged anchor is stored, and
   never on a dry run, it hands the stored revision to that operation (`hand_over_committed`,
-  `InstanceOperation::committed`, `commit.rs`). A failed hand-over is logged as
+  `InstanceWriteOperation::committed`, `commit.rs`). A failed hand-over is logged as
   a warning and the commit stands. A commit of a link alone, of a layer alone, or carrying a staged layer is refused
   (`hold::refused`): it would make a revision current that the mount is not handed.
   `content_source` records each file it serves with its node, the directory node and name hash it stood at, and the inode the
@@ -799,8 +799,8 @@ State is rebuilt at every mount.
   therefore store the content the mount serves. A path holding no file, nothing or a directory,
   answers `content_source` with `FileNotFound`, which `infer_is_diffable` and the default
   `infer_is_conflicted` take as neither diffable nor conflicted.
-- **Instance writes.** The `InstanceOperation` write methods, which reset, merge and conflict
-  materialization call, run the provider's own request handlers by path, as the same requests
+- **Instance writes.** The write methods of `InstanceWriteOperation`, which reset, merge and
+  conflict materialization call, run the provider's own request handlers by path, as the same requests
   through the kernel would (`operation.rs`, `Looked`, `write_content`): a lookup per name, held
   until the write ends; CREATE, MKDIR, truncate and WRITE for `write_file`, `write_node` and
   `set_file_to_immutable_store_contents`, after an UNLINK of a symlink at the path, which is
@@ -1114,7 +1114,7 @@ READ leaves them nothing of the caller's (`fetch_all`, `fragment_cache.rs`).
 | Condition | Result |
 |---|---|
 | Modifying opcode on a provider without `write/` | `EROFS` (`default_errno`, `src/filesystem.rs`; `FuseFilesystem::writable`, `fs/fuse/write.rs`); an `ro` mount stops these first. |
-| `InstanceOperation` write on a FUSE instance without `write/` | `NotSupported` (`writable`, `fs/fuse/operation.rs`) |
+| `InstanceWriteOperation` write on a FUSE instance without `write/` | `NotSupported` (`writable`, `fs/fuse/operation.rs`) |
 | A local file's descriptor that cannot be opened as the inode's own host file in 8 attempts | `EIO` (`descriptor`, `fs/fuse/write.rs`) |
 | xattr, copy_file_range, tmpfile, flush, fsyncdir, lseek, poll, bmap, statx, access, locks; fsync without `write/` | `ENOSYS`, which the kernel remembers per connection; it copies a `copy_file_range(2)` with splice and answers `EOPNOTSUPP` to xattr writes and `O_TMPFILE` |
 | `READLINK` of anything but a local symlink / `IOCTL` | `EINVAL` / `ENOTTY` |

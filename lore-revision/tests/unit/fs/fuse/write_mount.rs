@@ -26156,13 +26156,15 @@ async fn removing_a_link_a_merge_staged_reads_nothing_below_its_path() {
 async fn a_link_pin_change_on_the_mount_reads_neither_revision() {
     use lore_revision::link::LinkMountSource;
     use lore_revision::link::LinkPinRealizeTarget;
+    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::util::path::RelativePath;
 
     let instance = Instance::new(&[("a.txt", b"alpha")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
             let fs = provider(&instance).await;
-            let repository = instance.command_context(&fs, None);
+            let token = RepositoryWriteToken::acquire(&instance.fixture.path).await;
+            let repository = instance.command_context(&fs, Some(token.share()));
             let linked = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
             let link_context = repository.to_link_context(linked).await;
             let target = LinkPinRealizeTarget {
@@ -26175,6 +26177,7 @@ async fn a_link_pin_change_on_the_mount_reads_neither_revision() {
 
             lore_revision::link::realize_link_pin_change(
                 repository.clone(),
+                &token,
                 link_context.clone(),
                 target.clone(),
             )
@@ -26598,6 +26601,7 @@ async fn a_remount_serves_the_link_a_merge_staged() {
 async fn a_link_pin_change_on_the_mount_serves_the_new_pin_at_once() {
     use lore_revision::link::LinkMountSource;
     use lore_revision::link::LinkPinRealizeTarget;
+    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::util::path::RelativePath;
 
     use crate::helper::in_memory;
@@ -26613,7 +26617,8 @@ async fn a_link_pin_change_on_the_mount_serves_the_new_pin_at_once() {
             let writer = in_memory_writer(&instance);
             let second = in_memory::linked_revision_holding(&writer, linked, &["two.txt"]).await;
             let third = in_memory::linked_revision_holding(&writer, linked, &["three.txt"]).await;
-            let repository = instance.command_context(&fs, None);
+            let token = RepositoryWriteToken::acquire(&instance.fixture.path).await;
+            let repository = instance.command_context(&fs, Some(token.share()));
             let link_context = repository.to_link_context(linked).await;
             let target = |old_signature, new_signature| LinkPinRealizeTarget {
                 link_path: RelativePath::new_from_initial_path("vendor").expect("a link path"),
@@ -26626,6 +26631,7 @@ async fn a_link_pin_change_on_the_mount_serves_the_new_pin_at_once() {
 
             lore_revision::link::realize_link_pin_change(
                 repository.clone(),
+                &token,
                 link_context.clone(),
                 target(first, second),
             )

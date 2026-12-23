@@ -8,9 +8,9 @@ use super::LinkError;
 use crate::errors::LocalModifications;
 use crate::errors::is_refusal;
 use crate::event;
-use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize::MountedTree;
 use crate::fs::realize::open_mounted_tree;
 use crate::interface::LoreFileAction;
@@ -63,7 +63,7 @@ pub(crate) async fn remove(
     let found = chain.innermost_link(&link_path).await;
     if let Some(row) = chain.stale_row_unless_live(&found).await? {
         lore_debug!("Removing the stale link row at {link_path}");
-        with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
+        with_write_operation::<_, LinkError, _>(&repository, token, async |operation| {
             unregister_link(
                 &repository,
                 token,
@@ -113,7 +113,7 @@ pub(crate) async fn remove(
     // One operation covers the removal: the working tree read to find local changes is the one
     // the mount is then deleted from, and the staged state is stored before it finalizes, as an
     // SWFS instance serves links from what is stored then (ADR-00042).
-    with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
+    with_write_operation::<_, LinkError, _>(&repository, token, async |operation| {
         if operation.holds_state() {
             operation
                 .place_link(&mount, None, false)
@@ -226,9 +226,11 @@ pub(crate) async fn verify_no_local_changes_under_link(
     shown: Option<MountedTree>,
     link_path: &RelativePath,
 ) -> Result<(), LinkError> {
-    let work = state::link_mount_work(operation, shown, link_path, false, |_| false)
-        .await
-        .forward::<LinkError>("Failed comparing link content with the file system")?;
+    let work = state::link_mount_work(operation.read_operation(), shown, link_path, false, |_| {
+        false
+    })
+    .await
+    .forward::<LinkError>("Failed comparing link content with the file system")?;
     if let Some(path) = &work.unknown {
         lore_warn!(
             "Link at '{link_path}' holds what cannot be read (use --force to discard it): {path}"
