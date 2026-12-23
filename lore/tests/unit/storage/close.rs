@@ -393,7 +393,9 @@ async fn a_close_that_skips_the_flush_leaves_what_the_handle_wrote_unflushed() {
 /// **Close waits for a garbage collection pass in flight to give up before its flush.** A
 /// compaction pass held in its size eviction keeps the close from completing, and once resumed it
 /// sees the close's stop request and gives up before it evicts, so the store opened on the
-/// directory afterwards still holds the payload.
+/// directory afterwards still holds the payload. The store's index is loaded before the pass
+/// starts, so the pass reaches its size eviction without first loading each group from disk, and
+/// the bounded wait for that pause covers no file I/O.
 #[tokio::test]
 async fn close_waits_for_a_gc_pass_in_flight_to_give_up() {
     let dir = TempDir::new("close-waits-for-gc-");
@@ -402,6 +404,11 @@ async fn close_waits_for_a_gc_pass_in_flight_to_give_up() {
     let partition = Partition::from([0x6Cu8; 16]);
     let address = put_evictable_in_the_first_group(&immutable, partition).await;
     let store_handle = handle::register(store);
+    immutable
+        .clone()
+        .load_index()
+        .await
+        .expect("loads the store's index");
 
     let evicting = pause_at(PausePoint::Evicting);
     let compaction = lore_base::lore_spawn!(immutable.compact(1, None, false, None));
