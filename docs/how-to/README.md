@@ -17,6 +17,7 @@ How-To guides are directions. Each one walks through a specific problem or towar
 - [Run a program at Lore Server hook points](run-a-program-at-lore-server-hook-points.md) — protect branches with a Python script the server runs before each push, branch creation and branch deletion, log each branch the server creates with another, and notify a service of each push with `curl`.
 - [Isolate work in a scope](isolate-work-in-a-scope.md) — create a scope, create and push branches in it, and rename, archive and restore it.
 - [Write view filters and ignore files](write-view-filters-and-ignore-files.md) — choose what reaches your working tree and what you can commit, with one rule syntax.
+- [Cancel a call through the C API](cancel-a-call-through-the-c-api.md) — stop a sync, a clone, or a batch of storage writes your program started, learn how each call ended, and shut the library down.
 
 ## Suggested starting points
 
