@@ -61,7 +61,7 @@ impl Message for Correlate {
     ) -> Result<LoreResponse, MessageHandleError> {
         let correlation_id = match self.correlation_id.as_ref() {
             Some(correlation_id) => {
-                info!(correlation_id, "Setting correlation id for connection.");
+                debug!(correlation_id, "Setting correlation id for connection.");
                 context.insert(CorrelationId::new(correlation_id));
                 correlation_id.clone()
             }

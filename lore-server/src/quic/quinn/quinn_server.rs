@@ -432,7 +432,7 @@ async fn handle_conn(
     conn_span.record("connection_id", connection_id);
     conn_span.record("protocol", &protocol);
 
-    info!(
+    debug!(
         remote_address = %connection.remote_address(),
         "Established connection",
     );
@@ -470,7 +470,7 @@ async fn handle_conn(
 
         let (send, mut recv) = match stream {
             Err(quinn::ConnectionError::ApplicationClosed { .. }) => {
-                info!("Connection closed");
+                debug!("Connection closed");
                 return Ok(());
             }
             Err(e) => {
