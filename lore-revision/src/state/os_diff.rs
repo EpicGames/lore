@@ -2082,7 +2082,6 @@ async fn diff_filesystem_directory_walk(
 
         let current_match = match current_node_list
             .children
-            .as_slice()
             .binary_search_by(|child| child.name.cmp(&item.name_hash))
         {
             Ok(index) => {
@@ -3650,7 +3649,6 @@ async fn diff_filesystem_missing_nodes(
         if ctx.intent.marks_dirty() && from_node.node.is_directory() {
             let in_current = current_node_list
                 .children
-                .as_slice()
                 .binary_search_by(|child| child.name.cmp(&from_named_node.name))
                 .is_ok();
             if !in_current {
@@ -3714,7 +3712,6 @@ async fn diff_filesystem_missing_nodes(
         // shouldn't exist.
         let in_current = current_node_list
             .children
-            .as_slice()
             .binary_search_by(|child| child.name.cmp(&from_named_node.name))
             .is_ok();
         if ctx.intent.marks_dirty() && from_node.node.is_file() && !in_current {

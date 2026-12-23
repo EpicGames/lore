@@ -190,7 +190,7 @@ bitflags! {
         /// Action bits shared between Dirty and Staged (Modify, Add, Delete, Move, Copy)
         const ActionBits = 0b1111100000;
 
-        /// Merge-related bits (subset of StagedBits, excludes Staged base and ActionBits)
+        /// Merge-related bits (subset of `StagedBits`, excludes Staged base and `ActionBits`)
         const MergeBits = 0b111110000000000;
 
         /// Node is dirty with modify action
@@ -208,7 +208,7 @@ bitflags! {
         /// Node is dirty with copy action
         const DirtyCopy = 0b1000001000;
 
-        /// All dirty flags (Dirty base + ActionBits)
+        /// All dirty flags (Dirty base + `ActionBits`)
         const DirtyBits = 0b1111101000;
 
         /// Discarded

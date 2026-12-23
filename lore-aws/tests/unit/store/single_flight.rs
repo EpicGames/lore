@@ -137,7 +137,7 @@ mod write {
     async fn a_write_in_progress_leaves_a_new_flight_open() {
         let flights = SingleFlight::default();
         let (_landed, landing) = oneshot::channel::<()>();
-        let mut write = Box::pin(flights.write(key(1), || landing));
+        let mut write = std::pin::pin!(flights.write(key(1), || landing));
         assert!(poll_once(write.as_mut()).await.is_pending());
 
         let (release, mut leader) = held(&flights, key(1));

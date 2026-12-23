@@ -76,6 +76,12 @@ fn drain_events() -> Vec<String> {
     std::mem::take(&mut *EVENTS.lock().unwrap())
 }
 
+/// Calls `lore_shutdown()` from a Rust-ABI function, which implements `FnOnce`. A safe
+/// `extern "C"` function item implements `FnOnce` only from Rust 1.101.
+fn shutdown() -> i32 {
+    lore::interface::lore_shutdown()
+}
+
 #[test]
 fn calls_after_shutdown_fail_instead_of_hanging() {
     lore_base::own_process!();
@@ -158,12 +164,10 @@ fn calls_after_shutdown_fail_instead_of_hanging() {
     // Shutting down again fails as well. Every repeat reports the same status,
     // and concurrent repeats all lose the claim rather than one of them reading
     // the library as up and reporting success for a teardown it never ran.
-    let returned = call_with_deadline("lore_shutdown", || lore::interface::lore_shutdown());
+    let returned = call_with_deadline("lore_shutdown", shutdown);
     assert_eq!(returned, expected, "a repeated shutdown must not hang");
 
-    let racers: Vec<_> = (0..8)
-        .map(|_| std::thread::spawn(|| lore::interface::lore_shutdown()))
-        .collect();
+    let racers: Vec<_> = (0..8).map(|_| std::thread::spawn(shutdown)).collect();
     for racer in racers {
         assert_eq!(
             racer.join().expect("the racing caller joins"),

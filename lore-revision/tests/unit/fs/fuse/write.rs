@@ -145,7 +145,7 @@ fn a_settle_dropped_by_a_panic_releases_its_name_and_wakes_its_waiters() {
     let place: (NodeID, u64) = (7, hash_string("f.txt"));
     let waker = futures::task::noop_waker();
     let mut context = std::task::Context::from_waker(&waker);
-    let mut woken = Box::pin(local.settled.notified());
+    let mut woken = std::pin::pin!(local.settled.notified());
     woken.as_mut().enable();
     let settling = Settling {
         claim: Some(local.settling.claim(place)),

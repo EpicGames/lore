@@ -2843,7 +2843,7 @@ mod shared_put {
         fake.set_state(address.hash, FragmentState::Obliterated);
 
         let (_release, released) = oneshot::channel();
-        let mut in_flight = Box::pin(
+        let mut in_flight = std::pin::pin!(
             store
                 .uploads()
                 .run(address.hash, || async { released.await.expect("released") }),
@@ -2877,7 +2877,7 @@ mod shared_put {
         fake.set_state(address.hash, FragmentState::Obliterated);
 
         let (_release, released) = oneshot::channel();
-        let mut in_flight = Box::pin(
+        let mut in_flight = std::pin::pin!(
             store
                 .uploads()
                 .run(address.hash, || async { released.await.expect("released") }),
@@ -2980,7 +2980,7 @@ mod shared_get {
         };
 
         let (_release, released) = oneshot::channel::<Result<bool, StoreError>>();
-        let mut before_copy = Box::pin(
+        let mut before_copy = std::pin::pin!(
             store
                 .association_reads()
                 .run((destination_partition, destination), || async {
@@ -3026,7 +3026,7 @@ mod shared_exists {
         let (store, partition, address, _, _) = stored(&fake).await;
 
         let (_release, released) = oneshot::channel::<Result<bool, StoreError>>();
-        let mut before_delete = Box::pin(
+        let mut before_delete = std::pin::pin!(
             store
                 .association_reads()
                 .run((partition, address), || async {
@@ -3040,7 +3040,7 @@ mod shared_exists {
             .await
             .expect("delete should succeed");
 
-        let mut exists = Box::pin(store.exists(partition, address, SharedReadContext::Put));
+        let mut exists = std::pin::pin!(store.exists(partition, address, SharedReadContext::Put));
         let Poll::Ready(exists) = poll_once(exists.as_mut()).await else {
             panic!("the read joined one that began before the delete");
         };
@@ -3092,7 +3092,7 @@ mod shared_state {
             .await
             .expect("the mark should be taken");
 
-        let mut state = Box::pin(store.load_state_shared(hash, SharedReadContext::Put));
+        let mut state = std::pin::pin!(store.load_state_shared(hash, SharedReadContext::Put));
         let Poll::Ready(state) = poll_once(state.as_mut()).await else {
             panic!("the read joined one that began before the mark");
         };
@@ -3112,7 +3112,7 @@ mod shared_state {
 
         store.clear_state(hash).await.expect("clear should succeed");
 
-        let mut state = Box::pin(store.load_state_shared(hash, SharedReadContext::Put));
+        let mut state = std::pin::pin!(store.load_state_shared(hash, SharedReadContext::Put));
         let Poll::Ready(state) = poll_once(state.as_mut()).await else {
             panic!("the read joined one that began before the clear");
         };
@@ -3134,7 +3134,7 @@ mod shared_state {
             FragmentState::Stored
         );
 
-        let mut state = Box::pin(store.load_state_shared(hash, SharedReadContext::Put));
+        let mut state = std::pin::pin!(store.load_state_shared(hash, SharedReadContext::Put));
         let Poll::Ready(state) = poll_once(state.as_mut()).await else {
             panic!("the read joined one that began before the publish");
         };
