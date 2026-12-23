@@ -550,6 +550,28 @@ fn handed_back_locally(call: Box<HandedBack>) -> BoxFuture<'static, i32> {
     ))
 }
 
+/// Where a command runs.
+enum Runs {
+    /// In the Lore service, which the command requires.
+    Forced,
+    /// In the Lore service, which is in use.
+    Relayed,
+    /// In this process.
+    Here,
+}
+
+/// Where `command` runs: in the Lore service when the command requires one or one is in use, and
+/// in this process otherwise.
+fn where_command_runs(globals: &LoreGlobalArgs, command: &LoreCommand) -> Runs {
+    if command_requires_service(globals, command) {
+        Runs::Forced
+    } else if service_in_use_blocking() {
+        Runs::Relayed
+    } else {
+        Runs::Here
+    }
+}
+
 /// Runs `command` to completion, in the Lore service when the command requires one or one is in
 /// use, and in this process otherwise. Blocks on the runtime, so it is called from outside it.
 ///
@@ -560,12 +582,59 @@ pub fn run_command(
     command: LoreCommand,
     callback: LoreEventCallback,
 ) -> i32 {
-    if command_requires_service(&globals, &command) {
-        run_forced(globals, command, callback)
-    } else if service_in_use_blocking() {
-        run_relayed(globals, command, callback)
-    } else {
-        command.run_local(globals, callback)
+    match where_command_runs(&globals, &command) {
+        Runs::Forced => run_forced(globals, command, callback),
+        Runs::Relayed => run_relayed(globals, command, callback),
+        Runs::Here => command.run_local(globals, callback),
+    }
+}
+
+/// How long [`run_command_keeping_stores`] keeps a command's stores: long enough to reach the
+/// command this process runs next, and short enough that a pause between the two, such as a
+/// prompt, holds the store claims no longer than this.
+const STORES_KEPT_FOR_NEXT_COMMAND_SECONDS: u64 = 1;
+
+/// Runs `command` as [`run_command`] does, and where it runs in this process, keeps its stores
+/// and their claims for [`STORES_KEPT_FOR_NEXT_COMMAND_SECONDS`], as `store_keep_alive` does for
+/// a call through the C API, so that a command this process runs next on the same repository
+/// uses the stores as they are, rather than opening and reading them again.
+///
+/// A command run in the Lore service keeps nothing: the service outlives this process, and would
+/// hold the claims for the window. A process that retains its stores
+/// ([`lore_revision::store::retain_stores`]) keeps them as it does after every call, without
+/// their claims and for its own window, and a keep-alive `globals` already asks for is kept as
+/// asked.
+pub fn run_command_keeping_stores(
+    globals: LoreGlobalArgs,
+    command: LoreCommand,
+    callback: LoreEventCallback,
+) -> i32 {
+    run_command_keeping_stores_for(
+        globals,
+        command,
+        callback,
+        STORES_KEPT_FOR_NEXT_COMMAND_SECONDS,
+    )
+}
+
+/// [`run_command_keeping_stores`], keeping the stores for `seconds`.
+#[lore_macro::test_pub]
+fn run_command_keeping_stores_for(
+    mut globals: LoreGlobalArgs,
+    command: LoreCommand,
+    callback: LoreEventCallback,
+    seconds: u64,
+) -> i32 {
+    match where_command_runs(&globals, &command) {
+        Runs::Forced => run_forced(globals, command, callback),
+        Runs::Relayed => run_relayed(globals, command, callback),
+        Runs::Here => {
+            if globals.store_keep_alive == 0 && !lore_revision::store::retain_stores() {
+                globals.store_keep_alive = 1;
+                globals.store_keep_alive_seconds = seconds;
+            }
+            command.run_local(globals, callback)
+        }
     }
 }
 

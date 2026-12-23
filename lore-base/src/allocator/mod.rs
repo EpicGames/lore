@@ -457,5 +457,21 @@ pub use tracking::thread_allocation_count;
 #[cfg(feature = "test-util")]
 pub use tracking::track_alloc;
 
+/// Writes `value()` into each element of the array at `array`, one element at a time. Writing a
+/// whole array at once can build it on the stack, or read it from a constant, and copy it, which
+/// a value built in its allocation, as with `Arc::new_uninit`, is meant to avoid.
+///
+/// # Safety
+///
+/// `array` must be valid for writes and aligned. Whatever it held is overwritten without being
+/// dropped.
+pub unsafe fn write_each<T, const N: usize>(array: *mut [T; N], value: impl Fn() -> T) {
+    let first = array.cast::<T>();
+    for index in 0..N {
+        // SAFETY: `index` is within the array, which the caller guarantees is writable.
+        unsafe { first.add(index).write(value()) };
+    }
+}
+
 #[global_allocator]
 static GLOBAL: LoreAllocator = LoreAllocator;

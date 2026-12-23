@@ -16,8 +16,10 @@
 //! [`across_processes`] has processes reload what they keep of a store after another process
 //! changes it. [`locks`] has calls take the stores' and the repository's locks in one order,
 //! whatever the process kept, and processes running calls on one store at once all finish.
+//! [`keeping_stores`] has a command keep its stores for the command after it.
 
 mod across_processes;
+mod keeping_stores;
 mod locks;
 
 use std::io::Read;

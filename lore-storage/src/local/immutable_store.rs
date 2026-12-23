@@ -480,6 +480,68 @@ pub struct ImmutableStoreGroup {
 }
 
 impl ImmutableStoreGroup {
+    /// Builds an empty group at `level` in its `Arc` allocation, one field at a time. Built as a
+    /// whole, it can be assembled on the stack and copied into the allocation. The exhaustive pattern
+    /// stops this compiling when the group gains a field the pattern does not name, and each field
+    /// the pattern names is written below.
+    fn new_shared(
+        level: GroupLevels,
+        serialize_version: u32,
+        fan_out_threshold: usize,
+        packpath: Option<PathBuf>,
+        gc_counters: &Arc<crate::maintenance::GcCounters>,
+    ) -> Arc<Self> {
+        /// The fewest packfiles a group's packstore keeps. With a packstore per group, one is
+        /// enough, and the packstore adds more as it needs them.
+        const MIN_PACKFILE_COUNT: usize = 1;
+
+        let _ = |group: &Self| {
+            let Self {
+                bucket: _,
+                dirty: _,
+                soft_dirty: _,
+                bucket_count: _,
+                serialize_version: _,
+                fan_out_threshold: _,
+                committed_level: _,
+                pending_level: _,
+                flush_lock: _,
+                writes: _,
+                packstore: _,
+                flush: _,
+                scheduled: _,
+                payload_gate: _,
+            } = group;
+        };
+        let group = Arc::<Self>::new_uninit();
+        let fields = Arc::as_ptr(&group).cast::<Self>().cast_mut();
+        // SAFETY: `group` has no other owner yet, so nothing can observe the fields before they
+        // are written, and every field is written before `assume_init`.
+        unsafe {
+            lore_base::allocator::write_each(&raw mut (*fields).bucket, OnceLock::new);
+            lore_base::allocator::write_each(&raw mut (*fields).dirty, || AtomicBool::new(false));
+            lore_base::allocator::write_each(&raw mut (*fields).soft_dirty, || {
+                AtomicBool::new(false)
+            });
+            (&raw mut (*fields).bucket_count).write(AtomicUsize::new(level.count));
+            (&raw mut (*fields).serialize_version).write(atomic::AtomicU32::new(serialize_version));
+            (&raw mut (*fields).fan_out_threshold).write(fan_out_threshold);
+            (&raw mut (*fields).committed_level).write(AtomicUsize::new(level.committed));
+            (&raw mut (*fields).pending_level).write(AtomicUsize::new(0));
+            (&raw mut (*fields).flush_lock).write(Arc::new(Mutex::new(())));
+            (&raw mut (*fields).writes).write(Arc::default());
+            (&raw mut (*fields).packstore).write(crate::PackStore::new(
+                packpath,
+                MIN_PACKFILE_COUNT,
+                Some(gc_counters.clone()),
+            ));
+            (&raw mut (*fields).flush).write(Mutex::new(JoinSet::new()));
+            (&raw mut (*fields).scheduled).write(AtomicBool::new(false));
+            (&raw mut (*fields).payload_gate).write(PayloadGate::default());
+            group.assume_init()
+        }
+    }
+
     /// Whether this bucket is changed, or holds an access stamp recorded since its last write.
     #[inline]
     pub fn needs_flush(&self, bucket_index: usize) -> bool {
@@ -2276,10 +2338,6 @@ impl LocalImmutableStore {
         gc_counters: &Arc<crate::maintenance::GcCounters>,
         survey: GroupSurvey,
     ) -> Vec<Arc<ImmutableStoreGroup>> {
-        // With per group packstores the minimum number of packfiles per group
-        // can be set to 1 - and will then grow dynamically as needed
-        const MIN_PACKFILE_COUNT: usize = 1;
-
         let mut group = Vec::with_capacity(GROUP_COUNT);
         for (group_index, level) in survey.levels.into_iter().enumerate() {
             let packpath = immutable_path.map(|path| {
@@ -2289,26 +2347,13 @@ impl LocalImmutableStore {
                 crate::local::fan_out::push_group_dir(&mut path, group_index);
                 path
             });
-            group.push(Arc::new(ImmutableStoreGroup {
-                bucket: [const { OnceLock::new() }; BUCKET_COUNT],
-                dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
-                soft_dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
-                bucket_count: std::sync::atomic::AtomicUsize::new(level.count),
-                serialize_version: std::sync::atomic::AtomicU32::new(survey.serialize_version),
-                fan_out_threshold: settings.fan_out_threshold,
-                committed_level: std::sync::atomic::AtomicUsize::new(level.committed),
-                pending_level: std::sync::atomic::AtomicUsize::new(0),
-                flush_lock: Arc::new(Mutex::new(())),
-                writes: Arc::default(),
-                packstore: crate::PackStore::new(
-                    packpath,
-                    MIN_PACKFILE_COUNT,
-                    Some(gc_counters.clone()),
-                ),
-                flush: Mutex::new(JoinSet::new()),
-                scheduled: AtomicBool::new(false),
-                payload_gate: PayloadGate::default(),
-            }));
+            group.push(ImmutableStoreGroup::new_shared(
+                level,
+                survey.serialize_version,
+                settings.fan_out_threshold,
+                packpath,
+                gc_counters,
+            ));
         }
         group
     }

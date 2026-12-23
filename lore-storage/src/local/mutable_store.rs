@@ -260,6 +260,52 @@ impl MutableStoreBucket {
 }
 
 impl MutableStoreGroup {
+    /// Builds an empty group at `level` in its `Arc` allocation, one field at a time. Built as a
+    /// whole, it can be assembled on the stack and copied into the allocation. The exhaustive pattern
+    /// stops this compiling when the group gains a field the pattern does not name, and each field
+    /// the pattern names is written below.
+    fn new_shared(
+        level: GroupLevels,
+        serialize_version: u32,
+        fan_out_threshold: usize,
+    ) -> Arc<Self> {
+        let _ = |group: &Self| {
+            let Self {
+                bucket: _,
+                dirty: _,
+                bucket_count: _,
+                serialize_version: _,
+                fan_out_threshold: _,
+                committed_level: _,
+                pending_level: _,
+                flush_lock: _,
+                layout: _,
+                writes: _,
+                flush: _,
+                scheduled: _,
+            } = group;
+        };
+        let group = Arc::<Self>::new_uninit();
+        let fields = Arc::as_ptr(&group).cast::<Self>().cast_mut();
+        // SAFETY: `group` has no other owner yet, so nothing can observe the fields before they
+        // are written, and every field is written before `assume_init`.
+        unsafe {
+            lore_base::allocator::write_each(&raw mut (*fields).bucket, OnceLock::new);
+            lore_base::allocator::write_each(&raw mut (*fields).dirty, || AtomicBool::new(false));
+            (&raw mut (*fields).bucket_count).write(AtomicUsize::new(level.count));
+            (&raw mut (*fields).serialize_version).write(atomic::AtomicU32::new(serialize_version));
+            (&raw mut (*fields).fan_out_threshold).write(fan_out_threshold);
+            (&raw mut (*fields).committed_level).write(AtomicUsize::new(level.committed));
+            (&raw mut (*fields).pending_level).write(AtomicUsize::new(0));
+            (&raw mut (*fields).flush_lock).write(Arc::new(Mutex::new(())));
+            (&raw mut (*fields).layout).write(RwLock::new(()));
+            (&raw mut (*fields).writes).write(Arc::default());
+            (&raw mut (*fields).flush).write(Mutex::new(JoinSet::new()));
+            (&raw mut (*fields).scheduled).write(AtomicBool::new(false));
+            group.assume_init()
+        }
+    }
+
     /// Drop everything this group has cached from disk, and take the levels a fresh
     /// survey read.
     ///
@@ -1187,20 +1233,11 @@ impl LocalMutableStore {
         let survey = Self::survey_groups(mutable_path, settings, version).await?;
         let mut group = Vec::with_capacity(GROUP_COUNT);
         for level in survey.levels {
-            group.push(Arc::new(MutableStoreGroup {
-                bucket: [const { OnceLock::new() }; BUCKET_COUNT],
-                dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
-                bucket_count: std::sync::atomic::AtomicUsize::new(level.count),
-                serialize_version: std::sync::atomic::AtomicU32::new(survey.serialize_version),
-                fan_out_threshold: settings.fan_out_threshold,
-                committed_level: std::sync::atomic::AtomicUsize::new(level.committed),
-                pending_level: std::sync::atomic::AtomicUsize::new(0),
-                flush_lock: Arc::new(Mutex::new(())),
-                layout: RwLock::new(()),
-                writes: Arc::default(),
-                flush: Mutex::new(JoinSet::new()),
-                scheduled: AtomicBool::new(false),
-            }));
+            group.push(MutableStoreGroup::new_shared(
+                level,
+                survey.serialize_version,
+                settings.fan_out_threshold,
+            ));
         }
         Ok(group)
     }

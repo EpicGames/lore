@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use clap::Args;
 use clap::Subcommand;
 use lore::call_delegation::run_command;
+use lore::call_delegation::run_command_keeping_stores;
 use lore::interface::Context;
 use lore::interface::FRAGMENT_SIZE_THRESHOLD;
 use lore::interface::FragmentFlags;
@@ -939,13 +940,13 @@ impl ChunkSizeHistogram {
 
 /// Runs a listing the per-link or per-layer commit messages are resolved against. A nonzero status
 /// is the error, so the commit stops with the listing's failure rather than acting on entries it
-/// never received.
+/// never received. Keeps its stores for the call after it, where it runs in this process.
 fn run_listing(
     globals: &LoreGlobalArgs,
     command: impl Into<LoreCommand>,
     callback: LoreEventCallback,
 ) -> Result<(), u8> {
-    match run_command(globals.clone(), command.into(), callback) {
+    match run_command_keeping_stores(globals.clone(), command.into(), callback) {
         0 => Ok(()),
         status => Err(status as u8),
     }
@@ -1182,6 +1183,11 @@ fn resolve_layer_messages(
     Ok((layer_paths, layer_msgs))
 }
 
+/// Commits the staged changes, after the listings that resolve per-link and per-layer messages,
+/// and looks up the names of the users the new revision records. Each call but the last keeps its
+/// stores for the call after it, for the window of [`run_command_keeping_stores`], so a command run
+/// in this process opens them once unless a message prompt between two calls waits longer than the
+/// window.
 pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs) -> u8 {
     let dry_run = globals.dry_run();
     let histogram = Arc::new(Mutex::new(ChunkSizeHistogram::default()));
@@ -1308,7 +1314,8 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
             .with_defaults(),
     ));
 
-    let commit_result = run_command(globals.clone(), commit_args.into(), callback) as u8;
+    let commit_result =
+        run_command_keeping_stores(globals.clone(), commit_args.into(), callback) as u8;
 
     // If the revision commit returned an error then don't bother resolving usernames
     if commit_result != 0 {
