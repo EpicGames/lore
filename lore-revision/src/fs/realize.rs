@@ -505,35 +505,16 @@ pub fn verify_filesystem_for_changes(
                 failure.get_or_insert(cancelled.into());
                 break;
             }
-            lore_spawn!(tasks, {
-                let forward_changes = args.options.forward_changes;
-                let force_hash_check = args.options.force_hash_check;
-                let filter_mode = args.options.filter_mode;
-                let change = change.clone();
-                let repository_current = args.repository_current.clone();
-                let operation = args.operation.read_operation().clone();
-                let current = args.current.clone();
-                let stats = stats.clone();
-                let incoming = incoming.clone();
-                async move {
-                    let mut change = change;
-                    let verdict = verify_filesystem(
-                        &mut change,
-                        repository_current,
-                        operation,
-                        current,
-                        forward_changes,
-                        false,
-                        force_hash_check,
-                        stats,
-                        filter_mode,
-                        &incoming,
-                    )
-                    .await?;
-
-                    Ok((index, verdict, change.flags))
-                }
-            });
+            lore_spawn!(
+                tasks,
+                verify_sync_change(
+                    args.clone(),
+                    index,
+                    change.clone(),
+                    stats.clone(),
+                    incoming.clone(),
+                )
+            );
             while tasks.len() > MAX_CONCURRENT_TREE_TASKS
                 && let Some(result) = tasks.join_next().await
             {
@@ -2662,6 +2643,38 @@ async fn holds_the_carried_content(
         size,
     )
     .await
+}
+
+/// [`verify_filesystem`] for the change at `index` of the changes `args` holds, owning the change
+/// so that it runs as a task of its own, and answering the index with the verdict and the flags
+/// the verify left on the change.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
+#[allow(clippy::manual_async_fn)]
+fn verify_sync_change(
+    args: Arc<SyncVerifyArgs>,
+    index: usize,
+    mut change: NodeChange,
+    stats: Arc<SyncVerifyStats>,
+    incoming: Arc<IncomingChanges>,
+) -> impl Future<Output = Result<(usize, Verdict, change::Flags), SyncError>> + Send {
+    async move {
+        let verdict = verify_filesystem(
+            &mut change,
+            args.repository_current.clone(),
+            args.operation.read_operation().clone(),
+            args.current.clone(),
+            args.options.forward_changes,
+            false,
+            args.options.force_hash_check,
+            stats,
+            args.options.filter_mode,
+            &incoming,
+        )
+        .await?;
+        Ok((index, verdict, change.flags))
+    }
 }
 
 /// What [`verify_filesystem`] leaves to do with a change.

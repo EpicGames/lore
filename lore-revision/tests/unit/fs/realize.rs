@@ -3481,6 +3481,59 @@ async fn a_file_delete_task_holds_its_change_once() {
     .await;
 }
 
+/// The task verifying a change of a sync holds its change once, beside the verify it awaits.
+#[tokio::test]
+async fn a_sync_verify_task_holds_its_change_once() {
+    Box::pin(with_execution(async {
+        let temp = lore_base::test_util::TempDir::new("lore-sync-verify-size-");
+        let repository = working_tree_repository(temp.path()).await;
+        let path = RelativePath::new_from_initial_path("file.txt").unwrap();
+        let current = state_holding(&repository, &path, Node::new_zeroed(), 1).await;
+        let mut change = NodeChange {
+            action: FileAction::Keep,
+            flags: change::Flags::None,
+            from: side(&repository, &current, path.clone()),
+            to: side(&repository, &current, path.clone()),
+        };
+        let args = Arc::new(SyncVerifyArgs {
+            changes: Arc::new(vec![change.clone()]),
+            repository_current: repository.clone(),
+            operation: repository.file_system().begin_operation().await.unwrap(),
+            current: NodeMapping::root(repository.clone(), current.state.clone()),
+            options: Arc::default(),
+            carries_modes: true,
+        });
+        let incoming = Arc::new(IncomingChanges::new(args.changes.clone()));
+        let task = verify_sync_change(
+            args.clone(),
+            0,
+            change.clone(),
+            Arc::default(),
+            incoming.clone(),
+        );
+        let verify = size_of_val(&verify_filesystem(
+            &mut change,
+            args.repository_current.clone(),
+            args.operation.read_operation().clone(),
+            args.current.clone(),
+            false,
+            false,
+            false,
+            Arc::default(),
+            FilterMode::Full,
+            &incoming,
+        ));
+        assert!(
+            size_of_val(&task) < verify + 2 * size_of::<NodeChange>(),
+            "the task holds {} bytes beside a verify of {} and a change of {}",
+            size_of_val(&task),
+            verify,
+            size_of::<NodeChange>()
+        );
+    }))
+    .await;
+}
+
 /// A move whose rename is refused, in a realize that resets, is realized by writing the node at its
 /// destination, which is removed first unless it names the source's own entry or cannot be told
 /// from it. On a file system
