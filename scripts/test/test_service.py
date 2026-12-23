@@ -899,24 +899,38 @@ def catches_sigterm(pid: int) -> bool:
 IDLE_CONNECTION_TIMEOUT = 5
 
 
+def descriptor_target(descriptor: Path) -> str | None:
+    """What a descriptor in /proc links to, or `None` once it has closed."""
+    try:
+        return os.readlink(descriptor)
+    except OSError:
+        return None
+
+
 def udp_sockets(pid: int) -> set[str]:
-    """The inodes of the UDP sockets the process holds open, read from /proc."""
-    udp = set()
-    for table in ("/proc/net/udp", "/proc/net/udp6"):
-        if not os.path.exists(table):
-            continue
-        with open(table) as entries:
-            next(entries)
-            udp.update(entry.split()[9] for entry in entries)
+    """The inodes of the UDP sockets the process holds open: those of its descriptors
+    in /proc whose `system.sockprotoname` attribute names `UDP` or `UDPv6`.
+
+    Each socket is read from its own descriptor, so one the process holds is counted
+    whatever sockets other processes open and close meanwhile. A descriptor that
+    closes or links elsewhere during the walk is skipped, and the attribute of a
+    socket still open that can't be read raises."""
     held = set()
     for descriptor in Path(f"/proc/{pid}/fd").iterdir():
-        try:
-            target = os.readlink(descriptor)
-        except OSError:
+        target = descriptor_target(descriptor)
+        if target is None or not target.startswith("socket:["):
             continue
-        if target.startswith("socket:["):
+        try:
+            protocol = os.getxattr(descriptor, "system.sockprotoname")
+        except OSError:
+            if descriptor_target(descriptor) == target:
+                raise
+            continue
+        if descriptor_target(descriptor) != target:
+            continue
+        if protocol.rstrip(b"\0") in (b"UDP", b"UDPv6"):
             held.add(target[len("socket:[") : -1])
-    return held & udp
+    return held
 
 
 @pytest.mark.smoke
