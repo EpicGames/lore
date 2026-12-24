@@ -510,6 +510,50 @@ fn a_run_that_records_none_of_the_test_binaries_cargo_built_fails() {
     assert!(named("launched-"), "{}", ran.output);
 }
 
+/// A run given a `--config` option of its own records and runs every test binary: the launcher's
+/// runner setting stays beside it.
+#[test]
+fn a_run_with_a_config_option_records_and_runs_its_test_binaries() {
+    let (package, target) = package();
+    let ran = launch(
+        &["--config", "profile.dev.package.launched.codegen-units=8"],
+        &package,
+        &target,
+        "processes",
+    );
+    assert_eq!(ran.code, Some(101), "{}", ran.output);
+    assert!(find_files_dir(&target).is_some(), "{}", ran.output);
+    let statuses = report(&target);
+    assert_eq!(statuses["launched/passing"], "ok", "{}", ran.output);
+    assert_ne!(statuses["launched/failing"], "ok", "{}", ran.output);
+}
+
+/// A run fails before the build when a runner given on the command line as a string conflicts with
+/// the launcher's, which is an array: cargo refuses to merge the two, so no test binary is built.
+#[test]
+fn a_run_with_a_runner_given_as_a_string_fails_before_the_build() {
+    let (package, target) = package_of(LIBRARY, &[("tests/passing.rs", PASSING)]);
+    let runner = format!("target.{}.runner=\"rustc --version\"", host_triple());
+    let plain = run(
+        &cargo(),
+        &["test", "--config", &runner],
+        &package,
+        &target,
+        "plain",
+    );
+    assert_eq!(plain.code, Some(0), "{}", plain.output);
+
+    let launched_target = package.child("launched-target");
+    let ran = launch(
+        &["--config", &runner],
+        &package,
+        &launched_target,
+        "launched",
+    );
+    assert_eq!(ran.code, Some(101), "{}", ran.output);
+    assert!(!launched_target.exists(), "{}", ran.output);
+}
+
 /// A run for the host's target triple, named with `--target`, keeps its files in that triple's
 /// directory of the target directory, as cargo keeps the build.
 #[test]

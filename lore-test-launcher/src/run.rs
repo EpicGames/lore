@@ -205,10 +205,13 @@ fn launch(forwarded: &[OsString]) -> Result<ExitCode, String> {
     let config = Config::from_env(cargo_args, libtest_args)?;
     let files_dir = files_dir(&cargo, cargo_args, &triples)?;
     let mut test_command = cargo_command(&cargo);
+    test_command.arg("test");
+    // Kept after `test`: given both before and after the subcommand, cargo keeps only the values
+    // of `--config` after it, which the forwarded arguments may hold.
     for config_value in runner_configs(&triples)? {
         test_command.arg("--config").arg(config_value);
     }
-    test_command.arg("test").arg(cargo::MESSAGE_FORMAT);
+    test_command.arg(cargo::MESSAGE_FORMAT);
     if !args::has_flag(cargo_args, "--no-fail-fast") {
         test_command.arg("--no-fail-fast");
     }

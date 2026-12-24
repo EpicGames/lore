@@ -19,7 +19,8 @@
 //!
 //! 1. The launcher runs `cargo test --no-fail-fast --message-format=json-render-diagnostics` with
 //!    itself as the runner of the target's test binaries (`--config target.<triple>.runner`, which
-//!    takes precedence over a runner in any configuration file). The test binaries are the
+//!    takes precedence over a runner in any configuration file). It is given after `test`, as the
+//!    options the launcher passes on are, so that cargo keeps both. The test binaries are the
 //!    executables of the `compiler-artifact` messages of a test's profile that cargo prints while
 //!    it builds, wherever cargo puts them, and the runner waits for their list until cargo's
 //!    `build-finished` message, after which cargo runs them. As the runner it writes a record of
@@ -50,8 +51,10 @@
 //!    selection of packages and targets, and exits with 0 when every test passed, doc tests
 //!    included, else with 101. A binary that printed to the launcher's own output is named in the
 //!    summary without its failed tests, which its output lists. A test binary cargo built and the
-//!    launcher did not record fails the run, as when a runner given on the command line takes the
-//!    place of the launcher's and cargo runs the binaries through it.
+//!    launcher did not record fails the run, as when a runner given on the command line as an
+//!    array takes the place of the launcher's and cargo runs the binaries through it. Given as a
+//!    string, such a runner fails the run before the build: cargo refuses to merge it with the
+//!    launcher's array.
 //!
 //! `--no-run`, `--doc` and `--help` among cargo's options, and `--list` and `--help` among
 //! libtest's, leave nothing to run in parallel, cargo's `--message-format` and libtest's
