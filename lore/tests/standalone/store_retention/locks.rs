@@ -216,6 +216,18 @@ async fn open_immutable(repository: &Path) -> (Arc<dyn ImmutableStore>, Option<S
     .expect("opens the immutable store")
 }
 
+/// [`open_immutable`] once this process has let the store go, with the claim it is opened under.
+/// A store's background compactor holds the store through its first step, past the call that
+/// opened it and the flushes that call leaves.
+async fn open_once_let_go(repository: &Path) -> (Arc<dyn ImmutableStore>, StoreGuard) {
+    loop {
+        if let (immutable, Some(opening)) = open_immutable(repository).await {
+            return (immutable, opening);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// The lock files of a repository and of its stores.
 struct LockFiles {
     /// The repository's `.lore` directory, whose lock is the repository's.
@@ -332,11 +344,9 @@ async fn waits_for(
     };
     let case = format!("a {call:?} call finding {kept} kept, waiting for the {blocked:?} lock");
 
-    let (immutable, opening) = open_immutable(repository).await;
-    assert!(
-        opening.is_some(),
-        "{case}: the calls before it left the immutable store kept"
-    );
+    let (immutable, opening) = timeout(SETTLE, open_once_let_go(repository))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the calls before it left the immutable store kept"));
     drop(opening);
     let immutable = keeps_immutable.then_some(immutable);
 
