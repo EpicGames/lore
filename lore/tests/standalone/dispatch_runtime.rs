@@ -20,9 +20,7 @@
 #[test]
 fn the_first_library_call_sizes_the_runtime_for_relaying() {
     lore_base::own_process!();
-    let sandbox =
-        std::env::temp_dir().join(format!("lore-dispatch-runtime-{}", std::process::id()));
-    std::fs::create_dir_all(&sandbox).expect("the sandbox must be creatable");
+    let sandbox = lore_base::test_util::TempDir::new("lore-dispatch-runtime-");
 
     // Safety: single-threaded, before any runtime exists, and nothing else in
     // this process reads the environment concurrently.
@@ -30,11 +28,11 @@ fn the_first_library_call_sizes_the_runtime_for_relaying() {
         // Both, since relaying needs both. Named through the environment so this
         // reads nothing of the machine it runs on.
         std::env::set_var("LORE_USE_SERVICE", "1");
-        std::env::set_var("LORE_SERVICE_EXECUTABLE", sandbox.join("lore"));
+        std::env::set_var("LORE_SERVICE_EXECUTABLE", sandbox.child("lore"));
         // The settings this call writes, and the socket nothing here contacts,
         // kept away from the machine's own.
-        std::env::set_var("LORE_GLOBAL_PATH", &sandbox);
-        std::env::set_var("LORE_AUTH_PATH", &sandbox);
+        std::env::set_var("LORE_GLOBAL_PATH", sandbox.path());
+        std::env::set_var("LORE_AUTH_PATH", sandbox.path());
         std::env::set_var(
             "LORE_SERVICE_SOCKET",
             format!("lore_service-dispatch-{}", std::process::id()),

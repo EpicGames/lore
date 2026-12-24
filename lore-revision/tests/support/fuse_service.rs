@@ -40,21 +40,37 @@ pub use crate::fuse_test_util::mount_entry;
 pub use crate::helper::*;
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-pub static GLOBAL_DIR: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+/// [`use_private_global_dir`] points global data at this directory. Rust never drops a static,
+/// so [`remove_private_global_dir`] takes the directory out to remove it.
+static GLOBAL_DIR: std::sync::Mutex<Option<TempDir>> = std::sync::Mutex::new(None);
 pub static MANAGER: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
 
 pub const REMOTE_URL: &str = "lore://fuse-mount-test.invalid/repository";
 
-/// Points global data at a per-process directory. Called under `SERIAL`, before anything reads
-/// the variable.
+/// Points global data at a per-process directory, which is removed when the process exits.
+/// Called before anything in this process reads the variable.
 pub fn use_private_global_dir() {
-    GLOBAL_DIR.get_or_init(|| {
-        let dir = TempDir::new("lore-fuse-mount-global-");
-        // SAFETY: every test of this process holds `SERIAL` while this runs, and nothing in this
-        // process reads the environment concurrently with the first call.
-        unsafe { std::env::set_var("LORE_GLOBAL_PATH", dir.path()) };
-        dir
-    });
+    GLOBAL_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(|| {
+            let dir = TempDir::new("lore-fuse-mount-global-");
+            // SAFETY: a test that calls this runs alone in its process or holds `SERIAL`.
+            // Nothing in this process reads the environment during the first call.
+            unsafe { std::env::set_var("LORE_GLOBAL_PATH", dir.path()) };
+            dir
+        });
+}
+
+/// Removes the directory of [`use_private_global_dir`] when the process exits.
+#[ctor::dtor]
+fn remove_private_global_dir() {
+    drop(
+        GLOBAL_DIR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
 }
 
 /// The execution context a test runs under, with the service's mount manager initialised once.
