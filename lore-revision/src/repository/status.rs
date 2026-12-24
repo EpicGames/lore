@@ -872,6 +872,15 @@ async fn report_staged_changes(
         if !reported_by_state_diff(change, diff.show_scan) {
             continue;
         }
+        if change.action == FileAction::Add          
+            && change.to.flags.contains(NodeFlags::StagedDelete)
+        {
+            continue;
+        }    
+        eprintln!("DEBUG {:?} {} to={:?} flags={:?} node_flags={:?}",
+            change.action, change.path().as_str(),
+            change.to.mapping.node, change.flags, change.to.flags); //DEBUG
+
         if let Some(current) = diff.moves_from.as_ref()
             && adds_a_dirty_moved_directory(change)
             && Box::pin(report_staged_directory_move(
