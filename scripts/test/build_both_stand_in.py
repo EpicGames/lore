@@ -15,21 +15,21 @@ runs the script with its options `<options>`, `GRACE_SECONDS` set to `<grace>` a
   step writing the variables of the script's `JOBSERVER_VARIABLES` it was given to
   `<dir>/<step>-environment`, as JSON, first, and the line `<step> ends` to its output as it
   ends. The steps are `metadata`, `smoke-build` (`build`), `test-build` (`test --no-run`) and
-  `unit-suite` (`unit`), and any other command fails. The step `<blocks>` names instead waits
-  to be ended once it has written its file: by the signal, or with `<on-signal>` `ignores`, which
-  ignores Ctrl+C, Ctrl+Break and SIGTERM, by a kill alone. It ends itself after ten minutes, so that
-  a test that fails leaves no process behind for longer. With `<blocks>` `output-held`, the smoke
-  build starts such a process, which holds the build's output open, and ends; the process writes
-  its file a second after the build has ended;
+  `unit-suite` (`unit`), and any other command fails. The steps `<blocks>` names, a list
+  `<step>,...`, instead wait to be ended once they have written their files: by the signal, or
+  with `<on-signal>` `ignores`, which ignores Ctrl+C, Ctrl+Break and SIGTERM, by a kill alone.
+  Each ends itself after ten minutes, so that a test that fails leaves no process behind for
+  longer. With `<blocks>` `output-held`, the smoke build starts such a process, which holds the
+  build's output open, and ends; the process writes its file a second after the build has ended;
 - a smoke suite that writes the variables of the script's `BINARY_VARIABLES` it was given to
   `<dir>/smoke-suite-environment`, as JSON, then writes `<dir>/smoke-suite-started` the same way
   and ends.
 
 A step ends with exit status 0, or with the status `<fails>` gives it, a list
 `<step>=<status>,...` that may be empty. The status `unstartable` makes the script fail to start
-the step instead, once the step `<blocks>` names has written its file, as a system that can start
-no more processes fails: with the error of a process that can't start, and from then on with that
-of a thread that can't start.
+the step instead, once the steps `<blocks>` names have written their files, as a system that can
+start no more processes fails: with the error of a process that can't start, and from then on
+with that of a thread that can't start.
 """
 
 import errno
@@ -70,7 +70,8 @@ def mark(path: Path) -> None:
 
 
 def step(directory: Path, blocks: str, on_signal: str, fails: str, name: str) -> int:
-    if name == blocks:
+    blocking = name in blocks.split(",")
+    if blocking:
         for signal_name in SIGNALS_TO_IGNORE:
             if hasattr(signal, signal_name):
                 signal.signal(
@@ -78,7 +79,7 @@ def step(directory: Path, blocks: str, on_signal: str, fails: str, name: str) ->
                     signal.SIG_IGN if on_signal == "ignores" else signal.SIG_DFL,
                 )
     mark(directory / f"{name}-started")
-    if name == blocks:
+    if blocking:
         time.sleep(600)
     statuses = dict(item.split("=") for item in fails.split(",") if item)
     return int(statuses.get(name, 0))
@@ -161,9 +162,14 @@ def run_build_both(
         if cmd[: len(build_both.CARGO)] == build_both.CARGO and (
             step_name(cargo_args) in unstartable
         ):
-            blocked = Path(directory) / f"{blocks}-started"
+            blocked = [
+                Path(directory) / f"{name}-started" for name in blocks.split(",")
+            ]
             deadline = time.monotonic() + 60
-            while not blocked.exists() and time.monotonic() < deadline:
+            while (
+                not all(path.exists() for path in blocked)
+                and time.monotonic() < deadline
+            ):
                 time.sleep(0.05)
             threading.Thread.start = cannot_start_thread
             raise OSError(errno.EAGAIN, "no process can start")

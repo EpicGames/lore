@@ -362,6 +362,7 @@ NO_SIGINT_TO_A_GROUP_ON_WINDOWS = (
 LATER_STEPS = {
     "metadata": ["smoke-build", "test-build", "unit-suite", "smoke-suite"],
     "smoke-build": ["unit-suite", "smoke-suite"],
+    "test-build": ["unit-suite", "smoke-suite"],
     "output-held": ["unit-suite", "smoke-suite"],
     "unit-suite": ["smoke-suite"],
 }
@@ -458,10 +459,11 @@ def _stop_build_both(
     jobs: str,
     output_read: bool = True,
 ) -> None:
-    """Runs the script, sends it Ctrl+C (`interrupt`) or SIGTERM once the step `blocks` waits to be
-    ended, and checks that the script exits as a shell reports a process that signal ended, within
-    the bound; that the step has gone; and that no later step started. With `output_read` false,
-    the script's output loses its reader before the signal."""
+    """Runs the script, sends it Ctrl+C (`interrupt`) or SIGTERM once each step `blocks` names, a
+    list `<step>,...`, waits to be ended, and checks that the script exits as a shell reports a
+    process that signal ended, within the bound; that the steps have gone; and that no step after
+    the last of them started. With `output_read` false, the script's output loses its reader
+    before the signal."""
     directory = scratch_dir("build-both-stand-in", create=True)
     script = _start_build_both(
         directory,
@@ -471,18 +473,21 @@ def _stop_build_both(
         jobs=jobs,
         output=subprocess.DEVNULL if output_read else subprocess.PIPE,
     )
-    blocked = directory / f"{blocks}-started"
-    later = LATER_STEPS[blocks]
+    steps = blocks.split(",")
+    blocked = [directory / f"{step}-started" for step in steps]
+    later = LATER_STEPS[steps[-1]]
     if blocks == "smoke-build" and jobs == "1":
         later = ["test-build", *later]
     try:
-        _wait_for_step(script, blocked)
+        for started in blocked:
+            _wait_for_step(script, started)
         if not output_read:
             script.stdout.close()
         _send(script, interrupt=interrupt)
         expected = 130 if interrupt else 128 + signal.SIGTERM
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == expected
-        assert not _running(int(blocked.read_text()))
+        for started in blocked:
+            assert not _running(int(started.read_text()))
         for step in later:
             assert not (directory / f"{step}-started").exists()
     finally:
@@ -493,8 +498,13 @@ def _stop_build_both(
 @pytest.mark.parametrize("jobs", ["1", "4"])
 @pytest.mark.parametrize("blocks", ["metadata", "smoke-build", "unit-suite"])
 def test_ctrl_c_stops_the_script_before_the_next_step(scratch_dir, blocks, jobs):
-    """The interrupt reaches the step as it reaches the script; the script waits for the step to
-    end, starts nothing more and exits."""
+    """The interrupt reaches each running step as it reaches the script; the script waits for the
+    steps to end, starts nothing more and exits. Where the interrupt comes during the builds and
+    they run at once, it comes while both run: a Windows console can stop delivering a control
+    event at a process of the group that has ended but that it still lists, so the smoke build
+    would miss an interrupt that comes as the unit tests' build ends."""
+    if blocks == "smoke-build" and jobs != "1":
+        blocks = "smoke-build,test-build"
     _stop_build_both(
         scratch_dir,
         interrupt=True,
