@@ -13,9 +13,11 @@ use lore_revision::commit::BasedOn;
 use lore_revision::lore::BranchId;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::revision::MergedHistories;
 use lore_revision::revision::MergesAcross;
 use lore_revision::revision::deletions::Deletions;
 use lore_revision::revision::find_last_merged_revision;
+use lore_revision::revision::is_last_change_merged;
 use lore_revision::revision::stands_unwalked;
 use lore_revision::state::NodeMapping;
 use lore_revision::state::State;
@@ -519,6 +521,177 @@ async fn only_a_conflict_in_the_repository_the_base_search_read_stands_unwalked(
             !stands(&below_link, MergesAcross::NoneAboveBase),
             "The linked repository's history may hold a merge"
         );
+    }))
+    .await;
+}
+
+/// Two clones of one branch each commit `shared.txt` on the same revision, which numbers both
+/// commits alike, and the remote side merges one of them. That one counts as merged, and the other,
+/// which the merged history does not hold, does not.
+///
+/// The store refuses a commit that isn't on its branch's latest, so each commit is on a branch of
+/// its own. The check reads only the branch of the merged revision.
+#[tokio::test]
+async fn a_change_numbered_as_the_merged_one_on_a_diverged_history_is_not_merged() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let repository = in_memory::repository(immutable, mutable);
+        let branch = branch_id();
+
+        let state = State::new();
+        add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            file("base.txt"),
+            "base.txt",
+        )
+        .await;
+        let branch_point = commit(&repository, &state, Hash::default(), branch_id()).await;
+
+        let merged_state = revision_state(&repository, branch_point).await;
+        let in_merged = add(
+            &merged_state,
+            repository.clone(),
+            ROOT_NODE,
+            file("shared.txt"),
+            "shared.txt",
+        )
+        .await;
+        let merged = commit(&repository, &merged_state, branch_point, branch).await;
+
+        let unmerged_state = revision_state(&repository, branch_point).await;
+        add(
+            &unmerged_state,
+            repository.clone(),
+            ROOT_NODE,
+            file("mine.txt"),
+            "mine.txt",
+        )
+        .await;
+        let in_unmerged = add(
+            &unmerged_state,
+            repository.clone(),
+            ROOT_NODE,
+            file("shared.txt"),
+            "shared.txt",
+        )
+        .await;
+        let unmerged = commit(&repository, &unmerged_state, branch_point, branch_id()).await;
+
+        let remote = revision_state(&repository, branch_point).await;
+        add(
+            &remote,
+            repository.clone(),
+            ROOT_NODE,
+            file("remote.txt"),
+            "remote.txt",
+        )
+        .await;
+        let in_remote = add_staged(
+            &remote,
+            repository.clone(),
+            ROOT_NODE,
+            file("shared.txt"),
+            "shared.txt",
+            NodeFlags::StagedAdd | NodeFlags::StagedMerge,
+        )
+        .await;
+        let remote = commit(&repository, &remote, branch_point, branch_id()).await;
+        let remote = revision_state(&repository, remote).await;
+        remote.set_parent_other(merged);
+        let remote_latest = with_history(
+            &repository,
+            &remote,
+            in_remote,
+            (Hash::default(), INVALID_NODE),
+            (merged, in_merged),
+        )
+        .await;
+
+        let merged = revision_state(&repository, merged).await;
+        let unmerged = revision_state(&repository, unmerged).await;
+        assert_ne!(merged.revision(), unmerged.revision());
+        assert_eq!(merged.revision_number(), unmerged.revision_number());
+
+        let remote = revision_state(&repository, remote_latest).await;
+        let histories = MergedHistories::default();
+        for (side, node, expected) in [(&merged, in_merged, true), (&unmerged, in_unmerged, false)]
+        {
+            let is_merged = is_last_change_merged(
+                change_at(&repository, side, node, "shared.txt"),
+                branch,
+                change_at(&repository, &remote, in_remote, "shared.txt"),
+                branch,
+                revision_state(&repository, branch_point).await,
+                &no_deletions(&repository).await,
+                &histories,
+            )
+            .await
+            .expect("walking the histories");
+            assert_eq!(is_merged, expected);
+        }
+    }))
+    .await;
+}
+
+/// A merge holds itself, the revisions below it on both parents however the questions about them
+/// are ordered, and no revision of a history that diverged below it.
+#[tokio::test]
+async fn a_merged_history_holds_the_revisions_of_both_parents_only() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    in_place(LORE_CONTEXT.scope(execution, async move {
+        let repository = in_memory::repository(immutable, mutable);
+        let commit_file = async |parent: Hash, name: &str| {
+            let state = if parent.is_zero() {
+                State::new()
+            } else {
+                revision_state(&repository, parent).await
+            };
+            add(&state, repository.clone(), ROOT_NODE, file(name), name).await;
+            commit(&repository, &state, parent, branch_id()).await
+        };
+
+        let base = commit_file(Hash::default(), "base.txt").await;
+        let first = commit_file(base, "first.txt").await;
+        let second = commit_file(base, "second.txt").await;
+        let diverged = commit_file(base, "diverged.txt").await;
+
+        let state = revision_state(&repository, first).await;
+        let node = add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            file("merge.txt"),
+            "merge.txt",
+        )
+        .await;
+        commit(&repository, &state, first, branch_id()).await;
+        state.set_parent_other(second);
+        let merge = with_history(
+            &repository,
+            &state,
+            node,
+            (first, INVALID_NODE),
+            (second, INVALID_NODE),
+        )
+        .await;
+
+        let histories = MergedHistories::default();
+        for (revision, expected) in [
+            (diverged, false),
+            (merge, true),
+            (second, true),
+            (base, true),
+            (first, true),
+            (diverged, false),
+        ] {
+            let holds = histories
+                .holds(&repository, merge, revision)
+                .await
+                .expect("walking the merged history");
+            assert_eq!(holds, expected);
+        }
     }))
     .await;
 }
