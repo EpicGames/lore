@@ -20,8 +20,8 @@ use crate::file::stage::route_layer_paths;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreArray;
 use crate::interface::LoreFileAction;
@@ -522,7 +522,7 @@ async fn unstage_from_layer(
 /// What unstaging each path needs: the trees it rewrites and the filesystem operation it resolves
 /// path cases through and puts a staged link change back through.
 struct UnstagePaths<'a> {
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceWriteOperationImpl>,
     repository: &'a Arc<RepositoryContext>,
     state_current: &'a Arc<State>,
     state_staged: &'a Arc<State>,
@@ -601,7 +601,7 @@ async fn unstage_each_path(args: UnstagePaths<'_>) -> Result<(), UnstageError> {
 
 #[allow(clippy::too_many_arguments)]
 async fn unstage_path(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -898,7 +898,7 @@ async fn resolve_unstage_target(
 /// before it lists the directory, once the call is cancelled.
 #[allow(clippy::too_many_arguments)]
 async fn unstage_directory(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     state_current: Arc<State>,
     discard: Arc<Discards>,
@@ -1105,7 +1105,7 @@ async fn unstage_parent_chain(
 /// which an unstage that follows the view leaves past it.
 #[allow(clippy::too_many_arguments)]
 async fn unstage_node(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     state_current: Arc<State>,
     discard: Arc<Discards>,
@@ -1604,7 +1604,7 @@ async fn unstage_node(
 /// linked repository the mounts are left as they are.
 #[allow(clippy::too_many_arguments)]
 async fn unstage_mounts_moved_with(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     (repository, state_staged, node_id): (&Arc<RepositoryContext>, &Arc<State>, NodeID),
     (link_repository, moved_to): (RepositoryId, Hash),
     state_current: &Arc<State>,
@@ -1663,7 +1663,7 @@ async fn unstage_mounts_moved_with(
 
 #[allow(clippy::too_many_arguments)]
 fn unstage_node_recurse<'a>(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     state_current: Arc<State>,
     discard: Arc<Discards>,
@@ -1689,7 +1689,7 @@ fn unstage_node_recurse<'a>(
 /// is discarded; a link never committed takes nothing back, so the add stays as a dirty add.
 #[allow(clippy::too_many_arguments)]
 async fn unstage_replacement(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     replaced: NodeID,
     state_current: Arc<State>,
@@ -1834,7 +1834,7 @@ fn view_below(
 /// What [`discard_staged_add`] takes from an unstage to discard a link.
 #[derive(Clone, Copy)]
 struct LinkDiscard<'a> {
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceWriteOperationImpl>,
     state_current: &'a Arc<State>,
     discard: &'a Discards,
     options: UnstageOptions,
@@ -1975,7 +1975,7 @@ fn demote_subnodes_to_dirty<'a>(
 /// Unstages the add `at` maps and queues it for discarding, a link's mount reset with it.
 #[allow(clippy::too_many_arguments)]
 async fn discard_staged_add(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     node: &Node,
     state_current: Arc<State>,

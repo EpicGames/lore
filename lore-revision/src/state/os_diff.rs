@@ -5,7 +5,7 @@
 //! Reads the live filesystem through [`crate::util::fs`] and the global I/O driver, which is what
 //! backing an operation with the OS means. Only [`crate::fs::os::OsOperation`] reaches
 //! [`diff_os_filesystem`]: another provider implements
-//! [`changes_from_filesystem_to_state`](crate::fs::filesystem_provider::InstanceOperation::changes_from_filesystem_to_state)
+//! [`changes_from_filesystem_to_state`](crate::fs::filesystem_provider::InstanceReadOperation::changes_from_filesystem_to_state)
 //! over whatever it is backed by, and routing that here would read the OS behind its own snapshot.
 //!
 //! A child of [`crate::state`], so the state internals a diff walks stay that module's own rather
@@ -40,7 +40,7 @@ use crate::fs::filesystem_provider::DirectoryEntry;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
-use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::StageIntent;
 use crate::fs::os::FileListItem;
 use crate::lore::*;
@@ -325,7 +325,7 @@ async fn list_walk_path(
 /// [`crate::fs::os::list_path`] gives for the file system: a directory with its entries, a file
 /// described by its own name, or nothing.
 async fn list_through_operation(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     path: &RelativePath,
 ) -> Result<crate::fs::os::PathListingResult, StateError> {
     use crate::fs::os::EntryListing;
@@ -379,7 +379,7 @@ async fn list_through_operation(
 /// than the file system, as one outside the tree it tracks, which is what a nested repository's
 /// directory is.
 async fn nested_repository_root(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     parent: &RelativePath,
     probe: &mut std::path::PathBuf,
     name: &str,
@@ -549,7 +549,7 @@ async fn diff_filesystem_subtree_impl(
 /// alone is neither reported nor marked dirty. A scan of the parent, or `lore stage --scan` of the
 /// path, settles it.
 pub(crate) async fn named_beside_tree(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     state: &Arc<State>,
     repository: &Arc<RepositoryContext>,
     mut node: NodeID,
@@ -581,7 +581,7 @@ pub(crate) async fn named_beside_tree(
 ///
 /// A cold path, boxed by its caller: only a named path spelled other than the tree reaches it.
 pub(crate) async fn holds_tree_spelling(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     state: &Arc<State>,
     repository: &Arc<RepositoryContext>,
     node: NodeID,
@@ -703,7 +703,7 @@ async fn diff_named_beside(
 /// `current_node` is what the working copy last held, which is what says whether a recorded
 /// modification time can answer for `from_node`.
 async fn compare_single_file_against_state(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     repository: Arc<RepositoryContext>,
     from_node: Option<&Node>,
     current_node: Option<&Node>,
@@ -3200,7 +3200,7 @@ async fn diff_named_type_change(
 async fn descends_into_replacement(
     replacement: NodeID,
     intent: FilesystemDiffIntent,
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     parent: &RelativePath,
     probe: &mut std::path::PathBuf,
     name: &str,
@@ -3983,7 +3983,7 @@ async fn spelled_as(
 /// An entry of a directory of the working tree, as a listing of it reads it.
 #[lore_macro::test_pub]
 pub(crate) struct ListedEntry {
-    /// The fold of its name, which [`InstanceOperation::read_directory`] carries, and which a
+    /// The fold of its name, which [`InstanceReadOperation::read_directory`] carries, and which a
     /// node's children are matched on.
     pub(crate) folded: u64,
     pub(crate) name: String,
@@ -4021,7 +4021,10 @@ pub(crate) struct ListedSpellings {
 impl ListedSpellings {
     /// Lists `directory`, holding nothing where it cannot be listed and skipping an entry that
     /// cannot be read, which leaves the listing short.
-    pub(crate) async fn read(operation: &InstanceReadOperation, directory: &RelativePath) -> Self {
+    pub(crate) async fn read(
+        operation: &InstanceReadOperationImpl,
+        directory: &RelativePath,
+    ) -> Self {
         let mut listed = Self::default();
         if let Ok(mut listing) = operation.read_directory(directory).await {
             listed.complete = true;

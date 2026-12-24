@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! `InstanceOperation` and `InstanceWriteOperation` for a FUSE-mounted instance. Every query is
+//! `InstanceReadOperation` and `InstanceWriteOperation` for a FUSE-mounted instance. Every query is
 //! answered from the filesystem State, or for a local-content node from its host file under
 //! `write/`, never through the kernel. A diff against the working tree is a diff of that State. A
 //! write runs the provider's own request handlers, as the same request through the kernel would,
@@ -38,7 +38,7 @@ use crate::fs::filesystem_provider::DirectoryListing;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FsError;
-use crate::fs::filesystem_provider::InstanceOperation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::filesystem_provider::StaticDispatchDirectoryListing;
@@ -119,7 +119,7 @@ pub struct FuseOperation {
     /// from the store as it ends ([`Self::serve_unchanged`]).
     serving: std::sync::OnceLock<(Arc<Served>, Arc<RepositoryContext>)>,
     /// The local files comparisons found holding the content compared, each with its address,
-    /// recorded as [`InstanceOperation::content_source`] records a file it serves.
+    /// recorded as [`InstanceReadOperation::content_source`] records a file it serves.
     matched: parking_lot::Mutex<Vec<(ServedFile, Address)>>,
     /// The clock of the filesystem holding `write/`, read once, before the operation first
     /// compares a local file, [`UNREAD`] until then ([`Self::compared_floor`]).
@@ -1354,7 +1354,7 @@ impl FuseOperation {
 
     /// The names the directory at `path` holds.
     async fn child_names(&self, path: &RelativePath) -> Result<Vec<String>, Errno> {
-        let mut listing = InstanceOperation::read_directory(self, path)
+        let mut listing = InstanceReadOperation::read_directory(self, path)
             .await
             .map_err(|_error| Errno::EIO)?;
         let mut names = Vec::new();
@@ -1550,7 +1550,7 @@ fn io_errno(error: &std::io::Error) -> Errno {
 }
 
 impl FuseOperation {
-    /// What the file at `path` is, as [`InstanceOperation::file_info`] reports it; nothing there
+    /// What the file at `path` is, as [`InstanceReadOperation::file_info`] reports it; nothing there
     /// where `as_spelled` asks for `path`'s spelling and the State spells it otherwise.
     async fn info_at(&self, path: &RelativePath, as_spelled: bool) -> Result<FileInfo, FsError> {
         if path.is_empty() {
@@ -1585,7 +1585,7 @@ impl FuseOperation {
     }
 }
 
-impl InstanceOperation for FuseOperation {
+impl InstanceReadOperation for FuseOperation {
     /// Diffs the filesystem State at `diff.filesystem_path` against `diff.from` by address,
     /// descending only where either side is dirty, and marks `diff.from` only as the intent asks.
     /// The State is read under the filter of `diff.from`'s repository, the command's, as an
@@ -2033,7 +2033,7 @@ impl InstanceWriteOperation for FuseOperation {
         changed.send().await;
         match wrote? {
             Some(mtime) => Ok(FileInfo::from_node_and_mtime(node, mtime)),
-            None => InstanceOperation::file_info(self, path).await,
+            None => InstanceReadOperation::file_info(self, path).await,
         }
     }
 

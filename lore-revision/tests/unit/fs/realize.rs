@@ -11,7 +11,7 @@ use lore_revision::change::NodeChangeState;
 use lore_revision::filter::Filter;
 use lore_revision::filter::FilterMode;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation;
 use lore_revision::fs::filesystem_provider::test_util::PathCall;
 use lore_revision::fs::filesystem_provider::test_util::PathHook;
 use lore_revision::fs::filesystem_provider::test_util::TestIdentity;

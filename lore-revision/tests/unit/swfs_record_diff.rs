@@ -20,7 +20,7 @@ use lore_revision::fs::filesystem_provider::FilesystemDiffContext;
 use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
 use lore_revision::fs::filesystem_provider::FilesystemDiffTree;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::swfs::modified_tree::Change;
 use lore_revision::fs::swfs::modified_tree::ModifiedTree;
 use lore_revision::fs::swfs::record_diff::answers;
@@ -395,7 +395,7 @@ async fn listed_paths_mark_the_staged_state_as_the_whole_tree_walk_does() {
 }
 
 fn whole_tree_context(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     staged: Arc<State>,
     current: Arc<State>,

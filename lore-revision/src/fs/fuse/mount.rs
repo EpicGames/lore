@@ -31,7 +31,7 @@ use crate::fs::filesystem_provider::CloneRun;
 use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::InstanceCloneError;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use crate::fs::fuse::access_recorder::AccessRecorder;
 use crate::fs::fuse::attr::AttrContext;
@@ -472,8 +472,8 @@ impl FuseFilesystemProvider {
 
 #[async_trait]
 impl FilesystemProvider for FuseFilesystemProvider {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
-        Ok(Arc::new(InstanceOperationImpl::new(
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
+        Ok(Arc::new(InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(
                 self.mount.filesystem.clone(),
             )),

@@ -8,8 +8,8 @@ use super::LinkError;
 use crate::errors::LocalModifications;
 use crate::errors::is_refusal;
 use crate::event;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize::MountedTree;
 use crate::fs::realize::open_mounted_tree;
@@ -35,7 +35,7 @@ use crate::util::path::RelativePath;
 /// any of them refuses unless forced. A provider holding its state serves the link from its node,
 /// so nothing below the mount is read or written: the link it serves there is taken away, or, for
 /// a link inside another, the outermost link moves to the pin that drops it
-/// ([`InstanceOperationImpl::place_link`]).
+/// ([`InstanceWriteOperationImpl::place_link`]).
 pub(crate) async fn remove(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -170,7 +170,7 @@ async fn unregister_link(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     chain: &crate::link::ResolvedLinkChain,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     (state_current, state_staged): (&Arc<State>, &Arc<State>),
     (link_id, local_node): (RepositoryId, NodeID),
 ) -> Result<(), LinkError> {
@@ -222,7 +222,7 @@ pub fn remove_boxed(
 /// their uncommitted changes with no way back. What it does not track stays. A file under a case
 /// variant of its name holding what the link holds is no such change.
 pub(crate) async fn verify_no_local_changes_under_link(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     shown: Option<MountedTree>,
     link_path: &RelativePath,
 ) -> Result<(), LinkError> {
@@ -255,7 +255,7 @@ pub(crate) async fn verify_no_local_changes_under_link(
 /// path reporting as an unstaged change rather than as a deletion of content the repository
 /// never committed.
 async fn remove_link_mount(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &RepositoryContext,
     link_path: &RelativePath,
     shown: Option<MountedTree>,

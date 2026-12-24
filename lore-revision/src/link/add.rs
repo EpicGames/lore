@@ -15,9 +15,9 @@ use crate::errors::InvalidArguments;
 use crate::event;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FileInfo;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreFileAction;
 use crate::layer;
@@ -602,7 +602,7 @@ struct LinkMount {
 /// Refuses a mount point holding a file or a directory with children, which the link would
 /// displace, and one below a file, which leaves no directory to create.
 async fn check_link_mount(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     clone_path: &RelativePath,
 ) -> Result<LinkMount, LinkError> {
     let check_failed = || format!("Failed to check link path {clone_path}");
@@ -680,7 +680,7 @@ fn mount_refused(reason: &str, clone_path: &RelativePath) -> LinkError {
 /// staged against the innermost repository, and the mount directory itself are in the same
 /// filesystem.
 async fn create_link_mount(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     innermost: NodeMapping,
     remainder_parent: RelativePathBuf,
     clone_path: &RelativePath,

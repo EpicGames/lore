@@ -20,7 +20,7 @@ use lore_revision::fs::filesystem_provider::CaseLookup;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::HoldOptions;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::hold;
 use lore_revision::fs::os::OsFilesystem;
 use lore_revision::instance::ANCHOR_COMMITTING;
@@ -1901,7 +1901,7 @@ struct CountingFilesystem {
 
 #[async_trait]
 impl FilesystemProvider for CountingFilesystem {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         self.begins.fetch_add(1, Ordering::AcqRel);
         FilesystemProvider::begin_operation(&self.inner).await
     }

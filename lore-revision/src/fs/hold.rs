@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Holding a target revision, for a provider that serves the working tree from a `State` it
 //! holds ([`FilesystemProvider::holds_state`]) and is handed the target
-//! ([`InstanceOperationImpl::hold_state`]). Three States take part: the current one, the revision
+//! ([`InstanceWriteOperationImpl::hold_state`]). Three States take part: the current one, the revision
 //! the held State stands at, read clean; the held one, that revision with the local changes the
 //! provider serves; and the target. [`changes`] diffs the current State against the target,
 //! [`check`] refuses a change that would replace a local one, [`apply`] carries the held State to
@@ -13,7 +13,7 @@
 //! [`changes`], [`check`] and [`report`] and applies nothing to a State.
 //!
 //! [`FilesystemProvider::holds_state`]: crate::fs::filesystem_provider::FilesystemProvider::holds_state
-//! [`InstanceOperationImpl::hold_state`]: crate::fs::filesystem_provider::InstanceOperationImpl::hold_state
+//! [`InstanceWriteOperationImpl::hold_state`]: crate::fs::filesystem_provider::InstanceWriteOperationImpl::hold_state
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;

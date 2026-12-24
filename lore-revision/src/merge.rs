@@ -10,9 +10,9 @@ use lore_storage::ContentSource;
 use crate::change;
 use crate::change::NodeChange;
 use crate::fs::filesystem_provider::FsError;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::immutable;
 use crate::immutable::ImmutableError;
 use crate::infer::infer_is_diffable;
@@ -124,7 +124,7 @@ fn merge_side(
 /// slowest of them rather than the sum.
 #[lore_macro::test_pub]
 pub(crate) async fn merge3_text_in_operation(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     base: &RelativePath,
     mine: &RelativePath,
     theirs: &RelativePath,

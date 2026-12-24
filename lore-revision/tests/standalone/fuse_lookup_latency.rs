@@ -33,7 +33,7 @@ use lore_fuse::session::SessionConfig;
 use lore_fuse::skip_without_fuse;
 use lore_fuse::transport::device::DeviceTransport;
 use lore_revision::filter::FilterMode;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::fuse::attr::AttrContext;
 use lore_revision::fs::fuse::filesystem::FuseFilesystem;
@@ -826,7 +826,7 @@ mod needs_fuse {
             let (fs, stop, syncs) = (fs.clone(), stop.clone(), syncs.clone());
             tokio::spawn(
                 lore_base::runtime::LORE_CONTEXT.scope(execution.clone(), async move {
-                    let operation = InstanceOperationImpl::new(
+                    let operation = InstanceWriteOperationImpl::new(
                         StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                         true,
                     );

@@ -13,9 +13,9 @@ use crate::event;
 use crate::file::existing_node_outside_links;
 use crate::file::node_outside_links;
 use crate::filter::FilterMode;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreArray;
@@ -136,7 +136,7 @@ fn walk_start(
 /// layer's whole subtree.
 #[allow(clippy::too_many_arguments)]
 async fn stage_into_single_layer(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     tasks: &mut JoinSet<Result<crate::node::NodeLink, StageError>>,
     layer: &crate::layer::Layer,
     layer_state: &crate::layer::LayerState,
@@ -190,7 +190,7 @@ async fn stage_into_single_layer(
 /// What every walk a stage spawns starts from: the trees it writes, the operation it
 /// runs under, and the masking and case resolution its targets share.
 struct StageWalk {
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     stats: Arc<StageStats>,
@@ -289,7 +289,7 @@ impl StageWalk {
 /// there. The record is built all the same, for the directories it records as read for another
 /// spelling.
 async fn resolve_shared_prefixes(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     shared_ancestors: &[DepthPath],
     options: StageOptions,
@@ -435,7 +435,7 @@ async fn precreate_shared_ancestors<'a>(
 ///
 /// A cold path, boxed by its caller: only targets that spell a directory in two cases reach it.
 async fn settle_targets_spelled_apart(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     antichain: Vec<RelativePath>,
@@ -505,7 +505,7 @@ async fn settle_targets_spelled_apart(
 /// folds case. Its caller fails the stage under `Error` where the resolution of each target does
 /// not: where the other spelling is a file, which is no spelling of a directory there.
 async fn held_apart(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     kept: &RelativePath,
     other: &RelativePath,
 ) -> Result<bool, StageError> {
@@ -766,7 +766,7 @@ async fn spawn_target_walks(
 /// which takes it only where the collection found such a directory, so its lookups stay out of the
 /// stage's future.
 async fn directories_held(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     directories: Vec<RelativePath>,
@@ -817,7 +817,7 @@ async fn carried_where_absent(
 /// Whether the working tree holds a directory at `path`, resolved as a stage resolves a target
 /// ([`stage::stage_filesystem_path`]).
 async fn holds_directory(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     path: &RelativePath,
 ) -> Result<bool, StageError> {
     let (resolved, info) = crate::util::fs::filesystem_path_and_info(operation, "", path, None)
@@ -963,7 +963,7 @@ async fn normalize_stage_path(
 /// tree holds marked.
 #[lore_macro::test_pub]
 async fn mark_through_provider_diff(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     state_current: &Arc<State>,
     state: &Arc<State>,
@@ -1866,7 +1866,7 @@ async fn mark_children_moved(
 /// One ticker covers the whole run rather than one per path, so the progress reported is
 /// periodic in time rather than in paths.
 async fn stage_merge_paths(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: &Arc<RepositoryContext>,
     state_stage: &Arc<State>,
     state_merge: &Arc<State>,
@@ -2453,7 +2453,7 @@ pub mod test_util {
     use std::sync::Arc;
 
     use super::StageWalk;
-    use crate::fs::filesystem_provider::InstanceOperationImpl;
+    use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
     use crate::link::LinkTracker;
     use crate::repository::RepositoryContext;
     use crate::stage;
@@ -2468,7 +2468,7 @@ pub mod test_util {
     /// rather than the revision the stage was built on, so only walks that leave none, as below a
     /// link, are walked as a stage walks them.
     pub async fn walk_starts(
-        operation: Arc<InstanceOperationImpl>,
+        operation: Arc<InstanceWriteOperationImpl>,
         repository: Arc<RepositoryContext>,
         state: Arc<State>,
         link_tracker: Arc<LinkTracker>,

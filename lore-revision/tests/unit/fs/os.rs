@@ -12,9 +12,9 @@ use lore_base::types::FragmentFlags;
 use lore_revision::fs::filesystem_provider::FileInfo;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::os::*;
 use lore_revision::infer::ConflictMarkers;
 use lore_revision::node::Node;
@@ -38,7 +38,7 @@ fn temp_dir() -> lore_base::test_util::TempDir {
 }
 
 /// An operation rooted at `root`, which is what a caller names its paths against.
-async fn os_operation(root: &Path) -> Arc<InstanceOperationImpl> {
+async fn os_operation(root: &Path) -> Arc<InstanceWriteOperationImpl> {
     FilesystemProvider::begin_operation(&OsFilesystem::new(root))
         .await
         .expect("beginning an operation over the OS filesystem")

@@ -21,8 +21,8 @@ use crate::change::NodeChange;
 use crate::errors::*;
 use crate::event;
 use crate::filter::FilterMode;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize::VerifiedChanges;
 use crate::interface::LoreFileAction;
@@ -2004,7 +2004,7 @@ pub(crate) async fn repin_staged_mounts(
     branch: BranchId,
     signature: Hash,
     only: impl Fn(&LinkReference) -> bool,
-    realize_in: Option<&Arc<InstanceOperationImpl>>,
+    realize_in: Option<&Arc<InstanceWriteOperationImpl>>,
 ) -> Result<Vec<NodeID>, StateError> {
     let rows = state
         .link_repin(
@@ -3843,7 +3843,7 @@ pub(crate) async fn realize_resolved_link_pin(
 /// otherwise refused.
 #[lore_macro::test_pub]
 pub(crate) async fn realize_link_pin_change_in_operation(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     link_context: Arc<RepositoryContext>,
     pin_change: LinkPinRealizeTarget,
@@ -3865,7 +3865,7 @@ pub(crate) async fn realize_link_pin_change_in_operation(
 
 /// [`realize_link_pin_change_in_operation`] for a pin already read against both revisions.
 pub(crate) async fn realize_resolved_link_pin_in_operation(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     link_context: Arc<RepositoryContext>,
     pin: &ResolvedLinkPin,
@@ -3891,7 +3891,7 @@ pub(crate) async fn realize_resolved_link_pin_in_operation(
 /// subtree `target` names, and a link whose new pin is none is taken away. The linked revisions
 /// are read only to find a subtree mounted by its path.
 async fn serve_link_pin(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     link_context: &Arc<RepositoryContext>,
     target: LinkPinRealizeTarget,
 ) -> Result<(), LinkError> {
@@ -3923,7 +3923,7 @@ async fn serve_link_pin(
 /// holds its state: such a provider serves a nested link through the outermost link's pin
 /// (ADR-00036). Nothing where `chain` crosses no link.
 pub(crate) async fn serve_outermost_link(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     chain: &ResolvedLinkChain,
 ) -> Result<(), LinkError> {
     let Some(outermost) = chain.levels.first() else {
@@ -3949,7 +3949,7 @@ pub(crate) async fn serve_outermost_link(
 
 /// [`serve_link_pin`] of a pin already read against both revisions.
 async fn serve_resolved_link_pin(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     pin: &ResolvedLinkPin,
 ) -> Result<(), LinkError> {
     operation
@@ -3961,7 +3961,7 @@ async fn serve_resolved_link_pin(
 /// [`realize_link_pin_change_in_operation`] for a cold path, boxed so it doesn't grow the future of
 /// its caller. Boxed with an explicit `Send`, which a caller the realize reaches again needs.
 pub(crate) fn realize_link_pin_change_boxed(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     link_context: Arc<RepositoryContext>,
     pin_change: LinkPinRealizeTarget,
@@ -4030,7 +4030,7 @@ async fn link_pin_diff(
 /// `carries_modes` is set, gives each file already holding its new content the change's
 /// executable bit once every change of this mount has passed.
 async fn verify_link_pin_diff(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     link_context: Arc<RepositoryContext>,
     new_sig: Hash,
     diff: LinkPinDiff,
@@ -4070,7 +4070,7 @@ async fn verify_link_pin_diff(
 
 /// Verifies the working tree against the changes the pin move makes and realizes them there.
 async fn realize_link_pin_diff(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     link_context: Arc<RepositoryContext>,
     new_sig: Hash,
@@ -4093,7 +4093,7 @@ async fn realize_link_pin_diff(
 /// content of every mount as it was. A mount whose verify passed can keep the executable bits it
 /// set ([`verify_resolved_link_pins`]).
 pub(crate) async fn realize_resolved_link_pins_in_operation(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
 ) -> Result<(), LinkError> {
@@ -4109,7 +4109,7 @@ pub(crate) async fn realize_resolved_link_pins_in_operation(
 /// verify failed, and returns that failure once the verify of every mount taken has run to its end
 /// ([`try_join_links`]). Where the provider holds its state, there is nothing to verify.
 pub(crate) async fn verify_resolved_link_pins(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
 ) -> Result<Vec<VerifiedChanges>, LinkError> {
     if operation.holds_state() {
@@ -4140,7 +4140,7 @@ pub(crate) async fn verify_resolved_link_pins(
 /// its state, serves each link at its new pin instead ([`serve_resolved_link_pin`]).
 #[lore_macro::test_pub]
 pub(crate) async fn apply_verified_link_pins(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
     verified: Vec<VerifiedChanges>,
@@ -4163,7 +4163,7 @@ pub(crate) async fn apply_verified_link_pins(
 
 /// Realizes the verified changes of a pin move in the working tree.
 async fn apply_link_pin_changes(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     VerifiedChanges { changes, kept }: VerifiedChanges,
 ) -> Result<(), LinkError> {
@@ -4937,7 +4937,7 @@ enum LinkPinClass {
 /// local modification would be overwritten. Changes nothing in the working tree: the realize the
 /// pins' application runs verifies again, and carries the executable bits then.
 pub async fn verify_link_pins(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     planned: &[PlannedLinkPin],
 ) -> Result<(), LinkError> {
@@ -4967,7 +4967,7 @@ pub async fn verify_link_pins(
 /// Check the working tree against what realizing `target`, a pin move of a link to
 /// `link_context`, writes, refusing where a local modification would be overwritten.
 pub(crate) async fn verify_link_pin_change(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     link_context: &Arc<RepositoryContext>,
     target: LinkPinRealizeTarget,
@@ -5986,7 +5986,7 @@ pub async fn apply_link_pins(
 /// Check the working tree against what [`apply_resolved_link_pin`] realizes for `chosen`, refusing
 /// where a local modification would be overwritten.
 pub async fn verify_resolved_link_pin(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
     link_path: &str,

@@ -26,8 +26,8 @@ use lore_fuse::filesystem::Filesystem;
 use lore_fuse::reply::Errno;
 use lore_revision::change::NodeChange;
 use lore_revision::filter::FilterMode;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::fuse::attr::AttrContext;
 use lore_revision::fs::fuse::attr::RecordedTimes;
@@ -127,7 +127,7 @@ struct Swapping {
     instance: fuse_fixture::TestRepository,
     first: Arc<State>,
     fs: Arc<FuseFilesystem>,
-    operation: InstanceOperationImpl,
+    operation: InstanceWriteOperationImpl,
 }
 
 impl Swapping {
@@ -309,7 +309,7 @@ async fn swapping(files: &[(&str, &[u8])], work: impl AsyncFnOnce(Swapping)) {
                 FuseFilesystem::new(instance.repository.clone(), first.clone(), attr_context())
                     .await
                     .expect("provider construction");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -1280,7 +1280,7 @@ async fn a_view_change_leaves_the_inodes_of_local_files_and_symlinks_alone() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -1391,7 +1391,7 @@ async fn swap_serves_new_content_through_the_same_inode_under_every_fragment_cac
 
 /// The file info `read_directory` lists for `name` under `directory`.
 async fn listed_info(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directory: &str,
     name: &str,
 ) -> lore_revision::fs::filesystem_provider::FileInfo {
@@ -1457,7 +1457,7 @@ async fn a_remounted_provider_reports_the_times_an_earlier_swap_recorded() {
             let fs = FuseFilesystem::new(s.repository(), second.clone(), attr_context())
                 .await
                 .expect("remounted provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -1555,7 +1555,7 @@ async fn first_publish_onto_an_empty_mount_records_nothing_and_invalidates_the_r
             let empty = FuseFilesystem::new(s.repository(), State::new(), attr_context())
                 .await
                 .expect("provider construction");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(empty.clone())),
                 true,
             );
@@ -1655,7 +1655,7 @@ async fn a_sync_keeps_the_local_changes_the_target_leaves() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -1939,7 +1939,7 @@ async fn a_move_out_of_the_view_orphans_the_inode_at_its_source() {
             let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
                 .await
                 .expect("provider construction");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -2106,7 +2106,7 @@ async fn a_swap_between_two_entries_of_a_readdirplus_page_leaves_no_old_content(
             s.swap_to(&second, Arc::new(RecordingSink::default())).await;
             let (fs, records) = s.provider_at(&second).await;
             let pause = records.lookup_pause();
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -2401,7 +2401,7 @@ async fn a_swap_landing_mid_page_makes_every_row_after_it_plain() {
             s.swap_to(&second, Arc::new(RecordingSink::default())).await;
             let (fs, records) = s.provider_at(&second).await;
             let pause = records.lookup_pause();
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -2550,7 +2550,7 @@ async fn a_swap_landing_between_rows_with_none_refused_makes_the_rows_after_it_p
                         && !swapped.swap(true, Ordering::SeqCst)
                     {
                         let fs = fs.upgrade().expect("the provider");
-                        let operation = InstanceOperationImpl::new(
+                        let operation = InstanceWriteOperationImpl::new(
                             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                             true,
                         );
@@ -2841,7 +2841,7 @@ async fn a_sync_never_loses_a_local_change_the_target_touches() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -2933,7 +2933,7 @@ async fn a_sync_leaves_the_inode_of_a_local_file_the_target_touches_alone() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -3000,7 +3000,7 @@ async fn a_sync_deleting_a_directory_holding_local_content_keeps_its_inode() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -3094,7 +3094,7 @@ async fn a_create_below_a_directory_a_sync_removed_fails() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -3168,7 +3168,7 @@ async fn a_create_landing_while_a_sync_removes_its_directory_is_kept() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -3246,7 +3246,7 @@ async fn a_create_landing_as_a_sync_empties_its_directory_is_kept() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -3357,7 +3357,7 @@ async fn an_unlink_landing_before_a_sync_changes_the_file_leaves_it_deleted() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -3441,7 +3441,7 @@ async fn writing_at_modify(
     at_placed: bool,
 ) -> (
     Arc<FuseFilesystem>,
-    InstanceOperationImpl,
+    InstanceWriteOperationImpl,
     u64,
     Arc<AtomicBool>,
 ) {
@@ -3453,7 +3453,7 @@ async fn writing_at_modify(
     )
     .await
     .expect("writable provider");
-    let operation = InstanceOperationImpl::new(
+    let operation = InstanceWriteOperationImpl::new(
         StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
         true,
     );
@@ -3603,7 +3603,7 @@ async fn an_unlink_inside_a_re_placement_stays_deleted() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -3892,7 +3892,7 @@ async fn a_swap_after_a_failed_apply_leaves_a_local_deletion_deleted() {
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -3958,7 +3958,7 @@ async fn a_write_landing_while_a_re_placement_refills_a_file_keeps_the_write() {
         )
         .await
         .expect("writable provider");
-        let operation = InstanceOperationImpl::new(
+        let operation = InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
             true,
         );
@@ -4076,7 +4076,7 @@ async fn an_unlink_landing_while_a_re_placement_refills_a_file_places_it_again()
         )
         .await
         .expect("writable provider");
-        let operation = InstanceOperationImpl::new(
+        let operation = InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
             true,
         );
@@ -4204,7 +4204,7 @@ async fn a_kept_path_deleted_around_a_third_apply_stays_deleted(s: &Swapping, be
     )
     .await
     .expect("writable provider");
-    let operation = InstanceOperationImpl::new(
+    let operation = InstanceWriteOperationImpl::new(
         StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
         true,
     );
@@ -4522,7 +4522,7 @@ async fn an_orphan_is_not_revived_across_a_swap_that_replaced_its_content() {
             let (fs, records) = s.provider_at(&s.first).await;
             let pause = records.lookup_pause();
             fs.set_swap_hook(failing_once(SwapPhase::Placed));
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -4838,7 +4838,7 @@ async fn a_listing_built_across_a_whole_swap_is_cached() {
             let fs = FuseFilesystem::new(gated.clone(), s.first.clone(), attr_context())
                 .await
                 .expect("provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -5099,7 +5099,7 @@ async fn a_first_publish_shares_the_pinned_charge_with_the_empty_mount_cache() {
         let empty = FuseFilesystem::new(s.repository(), State::new(), attr_context())
             .await
             .expect("provider construction");
-        let operation = InstanceOperationImpl::new(
+        let operation = InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(empty.clone())),
             true,
         );
@@ -5166,7 +5166,7 @@ async fn a_copy_that_failed_after_its_attach_published_its_directory_whole() {
 async fn writable(
     s: &Swapping,
     name: &str,
-) -> (TempDir, Arc<FuseFilesystem>, InstanceOperationImpl) {
+) -> (TempDir, Arc<FuseFilesystem>, InstanceWriteOperationImpl) {
     let external = TempDir::new(name);
     std::fs::create_dir_all(external.path().join("write")).expect("write/");
     let fs = FuseFilesystem::new_writable(
@@ -5177,7 +5177,7 @@ async fn writable(
     )
     .await
     .expect("writable provider");
-    let operation = InstanceOperationImpl::new(
+    let operation = InstanceWriteOperationImpl::new(
         StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
         true,
     );
@@ -7248,7 +7248,7 @@ async fn a_first_publish_of_the_zero_revision_onto_a_writable_provider_serves_it
         )
         .await
         .expect("writable provider");
-        let operation = InstanceOperationImpl::new(
+        let operation = InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(empty.clone())),
             true,
         );
@@ -7342,7 +7342,7 @@ async fn a_first_publish_onto_a_writable_provider_applies_its_local_changes_and_
             )
             .await
             .expect("writable provider");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(empty.clone())),
                 true,
             );
@@ -7421,7 +7421,7 @@ async fn a_sync_giving_a_hidden_directory_a_kept_file_invalidates_its_parent() {
             let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
                 .await
                 .expect("provider construction");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -7465,7 +7465,7 @@ async fn a_sync_between_the_pages_of_a_stream_keeps_opendir_from_keeping_the_lis
         let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
             .await
             .expect("provider construction");
-        let operation = InstanceOperationImpl::new(
+        let operation = InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
             true,
         );
@@ -7526,7 +7526,7 @@ async fn a_view_change_clears_what_an_inode_records_of_the_kernel_listing() {
         let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
             .await
             .expect("provider construction");
-        let operation = InstanceOperationImpl::new(
+        let operation = InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
             true,
         );
@@ -7566,7 +7566,7 @@ async fn a_sync_drops_the_kernel_listing_the_provider_dropped() {
             let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
                 .await
                 .expect("provider construction");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -7608,7 +7608,7 @@ async fn a_listing_rebuilt_after_a_sync_keeps_the_answers_of_its_unchanged_rows(
             let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
                 .await
                 .expect("provider construction");
-            let operation = InstanceOperationImpl::new(
+            let operation = InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                 true,
             );
@@ -7687,7 +7687,7 @@ async fn settles_after_a_swap(
         let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
             .await
             .expect("provider construction");
-        let operation = InstanceOperationImpl::new(
+        let operation = InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
             true,
         );
@@ -7959,7 +7959,7 @@ async fn a_sync_settling_answers_drops_those_an_earlier_sync_carried() {
         let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
             .await
             .expect("provider construction");
-        let operation = InstanceOperationImpl::new(
+        let operation = InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
             true,
         );

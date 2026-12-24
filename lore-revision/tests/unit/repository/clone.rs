@@ -26,7 +26,7 @@ use lore_revision::branch;
 use lore_revision::filter::Filter;
 use lore_revision::filter::FilterMode;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::test_util::PathCall;
 use lore_revision::fs::filesystem_provider::test_util::PathHook;
 use lore_revision::fs::os::OsFilesystem;
@@ -85,7 +85,7 @@ use crate::repository::test_helpers::working_tree_repository;
 use crate::repository::test_helpers::working_tree_repository_filtered;
 use crate::repository::test_helpers::working_tree_repository_over;
 
-async fn create_operation() -> (TempDir, Arc<InstanceOperationImpl>) {
+async fn create_operation() -> (TempDir, Arc<InstanceWriteOperationImpl>) {
     let temp = TempDir::new("lore-clone-temp-path-");
     let os_filesystem = OsFilesystem::new(temp.path());
     let operation = <OsFilesystem as FilesystemProvider>::begin_operation(&os_filesystem)

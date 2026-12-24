@@ -375,7 +375,7 @@ first, lose the socket and leave dead endpoints.
   `ArcSwap<Served>`: a load takes no lock, increments the refcount and writes only slots its own
   thread owns, and a publish returns once no load can still be taking what it replaced.
 - Cloning, sync and branch switch hand the provider the target revision alone
-  (`InstanceOperationImpl::hold_state`, `fs/filesystem_provider.rs`; `realize_state`,
+  (`InstanceWriteOperationImpl::hold_state`, `fs/filesystem_provider.rs`; `realize_state`,
   `fs/realize.rs`), with `HoldOptions`: `--force` overwrites local changes, forwarding local
   changes keeps them, `--reset` gives every tracked path holding a local change the target's
   content and keeps files added locally where the target places nothing, and `--dry-run`
@@ -395,7 +395,7 @@ first, lose the socket and leave dead endpoints.
   kernel's caches, publishing) stays in `fs/fuse/swap.rs`. Nothing realize diffs or verifies is
   used.
   After the hold, a sync or switch reads the target's ignore file into the store
-  (`InstanceOperationImpl::warm_held_ignore_file`, `fs/filesystem_provider.rs`, called from
+  (`InstanceWriteOperationImpl::warm_held_ignore_file`, `fs/filesystem_provider.rs`, called from
   `realize_state`, `fs/realize.rs`); the Cloning row above gives the order of cloning.
 - A view change also checks and reports what enters and leaves the view: the diff of the served
   revision under the served view against the target under the target's view
@@ -620,7 +620,7 @@ State is rebuilt at every mount.
   (`versioned_on_a_working_tree`). A path naming one holds nothing for the operation's reads
   (`FuseOperation::located`); sync and merge verification and stage ask whether one stands there
   (`unversioned_symlink_at_or_above` and `unversioned_symlink_at`, inherent methods of
-  `InstanceReadOperation`, `fs/filesystem_provider.rs`).
+  `InstanceReadOperationImpl`, `fs/filesystem_provider.rs`).
 - **Removed nodes.** Asked to mark, the diff settles a node the tree no longer holds as
   `lore file dirty` settles it (`Settling::settle_delete`), but for a staged add it keeps at a path
   the revision lacks: the diff marks it `Dirty`, and `lore file dirty` leaves it as it stands. A
@@ -726,7 +726,7 @@ State is rebuilt at every mount.
   claim's drop wakes the waiters, even when a settle panics. After the flips, a committed file
   left dirty stops counting as added. The settle then visits every directory above a committed
   file, every directory the commit added or moved (its walk hands them over,
-  `InstanceOperationImpl::hand_directory`), empty ones included, and their ancestors, deepest
+  `InstanceWriteOperationImpl::hand_directories`), empty ones included, and their ancestors, deepest
   first, each through the served clear: a directory holding the committed children takes the
   committed address, clean, a local one turning tracked; any other stops counting as added. A
   visited path the revision holds where the State holds no directory is recorded deleted. The
@@ -790,7 +790,7 @@ State is rebuilt at every mount.
 - **Stale spellings.** A change invalidates the kernel's other cached spellings of the name from a
   blocking task; the kernel holds the parent locked until the request is answered
   (`invalidate_spellings`, `write.rs`).
-- **`InstanceOperation` reads.** Every read method answers from the State and the host files,
+- **`InstanceReadOperation` reads.** Every read method answers from the State and the host files,
   resolving a path through the cached listings (`located`, `fs/fuse/operation.rs`):
   `file_info`, `untracked_file_info`, `read_directory`, `holds_name_exactly` and
   `names_folding_to` from the listing entry, or a local entry's host file;

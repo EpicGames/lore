@@ -8,7 +8,7 @@ use std::sync::Arc;
 use lore_base::test_util::TempDir;
 use lore_base::types::BranchId;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::os::OsFilesystem;
 use lore_revision::repository::MERGE_ARTIFACT_SUFFIXES;
 use lore_revision::repository::MINE_SUFFIX;
@@ -22,7 +22,7 @@ use crate::helper::TestRepository;
 use crate::paged_remote::PagedRemote;
 
 /// An operation rooted at `root`, which is what the helpers name their paths against.
-async fn os_operation(root: &Path) -> Arc<InstanceOperationImpl> {
+async fn os_operation(root: &Path) -> Arc<InstanceWriteOperationImpl> {
     FilesystemProvider::begin_operation(&OsFilesystem::new(root))
         .await
         .expect("beginning an operation over the OS filesystem")
@@ -84,7 +84,7 @@ async fn removing_takes_every_copy_and_leaves_the_file() {
 
 /// Read from the working tree rather than from the tree the path is tracked in: a
 /// provider serving tracked content virtually holds no node for a sidecar, so one asked
-/// through [`InstanceOperation::file_info`] answers that every copy is absent.
+/// through [`InstanceReadOperation::file_info`] answers that every copy is absent.
 #[tokio::test]
 async fn a_copy_is_looked_for_outside_the_tracked_tree() {
     let provider = Arc::new(TestFilesystemProvider::holding_every_path());

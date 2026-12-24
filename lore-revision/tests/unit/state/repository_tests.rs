@@ -2927,7 +2927,7 @@ mod is_file_modified_chunking_compat {
     /// An operation on the repository, which is what every caller compares a file through.
     async fn working_operation(
         repository: &Arc<RepositoryContext>,
-    ) -> Arc<lore_revision::fs::filesystem_provider::InstanceOperationImpl> {
+    ) -> Arc<lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl> {
         repository
             .file_system()
             .begin_operation()

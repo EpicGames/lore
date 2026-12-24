@@ -8,7 +8,7 @@ use std::fs::Metadata;
 use std::path::Path;
 use std::sync::Arc;
 
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::node::NodeFileMode;
 use lore_revision::util::fs::*;
 use lore_revision::util::path::DepthPath;
@@ -100,7 +100,7 @@ async fn a_path_that_is_not_there_stops_at_its_first_component() {
 }
 
 /// An operation over the OS filesystem, which is what the resolver reads through.
-async fn os_operation(root: &Path) -> Arc<InstanceOperationImpl> {
+async fn os_operation(root: &Path) -> Arc<InstanceWriteOperationImpl> {
     lore_revision::fs::filesystem_provider::FilesystemProvider::begin_operation(
         &lore_revision::fs::os::OsFilesystem::new(root),
     )

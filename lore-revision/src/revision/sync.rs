@@ -24,10 +24,10 @@ use crate::filter::FilterMode;
 use crate::find;
 use crate::find::FindError;
 use crate::fs::filesystem_provider::FsError;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::hold;
 use crate::fs::realize::realize_state;
@@ -1357,7 +1357,7 @@ fn layer_context_under(
 /// from-side context is drawn. Each layer is synced within `operation`, the sync's own: an SWFS
 /// instance refuses an operation opened inside another (ADR-00036).
 async fn sync_layers(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository_current: Arc<RepositoryContext>,
     repository_target: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1513,7 +1513,7 @@ fn discard_modified_times<T>((result, modified_times): (T, RecordedModifiedTimes
 async fn shim_with_operation<T>(
     repository: &RepositoryContext,
     token: &RepositoryWriteToken,
-    callback: impl AsyncFnOnce(Arc<InstanceOperationImpl>) -> T,
+    callback: impl AsyncFnOnce(Arc<InstanceWriteOperationImpl>) -> T,
 ) -> Result<(T, RecordedModifiedTimes), SyncError> {
     with_write_operation(repository, token, async |operation| {
         let result = callback(operation.clone()).await;
@@ -1526,7 +1526,7 @@ async fn shim_with_operation<T>(
 pub struct SyncVerifyArgs {
     pub changes: Arc<Vec<NodeChange>>,
     pub repository_current: Arc<RepositoryContext>,
-    pub operation: Arc<InstanceOperationImpl>,
+    pub operation: Arc<InstanceWriteOperationImpl>,
     pub current: crate::state::NodeMapping,
     pub options: Arc<SyncOptions>,
     /// Whether the verify gives the files it finds holding the incoming content the changes' own
@@ -1691,7 +1691,10 @@ pub async fn realize_conflicts(
 }
 
 /// Whether the working tree holds any of the copies a conflicted merge left beside `path`.
-pub async fn exist_merge_artifacts(operation: &InstanceReadOperation, path: &RelativePath) -> bool {
+pub async fn exist_merge_artifacts(
+    operation: &InstanceReadOperationImpl,
+    path: &RelativePath,
+) -> bool {
     for suffix in MERGE_ARTIFACT_SUFFIXES {
         let artifact = path.append_into_buf(suffix).freeze();
         if operation
@@ -1709,7 +1712,7 @@ pub async fn exist_merge_artifacts(operation: &InstanceReadOperation, path: &Rel
 ///
 /// Failures are ignored: a copy that cannot be removed is left for the next existence check
 /// to find.
-pub async fn unlink_merge_artifacts(operation: &InstanceOperationImpl, path: &RelativePath) {
+pub async fn unlink_merge_artifacts(operation: &InstanceWriteOperationImpl, path: &RelativePath) {
     for suffix in MERGE_ARTIFACT_SUFFIXES {
         let artifact = path.append_into_buf(suffix).freeze();
         lore_trace!("Delete merge artifact file {artifact}");

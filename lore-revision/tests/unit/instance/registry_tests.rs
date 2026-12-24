@@ -20,7 +20,7 @@ use lore_revision::fs::filesystem_provider::CloneRun;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::InstanceCloneError;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::os::OsFilesystem;
 use lore_revision::instance::ANCHOR_CURRENT;
 use lore_revision::instance::ANCHOR_CURRENT_BRANCH;
@@ -2275,7 +2275,7 @@ enum Cloning {
 
 #[async_trait::async_trait]
 impl FilesystemProvider for AnsweringProvider {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         FilesystemProvider::begin_operation(&self.os).await
     }
 
@@ -3063,7 +3063,7 @@ struct RacingProvider {
 
 #[async_trait::async_trait]
 impl FilesystemProvider for RacingProvider {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         FilesystemProvider::begin_operation(&self.os).await
     }
 
@@ -3251,7 +3251,7 @@ struct ReplacingProvider {
 
 #[async_trait::async_trait]
 impl FilesystemProvider for ReplacingProvider {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         FilesystemProvider::begin_operation(&self.os).await
     }
 
@@ -3458,7 +3458,7 @@ struct DetachedProvider {
 
 #[async_trait::async_trait]
 impl FilesystemProvider for DetachedProvider {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         FilesystemProvider::begin_operation(&self.os).await
     }
 

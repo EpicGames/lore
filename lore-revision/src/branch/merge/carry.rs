@@ -27,8 +27,8 @@ use crate::change;
 use crate::change::NodeChange;
 use crate::event;
 use crate::filter::FilterMode;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize;
 use crate::immutable;
@@ -1892,7 +1892,7 @@ async fn realize_carried_conflicts(
 /// Writes the sides of `conflict` beside its file at `path`, the base empty where the text
 /// conflicts and the base holds none.
 async fn realize_sides(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     path: &RelativePath,
     conflict: &CarriedConflict,
 ) -> Result<(), MergeError> {
@@ -1915,7 +1915,7 @@ async fn realize_sides(
 }
 
 async fn realize_side(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     path: &RelativePath,
     (repository, node): &Side,
 ) -> Result<(), MergeError> {

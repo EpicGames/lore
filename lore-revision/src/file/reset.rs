@@ -29,10 +29,10 @@ use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::DirectoryListing;
 use crate::fs::filesystem_provider::FsError;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::create_empty_directory;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::fs::filesystem_provider::with_write_operation;
@@ -400,7 +400,7 @@ impl ResetMergeSide {
 /// Shared context passed through reset walk functions.
 #[derive(Clone)]
 struct ResetContext {
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     state_target: Arc<State>,
     state_staged: Arc<State>,
@@ -485,7 +485,7 @@ async fn staged_node_placed(
 
 /// What walking every path a reset names needs.
 struct ResetWalk {
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     /// The revision the instance is on, which `state_staged` is built on.
     state_current: Arc<State>,
@@ -605,7 +605,7 @@ async fn reset_walk_path_to(
 /// taking the spelling the working tree holds it in where the stat missed and `missed` pairs one
 /// with `node` ([`respell_missed`]), and answers whether no directory stands there.
 async fn clear_directory_path(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     stats: &Arc<ResetStats>,
     repository: &RepositoryContext,
     missed: Option<&MissedSpellings>,
@@ -637,7 +637,7 @@ async fn clear_directory_path(
 /// no directory stands there now: the stat of `path` missed, or found something else. The delete is
 /// boxed: a walk meets it only where the working tree replaced a directory.
 async fn clear_for_directory(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     stats: &Arc<ResetStats>,
     path: &RelativePath,
 ) -> Result<bool, ResetError> {
@@ -1388,7 +1388,7 @@ async fn reset_staged_links_under_paths(
 /// It changes nothing before it undoes the first move, and checks for a cancel before each path it
 /// lists the changes below, each staged node it reads to find the moves, and each move it undoes.
 async fn walk_paths_returning_moves(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     stats: &ResetStats,
     (state_current, state_staged): (&Arc<State>, &Arc<State>),
@@ -1542,7 +1542,7 @@ enum Returned {
 /// working tree at its committed path ([`ResetStats::reported`]). It checks for a cancel before
 /// each of `targets`.
 async fn return_dirty_move(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     stats: &ResetStats,
     (state_current, state_staged, targets): (&Arc<State>, &Arc<State>, &[&State]),
@@ -1643,10 +1643,10 @@ async fn return_dirty_move(
 }
 
 /// Moves what the working tree holds at `from` to `to`, creating the directories `to` lands in
-/// where they are missing ([`InstanceOperationImpl::rename_creating_parent`]); nothing where it
+/// where they are missing ([`InstanceWriteOperationImpl::rename_creating_parent`]); nothing where it
 /// holds nothing at `from`, which leaves the walk to restore `to`.
 async fn move_entry(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     from: &RelativePath,
     to: &RelativePath,
 ) -> Result<(), ResetError> {
@@ -1666,7 +1666,7 @@ async fn move_entry(
 /// Names in `err` whether the working tree holds the path it failed on, which separates a path
 /// the user misspelled from one the reset could not apply.
 async fn wrap_path_error(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     relative_path: &RelativePath,
     err: ResetError,
 ) -> Result<(), ResetError> {
@@ -1725,7 +1725,7 @@ async fn merge_search_bound(
 /// whose tree cannot be resolved fails the reset, named as a walk's failure names it. It checks
 /// for a cancel before it resolves each path.
 async fn last_merged_targets(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     last_merge: LastMerge,
     paths: Vec<RelativePath>,
@@ -1881,7 +1881,7 @@ async fn resolve_last_merged_target(
 /// `file_inflight` semaphore. A ticker emits progress events at 1Hz until
 /// both halves complete.
 async fn run_reset_pipeline<P, Fut>(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     stats: Arc<ResetStats>,
     producer: P,
 ) -> Result<(), ResetError>
@@ -2895,7 +2895,7 @@ impl BaseChildren {
 /// names it for. `keep_repositories` keeps each nested repository below it, with the directories
 /// leading to one.
 async fn reset_delete_path(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     stats: &Arc<ResetStats>,
     relative_path: &RelativePath,
     is_directory: bool,
@@ -2931,7 +2931,7 @@ async fn reset_delete_path(
 /// A cold path, boxed by its caller: only a node the working tree holds in another case reaches
 /// it.
 async fn respell(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     stats: &ResetStats,
     repository: &RepositoryContext,
     relative_path: &RelativePath,
@@ -2996,7 +2996,7 @@ async fn respell(
 /// A cold path, boxed by its caller: only a path resolved to another spelling than the revision's
 /// reaches it.
 async fn path_held_for(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     relative_path: &RelativePath,
     name: &str,
     node: &Node,
@@ -3036,7 +3036,7 @@ impl DirectorySpellings {
     /// the directory before its children, and `None` where the walk lists it first, as it does
     /// where it purges.
     fn unlisted(
-        operation: &InstanceOperationImpl,
+        operation: &InstanceWriteOperationImpl,
         directory: &RelativePath,
         purge: bool,
     ) -> Option<Self> {
@@ -3058,7 +3058,7 @@ impl DirectorySpellings {
     /// the revision, which a miss settles later where the directory is read on one.
     async fn child_path(
         &mut self,
-        operation: &InstanceOperationImpl,
+        operation: &InstanceWriteOperationImpl,
         directory: &RelativePath,
         name: &str,
         node: &Node,
@@ -3098,12 +3098,12 @@ impl DirectorySpellings {
 
 /// [`ListedSpellings::claim`] of the child of a directory whose provider answers per name, where
 /// it holds no entry spelled as the child: each spelling of the name its index holds
-/// ([`InstanceOperation::names_folding_to`]) is added to `listed`, of the kind the working tree
+/// ([`InstanceReadOperation::names_folding_to`]) is added to `listed`, of the kind the working tree
 /// holds it as, and the child claims among them. A cold path, boxed by its caller.
 #[allow(clippy::manual_async_fn)]
 fn claim_by_name<'a>(
     listed: &'a mut ListedSpellings,
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceWriteOperationImpl,
     directory: &'a RelativePath,
     name: &'a str,
     node: &'a Node,
@@ -3136,7 +3136,7 @@ struct MissedSpellings {
 /// ([`respell`]), and answers the path the node is reset at and whether it is renamed. `None`
 /// where no entry pairs with the node. A cold path, boxed by its callers.
 async fn respell_missed(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     stats: &ResetStats,
     repository: &RepositoryContext,
     missed: &MissedSpellings,
@@ -3159,7 +3159,7 @@ async fn respell_missed(
 /// [`respell_missed`] for a link's mount, which the walk stats here, as no other stat of the walk
 /// reaches it before the linked walk does. A cold path, boxed by its caller.
 async fn respell_mount_missed(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     stats: &ResetStats,
     repository: &RepositoryContext,
     missed: &MissedSpellings,
@@ -3204,7 +3204,7 @@ fn send_delete(stats: &ResetStats, relative_path: &RelativePath) {
 /// a walk of the parent repository judges nothing the layer holds. A path the working tree does
 /// not hold is left as it is. Each path removed, whole or around a mount, sends a Delete event.
 async fn purge_path(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     stats: &Arc<ResetStats>,
     repository: &RepositoryContext,
     relative_path: &RelativePath,
@@ -3393,7 +3393,7 @@ async fn file_on_the_way(
 /// refusal names that path as a walk's failure does. It checks for a cancel before each hit.
 /// Cold.
 async fn refuse_files_over_mounts(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     hits: &[FileOverMount<'_>],
 ) -> Result<(), ResetError> {
     for hit in hits {
@@ -4215,7 +4215,7 @@ fn reset_walk_directory(
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn purge_untracked_children<'a>(
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceWriteOperationImpl>,
     stats: &'a Arc<ResetStats>,
     repository_root: &'a Path,
     directory_path: &'a RelativePath,
@@ -4404,7 +4404,7 @@ impl HeldChildren {
     /// releases left are named `a..~loretemp`.
     async fn leaves(
         &self,
-        operation: &InstanceOperationImpl,
+        operation: &InstanceWriteOperationImpl,
         directory: &RelativePath,
         name: &str,
         folded: u64,
@@ -4433,7 +4433,7 @@ impl HeldChildren {
     /// and the purge removes it beside the child the reset restores.
     async fn holds(
         &self,
-        operation: &InstanceOperationImpl,
+        operation: &InstanceWriteOperationImpl,
         directory: &RelativePath,
         name: &str,
         written: &str,
@@ -4471,7 +4471,7 @@ impl HeldChildren {
     /// A cold path, boxed by its caller: it reads the child's name from the tree.
     async fn names_the_child(
         &self,
-        operation: &InstanceOperationImpl,
+        operation: &InstanceWriteOperationImpl,
         directory: &RelativePath,
         name: &str,
         suffix: &str,
@@ -4508,7 +4508,7 @@ enum PurgeEntries {
 impl PurgeEntries {
     async fn next(
         &mut self,
-        operation: &InstanceOperationImpl,
+        operation: &InstanceWriteOperationImpl,
         directory: &RelativePath,
     ) -> Option<Result<ListedEntry, FsError>> {
         loop {
@@ -4541,7 +4541,7 @@ impl PurgeEntries {
 /// takes each item, before it waits for the item's permit, and again once it holds the permit; at a
 /// cancel of the call it starts no further item and waits for the tasks in flight.
 async fn reset_file_consume(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     mut rx: mpsc::Receiver<ResetFileWorkItem>,
     stats: Arc<ResetStats>,
 ) -> Result<(), ResetError> {
@@ -4622,7 +4622,7 @@ async fn reset_file_consume(
 /// Not an `async fn`, which would hold the work item as well as what it holds.
 #[allow(clippy::manual_async_fn)]
 fn reset_file_realize(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     item: ResetFileWorkItem,
     stats: Arc<ResetStats>,
 ) -> impl Future<Output = Result<(), ResetError>> {

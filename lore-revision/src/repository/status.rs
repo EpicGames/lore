@@ -36,8 +36,8 @@ use crate::filter::FilterStates;
 use crate::find;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
-use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
 use crate::interface::LoreFileAction;
@@ -504,7 +504,7 @@ async fn file_size_from_node_change_id(change: &NodeChange) -> Result<u64, Statu
 /// as absent — deleted, or vanished under a concurrent `branch switch` between the
 /// walk and here — is size 0, matching a delete.
 async fn file_size_from_node_change_path(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     _repository: &Arc<RepositoryContext>,
     change: &NodeChange,
 ) -> Result<u64, StatusError> {
@@ -551,7 +551,7 @@ pub(crate) struct ScanReport {
 /// reserved beside the change while it is reported.
 #[lore_macro::test_pub]
 async fn report_scan_changes(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     repository: &Arc<RepositoryContext>,
     report: &ScanReport,
     changes: &mut state::ChangeStream<state::FilesystemDiffStats>,
@@ -601,7 +601,7 @@ async fn report_scan_changes(
 /// the walk itself.
 #[lore_macro::test_pub]
 async fn report_scan_change(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     repository: &Arc<RepositoryContext>,
     summary: &StatusSummaryStats,
     change: &NodeChange,
@@ -623,7 +623,7 @@ async fn report_scan_change(
 /// from the path `current` holds it at ([`directory_move`]), or as it is where `current` holds it
 /// nowhere else. Boxed by its caller, which takes it only for such a change.
 async fn report_scan_directory_move(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     repository: &Arc<RepositoryContext>,
     summary: &StatusSummaryStats,
     current: &Arc<State>,
@@ -713,7 +713,7 @@ async fn directory_move(
 /// What the check settles is written, not only reported: a flag it finds stale is cleared on the
 /// node.
 async fn dirty_change_is_modified(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     repository: &Arc<RepositoryContext>,
     change: &NodeChange,
     summary: &StatusSummaryStats,
@@ -830,7 +830,7 @@ fn reported_by_state_diff(change: &NodeChange, show_scan: bool) -> bool {
 struct StagedDiff {
     summary: Arc<StatusSummaryStats>,
     show_scan: bool,
-    check_dirty: Option<Arc<InstanceReadOperation>>,
+    check_dirty: Option<Arc<InstanceReadOperationImpl>>,
     cleared_links: Arc<parking_lot::Mutex<Vec<LinkedState>>>,
     /// As [`ScanReport::moves_from`].
     moves_from: Option<Arc<State>>,
@@ -1684,7 +1684,7 @@ async fn on_first_parent_history(
 /// cold path: most scans find nothing stale. Answers whether a scan held a node to discard or
 /// return.
 pub(crate) async fn scan_paths(
-    operation: Arc<InstanceReadOperation>,
+    operation: Arc<InstanceReadOperationImpl>,
     repository: &Arc<RepositoryContext>,
     paths: &[Option<RelativePath>],
     state_current: &Arc<state::State>,
@@ -1764,7 +1764,7 @@ struct ScanTarget {
 ///
 /// A resolution reads the tree and the working tree alone and has no failure of its own.
 async fn resolve_scan_targets(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: &Arc<RepositoryContext>,
     state: &Arc<state::State>,
     paths: &[Option<RelativePath>],
@@ -1837,7 +1837,7 @@ async fn resolve_scan_targets(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn resolve_scan_target(
-    operation: Arc<InstanceReadOperation>,
+    operation: Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     state: Arc<state::State>,
     path: RelativePath,
@@ -1972,7 +1972,7 @@ async fn create_shared_untracked_ancestors(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
 fn scan_path(
-    operation: Arc<InstanceReadOperation>,
+    operation: Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<state::State>,
     state_staged: Arc<state::State>,
@@ -2104,7 +2104,7 @@ async fn report_tree_diffs(
         .iter()
         .all(|path| path.as_ref().is_none_or(RelativePath::is_empty))
         .then(|| state_current.clone());
-    let work = async |operation: Option<Arc<InstanceReadOperation>>| {
+    let work = async |operation: Option<Arc<InstanceReadOperationImpl>>| {
         let mut cleared_links = vec![];
         if plan.compare_staged {
             // The diff marks a link whose row is unresolved, so the rows are read first.

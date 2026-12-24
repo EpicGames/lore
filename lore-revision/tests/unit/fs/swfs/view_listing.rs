@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use lore_revision::fs::filesystem_provider::DirectoryListing;
 use lore_revision::fs::filesystem_provider::FileInfo;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation;
 use lore_revision::fs::os::OsFilesystem;
 use lore_revision::fs::swfs::modified_tree::Change;
 use lore_revision::fs::swfs::view::ListingAnswer;

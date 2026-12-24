@@ -294,13 +294,13 @@ impl lore_revision::fs::filesystem_provider::FilesystemProvider for HoldingFiles
     async fn begin_operation(
         &self,
     ) -> Result<
-        std::sync::Arc<lore_revision::fs::filesystem_provider::InstanceOperationImpl>,
+        std::sync::Arc<lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl>,
         lore_revision::fs::filesystem_provider::FsError,
     > {
         self.begins
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(std::sync::Arc::new(
-            lore_revision::fs::filesystem_provider::InstanceOperationImpl::new(
+            lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl::new(
                 lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation::Os(
                     self.inner.begin_operation(),
                 ),

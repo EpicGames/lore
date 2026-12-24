@@ -85,7 +85,7 @@ impl From<std::io::Error> for FsError {
     }
 }
 
-/// What a walk measured at a path, as returned by `InstanceOperation::file_info`.
+/// What a walk measured at a path, as returned by `InstanceReadOperation::file_info`.
 ///
 /// The repository tracks files and directories. Anything else the file system holds — a device, a
 /// socket — answers as holding nothing, and a directory listing skips a link rather than
@@ -225,7 +225,7 @@ pub enum ListedEntry {
 }
 
 /// Wraps every type a provider lists a directory with, so a listing dispatches statically for
-/// the same reason [`InstanceOperationImpl`] does.
+/// the same reason [`InstanceWriteOperationImpl`] does.
 pub enum StaticDispatchDirectoryListing {
     Os(Box<OsDirectoryListing>),
     /// Entries a provider built from what it holds, rather than read from a directory.
@@ -323,7 +323,7 @@ pub enum CaseLookup {
     /// spelling.
     OnMiss,
     /// The provider answers for each name from an index of its own
-    /// ([`InstanceOperation::holds_name_exactly`], then [`InstanceOperation::names_folding_to`])
+    /// ([`InstanceReadOperation::holds_name_exactly`], then [`InstanceReadOperation::names_folding_to`])
     /// without reading the directory: FUSE.
     PerName,
     /// A path names the entry whatever case it is spelled in, so only a read of the directory tells
@@ -397,7 +397,7 @@ impl ChainRoot {
 pub struct FilesystemDiffContext {
     /// The operation the walk reads the working tree through, carried here because the walk
     /// spawns tasks and so needs one it can own rather than borrow.
-    pub operation: Arc<InstanceReadOperation>,
+    pub operation: Arc<InstanceReadOperationImpl>,
     pub from: NodeMapping,
     pub current: NodeMapping,
     /// The path as the file system spells it, which parts from the mappings' own spelling only
@@ -477,13 +477,13 @@ pub trait FilesystemProvider: Send + Sync + 'static {
     /// - **`OsFilesystem`**: Returns a lightweight wrapper with no state.
     /// - **`SWFS`**: Freezes the filesystem, creates a snapshot, returns operations that work
     ///   against the snapshot.
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError>;
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError>;
 
     /// Whether the provider holds the working tree's current state as a `State` it serves reads
     /// from, rather than as files on a filesystem. Its
-    /// [`InstanceOperation::changes_from_filesystem_to_state`] then answers every change the
+    /// [`InstanceReadOperation::changes_from_filesystem_to_state`] then answers every change the
     /// working tree holds without reading it. Every operation it begins answers the same
-    /// ([`InstanceReadOperation::holds_state`]), so a provider handing out another provider's
+    /// ([`InstanceReadOperationImpl::holds_state`]), so a provider handing out another provider's
     /// operations answers as that provider does.
     ///
     /// Its diff is exact, so a status on it always scans, and a stage marks what the diff finds
@@ -642,7 +642,7 @@ pub(crate) fn lore_directory_within<'a>(
 pub fn begin_write_operation<E>(
     repository: &RepositoryContext,
     token: &RepositoryWriteToken,
-) -> impl Future<Output = Result<Arc<InstanceOperationImpl>, E>> + use<E>
+) -> impl Future<Output = Result<Arc<InstanceWriteOperationImpl>, E>> + use<E>
 where
     E: ErrorSet,
 {
@@ -653,7 +653,7 @@ where
 /// Begins an operation on `filesystem`, checking no authority to write.
 async fn begin_unchecked_operation<E>(
     filesystem: Arc<dyn FilesystemProvider>,
-) -> Result<Arc<InstanceOperationImpl>, E>
+) -> Result<Arc<InstanceWriteOperationImpl>, E>
 where
     E: ErrorSet,
 {
@@ -676,8 +676,8 @@ fn run_in_operation<Begin, Begun, Hand, Handed, T, E, F>(
 ) -> impl Future<Output = Result<T, E>>
 where
     Begin: FnOnce() -> Begun,
-    Begun: Future<Output = Result<Arc<InstanceOperationImpl>, E>>,
-    Hand: FnOnce(&Arc<InstanceOperationImpl>) -> Handed,
+    Begun: Future<Output = Result<Arc<InstanceWriteOperationImpl>, E>>,
+    Hand: FnOnce(&Arc<InstanceWriteOperationImpl>) -> Handed,
     E: ErrorSet,
     F: AsyncFnOnce(Handed) -> Result<T, E>,
 {
@@ -705,7 +705,7 @@ where
 /// nothing for the token.
 ///
 /// The finalize is told what the work wrote, which the operation records as each write is asked
-/// for, and whether the work failed ([`InstanceReadOperation::fail`]). The work's error is
+/// for, and whether the work failed ([`InstanceReadOperationImpl::fail`]). The work's error is
 /// reported ahead of a finalize failure, being the one that explains the run.
 pub fn with_write_operation<'r, 't, T, E, F>(
     repository: &'r RepositoryContext,
@@ -714,7 +714,7 @@ pub fn with_write_operation<'r, 't, T, E, F>(
 ) -> impl Future<Output = Result<T, E>> + use<'r, 't, T, E, F>
 where
     E: ErrorSet,
-    F: AsyncFnOnce(Arc<InstanceOperationImpl>) -> Result<T, E>,
+    F: AsyncFnOnce(Arc<InstanceWriteOperationImpl>) -> Result<T, E>,
 {
     repository.debug_assert_write_token(token);
     run_in_operation(
@@ -733,7 +733,7 @@ pub fn with_read_operation<T, E, F>(
 ) -> impl Future<Output = Result<T, E>>
 where
     E: ErrorSet,
-    F: AsyncFnOnce(Arc<InstanceReadOperation>) -> Result<T, E>,
+    F: AsyncFnOnce(Arc<InstanceReadOperationImpl>) -> Result<T, E>,
 {
     run_in_operation(
         move || begin_unchecked_operation::<E>(filesystem),
@@ -747,7 +747,7 @@ where
 /// A directory already standing there is the state asked for. Anything else standing there is
 /// reported, the caller holding a directory and nothing to put in that thing's place.
 pub async fn create_empty_directory<E>(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     path: &RelativePath,
 ) -> Result<(), E>
 where
@@ -764,7 +764,7 @@ where
 /// Sets the executable bit at `path` to what `node` holds, where `file_info` reports a bit to
 /// compare against. A platform that reports none leaves the file alone.
 pub async fn match_node_executable<E>(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     path: &RelativePath,
     node: &Node,
     file_info: &FileInfo,
@@ -791,7 +791,7 @@ where
 /// The write reports the file where it captured one on its open handle, and the file is looked
 /// up where it did not.
 pub async fn set_file_to_node<E>(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: Arc<RepositoryContext>,
     node: &Node,
     path: &RelativePath,
@@ -820,8 +820,8 @@ where
 /// SWFS operations read a consistent snapshot. OS-backed operations read the filesystem directly.
 ///
 /// This trait is not dyn-safe. Its async methods leave their futures unboxed to allow
-/// static dispatch through `impl InstanceOperation`.
-pub trait InstanceOperation: Send + Sync {
+/// static dispatch through `impl InstanceReadOperation`.
+pub trait InstanceReadOperation: Send + Sync {
     /// Diff the filesystem under `diff.filesystem_path` against the trees it names, answering
     /// with the changes as the walk finds them.
     ///
@@ -1071,9 +1071,9 @@ pub trait InstanceOperation: Send + Sync {
 
 /// These operation methods change what the working tree presents or tell the provider what a
 /// commit stored from the working tree ([`stored`](Self::stored), [`committed`](Self::committed)).
-/// [`InstanceReadOperation`] does not implement this trait.
+/// [`InstanceReadOperationImpl`] does not implement this trait.
 ///
-/// Not dyn-safe, as [`InstanceOperation`] is not.
+/// Not dyn-safe, as [`InstanceReadOperation`] is not.
 pub trait InstanceWriteOperation: Send + Sync {
     /// Make a file executable (Unix) or set executable bit equivalent.
     ///
@@ -1171,7 +1171,7 @@ pub trait InstanceWriteOperation: Send + Sync {
     /// writing out content no revision describes -- reaches the same write.
     ///
     /// The file information is `None` where the write did not report it, which a caller needing
-    /// it answers with [`file_info`](InstanceOperation::file_info).
+    /// it answers with [`file_info`](InstanceReadOperation::file_info).
     fn set_file_to_immutable_store_contents(
         &self,
         repository: Arc<RepositoryContext>,
@@ -1193,7 +1193,7 @@ pub trait InstanceWriteOperation: Send + Sync {
     /// The commit reports each file it reads from the working tree before it passes the revision
     /// containing those files to [`committed`](Self::committed). It does not report view-excluded
     /// files, whose content it takes from the staged node. Dry runs and failed commits report the
-    /// content they stored but pass no revision. [`InstanceOperationImpl`] forwards the report
+    /// content they stored but pass no revision. [`InstanceWriteOperationImpl`] forwards the report
     /// only where the provider holds its state in a `State` ([`FilesystemProvider::holds_state`]).
     ///
     /// # Implementation notes
@@ -1208,7 +1208,7 @@ pub trait InstanceWriteOperation: Send + Sync {
 
     /// Takes `committed` as the working tree's revision. A commit of the instance's repository
     /// stored this revision from the files it read through this operation, made it current and
-    /// flushed it. [`InstanceOperationImpl`] passes it on only outside a dry run and only where the
+    /// flushed it. [`InstanceWriteOperationImpl`] passes it on only outside a dry run and only where the
     /// provider holds its state in a `State` ([`FilesystemProvider::holds_state`]), and counts that
     /// as a change. A failure is logged as a warning, and the commit stands. A commit of a link
     /// alone or of a layer is refused on such a provider: either would make a revision current
@@ -1233,9 +1233,9 @@ pub trait InstanceWriteOperation: Send + Sync {
     }
 }
 
-/// Implements `InstanceOperation` by wrapping all other types implementing it and forwarding method
-/// calls. This type can then be called into to statically dispatch `InstanceOperation` functions
-/// while still not knowing which type is in use at compile time.
+/// An operation for one provider, with one variant per provider. A `match` on it calls the
+/// provider's operation with static dispatch, though the compiler does not know which provider is
+/// in use.
 pub enum StaticDispatchInstanceOperation {
     Os(OsOperation),
     Swfs(Box<SwfsOperation>),
@@ -1246,7 +1246,7 @@ pub enum StaticDispatchInstanceOperation {
 }
 
 /// What holding a target revision does to the local changes at the paths it changes
-/// ([`InstanceOperationImpl::hold_state`]). Without `overwrite_local`, `keep_local` or
+/// ([`InstanceWriteOperationImpl::hold_state`]). Without `overwrite_local`, `keep_local` or
 /// `reset_local`, a local change at such a path refuses the hold, as it refuses a sync.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HoldOptions {
@@ -1277,13 +1277,13 @@ impl HoldOptions {
 
 /// An operation that reads the working tree without changing what it presents. It holds the
 /// provider's operation and what the command that began it keeps for it. It implements
-/// [`InstanceOperation`] but not [`InstanceWriteOperation`]. It has no inherent method that changes
+/// [`InstanceReadOperation`] but not [`InstanceWriteOperation`]. It has no inherent method that changes
 /// what the working tree presents, so a call that writes through it does not compile.
 ///
 /// At finalization, a provider may still act on what a command read through the operation.
 /// SWFS names to its thaw the files the command found unchanged, and describes again each link
 /// or layer mount whose state has changed since the mount last described it.
-pub struct InstanceReadOperation {
+pub struct InstanceReadOperationImpl {
     dispatch: StaticDispatchInstanceOperation,
     /// What the provider that began the operation answers for [`FilesystemProvider::holds_state`].
     holds_state: bool,
@@ -1308,21 +1308,21 @@ pub struct InstanceReadOperation {
 }
 
 /// An operation that reads and writes the working tree. It dereferences to the
-/// [`InstanceReadOperation`] it holds, so what takes a read operation by reference takes this one
+/// [`InstanceReadOperationImpl`] it holds, so what takes a read operation by reference takes this one
 /// too. [`Self::read_operation`] returns that read operation to own.
-pub struct InstanceOperationImpl {
-    read: Arc<InstanceReadOperation>,
+pub struct InstanceWriteOperationImpl {
+    read: Arc<InstanceReadOperationImpl>,
 }
 
-impl std::ops::Deref for InstanceOperationImpl {
-    type Target = InstanceReadOperation;
+impl std::ops::Deref for InstanceWriteOperationImpl {
+    type Target = InstanceReadOperationImpl;
 
-    fn deref(&self) -> &InstanceReadOperation {
+    fn deref(&self) -> &InstanceReadOperationImpl {
         &self.read
     }
 }
 
-impl InstanceReadOperation {
+impl InstanceReadOperationImpl {
     fn new(dispatch: StaticDispatchInstanceOperation, holds_state: bool) -> Self {
         let lists_through_operation = matches!(dispatch, StaticDispatchInstanceOperation::Swfs(_));
         Self {
@@ -1471,7 +1471,7 @@ impl InstanceReadOperation {
     }
 
     /// Whether the operation is handed the revisions of `repository` to hold
-    /// ([`InstanceOperationImpl::hold_state`]): every repository realized through an operation of
+    /// ([`InstanceWriteOperationImpl::hold_state`]): every repository realized through an operation of
     /// a provider that holds its state, except, on SWFS, a layer's, which the mount serves from
     /// the layer's own repository and which is realized through the operation's writes
     /// (`SwfsOperation::holds_revisions_of`).
@@ -1536,7 +1536,7 @@ impl InstanceReadOperation {
         }
     }
 
-    /// Whether `path` names a symbolic link [`InstanceOperation::file_info`] answers as holding
+    /// Whether `path` names a symbolic link [`InstanceReadOperation::file_info`] answers as holding
     /// nothing: a virtual clone versions none. Other operations' `file_info` follows a link, and
     /// answer false.
     #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
@@ -1586,18 +1586,18 @@ impl InstanceReadOperation {
     }
 }
 
-impl InstanceOperationImpl {
+impl InstanceWriteOperationImpl {
     /// The write operation over `dispatch`, a provider's operation. `holds_state` is what that
     /// provider answers for [`FilesystemProvider::holds_state`].
     pub fn new(dispatch: StaticDispatchInstanceOperation, holds_state: bool) -> Self {
         Self {
-            read: Arc::new(InstanceReadOperation::new(dispatch, holds_state)),
+            read: Arc::new(InstanceReadOperationImpl::new(dispatch, holds_state)),
         }
     }
 
     /// The read operation this one holds, for a caller that must own the operation it reads
     /// through, as a task it spawns must.
-    pub fn read_operation(&self) -> &Arc<InstanceReadOperation> {
+    pub fn read_operation(&self) -> &Arc<InstanceReadOperationImpl> {
         &self.read
     }
 
@@ -2007,7 +2007,7 @@ impl InstanceOperationImpl {
     }
 }
 
-impl InstanceOperation for InstanceReadOperation {
+impl InstanceReadOperation for InstanceReadOperationImpl {
     fn changes_from_filesystem_to_state(
         &self,
         diff: FilesystemDiffContext,
@@ -2241,7 +2241,7 @@ impl InstanceOperation for InstanceReadOperation {
     }
 }
 
-impl InstanceWriteOperation for InstanceOperationImpl {
+impl InstanceWriteOperation for InstanceWriteOperationImpl {
     async fn make_executable(&self, path: &RelativePath, executable: bool) -> Result<(), FsError> {
         if self.dry_run {
             return Ok(());
@@ -2513,7 +2513,7 @@ pub mod test_util {
     use crate::fs::filesystem_provider::FilesystemDiffContext;
     use crate::fs::filesystem_provider::FsError;
     use crate::fs::filesystem_provider::HoldOptions;
-    use crate::fs::filesystem_provider::InstanceOperation;
+    use crate::fs::filesystem_provider::InstanceReadOperation;
     use crate::fs::filesystem_provider::InstanceWriteOperation;
     use crate::lore::Address;
     use crate::lore::Hash;
@@ -2604,7 +2604,7 @@ pub mod test_util {
         pub content_source_missing: bool,
         pub hold_calls: HoldCalls,
         /// How many times the held ignore file was read into the store
-        /// ([`InstanceOperationImpl::warm_held_ignore_file`]).
+        /// ([`InstanceWriteOperationImpl::warm_held_ignore_file`]).
         pub warm_count: Arc<AtomicUsize>,
         pub stored_calls: StoredCalls,
         pub committed_calls: CommittedCalls,
@@ -2696,7 +2696,7 @@ pub mod test_util {
         }
     }
 
-    impl InstanceOperation for TestOperation {
+    impl InstanceReadOperation for TestOperation {
         /// Reports a working tree holding exactly what the state does, which is what a walk over a
         /// tree with nothing to reconcile answers, except where the provider was told the path's
         /// scan fails or finds a node stale.

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::FsError;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 
 pub struct InvalidFilesystemProvider {}
 
@@ -16,7 +16,7 @@ impl InvalidFilesystemProvider {
 
 #[async_trait]
 impl FilesystemProvider for InvalidFilesystemProvider {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         Err(FsError::internal(
             "Attempting a filesystem operation on an invalid filesystem provider",
         ))

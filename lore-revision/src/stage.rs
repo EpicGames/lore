@@ -31,10 +31,10 @@ use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::DirectoryEntry;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::hash;
 use crate::infer::ConflictMarkers;
@@ -482,7 +482,7 @@ async fn drops_alone(
 /// Whether the file system holds `path` in any spelling that folds to it, which is how a walk
 /// matches entries to nodes. Only a path found missing is absent: a probe that fails for another
 /// reason counts as present, so nothing is dropped on it.
-async fn is_on_disk(operation: &InstanceOperationImpl, path: &RelativePath) -> bool {
+async fn is_on_disk(operation: &InstanceWriteOperationImpl, path: &RelativePath) -> bool {
     !matches!(
         util::fs::filesystem_path_and_info(operation, "", path, None).await,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound
@@ -498,7 +498,7 @@ async fn is_on_disk(operation: &InstanceOperationImpl, path: &RelativePath) -> b
 /// the node `node` names.
 #[allow(clippy::too_many_arguments)]
 async fn uncommitted_absent_root(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     committed: &State,
@@ -594,7 +594,7 @@ async fn is_uncommitted_child(
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_filesystem_path(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     base: NodeMapping,
     remainder_path: RelativePath,
     known: KnownChild,
@@ -628,7 +628,7 @@ pub(crate) fn stage_filesystem_path(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 pub(crate) fn stage_filesystem_path_reaching<'a>(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     base: NodeMapping,
     remainder_path: RelativePath,
     known: KnownChild,
@@ -1110,7 +1110,7 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
 /// held below another spelling of its directory takes it, a cold path.
 #[allow(clippy::too_many_arguments)]
 fn restage<'a>(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     base: NodeMapping,
     remainder_path: RelativePath,
     stats: Arc<StageStats>,
@@ -1166,7 +1166,7 @@ fn restage<'a>(
 /// system holds ambiguously, a path it does not hold where the tree holds nothing committed, or a
 /// target at or below a directory the targets spell in two cases reaches it.
 pub(crate) async fn resolve_spelled_apart(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     base: &NodeMapping,
     from: &RelativePath,
     remainder: &RelativePath,
@@ -1294,7 +1294,7 @@ pub(crate) async fn resolve_spelled_apart(
 /// holds one, is a directory. A spelling of it in `parent` that is a file fails the stage: a file
 /// and a directory of one folded name cannot be merged. A cold path, boxed by its caller.
 async fn settles_as_directory(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     base: &NodeMapping,
     checked: &util::fs::ResolvedPrefixes,
     parent: &RelativePath,
@@ -1344,7 +1344,7 @@ async fn settles_as_directory(
 /// merge lock and left out of the listing it keeps, and a failure under `Error`. `None` where
 /// `parent` holds no spelling of it, or two or more and not `name`.
 async fn untracked_spelling(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     checked: &util::fs::ResolvedPrefixes,
     parent: &RelativePath,
     name: &str,
@@ -1377,12 +1377,12 @@ pub(crate) struct SpelledApart {
 }
 
 /// Every spelling of `name` the directory at `directory` holds
-/// ([`InstanceOperation::names_folding_to`]), or, where `directories` says so, every one that is a
+/// ([`InstanceReadOperation::names_folding_to`]), or, where `directories` says so, every one that is a
 /// directory ([`listing_of`]), a file being no spelling of a directory; none where the file system
 /// holds no directory there, so that nothing below it is held under any spelling. A directory that
 /// cannot be read otherwise fails, naming it.
 async fn spellings_in(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
     name: &str,
     directories: bool,
@@ -1410,7 +1410,7 @@ async fn spellings_in(
 /// the last in byte order is taken under both, as a walk takes it. A merge replaces no file unless
 /// the two hold the same content.
 async fn settle_spellings(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
     spellings: &[String],
     tracked: Option<&str>,
@@ -1512,7 +1512,7 @@ async fn tree_child(
 /// already have merged spellings of a directory on its way on disk. A cold path, boxed by its
 /// caller.
 async fn resolve_ambiguous(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     base: &NodeMapping,
     remainder: &RelativePath,
     case_change: StageCaseChange,
@@ -1543,7 +1543,7 @@ async fn resolve_ambiguous(
 /// the record each directory on the way the tree holds no directory at: a stage of many paths held
 /// nowhere, as forced mistyped targets, lists such a directory once per path below it.
 async fn held_spelled_apart(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     base: &NodeMapping,
     remainder: &RelativePath,
     case_change: StageCaseChange,
@@ -1638,7 +1638,7 @@ enum AbsentDisposition {
 /// One function, awaited once, so the stage's future holds what it carries to the deletion across
 /// one await rather than two.
 async fn absent_disposition(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     committed: Option<&State>,
@@ -1744,7 +1744,7 @@ enum Respelling {
 /// Boxed by its callers, which take it only for a path the working tree does not hold below a
 /// directory the record has not settled ([`util::fs::ResolvedPrefixes::spelled_once`]).
 async fn held_below_respelled_directory(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     base: &NodeMapping,
     remainder: &RelativePath,
     node: NodeID,
@@ -1796,7 +1796,7 @@ struct DirectoriesOnDisk {
 /// ([`recorded_directory_spelling`]). `None` where one is held under no spelling, or under two or
 /// more and not the tree's.
 async fn directories_on_disk(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     checked: &util::fs::ResolvedPrefixes,
     directories: &str,
     case_change: StageCaseChange,
@@ -1933,7 +1933,7 @@ async fn tree_spelled_path(
 /// parallel. A walk that reads the recorded listing another walk's settling left takes that
 /// settling ([`util::fs::ResolvedPrefixes::record_directory_spelling`]).
 async fn recorded_directory_spelling(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     checked: &util::fs::ResolvedPrefixes,
     directory: &str,
     parent: &RelativePath,
@@ -1965,7 +1965,7 @@ async fn recorded_directory_spelling(
 /// `checked`, the stage's record, keeps it, and otherwise listed ([`listing_of`]) and recorded.
 /// Walks that miss the record together each list `parent`, and the record keeps the first listing.
 async fn listed_directory_spellings(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     checked: &util::fs::ResolvedPrefixes,
     parent: &RelativePath,
     name: &str,
@@ -2004,7 +2004,7 @@ fn held_spelling(
 /// directory there. A file is left out: it is no spelling of a directory. A directory that cannot
 /// be read otherwise fails, naming it.
 async fn listing_of(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     path: &RelativePath,
     only: Option<u64>,
 ) -> Result<Vec<(u64, String)>, StageError> {
@@ -2289,7 +2289,7 @@ impl StageDescent {
     #[allow(clippy::too_many_arguments)]
     async fn descend(
         &mut self,
-        operation: &Arc<InstanceOperationImpl>,
+        operation: &Arc<InstanceWriteOperationImpl>,
         mut remainder_path: RelativePath,
         mut known: KnownChild,
         info: FileInfo,
@@ -2784,7 +2784,7 @@ async fn stage_node_below(
 
 /// Stage the given nodes as merged. Requires all paths to be repository relative paths.
 pub(crate) async fn stage_merge_path(
-    operation: Arc<InstanceReadOperation>,
+    operation: Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     state_stage: Arc<State>,
     state_merge: Arc<State>,
@@ -3130,7 +3130,7 @@ fn stage_delete_recurse(
 /// A cold path, boxed by its caller with the stage of the node it replaces: only an entry the
 /// filter excludes, folding to a node the tree holds, reaches it.
 async fn held_under_own_spelling(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &State,
     parent: &RelativePath,
@@ -3551,7 +3551,7 @@ fn stage_absent_delete_recurse(
 /// only a directory holding two spellings of a name takes it.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_case_variant_collisions(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     items: &mut Vec<DirectoryEntry>,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -4264,7 +4264,7 @@ async fn unclaimed_child(
 /// it reads the directory, once the call is cancelled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stage_directory(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     absolute_path: &Path,
@@ -4709,7 +4709,7 @@ fn fold_child(result: Result<bool, StageError>, outcome: &mut Result<bool, Stage
 /// `states` is the child's own filter verdict, which staging it already reached.
 #[allow(clippy::too_many_arguments)]
 async fn stage_child_directory(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     mut absolute_path: PathBuf,
@@ -4837,7 +4837,7 @@ async fn stage_child_directory(
 
 #[allow(clippy::too_many_arguments)]
 fn stage_directory_recurse(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     absolute_path: &Path,
@@ -4919,10 +4919,10 @@ impl StagedChild {
 
 /// Renames `from` to `to` on the filesystem, which differ only in case. A dry run moves nothing
 /// and reads `to` from where its content stays
-/// ([`InstanceOperationImpl::rename_to_spelling`]). A refusal the stage error declares, such as
+/// ([`InstanceWriteOperationImpl::rename_to_spelling`]). A refusal the stage error declares, such as
 /// a read-only instance, stays that error.
 pub(crate) async fn unify_case(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     from: &RelativePath,
     to: &RelativePath,
 ) -> Result<(), StageError> {
@@ -4942,7 +4942,7 @@ pub(crate) async fn unify_case(
 /// A cold path, boxed by its caller: only a kind change reaches it.
 #[allow(clippy::too_many_arguments)]
 async fn stage_retyped<const WALKED: bool>(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     block: &NodeBlock,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -4996,7 +4996,7 @@ async fn stage_retyped<const WALKED: bool>(
 ///
 /// A cold path, reached through [`stage_retyped`].
 async fn settle_retyped_spelling<const WALKED: bool>(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     block: &NodeBlock,
     node: NodeID,
     directory: &RelativePath,
@@ -5041,7 +5041,7 @@ async fn settle_retyped_spelling<const WALKED: bool>(
 /// Whether the file system holds `spelled` and `observed` in `directory` as one kind, two files or
 /// two directories, which a merge of the two can unify. A cold path, boxed by its caller.
 async fn held_as_one_kind(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
     spelled: &str,
     observed: &str,
@@ -5172,12 +5172,12 @@ fn log_case_variants_refused(names: &str) {
 
 /// Whether the merge of `from` into `to`, another spelling of its name, meets a file of other
 /// content, as the provider's check before a merge answers it
-/// ([`InstanceReadOperation::check_respelling`]); `false` where the check fails or the provider
+/// ([`InstanceReadOperationImpl::check_respelling`]); `false` where the check fails or the provider
 /// checks nothing. A cold path, taken only once a merge failed, boxed by its caller.
 ///
-/// [`InstanceReadOperation::check_respelling`]: crate::fs::filesystem_provider::InstanceReadOperation::check_respelling
+/// [`InstanceReadOperationImpl::check_respelling`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::check_respelling
 async fn hold_other_content(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     from: &RelativePath,
     to: &RelativePath,
 ) -> bool {
@@ -5206,7 +5206,7 @@ fn case_mismatch_refused(directory: &RelativePath, tracked: &str, observed: &str
 /// this directory, so an earlier snapshot answers a stale question. A directory that cannot be
 /// read is one that cannot be unified either, and reads as holding neither.
 async fn spellings_held(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
     tracked: &str,
     observed: &str,
@@ -5320,7 +5320,7 @@ async fn leaves_out_listed_merge_copy(
 #[allow(clippy::too_many_arguments)]
 #[lore_macro::test_pub]
 pub(crate) fn stage_node_from_metadata(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     base: NodeMapping,
     name: String,
     info: FileInfo,
@@ -5352,7 +5352,7 @@ pub(crate) fn stage_node_from_metadata(
 /// staged for it ([`folded_pair_error`]). An entry the filter excludes is otherwise left alone.
 #[allow(clippy::too_many_arguments)]
 fn stage_walked_node_from_metadata(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     base: NodeMapping,
     name: String,
     info: FileInfo,
@@ -5381,7 +5381,7 @@ fn stage_walked_node_from_metadata(
 /// holds of it, and `pair` the pair the walk found ([`stage_walked_node_from_metadata`]).
 #[allow(clippy::too_many_arguments, unused_assignments)]
 async fn stage_node_from_metadata_as<const WALKED: bool>(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     base: NodeMapping,
     mut name: String,
     info: FileInfo,
@@ -6322,7 +6322,7 @@ impl ResolveRefusal {
     /// which holds the side each was last resolved to, this branch's where none.
     pub(crate) async fn check_mounts(
         &self,
-        operation: &Arc<InstanceOperationImpl>,
+        operation: &Arc<InstanceWriteOperationImpl>,
         mut mounts: Vec<RelativePath>,
         merge_parent: MergeParent,
     ) -> Result<MountResolve, StageError> {
@@ -6816,7 +6816,7 @@ impl MountResolve {
     /// leaves come back to write once the caller realizes the repository's pin.
     pub(crate) async fn settle(
         self,
-        operation: &Arc<InstanceOperationImpl>,
+        operation: &Arc<InstanceWriteOperationImpl>,
         token: &RepositoryWriteToken,
         branch: BranchId,
     ) -> Result<(MissingLinkBranches, branch::merge::LandedConflicts), StageError> {
@@ -6950,7 +6950,7 @@ impl LinkedMountResolves {
     /// of the repository's merge. A conflict two mounts show is settled once, through the first.
     pub(crate) async fn check(
         &mut self,
-        operation: &Arc<InstanceOperationImpl>,
+        operation: &Arc<InstanceWriteOperationImpl>,
         refusal: &ResolveRefusal,
         merge_parent: MergeParent,
     ) -> Result<(), StageError> {
@@ -6975,7 +6975,7 @@ impl LinkedMountResolves {
     /// the links taken need, with the repository.
     pub(crate) async fn settle(
         &mut self,
-        operation: &Arc<InstanceOperationImpl>,
+        operation: &Arc<InstanceWriteOperationImpl>,
         token: &RepositoryWriteToken,
         branch: BranchId,
     ) -> Result<Vec<(Arc<RepositoryContext>, MissingLinkBranches)>, StageError> {
@@ -6996,7 +6996,7 @@ impl LinkedMountResolves {
     /// under `token`, the write token of the instance's repository.
     pub(crate) async fn repin_and_realize(
         self,
-        operation: &Arc<InstanceOperationImpl>,
+        operation: &Arc<InstanceWriteOperationImpl>,
         token: &RepositoryWriteToken,
         (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
         (link_repository, link_branch): (RepositoryId, BranchId),
@@ -7025,7 +7025,7 @@ impl LinkedMountResolves {
 /// Answers the following link `chosen` holds, which is left to land. A dry run, which checked the
 /// resolve already, writes nothing.
 async fn replace_mount(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
     mount: &RelativePath,
     (held, chosen): &(change::NodeChangeState, change::NodeChangeState),
@@ -7174,7 +7174,7 @@ pub(crate) async fn mount_changes(
 /// staged nodes there, its pin naming what its merge left in the mount, or what
 /// [`refuse_losing_local_work`] refuses for a file or a folder.
 async fn refuse_losing_mount_work(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     staged: &[(NodeID, Node)],
     held: &change::NodeChangeState,
@@ -7262,7 +7262,7 @@ async fn store_chosen_link_row(
 /// `shown` and holds what `replaced` holds there, where that loses what no resolve restores: an
 /// entry `replaced` does not track, a file changed since, or a linked repository mounted below.
 async fn refuse_losing_local_work(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     replaced: &Arc<State>,
     (path, shown): (&RelativePath, &RelativePath),
@@ -7349,7 +7349,7 @@ pub(crate) async fn stage_from_parent_revision(
 /// `options`, a deletion where nothing is left, and removes the copies a merge wrote beside it
 /// unless `preserve_conflict_files` keeps them for an unresolve.
 async fn unlink_and_stage(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     relative_path: RelativePath,
     state: Arc<State>,
@@ -7388,7 +7388,7 @@ async fn unlink_and_stage(
 /// ignored file, which stays with its node, as it does at one `side` holds or a live child keeps.
 /// Where the walk removes nothing, the copies stay until the commit.
 pub(crate) async fn stage_emptied_ancestors(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     side: &State,
@@ -7465,7 +7465,7 @@ pub(crate) async fn stage_emptied_ancestors(
 /// then lacks it, as it lacks one it never held. A dry run removes nothing, and answers whether
 /// the working tree lacks it already.
 async fn removed_empty_directory(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     path: &RelativePath,
 ) -> Result<bool, StageError> {
     let removal = if execution_context().globals().dry_run() {
@@ -7531,7 +7531,7 @@ fn with_merged_mode(chosen: Node, merged: &Node) -> Node {
 /// a change below a directory runs inline when none is free, since the directory's task holds
 /// one itself.
 async fn stage_from_parent_revision_in_operation(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     paths: LoreArray<LoreString>,
@@ -8232,7 +8232,7 @@ async fn nested_link_holds_a_merge(
 /// mounts inside each repository against the working tree. A link the merge did not merge holds
 /// nothing to resolve.
 async fn collect_link_groups(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     paths: Vec<LinkPath>,
@@ -8517,7 +8517,7 @@ fn resolve_inside_nested_link(path: &RelativePath) -> StageError {
 /// each where a file was restored or a side replaced. Answers whether anything was staged, with
 /// the branches the links taken inside each repository need.
 async fn stage_link_groups(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     state: Arc<State>,
@@ -8786,7 +8786,7 @@ async fn stage_realized_delete(
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stage_from_parent_state(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository_current: Arc<RepositoryContext>,
     state_current: Arc<State>,
     repository_target: Arc<RepositoryContext>,

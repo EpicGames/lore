@@ -35,9 +35,9 @@ use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use crate::fs::hold;
 use crate::fs::os::OsFilesystem;
@@ -216,9 +216,9 @@ impl FilesystemProvider for SwfsFilesystem {
         true
     }
 
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         let holds_state = self.holds_state();
-        Ok(Arc::new(InstanceOperationImpl::new(
+        Ok(Arc::new(InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Swfs(Box::new(self.begin_operation().await?)),
             holds_state,
         )))
@@ -1042,10 +1042,10 @@ impl SwfsOperation {
 
     /// Whether the operation reads nothing below `path`: a file, or a directory it has emptied.
     async fn holds_nothing_below(&self, path: &RelativePath) -> Result<bool, FsError> {
-        if !InstanceOperation::file_info(self, path).await?.is_dir() {
+        if !InstanceReadOperation::file_info(self, path).await?.is_dir() {
             return Ok(true);
         }
-        let mut listing = InstanceOperation::read_directory(self, path).await?;
+        let mut listing = InstanceReadOperation::read_directory(self, path).await?;
         Ok(listing.next().await.is_none())
     }
 
@@ -1238,7 +1238,7 @@ impl SwfsOperation {
         from: &RelativePath,
     ) -> Result<Vec<(String, Carried)>, FsError> {
         let mut carried = Vec::new();
-        if !InstanceOperation::file_info(self, from).await?.is_dir() {
+        if !InstanceReadOperation::file_info(self, from).await?.is_dir() {
             return Ok(carried);
         }
         let below = |path: &RelativePath| path.as_str()[from.as_str().len() + 1..].to_owned();
@@ -2878,7 +2878,7 @@ impl SwfsOperation {
     }
 }
 
-impl InstanceOperation for SwfsOperation {
+impl InstanceReadOperation for SwfsOperation {
     async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
         if let Some((_, node)) = self.written_node(path) {
             return Ok(FileInfo::from_node_and_mtime(&node, 0));
@@ -2990,7 +2990,7 @@ impl InstanceOperation for SwfsOperation {
             return Ok(FileInfo::Directory);
         }
         // None of SWFS's own: whatever the served tree holds there, if anything.
-        InstanceOperation::file_info(self, path).await
+        InstanceReadOperation::file_info(self, path).await
     }
 
     async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
@@ -3284,7 +3284,7 @@ impl InstanceWriteOperation for SwfsOperation {
         // a file it wrote from a store, which the mount does not hold until the operation
         // finalizes. Copied through the mount, a file SWFS has not fetched yet is fetched into its
         // cache to be read.
-        let source = InstanceOperation::content_source(self, source_path).await?;
+        let source = InstanceReadOperation::content_source(self, source_path).await?;
         // The copy is bytes only this call holds, so it goes to the mount, as `write_file` writes,
         // a window at a time, so a file of any size holds no more memory than one window.
         let (content, size) = source.open_once().await?;

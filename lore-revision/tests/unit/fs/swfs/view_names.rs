@@ -5,7 +5,7 @@
 #![allow(clippy::large_futures)]
 // The fixtures write and remove the files a mount holds directly, as a user would.
 #![allow(clippy::disallowed_methods)]
-use lore_revision::fs::filesystem_provider::InstanceOperation;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation;
 use lore_revision::fs::os::OsFilesystem;
 
 use super::fake_frozen::FakeFrozen;

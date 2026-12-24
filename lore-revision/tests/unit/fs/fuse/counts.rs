@@ -16,8 +16,8 @@ use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_fuse::codec::dirent::DirentWriter;
 use lore_fuse::filesystem::Filesystem;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::fuse::attr::AttrContext;
 use lore_revision::fs::fuse::filesystem::FuseFilesystem;
@@ -255,7 +255,7 @@ async fn readdirplus_and_read_directory_per_entry_counts() {
                 assert_eq!(entries, warm_entries);
                 let dir_name = &dir_names[0];
 
-                let operation = InstanceOperationImpl::new(
+                let operation = InstanceWriteOperationImpl::new(
                     StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
                     true,
                 );

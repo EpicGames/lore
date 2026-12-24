@@ -31,7 +31,7 @@ use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
 use lore_revision::fs::filesystem_provider::FilesystemDiffTree;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::filesystem_provider::test_util::TestOperation;
 use lore_revision::fs::os::OsFilesystem;
@@ -808,8 +808,8 @@ struct RefusingRenames {
 
 #[async_trait::async_trait]
 impl FilesystemProvider for RefusingRenames {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
-        Ok(Arc::new(InstanceOperationImpl::new(
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
+        Ok(Arc::new(InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Test(TestOperation {
                 reads: Some(OsFilesystem::new(&self.root).begin_operation()),
                 removed: self.removed.clone(),
@@ -831,8 +831,8 @@ struct CountingCreates {
 
 #[async_trait::async_trait]
 impl FilesystemProvider for CountingCreates {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
-        Ok(Arc::new(InstanceOperationImpl::new(
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
+        Ok(Arc::new(InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Test(TestOperation {
                 reads: Some(OsFilesystem::new(&self.root).begin_operation()),
                 directory_creates: self.creates.clone(),

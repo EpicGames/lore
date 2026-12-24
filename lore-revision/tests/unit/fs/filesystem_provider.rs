@@ -20,10 +20,10 @@ use lore_revision::fs::filesystem_provider::FilesystemDiffTree;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::HoldOptions;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
 use lore_revision::fs::filesystem_provider::InstanceReadOperation;
+use lore_revision::fs::filesystem_provider::InstanceReadOperationImpl;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::filesystem_provider::begin_write_operation;
 use lore_revision::fs::filesystem_provider::create_empty_directory;
@@ -246,7 +246,7 @@ fn a_write_required_forwarded_into_fs_error_keeps_its_kind() {
     );
 }
 
-/// If [`InstanceReadOperation`] implements [`InstanceWriteOperation`], both `Probe`
+/// If [`InstanceReadOperationImpl`] implements [`InstanceWriteOperation`], both `Probe`
 /// implementations apply to it. That gives `Probe<_>` two candidate types for its parameter,
 /// so the build fails with E0283, type annotations needed. Otherwise, only the first
 /// implementation applies, and the parameter is `()`.
@@ -257,7 +257,7 @@ const _: () = {
     impl<T: ?Sized> Probe<()> for T {}
     struct Writes;
     impl<T: ?Sized + InstanceWriteOperation> Probe<Writes> for T {}
-    let _ = <InstanceReadOperation as Probe<_>>::probe;
+    let _ = <InstanceReadOperationImpl as Probe<_>>::probe;
 };
 
 /// A context that holds no write token is handed a read operation.
@@ -801,7 +801,7 @@ async fn content_reported_not_found_is_neither_diffable_nor_conflicted() {
 }
 
 /// An operation rooted at `root`, which is what a caller names its paths against.
-async fn os_operation(root: &Path) -> Arc<InstanceOperationImpl> {
+async fn os_operation(root: &Path) -> Arc<InstanceWriteOperationImpl> {
     FilesystemProvider::begin_operation(&lore_revision::fs::os::OsFilesystem::new(root))
         .await
         .expect("beginning an operation over the OS filesystem")
@@ -880,9 +880,9 @@ fn renaming_operation(
     root: &Path,
     refuses_rename: fn(usize) -> Option<FsError>,
     write_fails: bool,
-) -> (InstanceOperationImpl, RenameCalls) {
+) -> (InstanceWriteOperationImpl, RenameCalls) {
     let calls = RenameCalls::default();
-    let operation = InstanceOperationImpl::new(
+    let operation = InstanceWriteOperationImpl::new(
         StaticDispatchInstanceOperation::Test(TestOperation {
             reads: Some(OsFilesystem::new(root).begin_operation()),
             file_info_count: calls.file_infos.clone(),
@@ -1070,7 +1070,7 @@ async fn a_rename_whose_missing_parent_cannot_be_created_fails() {
 
 /// Every entry the operation lists at `path`, which is what a caller collecting a directory
 /// before acting on it reads, in name order so a test can name the entry it means.
-async fn read_all(operation: &InstanceOperationImpl, path: &str) -> Vec<DirectoryEntry> {
+async fn read_all(operation: &InstanceWriteOperationImpl, path: &str) -> Vec<DirectoryEntry> {
     let mut listing = operation
         .read_directory(&relative(path))
         .await

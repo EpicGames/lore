@@ -15,7 +15,7 @@
 //! The tests also check this boundary for the operations a command uses to read and write
 //! the working tree:
 //!
-//! - `InstanceReadOperation` does not implement `InstanceWriteOperation`, so a read
+//! - `InstanceReadOperationImpl` does not implement `InstanceWriteOperation`, so a read
 //!   operation cannot write.
 //!
 //! A target of its own, behind the `compile_fail_tests` feature, so a plain `cargo test` leaves it

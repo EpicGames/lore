@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::filter::FilterStates;
-use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::Node;

@@ -30,7 +30,7 @@ use crate::fs::filesystem_provider::FileInfo;
 #[cfg(target_os = "linux")]
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 #[cfg(target_os = "linux")]
-use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::interface::LoreNodeType;
 #[cfg(target_os = "linux")]
 use crate::lore::Address;
@@ -2408,7 +2408,7 @@ where
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn diff_states_into(
-    operation: Arc<InstanceReadOperation>,
+    operation: Arc<InstanceReadOperationImpl>,
     from: NodeMapping,
     current: NodeMapping,
     to: NodeMapping,
@@ -2524,7 +2524,7 @@ async fn removed_directory_changes(
 /// What a provider diff has settled so far, and what it settles once the walk has ended.
 #[cfg(target_os = "linux")]
 struct Settling {
-    operation: Arc<InstanceReadOperation>,
+    operation: Arc<InstanceReadOperationImpl>,
     from: NodeMapping,
     current: NodeMapping,
     /// The filesystem State, which a delete is confirmed against.
@@ -2938,11 +2938,11 @@ impl Settling {
         Ok(!matches)
     }
 
-    /// The time recorded for `path` ([`InstanceReadOperation::recorded_local_time`]), where
+    /// The time recorded for `path` ([`InstanceReadOperationImpl::recorded_local_time`]), where
     /// `from_node` holds the content of the node the diff's current tree holds there, the node a
     /// recorded time speaks for, as the walk of an instance on disk asks.
     ///
-    /// [`InstanceReadOperation::recorded_local_time`]: crate::fs::filesystem_provider::InstanceReadOperation::recorded_local_time
+    /// [`InstanceReadOperationImpl::recorded_local_time`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::recorded_local_time
     async fn recorded_time(&self, path: &RelativePath, from_node: &Node) -> Option<u64> {
         let recorded = self
             .operation

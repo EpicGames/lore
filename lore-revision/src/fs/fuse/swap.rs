@@ -21,9 +21,9 @@ use crate::change::NodeChangeState;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
-use crate::fs::filesystem_provider::InstanceOperation as _;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation as _;
 use crate::fs::filesystem_provider::InstanceWriteOperation as _;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::fuse::filesystem::FuseFilesystem;
 use crate::fs::fuse::inode::InodeKind;
 use crate::fs::fuse::inode::InodeTable;
@@ -404,7 +404,7 @@ const KEEP_LOCAL: HoldOptions = HoldOptions {
 /// `sink` from a thread of their own.
 pub async fn swap(
     fs: &FuseFilesystem,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: Arc<RepositoryContext>,
     target: Arc<State>,
     sink: Arc<dyn NotificationSink>,
@@ -415,7 +415,7 @@ pub async fn swap(
 /// [`swap`] doing to local changes what `options` asks ([`hold_mounted`]).
 pub async fn swap_with(
     fs: &FuseFilesystem,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: Arc<RepositoryContext>,
     target: Arc<State>,
     sink: Arc<dyn NotificationSink>,
@@ -430,7 +430,7 @@ pub async fn swap_with(
 /// [`hold_mounted`], sending the invalidations through `notifications`, or nowhere where `None`.
 async fn swap_through(
     fs: &FuseFilesystem,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: Arc<RepositoryContext>,
     target: Arc<State>,
     notifications: Option<&NotificationQueue>,
@@ -925,7 +925,7 @@ async fn send(plan: &mut SwapPlan, pending: Pending<'_>) {
 struct Host<'a> {
     fs: &'a FuseFilesystem,
     served: &'a Served,
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceWriteOperationImpl,
     repository: Arc<RepositoryContext>,
     /// The time the swap records, read after the check, so a dry run, which ends at the check,
     /// reads none. `None` until then.
@@ -980,7 +980,7 @@ impl LocalContent for Host<'_> {
 }
 
 /// Holds `target` under `repository` on `fs`, through the mount's notification thread, as
-/// [`InstanceOperationImpl::hold_state`] asks. The served State takes the unfiltered diff from
+/// [`InstanceWriteOperationImpl::hold_state`] asks. The served State takes the unfiltered diff from
 /// the served revision ([`hold::changes`]); after an apply that failed or was cancelled, the
 /// State may stand anywhere between the served revision and the targets of those applies, so
 /// the next swap also re-places each path they changed. A hold resetting local changes re-places
@@ -991,7 +991,7 @@ impl LocalContent for Host<'_> {
 #[inline]
 pub fn hold_mounted(
     fs: &FuseFilesystem,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: Arc<RepositoryContext>,
     target: Arc<State>,
     options: HoldOptions,
@@ -1009,7 +1009,7 @@ pub fn hold_mounted(
 /// [`swap`] through the mount's notification thread.
 pub async fn swap_mounted(
     fs: &FuseFilesystem,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: Arc<RepositoryContext>,
     target: Arc<State>,
 ) -> Result<(), FsError> {

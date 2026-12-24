@@ -40,9 +40,9 @@ use super::filesystem_provider::FilesystemDiffContext;
 use super::filesystem_provider::FilesystemProvider;
 use super::filesystem_provider::FsError;
 use super::filesystem_provider::InstanceCloneError;
-use super::filesystem_provider::InstanceOperation;
-use super::filesystem_provider::InstanceOperationImpl;
+use super::filesystem_provider::InstanceReadOperation;
 use super::filesystem_provider::InstanceWriteOperation;
+use super::filesystem_provider::InstanceWriteOperationImpl;
 use super::filesystem_provider::ListedEntry;
 use super::filesystem_provider::StaticDispatchDirectoryListing;
 use super::filesystem_provider::StaticDispatchInstanceOperation;
@@ -85,8 +85,8 @@ impl OsFilesystem {
 
 #[async_trait]
 impl FilesystemProvider for OsFilesystem {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
-        Ok(Arc::new(InstanceOperationImpl::new(
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
+        Ok(Arc::new(InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Os(OsFilesystem::begin_operation(self)),
             self.holds_state(),
         )))
@@ -413,7 +413,7 @@ impl OsDirectoryListing {
 }
 
 /// All operations delegate to the regular OS file system.
-impl InstanceOperation for OsOperation {
+impl InstanceReadOperation for OsOperation {
     fn changes_from_filesystem_to_state(
         &self,
         diff: FilesystemDiffContext,
@@ -1462,14 +1462,14 @@ fn listing_failure(error: std::io::Error, path: &RelativePath) -> FsError {
     }
 }
 
-/// The paths [`InstanceOperation::directories_held`] reads on one blocking task.
+/// The paths [`InstanceReadOperation::directories_held`] reads on one blocking task.
 const DIRECTORIES_PER_TASK: usize = 256;
 
-/// The blocking tasks [`InstanceOperation::directories_held`] runs side by side, so a cold cache
+/// The blocking tasks [`InstanceReadOperation::directories_held`] runs side by side, so a cold cache
 /// waits on several reads at once.
 const DIRECTORY_TASKS_AT_ONCE: usize = 4;
 
-/// Whether `root` holds a directory at each of `paths`, as [`InstanceOperation::directories_held`]
+/// Whether `root` holds a directory at each of `paths`, as [`InstanceReadOperation::directories_held`]
 /// answers, read with one path buffer: a path a stat is refused permission for holds one, a path
 /// holding nothing or through a file none.
 fn directories_held_below(root: &Path, paths: &[RelativePath]) -> Result<Vec<bool>, FsError> {

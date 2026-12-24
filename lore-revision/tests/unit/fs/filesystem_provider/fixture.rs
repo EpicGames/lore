@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use lore_revision::fs::filesystem_provider::CaseLookup;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::filesystem_provider::test_util::CommittedCalls;
 use lore_revision::fs::filesystem_provider::test_util::HoldCalls;
@@ -290,12 +290,12 @@ pub(crate) fn read_only_repository_over(
 
 #[async_trait]
 impl FilesystemProvider for TestFilesystemProvider {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         self.begin_count.fetch_add(1, Ordering::AcqRel);
         if self.begin_fails {
             return Err(FsError::internal("the test provider fails to begin"));
         }
-        Ok(Arc::new(InstanceOperationImpl::new(
+        Ok(Arc::new(InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Test(TestOperation {
                 file_info_count: self.file_info_count.clone(),
                 path_hook: self.path_hook.clone(),

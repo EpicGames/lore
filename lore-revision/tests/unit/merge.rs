@@ -8,7 +8,7 @@ mod text_tests;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::os::OsFilesystem;
 use lore_revision::merge::*;
 use lore_revision::repository::RepositoryWriteToken;
@@ -28,7 +28,7 @@ fn relative(path: &str) -> RelativePath {
     RelativePath::new_from_initial_path(path).expect("relative path")
 }
 
-async fn os_operation(root: &std::path::Path) -> std::sync::Arc<InstanceOperationImpl> {
+async fn os_operation(root: &std::path::Path) -> std::sync::Arc<InstanceWriteOperationImpl> {
     FilesystemProvider::begin_operation(&OsFilesystem::new(root))
         .await
         .expect("beginning an operation over the OS filesystem")

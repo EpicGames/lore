@@ -37,9 +37,9 @@ use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::HoldOptions;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::hold;
 use crate::immutable;
@@ -640,7 +640,7 @@ pub(crate) async fn commit_with_metadata(
 /// A cancel of the call stops it at its start, before it loads the staged and current states to
 /// check the link messages and the staged links.
 async fn commit_with_metadata_in_operation(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
@@ -733,7 +733,7 @@ async fn commit_with_metadata_in_operation(
 /// Its own future: inline, what it holds across its awaits would be reserved in the states of
 /// [`commit_with_metadata_in_operation`] that commit a link or a layer alone.
 async fn commit_staged_with_layers(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
@@ -1148,7 +1148,7 @@ pub fn commit_with_metadata_boxed(
 /// layer's staged revision ([`commit_staged_revision`]). From the layer's branch latest to its end
 /// it takes no cancel.
 async fn commit_layer_only(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     message: String,
@@ -1320,7 +1320,7 @@ async fn commit_layer_only(
 /// parent's staged anchor it takes no cancel: the commit of each repository on the way to a nested
 /// link, a walk of its staged changes each, and the pins of the mounts run to their end.
 async fn commit_link_only(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     message: String,
@@ -1347,7 +1347,7 @@ async fn commit_link_only(
 
 /// [`commit_link_only`], recording in `link_commits` each linked branch it moves.
 async fn commit_link_only_moving(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     (message, link_path): (String, String),
@@ -1772,7 +1772,7 @@ async fn commit_link_finalize(
 /// committed; each other mount is realized where a walk from `walk_roots` materializes it
 /// ([`repin_committed_links`]).
 async fn repin_mounts_of_committed(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
     walk_roots: &[(RelativePath, NodeID)],
     (linked, branch): (RepositoryId, BranchId),
@@ -1921,7 +1921,7 @@ async fn build_commit_metadata(
 /// `reconciling` is the operation the commit read its files through, with the times it collected,
 /// `None` for a link's own commit, which makes no revision of the instance current. Outside a dry
 /// run, where its provider holds its state, it owes the provider's settle from before the revision
-/// may become current ([`InstanceOperationImpl::owe_settle`]), released where the branch latest is
+/// may become current ([`InstanceWriteOperationImpl::owe_settle`]), released where the branch latest is
 /// not stored, and, once the revision is current and the times are stored in the instance's
 /// records, is handed `state_staged` as stored ([`hand_over_committed`]), before it is reused as
 /// the staged anchor.
@@ -1942,7 +1942,7 @@ async fn finalize_commit(
     signature: Hash,
     branch: BranchId,
     token: &RepositoryWriteToken,
-    reconciling: Option<(&InstanceOperationImpl, &RecordedModifiedTimes)>,
+    reconciling: Option<(&InstanceWriteOperationImpl, &RecordedModifiedTimes)>,
 ) -> Result<(), FinalizeFailure> {
     if !execution_context().globals().dry_run() {
         match reconciling {
@@ -2018,7 +2018,7 @@ async fn record_commit_after_latest(
     signature: Hash,
     branch: BranchId,
     token: &RepositoryWriteToken,
-    reconciling: Option<(&InstanceOperationImpl, &RecordedModifiedTimes)>,
+    reconciling: Option<(&InstanceWriteOperationImpl, &RecordedModifiedTimes)>,
 ) -> Result<(), CommitError> {
     if let Some((operation, modified_times)) = reconciling {
         make_published_current(repository, signature).await?;
@@ -2075,10 +2075,10 @@ async fn record_commit_after_latest(
 /// then serves the files the commit read from the store, and reports the times the records hold
 /// for them. The provider may then drop the copies it kept of those files, which only a revision on
 /// disk replaces after a crash. A failed flush, or records left unwritten, hand nothing over and
-/// drop the blocks kept for the settle ([`InstanceOperationImpl::keep_serialized_blocks`]).
+/// drop the blocks kept for the settle ([`InstanceWriteOperationImpl::keep_serialized_blocks`]).
 async fn hand_over_committed(
     repository: &Arc<RepositoryContext>,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     committed: &Arc<State>,
 ) -> Result<(), CommitError> {
     if let Err(error) = repository
@@ -2157,7 +2157,7 @@ async fn layer_commit_root(
 /// moves back each linked branch the commit moved ([`LinkCommits::roll_back`]).
 #[allow(clippy::too_many_arguments)]
 async fn commit_staged_revision(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     state_current: Arc<State>,
@@ -2865,7 +2865,7 @@ async fn made_over(
 /// intermediate level, such a path is refused as not found ([`MissingPaths`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_files_and_rehash(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     state: Arc<State>,
@@ -3365,7 +3365,7 @@ fn repins(mut committed: Vec<CommittedLink>) -> Vec<CommittedLink> {
 /// Runs once the walk is done: its tasks have cleared the directories they committed, so a mount
 /// moved from inside one would leave a directory above it the rehash doesn't visit.
 async fn repin_committed_links(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
     walk_roots: &[(RelativePath, NodeID)],
     committed: &CommittedLinks,
@@ -3763,12 +3763,12 @@ async fn unresolved_link_conflict(
 #[lore_macro::test_pub]
 struct CommitWalk {
     /// Whether each directory the walk adds or moves goes to `operation`
-    /// ([`InstanceOperationImpl::hand_directories`]): a link's walk keeps its own.
+    /// ([`InstanceWriteOperationImpl::hand_directories`]): a link's walk keeps its own.
     hands_directories: bool,
     /// Each directory the walk adds or moves, with its path, where it hands directories: handed
     /// once the commit settles what the working tree no longer holds ([`hand_directories`]).
     handed: Arc<parking_lot::RwLock<Vec<(NodeID, RelativePath)>>>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     state: Arc<State>,
@@ -4159,7 +4159,7 @@ impl CommitWalk {
     #[allow(clippy::too_many_arguments)]
     fn new(
         hands_directories: bool,
-        operation: Arc<InstanceOperationImpl>,
+        operation: Arc<InstanceWriteOperationImpl>,
         repository: Arc<RepositoryContext>,
         token: RepositoryWriteToken,
         state: Arc<State>,
@@ -4769,12 +4769,12 @@ impl Gone {
 ///
 /// `operation` is told the path of each gone file and of the topmost directory of those that leave
 /// together, as it is those of what was staged as deleted
-/// ([`InstanceOperationImpl::committed_removal`],
-/// [`InstanceOperationImpl::committed_tree_removal`]): the revision holds nothing at a gone
+/// ([`InstanceWriteOperationImpl::committed_removal`],
+/// [`InstanceWriteOperationImpl::committed_tree_removal`]): the revision holds nothing at a gone
 /// file's path whether the file leaves or goes back to its committed one.
 #[allow(clippy::too_many_arguments)]
 async fn commit_gone(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     walk_root: (&RelativePath, NodeID),
@@ -5255,7 +5255,7 @@ struct MovedBack {
 /// already, so the file leaves as one gone from the working tree. One file-info read of that path.
 /// Boxed by its caller, which takes it for a staged move alone.
 async fn moved_back_source(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     (base, walk_root): (Hash, (&RelativePath, NodeID)),
@@ -5345,7 +5345,7 @@ async fn return_moved_file(
 /// may miss it so ([`listed_files`]), each distinct parent listed once; one that does not go back is
 /// pushed to `roots`, gone. Counts each one that goes back done in `stats`.
 async fn return_moved_files(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     moved: Vec<MovedBack>,
@@ -5381,7 +5381,7 @@ async fn return_moved_files(
 /// Whether a stat of `operation`'s working tree may miss a file it lists: on a file system that
 /// folds no case, one held under another case ([`CaseLookup::OnMiss`]), and on Windows one a stat is
 /// refused permission for, as of a path mid-deletion or one the user may not read.
-fn lists_missed_files(operation: &InstanceOperationImpl) -> bool {
+fn lists_missed_files(operation: &InstanceWriteOperationImpl) -> bool {
     operation.case_lookup() == CaseLookup::OnMiss || cfg!(target_family = "windows")
 }
 
@@ -5389,7 +5389,7 @@ fn lists_missed_files(operation: &InstanceOperationImpl) -> bool {
 /// theirs below their parent, in the spelling the working tree holds the parent in
 /// ([`HeldSpellings`]). Each distinct parent is listed once, each name hashed once.
 async fn listed_files(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     paths: &[RelativePath],
 ) -> Result<Vec<bool>, CommitError> {
     let mut listed = vec![false; paths.len()];
@@ -5518,7 +5518,7 @@ struct Holder {
 /// directory above it, where each of those is staged only for what lies below it too
 /// ([`hold_unstaged`]): the commit deletes only what was staged. A file at its path counts as gone.
 async fn gone_directories(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &State,
     walk_root: NodeID,
@@ -5653,7 +5653,7 @@ fn hold_unstaged(
 /// Reads whether the working tree holds each directory of `directories` ([`directories_held`]),
 /// recording each in `on_disk`, and answers those it no longer holds.
 async fn read_held(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directories: Vec<(NodeID, RelativePath)>,
     on_disk: &mut HashMap<NodeID, OnDisk>,
 ) -> Result<Vec<(NodeID, RelativePath)>, CommitError> {
@@ -5742,7 +5742,7 @@ async fn linked_directories(
 /// from elsewhere, leaves with what it holds ([`settle_below_returned`]). The gone files below them
 /// the caller settles. Answers what [`settle_below_returned`] answers.
 async fn return_moved_directories(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     (base, walk_root): (Hash, (&RelativePath, NodeID)),
@@ -5956,11 +5956,11 @@ async fn settle_below_returned(
 }
 
 /// Whether the working tree holds a directory at each of `paths`, in order, read side by side
-/// ([`InstanceOperation::directories_held`]). On a file system that folds no case, a path missed
+/// ([`InstanceReadOperation::directories_held`]). On a file system that folds no case, a path missed
 /// in its own spelling is held where its parent, in the spelling the working tree holds it in,
 /// lists a directory of its name in another ([`held_in_other_cases`]).
 async fn directories_held(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     paths: Arc<[RelativePath]>,
 ) -> Result<Vec<bool>, CommitError> {
     let mut held = Vec::with_capacity(paths.len());
@@ -5979,7 +5979,7 @@ async fn directories_held(
 /// spelling, or in its own where the parent's differs. Each distinct parent is listed once, each
 /// name hashed once.
 async fn held_in_other_cases(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     paths: &[RelativePath],
     held: &mut [bool],
 ) -> Result<(), CommitError> {
@@ -6021,9 +6021,9 @@ async fn held_in_other_cases(
 }
 
 /// Every spelling of `name` the directory at `directory` holds that folds to the same name
-/// ([`InstanceOperation::names_folding_to`]); none where the working tree holds no directory there.
+/// ([`InstanceReadOperation::names_folding_to`]); none where the working tree holds no directory there.
 async fn names_folding(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
     name: &str,
 ) -> Result<Vec<String>, CommitError> {
@@ -6061,7 +6061,7 @@ impl HeldSpellings {
     /// `path`'s; `None` where some component is held in no spelling.
     async fn of(
         &mut self,
-        operation: &InstanceOperationImpl,
+        operation: &InstanceWriteOperationImpl,
         path: &RelativePath,
     ) -> Result<Option<(RelativePath, bool)>, CommitError> {
         let shared = path
@@ -6104,7 +6104,7 @@ impl HeldSpellings {
     /// after another, and its names read by their fold only where it holds one.
     async fn variant(
         &mut self,
-        operation: &InstanceOperationImpl,
+        operation: &InstanceWriteOperationImpl,
         directory: &RelativePath,
         component: &str,
     ) -> Result<Option<String>, CommitError> {
@@ -6151,7 +6151,7 @@ impl HeldSpellings {
 /// distinct directory is listed once. Boxed by its caller, as only such a file system takes it
 /// ([`lists_missed_files`]).
 async fn refuse_case_variants(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     files: &[(NodeID, RelativePath)],
 ) -> Result<(), CommitError> {
     let paths: Vec<RelativePath> = files.iter().map(|(_, path)| path.clone()).collect();
@@ -6167,11 +6167,11 @@ async fn refuse_case_variants(
 
 /// Hands `operation` the directories of `handed`, those the walk adds or moves, that the tree still
 /// holds once the commit has settled what the working tree no longer holds
-/// ([`InstanceOperationImpl::hand_directories`]): one of `leaving`, the sorted nodes that left with
+/// ([`InstanceWriteOperationImpl::hand_directories`]): one of `leaving`, the sorted nodes that left with
 /// a gone directory and the directories that went back to their committed paths, is not handed,
 /// as the revision holds nothing at the path the walk spelled for it.
 fn hand_directories(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     handed: &parking_lot::RwLock<Vec<(NodeID, RelativePath)>>,
     leaving: &[NodeID],
 ) {
@@ -6549,7 +6549,7 @@ async fn join_commit_tasks(
 /// with `Cancelled`.
 #[allow(clippy::too_many_arguments)]
 async fn commit_execute(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     mut file_rx: mpsc::Receiver<FileToCommit>,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -6623,7 +6623,7 @@ async fn commit_execute(
 /// `None` where the path holds nothing or a directory, which the commit takes alike
 /// ([`gone_file`]), ahead of the read that would fail on it.
 async fn info_before_fragmenting(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     path: &RelativePath,
 ) -> Result<Option<FileInfo>, CommitError> {
     let info = operation
@@ -6770,7 +6770,7 @@ fn excluded_by_the_view(repository: &RepositoryContext, path: &RelativePath) -> 
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn commit_file(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     node_id: NodeID,
@@ -7043,7 +7043,7 @@ fn record_committed_content(
 /// [`commit_gone`]'s climb, and would read the linked tree at the staged path. One
 /// file-information read of each such directory's two paths, side by side.
 async fn refuse_link_moved_back(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &Arc<RepositoryContext>,
     state: &State,
     (walk_root, node_id): (NodeID, NodeID),
@@ -7111,7 +7111,7 @@ async fn refuse_link_moved_back(
 
 #[allow(clippy::too_many_arguments)]
 async fn commit_link_node(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     state: Arc<State>,
@@ -7573,7 +7573,7 @@ async fn make_followed_branch(
 /// store of the branch's latest have succeeded.
 #[allow(clippy::too_many_arguments)]
 async fn commit_link(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     state: Arc<State>,
@@ -8637,7 +8637,7 @@ pub async fn prepare_commit_metadata(
 /// Marks the paths a merge's dirty-tracking carry holds dirty, where its parents are
 /// `merge_parent_self` and `merge_parent_other`; the carry is cleared either way.
 async fn apply_merge_carry(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     merge_parent_self: Hash,
     merge_parent_other: Hash,

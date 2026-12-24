@@ -316,14 +316,14 @@ impl lore_revision::fs::filesystem_provider::FilesystemProvider for FuseProvider
     async fn begin_operation(
         &self,
     ) -> Result<
-        Arc<lore_revision::fs::filesystem_provider::InstanceOperationImpl>,
+        Arc<lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl>,
         lore_revision::fs::filesystem_provider::FsError,
     > {
-        use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+        use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
         use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
         use lore_revision::fs::fuse::operation::FuseOperation;
 
-        Ok(Arc::new(InstanceOperationImpl::new(
+        Ok(Arc::new(InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(self.0.clone())),
             self.holds_state(),
         )))
@@ -1009,7 +1009,7 @@ async fn a_stage_naming_a_tracked_file_a_symlink_replaced_stages_its_deletion() 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_mount_operation_answers_a_symlink_as_nothing_there() {
     use lore_revision::fs::filesystem_provider::FileInfo;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
 
     let instance = Instance::new(&[("dir/a.txt", b"alpha")]).await;
     LORE_CONTEXT
@@ -4778,7 +4778,7 @@ async fn a_create_of_a_name_whose_record_the_listing_cannot_name_answers_eexist(
 async fn an_operation_read_by_name_over_a_stale_listing_answers_absent_for_what_listings_leave_out()
 {
     use lore_revision::fs::filesystem_provider::FileInfo;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     use lore_revision::fs::fuse::listing::Hit;
     let instance = Instance::new(&[
         ("dir/a.txt", b"a"),
@@ -5295,7 +5295,7 @@ fn relative(value: &str) -> lore_revision::util::path::RelativePath {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_listing_cached_across_a_copy_up_serves_the_local_file() {
     use lore_revision::fs::filesystem_provider::FileInfo;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     let instance = Instance::new(&[("a.txt", b"tracked-old"), ("b.txt", b"b")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
@@ -5702,7 +5702,7 @@ fn failing_once(
 /// tracked, and the next write copies it up whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_up_whose_state_step_fails_leaves_the_file_tracked() {
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     use lore_revision::fs::fuse::filesystem::WriteStep;
     let instance = Instance::new(&[("a.txt", b"tracked")]).await;
     LORE_CONTEXT
@@ -8072,7 +8072,7 @@ async fn replace_loop_in_a_large_directory(instance: &Instance, limit: Duration)
     use std::sync::atomic::Ordering;
 
     use lore_revision::fs::filesystem_provider::FileInfo;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     const FILLER: usize = 1000;
     const ROUNDS: usize = 100;
     const READERS: usize = 3;
@@ -8249,7 +8249,7 @@ async fn a_directory_changing_past_every_rebuild_still_answers_each_name() {
     use std::sync::atomic::Ordering;
 
     use lore_revision::fs::filesystem_provider::FileInfo;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     let instance = Instance::new(&[("keep.txt", b"k")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
@@ -8352,7 +8352,7 @@ async fn a_rename_landing_inside_a_build_is_read_from_the_log() {
     use std::sync::atomic::Ordering;
 
     use lore_revision::fs::filesystem_provider::FileInfo;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     let instance = Instance::new(&[("dir/a.txt", b"a")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
@@ -8402,7 +8402,7 @@ async fn an_operation_read_in_a_changing_directory_builds_no_listing_for_its_nam
     use std::sync::atomic::Ordering;
 
     use lore_revision::fs::filesystem_provider::FileInfo;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     let instance = Instance::new(&[("dir/held.txt", b"held"), ("dir/churn", b"c")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
@@ -8462,7 +8462,7 @@ async fn a_directory_read_builds_once_and_serves_a_record_changed_during_the_bui
     use std::sync::atomic::Ordering;
 
     use lore_revision::fs::filesystem_provider::FileInfo;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     let instance = Instance::new(&[("dir/held.txt", b"held"), ("dir/changing", b"c")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
@@ -13469,7 +13469,7 @@ async fn readdirplus_after_a_flip_reports_the_new_size_and_attributes() {
 /// locating the file reads the settled record and serves the committed content from the store.
 #[tokio::test(flavor = "multi_thread")]
 async fn located_after_a_settle_reads_the_new_address() {
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     use lore_storage::ContentSource;
     use lore_storage::content::VirtualContent;
     let instance = Instance::new(&[("dir/a.txt", b"alpha"), ("dir/b.txt", b"bee")]).await;
@@ -22255,7 +22255,7 @@ async fn a_merge_writes_incoming_changes_into_the_mount_and_status_shows_them_st
 /// The kernel serves a directory's listing from its cache (`CACHE_DIR`) from the second open on, so
 /// a test that checks the cache lists the root twice before the change.
 async fn root_listings(m: &Mounted) -> [Vec<String>; 3] {
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
     use lore_revision::fs::fuse::operation::FuseOperation;
 
     let root = m.root.clone();

@@ -16,9 +16,9 @@ use crate::errors::*;
 use crate::event;
 use crate::find;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreString;
 use crate::link;
@@ -574,7 +574,7 @@ fn resolve_layer_index(
 /// the layer put there is removed. `purge` removes the whole subtree instead. Failures are
 /// logged and do not stop the removal.
 async fn remove_layer_mount(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     mount_path: &RelativePath,
     tracked_files: &[RelativePath],
     tracked_directories: &mut [RelativePath],
@@ -722,7 +722,7 @@ pub async fn remove(
 
 #[allow(clippy::too_many_arguments)]
 fn walk_layer_subtree<'a>(
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceWriteOperationImpl,
     layer_repository: Arc<RepositoryContext>,
     layer_state: Arc<State>,
     node: NodeID,
@@ -977,7 +977,7 @@ pub async fn sync(
 /// the view a `lore sync --view` carries the tree to where `options` names one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_in_operation(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     repository_current: Arc<RepositoryContext>,
     repository_target: Arc<RepositoryContext>,
     state_current: Arc<State>,

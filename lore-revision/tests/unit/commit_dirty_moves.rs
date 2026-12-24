@@ -25,7 +25,7 @@ use lore_revision::file::dirty::mark_moved_again;
 use lore_revision::file::dirty::warn_moves_not_kept;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::filesystem_provider::test_util::TestOperation;
 use lore_revision::fs::os::OsFilesystem;
@@ -245,8 +245,8 @@ struct FailingFileInfos {
 
 #[async_trait]
 impl FilesystemProvider for FailingFileInfos {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
-        Ok(Arc::new(InstanceOperationImpl::new(
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
+        Ok(Arc::new(InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Test(TestOperation {
                 reads: Some(OsFilesystem::new(&self.root).begin_operation()),
                 failing_file_infos: self.failing.clone(),

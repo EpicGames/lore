@@ -25,7 +25,7 @@ use lore_fuse::abi::Opcode;
 use lore_fuse::skip_without_fuse;
 use lore_revision::change::NodeChange;
 use lore_revision::filter::FilterMode;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::fuse::attr::AttrContext;
 use lore_revision::fs::fuse::filesystem::FuseFilesystem;
@@ -430,7 +430,7 @@ mod needs_fuse {
 
             // Swap on the mount, whose kernel knows every inode after `find`.
             let fs = mount.filesystem.clone();
-            let operation = InstanceOperationImpl::new(StaticDispatchInstanceOperation::Fuse(
+            let operation = InstanceWriteOperationImpl::new(StaticDispatchInstanceOperation::Fuse(
                 FuseOperation::new(fs.clone()),
             ), true);
             let one: Vec<&str> = vec![tree[0].0.as_str()];

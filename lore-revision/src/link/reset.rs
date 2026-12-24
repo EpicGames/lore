@@ -6,9 +6,9 @@ use lore_error_set::prelude::*;
 
 use super::LinkError;
 use crate::errors::LocalModifications;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::realize::open_mounted_tree;
 use crate::link;
 use crate::link::LinkFlags;
@@ -32,9 +32,9 @@ use crate::state::State;
 /// stay, and with them the mount. A provider holding its state serves the link from its node,
 /// which is taken away ([`link::realize_link_pin_change_in_operation`]), and the committed
 /// directory the link replaced goes back as the revision holds it
-/// ([`InstanceOperationImpl::place_copy`]).
+/// ([`InstanceWriteOperationImpl::place_copy`]).
 pub(crate) async fn reset_staged_add_link(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     state_current: Arc<State>,
     staged_link_node: Node,
@@ -121,7 +121,7 @@ pub(crate) async fn reset_staged_add_link(
 /// `at`, refusing a local change to a file the link holds unless `overwrite_local`. A dry run
 /// leaves the files.
 async fn drop_staged_link(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     at: &NodeMapping,
     staged_link_node: &Node,
     overwrite_local: bool,
@@ -158,13 +158,13 @@ async fn drop_staged_link(
 /// at the mount, refusing to replace a file standing there or a local change to a file the link
 /// holds unless `overwrite_local` says to discard it. A provider holding its state serves the link
 /// from its node, which goes back at the mount, so nothing of its content is written
-/// ([`InstanceOperationImpl::place_link`]). A linked repository the caller cannot read gets its
+/// ([`InstanceWriteOperationImpl::place_link`]). A linked repository the caller cannot read gets its
 /// registry entry back alone, its content left unrealized.
 ///
 /// Realizes through `operation`, the caller's: a filesystem holds one operation at a time and
 /// unstaging opens one for the whole walk.
 pub(crate) async fn reset_staged_remove_link(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     state_current: Arc<State>,
     current_link_node: Node,
@@ -231,7 +231,7 @@ async fn restorable_link(
 /// Puts the registry row and the pinned content of `restorable`, from [`restorable_link`], back at
 /// the mount `at`, as [`reset_staged_remove_link`] describes. A dry run leaves the files.
 async fn restore_link(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     (current_link_ref, linked_repository): (LinkReference, Arc<RepositoryContext>),
     current_link_node: Node,
@@ -349,7 +349,7 @@ async fn add_row(
 ///
 /// Realizes through the caller's `operation`, as [`reset_staged_remove_link`] does.
 pub(crate) async fn reset_staged_update_link(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     state_current: Arc<State>,
     staged_link_node: Node,
@@ -408,7 +408,7 @@ pub(crate) async fn reset_staged_update_link(
 /// holding its state holds the files of neither link, so neither revision is read for that check
 /// ([`holds_state`](crate::fs::filesystem_provider::FilesystemProvider::holds_state)).
 pub(crate) async fn reset_staged_relink(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     at: NodeMapping,
     state_current: Arc<State>,
     staged_link_node: Node,

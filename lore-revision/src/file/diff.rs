@@ -16,8 +16,8 @@ use crate::change::NodeChangeState;
 use crate::diff;
 use crate::errors::*;
 use crate::event;
-use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
 use crate::immutable::read_options_from_repository;
@@ -130,7 +130,7 @@ pub struct DiffOptions {
 #[derive(Clone, Copy)]
 pub(crate) enum DiffSide<'a> {
     Revision(&'a Arc<State>),
-    Working(&'a Arc<InstanceReadOperation>),
+    Working(&'a Arc<InstanceReadOperationImpl>),
 }
 
 /// The names the labels of a three-way diff's conflicts give its two sides.
@@ -1277,7 +1277,7 @@ enum SideSource {
     /// reads its content.
     Working(
         Arc<RepositoryContext>,
-        Arc<InstanceReadOperation>,
+        Arc<InstanceReadOperationImpl>,
         RelativePath,
     ),
 }
@@ -1371,7 +1371,7 @@ fn read_sides<const N: usize>(
 /// would make its future larger.
 async fn read_working_file(
     repository: &Arc<RepositoryContext>,
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     relative_path: &RelativePath,
 ) -> Result<DiffContent, DiffError> {
     let source = operation

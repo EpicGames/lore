@@ -33,10 +33,10 @@ use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::filesystem_provider::MeasuredNode;
 use crate::hash;
@@ -97,10 +97,10 @@ use crate::util::path::sorted_holds_below;
 
 /// Carries the working tree from `state_current` to `state_target`. A provider that holds its
 /// state in a `State` is handed `state_target` alone and carries itself there
-/// ([`InstanceOperationImpl::hold_state`]), then reads the held ignore file into the store
-/// (`InstanceOperationImpl::warm_held_ignore_file`). The revisions of a layer an SWFS mount
+/// ([`InstanceWriteOperationImpl::hold_state`]), then reads the held ignore file into the store
+/// (`InstanceWriteOperationImpl::warm_held_ignore_file`). The revisions of a layer an SWFS mount
 /// serves from the layer's own repository are realized as on any other provider
-/// ([`InstanceReadOperation::holds_revisions_of`]).
+/// ([`InstanceReadOperationImpl::holds_revisions_of`]).
 ///
 /// Each context answers for the state beside it: one for a revision change, and two for a view
 /// change, where the tree holds what the current view materialized and is left holding what the
@@ -117,11 +117,11 @@ use crate::util::path::sorted_holds_below;
 /// removes or creates once its writes have ended. The writes in flight end first, but for the
 /// write of a file of several fragments, which stops before its next fragment.
 ///
-/// [`InstanceReadOperation::holds_revisions_of`]: crate::fs::filesystem_provider::InstanceReadOperation::holds_revisions_of
+/// [`InstanceReadOperationImpl::holds_revisions_of`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::holds_revisions_of
 pub async fn realize_state(
     repository_current: Arc<RepositoryContext>,
     repository_target: Arc<RepositoryContext>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     state_current: Arc<State>,
     state_target: Arc<State>,
     options: SyncOptions,
@@ -604,7 +604,7 @@ const CONCURRENT_CARRIES: usize = 64;
 /// Boxed by its caller: only a verify that found such a file reaches it, and inline it would grow
 /// every verify's future.
 async fn carry_held_modes(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     changes: &[NodeChange],
     verdicts: &[(Verdict, change::Flags)],
 ) -> Result<(), SyncError> {
@@ -658,7 +658,7 @@ async fn incoming_address(change: &NodeChange) -> crate::lore::Address {
 /// an earlier revision matches neither that nor the incoming content while still being content
 /// the change accounts for.
 async fn holds_the_replaced_content(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     change: &NodeChange,
     file_size: u64,
     measured: Option<crate::lore::Address>,
@@ -748,7 +748,7 @@ fn changes_in_dependency_set(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn modification_against_measured_node<'a>(
-    operation: &'a Arc<InstanceReadOperation>,
+    operation: &'a Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     change: &'a NodeChange,
     current: &'a NodeMapping,
@@ -865,7 +865,7 @@ fn modification_against_measured_node<'a>(
 /// Runs only for a change that relocates a file, a cold path its caller boxes: inline, the two
 /// comparisons would make the verify of every change as large as their own.
 async fn moved_file_holds_local_work(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     change: &NodeChange,
     current: &NodeMapping,
@@ -1035,7 +1035,7 @@ async fn verify_mount(
     mount: &RelativePath,
     deletes: bool,
     shown: Option<MountedTree>,
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     filter: &Filter,
     root: Option<&Path>,
     held: &[&str],
@@ -1164,7 +1164,7 @@ async fn verify_mounts(
 /// [`verify_mount`] does against the link `current` holds there, or `staged`, the staged state of
 /// the merge it resumes, where that holds one ([`mount_shown`]), the merge forwarding nothing.
 pub(crate) async fn verify_merge_mounts(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     current: &NodeMapping,
     staged: Option<&NodeMapping>,
     replacing: &[NodeChange],
@@ -1195,7 +1195,7 @@ pub(crate) async fn verify_merge_mounts(
 /// there mounts, for `incoming`, the tree of a link to another repository, where a sync moving the
 /// link to that repository refuses ([`verify_mount`]).
 pub(crate) async fn verify_mount_replacement(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &RepositoryContext,
     mount: &RelativePath,
     shown: Option<MountedTree>,
@@ -1363,7 +1363,7 @@ async fn incoming_tree_meets(
 /// removal leaves in place stands where `incoming` writes. A file `held` names is the incoming
 /// revision's own.
 async fn refuse_kept_entries_in_the_way(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     filter: &Filter,
     root: Option<&Path>,
     mount: &RelativePath,
@@ -1439,7 +1439,7 @@ struct MountListing {
 
 impl MountListing {
     async fn read(
-        operation: &InstanceReadOperation,
+        operation: &InstanceReadOperationImpl,
         directory: &RelativePath,
     ) -> Result<Self, FsError> {
         let mut listing = operation.read_directory(directory).await?;
@@ -1482,7 +1482,7 @@ impl MountListing {
 /// the node spelled as it, or for none. The walk holds one listing per level of the directories it
 /// walks.
 struct MountWalk<'a> {
-    operation: &'a InstanceReadOperation,
+    operation: &'a InstanceReadOperationImpl,
     filter: &'a Filter,
     root: Option<&'a Path>,
     held: &'a [&'a str],
@@ -1496,7 +1496,7 @@ impl<'a> MountWalk<'a> {
     /// the change set leaves there, lowercase and sorted, and `root` is the working tree's, to tell
     /// a nested repository by.
     async fn new(
-        operation: &'a InstanceReadOperation,
+        operation: &'a InstanceReadOperationImpl,
         filter: &'a Filter,
         root: Option<&'a Path>,
         mount: &RelativePath,
@@ -1787,12 +1787,12 @@ impl KeptEntries {
 /// lowercase and sorted, and answers what stayed. A forced removal takes everything. Where `shown`
 /// is `None`, the link's revision cannot be opened, so only an empty mount goes. A provider holding
 /// its state has no mount to remove: the link it serves at `mount` is taken away
-/// ([`InstanceOperationImpl::place_link`]).
+/// ([`InstanceWriteOperationImpl::place_link`]).
 ///
 /// `root` is the working tree's, to tell a nested repository by.
 #[lore_macro::test_pub]
 pub(crate) async fn remove_link_mount(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     filter: &Filter,
     root: Option<&Path>,
     mount: &RelativePath,
@@ -1837,7 +1837,7 @@ pub(crate) async fn remove_link_mount(
 /// is set on its own. `carried` is the mode the path holds now; where the two already agree,
 /// and under a dry run, nothing is written.
 async fn carry_file_mode(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     path: &RelativePath,
     carried: u16,
     wanted: u16,
@@ -1873,7 +1873,7 @@ fn held_content_verdict(change: &NodeChange, held: u16) -> Verdict {
 /// the change's own path holds nothing to measure until the rename has run; where the source holds
 /// no file the rename has carried it already and `measured` is what answers.
 async fn mode_is_the_working_tree_own(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     change: &NodeChange,
     measured: &crate::fs::filesystem_provider::FileModifiedCheck,
 ) -> Result<bool, SyncError> {
@@ -2165,7 +2165,7 @@ async fn open_deleted_link(delete: &NodeChange) -> Option<(NodeID, crate::link::
 /// content.
 #[lore_macro::test_pub]
 async fn holds_local_work(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     change: &NodeChange,
     incoming: Option<&IncomingChanges>,
 ) -> Result<bool, SyncError> {
@@ -2216,7 +2216,7 @@ async fn holds_local_work(
 /// box: inline, the content comparison would make every future awaiting a realize as large as its
 /// own.
 async fn remove_directory_of_case_variants<C: Borrow<NodeChange>>(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
     changes: &[C],
 ) -> bool {
@@ -2237,7 +2237,7 @@ async fn remove_directory_of_case_variants<C: Borrow<NodeChange>>(
 /// elsewhere costs no listing. The level is walked again, holding its changes, only where the
 /// listing holds a file one of them folds to.
 async fn remove_subtree_directory_of_case_variants(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     subtrees: &Arc<state::Subtrees>,
     listed: &[NodeChange],
@@ -2350,7 +2350,7 @@ fn files_directly_in<'a, C: Borrow<NodeChange>>(
 /// What `take` keeps of each file `directory` holds, drained from its listing, or `None` where it
 /// can't be listed.
 async fn list_files<T>(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
     mut take: impl FnMut(crate::fs::filesystem_provider::DirectoryEntry) -> Option<T>,
 ) -> Option<Vec<T>> {
@@ -2372,7 +2372,7 @@ async fn list_files<T>(
 /// answering whether it removed the directory. Of the listing, only the files that fold to a change
 /// are kept.
 async fn remove_case_variants(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
     folded: &[(u64, &NodeChange)],
 ) -> bool {
@@ -2400,7 +2400,7 @@ async fn remove_case_variants(
 /// content it carries where it is a move, which makes it the file the change tracks wherever the
 /// working tree spells it. A side whose node cannot be read holds nothing.
 async fn holds_the_tracked_content(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     path: &RelativePath,
     size: u64,
@@ -2428,7 +2428,7 @@ async fn holds_the_tracked_content(
 /// Whether the file of `size` bytes at `path` holds the content of `node`, which `repository`
 /// holds. A comparison that fails holds nothing.
 async fn holds_content_of(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     repository: Arc<RepositoryContext>,
     node: &Node,
     path: &RelativePath,
@@ -2493,7 +2493,7 @@ impl HeldSpellings {
     /// inline, the listing would make the future of every change realized as large as its own.
     async fn of(
         &mut self,
-        operation: &InstanceOperationImpl,
+        operation: &InstanceWriteOperationImpl,
         path: &RelativePath,
     ) -> Option<&mut ListedSpellings> {
         let directory = path.parent().unwrap_or_default();
@@ -2542,7 +2542,7 @@ async fn tracked_source(
 /// name ([`ListedSpellings::holds_another_spelling`]) is `to` described, and the entry paired,
 /// boxed. Its caller leaves out a source the view excludes.
 async fn rename_held_spelling(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     moves: &mut RealizeMoves,
     from: &RelativePath,
@@ -2574,11 +2574,11 @@ async fn rename_held_spelling(
 
 /// [`rename_held_spelling`] where `listed`, the listing of the directory holding `from`, holds
 /// another spelling of its name: pairs the entry with the source's node, compares its content, and
-/// renames it to `to` ([`InstanceOperationImpl::rename_creating_parent`]). A cold path, boxed by its
+/// renames it to `to` ([`InstanceWriteOperationImpl::rename_creating_parent`]). A cold path, boxed by its
 /// caller.
 #[allow(clippy::manual_async_fn)]
 fn rename_paired_spelling<'a>(
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceWriteOperationImpl,
     change: &'a NodeChange,
     merge_current: Option<&'a Arc<State>>,
     listed: &'a mut ListedSpellings,
@@ -2627,7 +2627,7 @@ pub(crate) fn record_verify_failure(
 
 /// Whether the file of `size` bytes at `path` holds the content `change`, a move, carries.
 async fn holds_the_carried_content(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     path: &RelativePath,
     size: u64,
@@ -2702,7 +2702,7 @@ pub enum Verdict {
 /// realize.
 ///
 /// A file found to hold the incoming content has its time recorded where it is older than the
-/// operation's clock floor ([`InstanceReadOperation::clock_floor`]), which a comparison reads
+/// operation's clock floor ([`InstanceReadOperationImpl::clock_floor`]), which a comparison reads
 /// before reading the file.
 ///
 /// `incoming` holds the change set the change belongs to, or at least its moves and link deletes:
@@ -2710,12 +2710,12 @@ pub enum Verdict {
 /// below the mount they remove. A change below such a mount that this drops names a file the
 /// mount's removal keeps ([`VerifiedChanges::kept`]).
 ///
-/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
+/// [`InstanceReadOperationImpl::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::clock_floor
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_filesystem(
     change: &mut NodeChange,
     repository: Arc<RepositoryContext>,
-    operation: Arc<InstanceReadOperation>,
+    operation: Arc<InstanceReadOperationImpl>,
     current: NodeMapping,
     forward_changes: bool,
     realizes_every_change: bool,
@@ -3092,7 +3092,7 @@ pub async fn verify_filesystem(
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn refuse_local_work_below<'a>(
-    operation: &'a InstanceReadOperation,
+    operation: &'a InstanceReadOperationImpl,
     change: &'a NodeChange,
     mut directory_changes: state::ChangeStream<state::FilesystemDiffStats>,
     stats: &'a SyncVerifyStats,
@@ -3217,7 +3217,7 @@ impl MergeCurrent {
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
 pub(crate) fn realize_changes<'a>(
     repository: Arc<RepositoryContext>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     changes: Arc<Vec<NodeChange>>,
     kept: &'a [RelativePath],
     subtrees: Option<Arc<state::Subtrees>>,
@@ -3375,7 +3375,7 @@ pub(crate) fn realize_changes<'a>(
 /// Deletes run before moves, so a directory holding the source of a move still holds it when its
 /// delete runs. A cancel of the call, read from `cancellation`, stops it before the next directory.
 async fn remove_directories_moved_out_of(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     changes: &[NodeChange],
     kept: Vec<NodeChange>,
     cancellation: &CancellationCheck,
@@ -3474,7 +3474,7 @@ async fn stage_conflict_parents(
 #[allow(clippy::too_many_arguments)]
 pub async fn realize_conflicts(
     repository: Arc<RepositoryContext>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     state_base: Arc<State>,
     state_from: Arc<State>,
     state_to: Arc<State>,
@@ -3525,7 +3525,7 @@ pub async fn realize_conflicts(
 #[allow(clippy::manual_async_fn)]
 pub fn realize_file(
     repository: Arc<RepositoryContext>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     path: RelativePath,
     node: Node,
     stats: Arc<SyncRealizeStats>,
@@ -3547,7 +3547,7 @@ pub fn realize_file(
 #[allow(clippy::manual_async_fn)]
 pub fn realize_sidecar_file(
     repository: Arc<RepositoryContext>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     path: &RelativePath,
     node: Node,
     stats: Arc<SyncRealizeStats>,
@@ -3562,7 +3562,7 @@ pub fn realize_sidecar_file(
 /// applying the node's mode, and reports what the file looks like once written.
 async fn write_node_to_path(
     repository: &Arc<RepositoryContext>,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     path: &RelativePath,
     node: &Node,
     stats: &Arc<SyncRealizeStats>,
@@ -3599,7 +3599,7 @@ fn progress_ticker(stats: Arc<SyncRealizeStats>) -> ProgressTicker<SyncRealizeSt
 #[lore_macro::test_pub]
 struct DeleteContext {
     repository: Arc<RepositoryContext>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     state_stage: Option<Arc<State>>,
     dry_run: bool,
     /// What a merge's realize reads the working tree against ([`realize_changes`]).
@@ -3872,7 +3872,7 @@ fn delete_below(
 /// working tree holds at its path and what the revision holds there.
 ///
 /// Runs only where a sync is refused, a cold path its caller boxes.
-async fn report_local_work(operation: &InstanceReadOperation, change: &NodeChange) {
+async fn report_local_work(operation: &InstanceReadOperationImpl, change: &NodeChange) {
     let path = change.path();
     let revision = if change.from.mapping.node.is_valid_node_id() {
         match change.from.get_node().await {
@@ -4217,7 +4217,7 @@ pub(crate) enum EmptiedDirectories {
 /// One the disk doesn't hold keeps none above it. Under [`EmptiedDirectories::Excluded`] and
 /// [`EmptiedDirectories::Reset`] a directory the view keeps stays too, as it does on a provider
 /// that lists the revision's directories itself
-/// ([`InstanceReadOperation::lists_revision_directories`]). Under
+/// ([`InstanceReadOperationImpl::lists_revision_directories`]). Under
 /// [`EmptiedDirectories::Unplaced`] a directory above a delete in a linked tree stays, as the
 /// link's mount does. `floor` is the root, or the mount of a layer, which stands whatever the view
 /// and is realized under the layer's context, so the layer's sync removes the directories below it
@@ -4229,10 +4229,10 @@ pub(crate) enum EmptiedDirectories {
 /// the most of. A cancel of the call, read from `cancellation`, stops it before the next directory,
 /// once the progress event owed for those removed has been sent.
 ///
-/// [`InstanceReadOperation::lists_revision_directories`]: crate::fs::filesystem_provider::InstanceReadOperation::lists_revision_directories
+/// [`InstanceReadOperationImpl::lists_revision_directories`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::lists_revision_directories
 #[lore_macro::test_pub]
 pub(crate) async fn remove_emptied_directories(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     repository: &RepositoryContext,
     changes: &[NodeChange],
     floor: &RelativePath,
@@ -4320,7 +4320,7 @@ pub(crate) async fn remove_emptied_directories(
 /// as it may never have been on disk. A directory a lookup or a create fails for is left as it is.
 /// A cancel of the call, read from `cancellation`, stops it before the next change.
 async fn create_emptied_kept_directories(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     filter: &Filter,
     changes: &[NodeChange],
     cancellation: &CancellationCheck,
@@ -4626,7 +4626,7 @@ const MODIFY_ADD_JOINING: &str = "Recursion task failed";
 #[allow(clippy::manual_async_fn)]
 fn sync_execute_modify_add(
     mut rx: mpsc::Receiver<SyncWorkItem>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     state_stage: Option<Arc<State>>,
     writes_nothing: bool,
     mut moves: RealizeMoves,
@@ -4856,7 +4856,7 @@ fn content_is_in_place(change: &NodeChange, renamed: bool) -> bool {
 /// source, and one realized over its own result at the destination. Only a change holding a local
 /// bit pays for the read.
 async fn local_mode(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     moves: &RealizeMoves,
     mode: u16,
@@ -4890,7 +4890,7 @@ async fn local_mode(
 /// carried here. For a merge, whose change starts from its base, `merge_current` holds what the
 /// mount shows ([`mount_shown`]).
 async fn realize_moved_mount(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     view_filter: &Filter,
     change: &NodeChange,
     node: &Node,
@@ -4975,14 +4975,14 @@ async fn realize_moved_mount(
 
 /// Whether the merge that `change`, a rename of a directory to another spelling of its name, makes
 /// where the working tree holds the two spellings apart would meet local work
-/// ([`InstanceReadOperation::check_respelling`]): an entry of another kind, or a file holding
+/// ([`InstanceReadOperationImpl::check_respelling`]): an entry of another kind, or a file holding
 /// neither the content of the file the merge moves onto it nor the content the revision puts
 /// there ([`holds_mapped_content`]). A cold path, boxed by its caller: only a directory renamed
 /// in case alone reaches it.
 ///
-/// [`InstanceReadOperation::check_respelling`]: crate::fs::filesystem_provider::InstanceReadOperation::check_respelling
+/// [`InstanceReadOperationImpl::check_respelling`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::check_respelling
 async fn respelling_meets_local_work(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     change: &NodeChange,
 ) -> Result<bool, SyncError> {
     let clashes = match operation
@@ -5010,7 +5010,7 @@ async fn respelling_meets_local_work(
 /// directory, holds at `below` in it. A path the revision holds no file at, and a comparison that
 /// fails, hold nothing.
 async fn holds_mapped_content(
-    operation: &InstanceReadOperation,
+    operation: &InstanceReadOperationImpl,
     directory: &NodeMapping,
     below: &str,
     path: &RelativePath,
@@ -5043,7 +5043,7 @@ async fn holds_mapped_content(
 /// revision's content in place, which the verify found there and left to stand; a file at `from`
 /// holding local work is still moved over it.
 async fn drop_sources_held_incoming(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     from: &RelativePath,
     to: &RelativePath,
@@ -5073,7 +5073,7 @@ async fn drop_sources_held_incoming(
 ///
 /// Where `to` is another spelling of `from` and names another entry, the working tree holding the
 /// two apart, `from` is renamed onto it replacing the files of other content it meets
-/// ([`InstanceOperationImpl::rename_replacing`]), and the rename leaves no old spelling behind.
+/// ([`InstanceWriteOperationImpl::rename_replacing`]), and the rename leaves no old spelling behind.
 /// Unless `replaces_local` says the realize is forced or resets, the verify refused those holding
 /// neither the content of the file moved onto them nor the content the revision puts there, and
 /// a refusal of that rename is answered as the error it is, with nothing removed. Where
@@ -5092,7 +5092,7 @@ async fn drop_sources_held_incoming(
 /// The replacing rename and the rename after the removal are boxed: inline, they would make the
 /// future of every change realized as large as their own.
 async fn recover_refused_move(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     from: &RelativePath,
     to: &RelativePath,
@@ -5148,7 +5148,7 @@ async fn recover_refused_move(
 /// Renames `from`, the source of `change`, a move, to `to`, from the path the directory moves
 /// realized before it carried it to ([`RealizeMoves::moved_source`]), and adds a directory it moves
 /// to them. The rename creates the directory `to` lands in where it is missing
-/// ([`InstanceOperationImpl::rename_creating_parent`]): a directory the realize adds stands on disk
+/// ([`InstanceWriteOperationImpl::rename_creating_parent`]): a directory the realize adds stands on disk
 /// only as the parent of what lands in it, unless the realize creates it for itself
 /// ([`Filter::creates_directory`]). Where the rename fails, it takes the entry the working
 /// tree holds the source in under another spelling, where `view_filter` holds the source
@@ -5159,7 +5159,7 @@ async fn recover_refused_move(
 /// A function of its own, so that the source is not reserved in every state of
 /// [`realize_change_modify_add`].
 async fn rename_move_source(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     moves: &mut RealizeMoves,
     from: &RelativePath,
@@ -5203,7 +5203,7 @@ async fn rename_move_source(
 /// as removed. A directory or a link's mount goes only where it is empty; one holding entries stays
 /// as it is, and a failure to remove one holding none is warned of.
 async fn remove_source_moved_out_of_view(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     moves: &RealizeMoves,
     from: &RelativePath,
@@ -5239,7 +5239,7 @@ async fn remove_source_moved_out_of_view(
 
 /// Whether the directory at `path` holds an entry, of any kind. One that cannot be listed holds
 /// none.
-async fn holds_entries(operation: &InstanceOperationImpl, path: &RelativePath) -> bool {
+async fn holds_entries(operation: &InstanceWriteOperationImpl, path: &RelativePath) -> bool {
     match operation.read_directory(path).await {
         Ok(mut listing) => listing.next_with_untracked().await.is_some(),
         Err(_) => false,
@@ -5275,7 +5275,7 @@ fn view_excludes_tree(view: &Filter, path: &RelativePath, is_directory_or_link: 
 ///   the destination is written from the node.
 /// - Otherwise the source is renamed, as [`rename_move_source`] describes.
 async fn realize_move_source(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceWriteOperationImpl,
     change: &NodeChange,
     moves: &mut RealizeMoves,
     from: &RelativePath,
@@ -5318,7 +5318,7 @@ async fn realize_move_source(
 fn realize_change_modify_add<'a>(
     tasks: &'a mut JoinSet<Result<(), SyncError>>,
     moves: &'a mut RealizeMoves,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     change: NodeChange,
     node: Node,
     state_stage: Option<Arc<State>>,
@@ -5466,7 +5466,7 @@ fn realize_change_modify_add<'a>(
 
 /// Creates the directory at `path`, where nothing but a directory stands.
 async fn create_directory(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     path: &RelativePath,
 ) -> Result<(), SyncError> {
     if operation.create_dir_all(path).await.is_err()
@@ -5492,7 +5492,7 @@ async fn create_directory(
 async fn realize_added_link(
     repository: &Arc<RepositoryContext>,
     view_filter: &Filter,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     node: &Node,
     path: &RelativePath,
     writes_nothing: bool,
@@ -5527,7 +5527,7 @@ async fn realize_added_link(
 async fn create_link_mount(
     view_filter: &Filter,
     mount_states: FilterStates,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     link: &OpenedLink,
     node: &Node,
     path: &RelativePath,
@@ -5590,7 +5590,7 @@ async fn open_pinned_link(
 /// Clones the content of the link `node` at `path` into the working tree.
 async fn clone_opened_link(
     link: OpenedLink,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     node: &Node,
     path: &RelativePath,
 ) -> Result<(), SyncError> {
@@ -5901,7 +5901,7 @@ pub(crate) async fn carry_staged_mode(
 #[allow(clippy::too_many_arguments)]
 async fn realize_changes_merge(
     repository: Arc<RepositoryContext>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     state_base: Arc<State>,
     state_from: Arc<State>,
     state_to: Arc<State>,
@@ -5971,7 +5971,7 @@ async fn realize_changes_merge(
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn realize_file_merge(
     repository: Arc<RepositoryContext>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     state_base: Arc<State>,
     state_from: Arc<State>,
     _state_to: Arc<State>,
@@ -6157,7 +6157,7 @@ fn realize_file_merge(
 /// cases of [`realize_file_merge`].
 async fn merge_file_in_view(
     repository: &Arc<RepositoryContext>,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     state_base: &State,
     state_from: &State,
     change_from: &NodeChange,
@@ -6360,7 +6360,7 @@ async fn merge_file_in_view(
 #[allow(clippy::too_many_arguments)]
 async fn stage_merged_file(
     repository: &Arc<RepositoryContext>,
-    working_tree: Option<&InstanceOperationImpl>,
+    working_tree: Option<&InstanceWriteOperationImpl>,
     state_stage: &Arc<State>,
     change_from: &NodeChange,
     change_to: &NodeChange,
@@ -6470,7 +6470,7 @@ pub(crate) fn merged_file_node(
 /// [`realize_file_merge`].
 async fn stage_divergent_move(
     repository: &Arc<RepositoryContext>,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     state_stage: &Arc<State>,
     change_from: &NodeChange,
     dry_run: bool,

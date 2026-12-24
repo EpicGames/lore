@@ -24,7 +24,7 @@ Lore has two virtual file system providers: FUSE on Linux and SWFS on Windows. B
 
 **SWFS runs a mount's callbacks one at a time.** SWFS makes its callbacks on the mount's one work thread (`lore-revision/native/swfs/swfs.h`, on `swfsFreeze` and `swfsThaw`: a call "made on swfs's own work thread (a callback)" can't wait). While Lore answers reads from a local store, serial callbacks cost little. Once a read can wait on the remote, one slow read holds every other read and listing on the mount.
 
-**`--prefetch` does nothing on SWFS.** `lore clone --prefetch <file>` names an access recording whose paths a FUSE instance fetches in the background ([CLI reference](../reference/lore-cli-commands.md)). An SWFS clone accepts the option and ignores it: only the clone path for a provider that holds its state reads the recording, and only the FUSE provider starts the background task (`InstanceOperationImpl::start_prefetch` in `lore-revision/src/fs/filesystem_provider.rs`).
+**`--prefetch` does nothing on SWFS.** `lore clone --prefetch <file>` names an access recording whose paths a FUSE instance fetches in the background ([CLI reference](../reference/lore-cli-commands.md)). An SWFS clone accepts the option and ignores it: only the clone path for a provider that holds its state reads the recording, and only the FUSE provider starts the background task (`InstanceWriteOperationImpl::start_prefetch` in `lore-revision/src/fs/filesystem_provider.rs`).
 
 ## Goals / Non-Goals
 

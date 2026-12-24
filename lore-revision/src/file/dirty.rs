@@ -23,8 +23,8 @@ use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::DirectoryEntry;
 use crate::fs::filesystem_provider::FileInfo;
-use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::interface::LoreArray;
 use crate::interface::LoreNodeType;
@@ -303,7 +303,7 @@ pub(crate) struct MovedNode {
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 pub(crate) fn dirty_relative_paths_in_operation<'a>(
-    operation: &'a Arc<InstanceReadOperation>,
+    operation: &'a Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     paths: Vec<RelativePath>,
     carried: Option<&'a CarriedMarks>,
@@ -346,7 +346,7 @@ impl Marked {
 /// ([`dirty_into_layer`]). Once it answers, the call takes no cancel until the answer is dropped,
 /// which the caller does once it wrote or dropped the staged anchor.
 async fn mark_paths_in_operation<C: FileCheck>(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     mut paths: Vec<RelativePath>,
     carried: Option<&CarriedMarks>,
@@ -627,7 +627,7 @@ async fn staged_apart(
 /// layer's staged tree, which leaves the layer as it was. The store takes no cancel, a stretch
 /// bounded by the blocks of the layer's staged tree the marks changed.
 async fn dirty_into_layer<C: FileCheck>(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     layer: &layer::Layer,
     remains: &[RelativePath],
@@ -752,7 +752,7 @@ pub(crate) async fn dirty_relative_paths_in(
 /// call reads the working tree through, settling each file both the working tree and the current
 /// revision hold by `C`.
 async fn dirty_relative_paths_in_masked<C: FileCheck>(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -781,7 +781,7 @@ async fn dirty_relative_paths_in_masked<C: FileCheck>(
 /// running through a node that is no directory is left unmarked, with one warning
 /// ([`warn_through_no_directory`]).
 pub(crate) async fn dirty_drawn_paths_in<C: FileCheck>(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -863,7 +863,7 @@ pub(crate) struct DirtyWalk {
     /// marks its own trees while its paths and its filesystem are the parent's, so this is the
     /// parent's operation whatever `repository` names. `None` for a walk that marks deletions
     /// alone, which reads nothing of the working tree ([`Self::marking_deletions`]).
-    operation: Option<Arc<InstanceReadOperation>>,
+    operation: Option<Arc<InstanceReadOperationImpl>>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -954,7 +954,7 @@ impl DirtyWalk {
     /// base ([`State::hold_base`]), so a node's return to its committed place reads it once.
     #[lore_macro::test_pub]
     async fn new(
-        operation: Arc<InstanceReadOperation>,
+        operation: Arc<InstanceReadOperationImpl>,
         repository: Arc<RepositoryContext>,
         state_current: Arc<State>,
         state_staged: Arc<State>,
@@ -1005,7 +1005,7 @@ impl DirtyWalk {
 
     /// The operation the walk reads the working tree through, which a walk marking deletions alone
     /// lacks.
-    fn operation(&self) -> Result<&Arc<InstanceReadOperation>, DirtyError> {
+    fn operation(&self) -> Result<&Arc<InstanceReadOperationImpl>, DirtyError> {
         self.operation
             .as_ref()
             .ok_or_else(|| DirtyError::internal("A walk marking deletions read the working tree"))

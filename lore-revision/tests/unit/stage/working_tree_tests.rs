@@ -6193,13 +6193,13 @@ impl lore_revision::fs::filesystem_provider::FilesystemProvider for ReadingThrou
     async fn begin_operation(
         &self,
     ) -> Result<
-        Arc<lore_revision::fs::filesystem_provider::InstanceOperationImpl>,
+        Arc<lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl>,
         lore_revision::fs::filesystem_provider::FsError,
     > {
         use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
         use lore_revision::fs::filesystem_provider::test_util::TestOperation;
         Ok(Arc::new(
-            lore_revision::fs::filesystem_provider::InstanceOperationImpl::new(
+            lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl::new(
                 StaticDispatchInstanceOperation::Test(TestOperation {
                     reads: Some(
                         lore_revision::fs::os::OsFilesystem::new(&self.root).begin_operation(),

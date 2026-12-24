@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Integration tests for the filesystem provider abstraction.
 //!
-//! These tests verify the `FilesystemProvider`, `InstanceOperation` and `InstanceWriteOperation`
+//! These tests verify the `FilesystemProvider`, `InstanceReadOperation` and `InstanceWriteOperation`
 //! traits work correctly with real repository contexts.
 
 use std::future::Future;
@@ -15,9 +15,9 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_revision::branch;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
@@ -34,7 +34,7 @@ use crate::helper::*;
 /// - `repo_path`: Path to the repository root
 async fn run_fs_test<F, Fut>(test_fn: F)
 where
-    F: FnOnce(Arc<RepositoryContext>, Arc<InstanceOperationImpl>, PathBuf) -> Fut,
+    F: FnOnce(Arc<RepositoryContext>, Arc<InstanceWriteOperationImpl>, PathBuf) -> Fut,
     Fut: Future<Output = ()>,
 {
     let (_immutable_store, _mutable_store, execution) =

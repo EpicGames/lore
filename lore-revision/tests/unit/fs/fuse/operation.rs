@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! `FuseOperation`: the `InstanceOperation` a FUSE-mounted instance answers from its filesystem
+//! `FuseOperation`: the `InstanceReadOperation` a FUSE-mounted instance answers from its filesystem
 //! State, never through the kernel, and the diff of that State that `status` and `diff` read.
 // The tests plant a file under `write/` behind the provider's back.
 #![allow(clippy::disallowed_methods)]
@@ -33,9 +33,9 @@ use lore_revision::fs::filesystem_provider::FilesystemDiffContext;
 use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StageIntent;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::fuse::attr::AttrContext;
@@ -132,7 +132,7 @@ fn path(value: &str) -> RelativePath {
 struct Mounted {
     fixture: fuse_fixture::FuseFixture,
     fs: Arc<FuseFilesystem>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
 }
 
 async fn mounted() -> Mounted {
@@ -151,7 +151,7 @@ async fn mounted() -> Mounted {
     )
     .await
     .expect("provider construction");
-    let operation = Arc::new(InstanceOperationImpl::new(
+    let operation = Arc::new(InstanceWriteOperationImpl::new(
         StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
         true,
     ));
@@ -986,7 +986,7 @@ struct MountedProvider(Arc<FuseFilesystem>);
 
 #[async_trait::async_trait]
 impl FilesystemProvider for MountedProvider {
-    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         Ok(operation_of(&self.0))
     }
 
@@ -1205,8 +1205,8 @@ async fn a_change_invalidates_other_spellings_from_the_mounts_thread() {
     .await;
 }
 
-fn operation_of(fs: &Arc<FuseFilesystem>) -> Arc<InstanceOperationImpl> {
-    Arc::new(InstanceOperationImpl::new(
+fn operation_of(fs: &Arc<FuseFilesystem>) -> Arc<InstanceWriteOperationImpl> {
+    Arc::new(InstanceWriteOperationImpl::new(
         StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
         true,
     ))
@@ -1416,7 +1416,7 @@ impl Working {
     /// [`Self::diff_from`] through `operation`, which is left to the caller to finalize.
     async fn diff_through(
         &self,
-        operation: &Arc<InstanceOperationImpl>,
+        operation: &Arc<InstanceWriteOperationImpl>,
         from: NodeMapping,
         at: &str,
         intent: FilesystemDiffIntent,
@@ -2371,7 +2371,7 @@ async fn a_recorded_time_answers_for_a_tree_holding_the_current_content() {
 
 /// Runs a marking diff of `w`'s whole tree under the write token, as `lore stage` runs one,
 /// through an operation of its provider; answers the operation, left to the caller to finalize.
-async fn marking_diff_through_an_operation(w: &Working) -> Arc<InstanceOperationImpl> {
+async fn marking_diff_through_an_operation(w: &Working) -> Arc<InstanceWriteOperationImpl> {
     let token = RepositoryWriteToken::acquire(&w.path).await;
     let repository = w.command_context(&w.fs, Some(token));
     let from = State::deserialize(repository.clone(), w.current.revision())
@@ -2753,7 +2753,7 @@ async fn store_recorded_time(w: &Working, path: &RelativePath) -> u64 {
 async fn a_virtual_clone_compares_a_single_file_by_content_never_by_a_recorded_time() {
     in_context(async {
         let w = working(FIXTURE).await;
-        let operation = InstanceOperationImpl::new(
+        let operation = InstanceWriteOperationImpl::new(
             StaticDispatchInstanceOperation::Fuse(FuseOperation::new(w.fs.clone())),
             true,
         );

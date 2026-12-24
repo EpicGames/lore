@@ -35,9 +35,9 @@ use crate::event;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::find;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceReadOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize;
@@ -6773,7 +6773,7 @@ fn verify_link_working_tree<'a>(
 /// `current` stands, below the link's mount. A change outside the subtree the link exposes has
 /// nothing on disk to verify. `resumed` is the staged state of the merge this one resumes.
 async fn verify_diff_against_filesystem(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: &Arc<RepositoryContext>,
     current: &NodeMapping,
     resumed: Option<&Arc<State>>,
@@ -6858,7 +6858,7 @@ fn spell_from_mount<C: std::borrow::Borrow<NodeChange>>(
 /// the merge this one resumes, holds there where it holds one: a resolution an earlier pass
 /// staged in the link is no local change.
 async fn verify_spelled_diff(
-    operation: &Arc<InstanceReadOperation>,
+    operation: &Arc<InstanceReadOperationImpl>,
     repository: &Arc<RepositoryContext>,
     current: &NodeMapping,
     resumed: Option<&Arc<State>>,
@@ -6930,7 +6930,7 @@ async fn verify_spelled_diff(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn verify_changes_against_filesystem<'a>(
-    operation: &'a Arc<InstanceReadOperation>,
+    operation: &'a Arc<InstanceReadOperationImpl>,
     repository: &'a Arc<RepositoryContext>,
     current: &'a NodeMapping,
     mut changes: Vec<&'a mut NodeChange>,
@@ -7065,7 +7065,7 @@ async fn apply_diff_grafts(
 /// Write each conflicting path back to the version the merge started from, which is what
 /// leaves the three sides in place for the three-way merge that follows.
 async fn restart_reset_conflicts(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     conflicts: &[(NodeChange, NodeChange)],
     dry_run: bool,
@@ -7095,7 +7095,7 @@ async fn restart_reset_conflicts(
 /// What realizing a diff writes with: the trees the three-way merge reads and the staged
 /// tree it records into.
 struct RealizeDiff<'a> {
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceWriteOperationImpl>,
     repository: &'a Arc<RepositoryContext>,
     state_staged: &'a Arc<State>,
     state_base: &'a Arc<State>,
@@ -9343,7 +9343,7 @@ pub async fn branch_merge_resolve(
 /// ([`stage_resolved_from_working_tree`]); `side` is the current revision, the tree the merge was
 /// staged on, where the resolve reaches the parent's own tree.
 async fn resolve_single_file(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     mapping: &NodeMapping,
     side: Option<&State>,
     relative_path: RelativePath,
@@ -9447,7 +9447,7 @@ async fn resolve_single_file(
 /// Cold, as a resolve reaches it only for a conflict at a deleted or missing file, so its caller
 /// boxes it, and it boxes the stage.
 async fn stage_resolved_from_working_tree(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     mapping: &NodeMapping,
     side: Option<&State>,
     relative_path: &RelativePath,
@@ -9819,7 +9819,7 @@ async fn files_to_resolve_in_link(
 /// mount of `state`, the state of the repository holding the links, that pinned it at the result,
 /// as [`stage::LinkedMountResolves::repin_and_realize`] does.
 async fn pin_touched_links(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
     token: &RepositoryWriteToken,
     cache: ResolveCache,
@@ -9859,7 +9859,7 @@ async fn pin_touched_links(
 /// keeping this branch's side, for the caller to settle: those of the main repository, answered,
 /// and those inside each repository it links, kept in `cache`.
 async fn resolve_paths(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
     state_current: &State,
@@ -9979,7 +9979,7 @@ async fn resolve_paths(
 /// staged state, which [`pin_touched_links`] pins. Answers the branches the links taken need, by
 /// repository.
 async fn settle_nested_mounts(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     token: &RepositoryWriteToken,
     cache: &mut ResolveCache,
 ) -> Result<Vec<(Arc<RepositoryContext>, stage::MissingLinkBranches)>, MergeError> {

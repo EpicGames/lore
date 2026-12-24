@@ -16,7 +16,7 @@ use lore_base::types::ZeroHeapAlloc;
 use lore_error_set::prelude::*;
 use lore_revision::change::FileAction;
 use lore_revision::filter::FilterMode;
-use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::immutable::ImmutableError;
 use lore_revision::immutable::WriteToImmutable;
 use lore_revision::instance::InstanceId;
@@ -1269,7 +1269,7 @@ async fn write_working_file(
 
 /// An operation on the repository's own filesystem, which is what every caller compares
 /// through.
-async fn working_operation(repository: &RepositoryContext) -> Arc<InstanceOperationImpl> {
+async fn working_operation(repository: &RepositoryContext) -> Arc<InstanceWriteOperationImpl> {
     repository
         .file_system()
         .begin_operation()

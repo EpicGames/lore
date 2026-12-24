@@ -43,9 +43,9 @@ use crate::filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::HoldOptions;
-use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::begin_write_operation;
 use crate::fs::filesystem_provider::match_node_executable;
 use crate::fs::filesystem_provider::set_file_to_node;
@@ -523,7 +523,7 @@ enum Walk {
 /// Where a dependency clone's discovery walk sends the files it reaches, and the cancellation of
 /// the call it serves, which it checks before each item and each dependency it follows.
 struct DependencySink {
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     stats: Arc<CloneStats>,
     file_tx: mpsc::Sender<CloneWorkItem>,
     context: Arc<DependencyDiscoverContext>,
@@ -1727,7 +1727,7 @@ async fn finish_failed_start(
 async fn finish_clone(
     repository: &RepositoryContext,
     store_task: tokio::task::JoinHandle<Result<(), CloneError>>,
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     pruning: Option<tokio::task::JoinHandle<Result<u32, crate::instance::InstanceError>>>,
 ) -> Result<(), CloneError> {
     let _tail = no_cancel();
@@ -1965,7 +1965,7 @@ fn store_cloned_branch(
 pub struct CloneContext {
     pub repository: Arc<RepositoryContext>,
     pub state: Arc<State>,
-    pub operation: Arc<InstanceOperationImpl>,
+    pub operation: Arc<InstanceWriteOperationImpl>,
     pub options: Arc<CloneOptions>,
     pub stats: Arc<CloneStats>,
     /// Times of the files this clone writes, recorded once it has written them all.
@@ -1977,7 +1977,7 @@ pub struct CloneContext {
 /// to each.
 #[lore_macro::test_pub]
 struct FileWriteContext {
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceWriteOperationImpl>,
     options: Arc<CloneOptions>,
     stats: Arc<CloneStats>,
 }
@@ -2034,8 +2034,8 @@ fn clone_flush_result(
     }
 }
 
-/// Hands a provider that holds its state in a `State` ([`InstanceReadOperation::holds_state`])
-/// `ctx.state` to hold ([`InstanceOperationImpl::hold_state`]) instead of walking a tree that does
+/// Hands a provider that holds its state in a `State` ([`InstanceReadOperationImpl::holds_state`])
+/// `ctx.state` to hold ([`InstanceWriteOperationImpl::hold_state`]) instead of walking a tree that does
 /// not exist, then starts the background prefetch that `ctx.options` asks for and returns without
 /// waiting for it, answering whether it held. The provider loads whatever the prefetch has not
 /// yet warmed on demand.
@@ -2043,7 +2043,7 @@ fn clone_flush_result(
 /// A bare clone, or one of an empty repository, hands it nothing, as either writes no tree, and
 /// so does a dry run.
 ///
-/// [`InstanceReadOperation::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperation::holds_state
+/// [`InstanceReadOperationImpl::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::holds_state
 #[lore_macro::test_pub]
 async fn clone_materialize_hold(ctx: &CloneContext) -> Result<bool, CloneError> {
     if ctx.options.bare || ctx.state.revision().is_zero() {
@@ -2082,7 +2082,7 @@ fn spawn_fragment_cache(
 /// Clones onto a provider that holds its state in a `State`: [`clone_materialize_hold`], then,
 /// where it held, caches the state's records ([`spawn_fragment_cache`]), so the state reads and
 /// commits offline, and reads the held ignore file into the store meanwhile
-/// ([`InstanceOperationImpl::warm_held_ignore_file`]). Answers the caching task.
+/// ([`InstanceWriteOperationImpl::warm_held_ignore_file`]). Answers the caching task.
 #[lore_macro::test_pub]
 async fn clone_onto_held_state(
     ctx: &CloneContext,
@@ -2858,7 +2858,7 @@ fn clone_child_node(
 #[lore_macro::test_pub]
 async fn ensure_directory(
     directory: &RelativePath,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
     stats: &CloneStats,
     dry_run: bool,
 ) -> Result<(), CloneError> {
@@ -2900,7 +2900,7 @@ async fn ensure_directory(
 /// create alone.
 async fn create_directory(
     directory: &RelativePath,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceWriteOperationImpl>,
 ) -> Result<(), CloneError> {
     if let Err(err) = operation.create_dir_all(directory).await
         && !Box::pin(operation.file_info(directory))
@@ -2944,7 +2944,7 @@ fn spans_fragments(node: &Node) -> bool {
 /// node, with what every write of the clone shares, `writes`.
 ///
 /// Returns the modified time entry of a file written, or retained with a time older than the
-/// operation's clock floor ([`InstanceReadOperation::clock_floor`]), which a comparison reads before
+/// operation's clock floor ([`InstanceReadOperationImpl::clock_floor`]), which a comparison reads before
 /// reading the file; `None`
 /// for any other retained file, one a dry run would write, or one `ignore_existing` leaves in
 /// place. Counts the file as in flight, and holds `permit`, until it is done. The write of a file
@@ -2956,7 +2956,7 @@ fn spans_fragments(node: &Node) -> bool {
 /// file already at the path fails the write with `Cancelled` and leaves the file as it is. Not an
 /// `async fn`, which would hold a second copy of its arguments.
 ///
-/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
+/// [`InstanceReadOperationImpl::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::clock_floor
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn clone_file(
