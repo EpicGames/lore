@@ -35,6 +35,7 @@ use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::InstanceOperation;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::filesystem_provider::StageIntent;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::fuse::attr::AttrContext;

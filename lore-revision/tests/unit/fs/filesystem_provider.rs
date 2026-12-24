@@ -22,13 +22,12 @@ use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::HoldOptions;
 use lore_revision::fs::filesystem_provider::InstanceOperation;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceReadOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::filesystem_provider::begin_write_operation;
 use lore_revision::fs::filesystem_provider::create_empty_directory;
 use lore_revision::fs::filesystem_provider::test_util::TestOperation;
-use lore_revision::fs::filesystem_provider::with_operation;
-use lore_revision::fs::filesystem_provider::with_operation_if;
 use lore_revision::fs::filesystem_provider::with_read_operation;
 use lore_revision::fs::filesystem_provider::with_write_operation;
 use lore_revision::fs::os::OsFilesystem;
@@ -79,67 +78,6 @@ async fn one_operation_covers_every_repository_in_the_filesystem() {
 
     assert_eq!(1, filesystem.begins());
     assert_eq!(vec![false], *(filesystem.finalize_events.lock()));
-}
-
-#[tokio::test]
-async fn work_that_needs_no_operation_opens_none() {
-    let filesystem = Arc::new(TestFilesystemProvider::new());
-    let repository = test_repository(filesystem.clone()).await;
-
-    let handed: Option<()> =
-        with_operation_if(repository.file_system(), false, async |operation| {
-            Ok::<_, FsError>(operation.map(|_| ()))
-        })
-        .await
-        .expect("The work succeeded");
-
-    assert!(
-        handed.is_none(),
-        "Work that needs no operation was handed one"
-    );
-    assert_eq!(0, filesystem.begins());
-    assert!(
-        filesystem.finalize_events.lock().is_empty(),
-        "An operation that was never opened was finalized"
-    );
-}
-
-#[tokio::test]
-async fn work_that_needs_an_operation_opens_one_and_finalizes_it() {
-    let filesystem = Arc::new(TestFilesystemProvider::new());
-    let repository = test_repository(filesystem.clone()).await;
-
-    let handed: Option<()> = with_operation_if(repository.file_system(), true, async |operation| {
-        Ok::<_, FsError>(operation.map(|_| ()))
-    })
-    .await
-    .expect("The work succeeded");
-
-    assert!(
-        handed.is_some(),
-        "Work that needs an operation was handed none"
-    );
-    assert_eq!(1, filesystem.begins());
-    assert_eq!(vec![false], *(filesystem.finalize_events.lock()));
-}
-
-#[tokio::test]
-async fn a_failing_operation_is_still_finalized_where_one_was_needed() {
-    let filesystem = Arc::new(TestFilesystemProvider::new());
-    let repository = test_repository(filesystem.clone()).await;
-
-    let result: Result<(), FsError> =
-        with_operation_if(repository.file_system(), true, async |_operation| {
-            Err(FsError::internal("Work failed"))
-        })
-        .await;
-
-    result.expect_err("The work's error should be reported");
-    assert_eq!(
-        vec![false],
-        *(filesystem.finalize_events.lock()),
-        "A failed operation was left unfinalized"
-    );
 }
 
 #[tokio::test]
@@ -308,6 +246,20 @@ fn a_write_required_forwarded_into_fs_error_keeps_its_kind() {
     );
 }
 
+/// If [`InstanceReadOperation`] implements [`InstanceWriteOperation`], both `Probe`
+/// implementations apply to it. That gives `Probe<_>` two candidate types for its parameter,
+/// so the build fails with E0283, type annotations needed. Otherwise, only the first
+/// implementation applies, and the parameter is `()`.
+const _: () = {
+    trait Probe<Which> {
+        fn probe() {}
+    }
+    impl<T: ?Sized> Probe<()> for T {}
+    struct Writes;
+    impl<T: ?Sized + InstanceWriteOperation> Probe<Writes> for T {}
+    let _ = <InstanceReadOperation as Probe<_>>::probe;
+};
+
 /// A context that holds no write token is handed a read operation.
 #[tokio::test]
 async fn a_read_operation_needs_no_write_token() {
@@ -336,32 +288,6 @@ async fn a_failing_read_operation_is_still_finalized() {
     failing_work_is_finalized(
         &filesystem,
         with_read_operation(repository.file_system(), async |_operation| failing_work()),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn with_operation_finalizes_a_failing_operation() {
-    let filesystem = Arc::new(TestFilesystemProvider::new());
-    let repository = test_repository(filesystem.clone()).await;
-
-    failing_work_is_finalized(
-        &filesystem,
-        with_operation(repository.file_system(), async |_operation| failing_work()),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn with_operation_reports_the_value_of_successful_work() {
-    let filesystem = Arc::new(TestFilesystemProvider::new());
-    let repository = test_repository(filesystem.clone()).await;
-
-    successful_work_reports_its_value(
-        &filesystem,
-        with_operation(repository.file_system(), async |_operation| {
-            successful_work()
-        }),
     )
     .await;
 }
@@ -629,7 +555,7 @@ async fn an_excluded_path_reaches_no_operation() {
                 state: state.clone(),
             };
             let mut changes = lore_revision::state::diff_filesystem(
-                &operation,
+                operation.read_operation(),
                 tree(),
                 tree(),
                 Some(

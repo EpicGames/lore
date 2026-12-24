@@ -37,6 +37,7 @@ use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use crate::fs::hold;
 use crate::fs::os::OsFilesystem;
@@ -355,8 +356,8 @@ pub struct SwfsOperation {
     /// remove, dropped in one thaw entry, or a tree the new revision no longer holds. What SWFS
     /// holds of the user's below them is deleted once the thaw has dropped the rest.
     removed_subtrees: parking_lot::Mutex<Vec<RelativePath>>,
-    /// The paths [`InstanceOperation::remove`] removed as intents: each alone, not with what lies
-    /// below it, as it would have from disk.
+    /// Paths [`InstanceWriteOperation::remove`] removed as intents, each alone and not with what
+    /// lies below it, as it would have removed them from disk.
     removed_singly: DashSet<RelativePathKey>,
     /// The paths a hold noted a change of the revision at ([`Self::hold_state`]). The thaw
     /// describes each as the revision the instance stores holds it, and nothing of one is ever
@@ -1478,9 +1479,9 @@ impl SwfsOperation {
         written_to_disk
     }
 
-    /// Removes `path` as [`InstanceOperation::remove`] does, where `held_and_emptied` says the
-    /// caller has found the revision holding `path` with nothing left below it; otherwise this
-    /// asks.
+    /// Removes `path` as [`InstanceWriteOperation::remove`] does. If `held_and_emptied` is set, the
+    /// caller has found that the revision holds `path` with nothing left below it. Otherwise, this
+    /// method checks.
     async fn remove_found(
         &self,
         path: &RelativePath,
@@ -2694,16 +2695,17 @@ impl SwfsOperation {
         }
     }
 
-    /// Realizes what the revision does not hold of the operation's results, then thaws the frozen
-    /// filesystem, clearing the write cache where the operation wrote.
+    /// Realizes the parts of the operation's results that the revision does not hold, then thaws
+    /// the frozen filesystem, clearing the write cache where the operation wrote.
     ///
-    /// Always attempts the thaw, whatever failed before it, as every caller that begins an
-    /// operation finalizes it, [`with_operation`] among them: an operation's freeze is ended here
-    /// or, as a last resort where SWFS couldn't finish the thaw, by the next command's freeze.
-    /// Where the files the operation wrote can't be described, the thaw applies none and the
-    /// failure is returned.
+    /// Every caller that begins an operation finalizes it, including [`with_write_operation`] and
+    /// [`with_read_operation`]. This always attempts the thaw, regardless of earlier failures.
+    /// The thaw ends the operation's freeze. If SWFS cannot finish the thaw, the next command's
+    /// freeze ends it as a last resort. If this function cannot describe the files the operation
+    /// wrote, the thaw applies none of them and the function returns the failure.
     ///
-    /// [`with_operation`]: crate::fs::filesystem_provider::with_operation
+    /// [`with_write_operation`]: crate::fs::filesystem_provider::with_write_operation
+    /// [`with_read_operation`]: crate::fs::filesystem_provider::with_read_operation
     #[lore_macro::test_pub]
     pub(crate) async fn finalize(
         &self,
@@ -2924,6 +2926,227 @@ impl InstanceOperation for SwfsOperation {
         }
     }
 
+    /// Compares whole links to tell whether both paths name the same node in the served State.
+    /// The State finds a child by any spelling of its name. A path with no node in the State names
+    /// nothing. Before the mount serves a State, every path names nothing.
+    async fn names_one_entry(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Option<bool>, FsError> {
+        let resources = self.mount.resources();
+        let Some(state) = resources.current_read_state() else {
+            return Ok(None);
+        };
+        let repository = resources.repository();
+        let node_at = async |path: &RelativePath| match state
+            .locate_node(repository.clone(), path.as_str())
+            .await
+        {
+            Ok(found) if found.is_valid() => {
+                let link = found.identity();
+                Ok(Some((link.repository, link.node, link.revision)))
+            }
+            Ok(_) | Err(StateError::NodeNotFound(_)) => Ok(None),
+            Err(err) => Err(FsError::internal_with_context(
+                err,
+                "finding the node a path names",
+            )),
+        };
+        let Some(from) = node_at(from).await? else {
+            return Ok(None);
+        };
+        Ok(Some(node_at(to).await? == Some(from)))
+    }
+
+    fn changes_from_filesystem_to_state(
+        &self,
+        diff: FilesystemDiffContext,
+    ) -> ChangeStream<FilesystemDiffStats> {
+        if record_diff::answers(&diff) {
+            return record_diff::changes_from_record(
+                self.mount.resources().modified().clone(),
+                diff,
+            );
+        }
+        self.os.changes_from_filesystem_to_state(diff)
+    }
+
+    /// A file the revision does not track, such as a merge sidecar or a nested repository's
+    /// `.lore`, is one SWFS holds of its own. SWFS froze it with its other changes, including
+    /// ignored files, so this method answers for it from the snapshot rather than the mount. The
+    /// snapshot does not yet contain what this operation wrote.
+    async fn untracked_file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
+        if self.wrote_to_disk(path) || !self.view.snapshot_captured() {
+            return self.on_mount(|| self.os.file_info(path)).await;
+        }
+        if self.removed_by_intent(path) {
+            return Ok(FileInfo::NotExist);
+        }
+        if let Some(frozen) = self.view.frozen_info(path) {
+            return Ok(frozen);
+        }
+        if self.view.froze_in(path) || self.wrote_to_disk_in(path) {
+            return Ok(FileInfo::Directory);
+        }
+        // None of SWFS's own: whatever the served tree holds there, if anything.
+        InstanceOperation::file_info(self, path).await
+    }
+
+    async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
+        if self.written_node(path).is_some() || self.creates_directory(path) {
+            return Some(true);
+        }
+        if self.wrote_to_disk(path) {
+            return self.on_mount(|| self.os.holds_name_exactly(path)).await;
+        }
+        match self.view.holds_name_exactly(path).await {
+            Ok(Some(held)) => Some(held),
+            // A test made the view use the mount for every read.
+            Ok(None) => self.on_mount(|| self.os.holds_name_exactly(path)).await,
+            // Decline rather than ask the mount about a name the view could not place. The caller
+            // then reads the directory. That read fails the same way and reports the error.
+            Err(error) => {
+                lore_warn!("SWFS cannot say whether {path} holds its name: {error}");
+                None
+            }
+        }
+    }
+
+    async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
+        // `removed_by_intent`, with the removal reaching the directory kept for its entries.
+        let reaches_directory = self.removal_reaches(path);
+        if reaches_directory && !self.wrote_to_disk(path) && !self.writes_below(path) {
+            return Ok(DirectoryListing::from_entries(Vec::new()));
+        }
+        let created = self.creates_directory(path);
+        let listed = if self.wrote_to_disk_in(path) {
+            self.mounted_directory(path).await
+        } else {
+            match self.view.read_directory(path).await {
+                Ok(ListingAnswer::Listing(listing)) => Ok(*listing),
+                #[cfg(feature = "test-util")]
+                Ok(ListingAnswer::Fallback(_)) => self.mounted_directory(path).await,
+                Err(error) => Err(error),
+            }
+        };
+        // A directory the operation created may not exist elsewhere yet.
+        let mut listing = match listed {
+            Err(_) if created => DirectoryListing::from_entries(Vec::new()),
+            listed => listed?,
+        };
+        let mut made = self.intended_children.children(path);
+        if made.is_empty() && !reaches_directory && !self.removed_children.removes_in(path) {
+            return Ok(listing);
+        }
+        // In this directory, the mount still has what the operation removed but does not yet have
+        // anything the operation plans to create.
+        let mut entries = Vec::new();
+        while let Some(entry) = listing.next().await {
+            entries.push(entry?);
+        }
+        entries.retain(|entry| !self.removed_entry(path, &entry.name, reaches_directory));
+        if !made.is_empty() {
+            let listed: HashSet<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+            made.retain(|name| !listed.contains(name.as_str()));
+        }
+        for name in made {
+            let child = path.join(&name);
+            let info = if self.creates_directory(&child) {
+                FileInfo::Directory
+            } else if let Some((_, node)) = self.written_node(&child) {
+                FileInfo::from_node_and_mtime(&node, 0)
+            } else {
+                // This content comes from a store without its node. The listing leaves it to the
+                // revision and the mount.
+                continue;
+            };
+            entries.push(DirectoryEntry::new(name, info));
+        }
+        Ok(DirectoryListing::from_entries(entries))
+    }
+
+    async fn content_source(
+        &self,
+        path: &RelativePath,
+    ) -> Result<lore_storage::ContentSource<'static>, FsError> {
+        if let Some((repository, node)) = self.written_node(path) {
+            return Ok(stored_content(&repository, &node));
+        }
+        if self.wrote_to_disk(path) {
+            return self.mounted_content(path).await;
+        }
+        if self.removed_by_intent(path) {
+            return Err(file_not_found(path));
+        }
+        match self.view.content_source(path).await? {
+            ContentAnswer::Source(source) => Ok(source),
+            #[cfg(feature = "test-util")]
+            ContentAnswer::Fallback(_) => self.mounted_content(path).await,
+        }
+    }
+
+    async fn file_holds_content(
+        &self,
+        repository: Arc<RepositoryContext>,
+        path: &RelativePath,
+        _mtime: u64,
+        previous: Address,
+        previous_size: u64,
+        established: &lore_storage::ContentHashes,
+    ) -> Result<NodeComparison, FsError> {
+        if let Some((written_in, node)) = self.written_node(path) {
+            if node.address.hash == previous.hash && node.size == previous_size {
+                return Ok(NodeComparison::Matches);
+            }
+            return compare_content(
+                repository,
+                previous,
+                previous_size,
+                &stored_content(&written_in, &node),
+                established,
+            )
+            .await;
+        }
+        if self.wrote_to_disk(path) {
+            return self
+                .mounted_holds_content(repository, path, previous, previous_size, established)
+                .await;
+        }
+        match self
+            .view
+            .file_holds_content(
+                repository.clone(),
+                path,
+                previous,
+                previous_size,
+                established,
+            )
+            .await?
+        {
+            HoldsAnswer::Compared(comparison) => {
+                if matches!(comparison, NodeComparison::Matches)
+                    && self.view.froze_unmoved_file_at(path)
+                {
+                    self.unchanged
+                        .insert(RelativePathKey(path.clone()), (previous, previous_size));
+                }
+                Ok(comparison)
+            }
+            #[cfg(feature = "test-util")]
+            HoldsAnswer::Fallback(_) => {
+                self.mounted_holds_content(repository, path, previous, previous_size, established)
+                    .await
+            }
+        }
+    }
+}
+
+impl InstanceWriteOperation for SwfsOperation {
+    fn stored(&self, path: &RelativePath, _address: Address, _size: u64, _mode: u16, _mtime: u64) {
+        self.committed_path(path);
+    }
+
     async fn make_executable(&self, path: &RelativePath, _executable: bool) -> Result<(), FsError> {
         self.record_written(path);
         Ok(())
@@ -3051,39 +3274,6 @@ impl InstanceOperation for SwfsOperation {
         Ok(())
     }
 
-    /// Both resolve to one node of the served State, which finds a child by any spelling of its
-    /// name, compared by its whole link. A path the State holds no node at names nothing, as does
-    /// every path before the mount serves a State.
-    async fn names_one_entry(
-        &self,
-        from: &RelativePath,
-        to: &RelativePath,
-    ) -> Result<Option<bool>, FsError> {
-        let resources = self.mount.resources();
-        let Some(state) = resources.current_read_state() else {
-            return Ok(None);
-        };
-        let repository = resources.repository();
-        let node_at = async |path: &RelativePath| match state
-            .locate_node(repository.clone(), path.as_str())
-            .await
-        {
-            Ok(found) if found.is_valid() => {
-                let link = found.identity();
-                Ok(Some((link.repository, link.node, link.revision)))
-            }
-            Ok(_) | Err(StateError::NodeNotFound(_)) => Ok(None),
-            Err(err) => Err(FsError::internal_with_context(
-                err,
-                "finding the node a path names",
-            )),
-        };
-        let Some(from) = node_at(from).await? else {
-            return Ok(None);
-        };
-        Ok(Some(node_at(to).await? == Some(from)))
-    }
-
     async fn copy_file(
         &self,
         source_path: &RelativePath,
@@ -3187,192 +3377,6 @@ impl InstanceOperation for SwfsOperation {
             },
             None,
         ))
-    }
-
-    fn stored(&self, path: &RelativePath, _address: Address, _size: u64, _mode: u16, _mtime: u64) {
-        self.committed_path(path);
-    }
-
-    fn changes_from_filesystem_to_state(
-        &self,
-        diff: FilesystemDiffContext,
-    ) -> ChangeStream<FilesystemDiffStats> {
-        if record_diff::answers(&diff) {
-            return record_diff::changes_from_record(
-                self.mount.resources().modified().clone(),
-                diff,
-            );
-        }
-        self.os.changes_from_filesystem_to_state(diff)
-    }
-
-    /// A file the revision does not track, such as a merge sidecar or a nested repository's
-    /// `.lore`, is one SWFS holds of its own, which it froze with the rest of what it holds
-    /// changed, ignored files included: answered from the snapshot rather than the mount. What
-    /// this operation wrote, the snapshot holds nothing of yet.
-    async fn untracked_file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
-        if self.wrote_to_disk(path) || !self.view.snapshot_captured() {
-            return self.on_mount(|| self.os.file_info(path)).await;
-        }
-        if self.removed_by_intent(path) {
-            return Ok(FileInfo::NotExist);
-        }
-        if let Some(frozen) = self.view.frozen_info(path) {
-            return Ok(frozen);
-        }
-        if self.view.froze_in(path) || self.wrote_to_disk_in(path) {
-            return Ok(FileInfo::Directory);
-        }
-        // None of SWFS's own: whatever the served tree holds there, if anything.
-        InstanceOperation::file_info(self, path).await
-    }
-
-    async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
-        if self.written_node(path).is_some() || self.creates_directory(path) {
-            return Some(true);
-        }
-        if self.wrote_to_disk(path) {
-            return self.on_mount(|| self.os.holds_name_exactly(path)).await;
-        }
-        match self.view.holds_name_exactly(path).await {
-            Ok(Some(held)) => Some(held),
-            // A test forced the view to leave every read to the mount.
-            Ok(None) => self.on_mount(|| self.os.holds_name_exactly(path)).await,
-            // Declining sends the caller to read the directory, which fails the same way and
-            // reports it, rather than asking the mount about a name the view could not place.
-            Err(error) => {
-                lore_warn!("SWFS cannot say whether {path} holds its name: {error}");
-                None
-            }
-        }
-    }
-
-    async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
-        // `removed_by_intent`, with the removal reaching the directory kept for its entries.
-        let reaches_directory = self.removal_reaches(path);
-        if reaches_directory && !self.wrote_to_disk(path) && !self.writes_below(path) {
-            return Ok(DirectoryListing::from_entries(Vec::new()));
-        }
-        let created = self.creates_directory(path);
-        let listed = if self.wrote_to_disk_in(path) {
-            self.mounted_directory(path).await
-        } else {
-            match self.view.read_directory(path).await {
-                Ok(ListingAnswer::Listing(listing)) => Ok(*listing),
-                #[cfg(feature = "test-util")]
-                Ok(ListingAnswer::Fallback(_)) => self.mounted_directory(path).await,
-                Err(error) => Err(error),
-            }
-        };
-        // A directory the operation created need be nowhere else yet.
-        let mut listing = match listed {
-            Err(_) if created => DirectoryListing::from_entries(Vec::new()),
-            listed => listed?,
-        };
-        let mut made = self.intended_children.children(path);
-        if made.is_empty() && !reaches_directory && !self.removed_children.removes_in(path) {
-            return Ok(listing);
-        }
-        // The mount still holds what the operation removed in the directory, and nothing yet of
-        // what it means to make there.
-        let mut entries = Vec::new();
-        while let Some(entry) = listing.next().await {
-            entries.push(entry?);
-        }
-        entries.retain(|entry| !self.removed_entry(path, &entry.name, reaches_directory));
-        if !made.is_empty() {
-            let listed: HashSet<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-            made.retain(|name| !listed.contains(name.as_str()));
-        }
-        for name in made {
-            let child = path.join(&name);
-            let info = if self.creates_directory(&child) {
-                FileInfo::Directory
-            } else if let Some((_, node)) = self.written_node(&child) {
-                FileInfo::from_node_and_mtime(&node, 0)
-            } else {
-                // Content taken from a store without its node, which the listing leaves to the
-                // revision and the mount.
-                continue;
-            };
-            entries.push(DirectoryEntry::new(name, info));
-        }
-        Ok(DirectoryListing::from_entries(entries))
-    }
-
-    async fn content_source(
-        &self,
-        path: &RelativePath,
-    ) -> Result<lore_storage::ContentSource<'static>, FsError> {
-        if let Some((repository, node)) = self.written_node(path) {
-            return Ok(stored_content(&repository, &node));
-        }
-        if self.wrote_to_disk(path) {
-            return self.mounted_content(path).await;
-        }
-        if self.removed_by_intent(path) {
-            return Err(file_not_found(path));
-        }
-        match self.view.content_source(path).await? {
-            ContentAnswer::Source(source) => Ok(source),
-            #[cfg(feature = "test-util")]
-            ContentAnswer::Fallback(_) => self.mounted_content(path).await,
-        }
-    }
-
-    async fn file_holds_content(
-        &self,
-        repository: Arc<RepositoryContext>,
-        path: &RelativePath,
-        _mtime: u64,
-        previous: Address,
-        previous_size: u64,
-        established: &lore_storage::ContentHashes,
-    ) -> Result<NodeComparison, FsError> {
-        if let Some((written_in, node)) = self.written_node(path) {
-            if node.address.hash == previous.hash && node.size == previous_size {
-                return Ok(NodeComparison::Matches);
-            }
-            return compare_content(
-                repository,
-                previous,
-                previous_size,
-                &stored_content(&written_in, &node),
-                established,
-            )
-            .await;
-        }
-        if self.wrote_to_disk(path) {
-            return self
-                .mounted_holds_content(repository, path, previous, previous_size, established)
-                .await;
-        }
-        match self
-            .view
-            .file_holds_content(
-                repository.clone(),
-                path,
-                previous,
-                previous_size,
-                established,
-            )
-            .await?
-        {
-            HoldsAnswer::Compared(comparison) => {
-                if matches!(comparison, NodeComparison::Matches)
-                    && self.view.froze_unmoved_file_at(path)
-                {
-                    self.unchanged
-                        .insert(RelativePathKey(path.clone()), (previous, previous_size));
-                }
-                Ok(comparison)
-            }
-            #[cfg(feature = "test-util")]
-            HoldsAnswer::Fallback(_) => {
-                self.mounted_holds_content(repository, path, previous, previous_size, established)
-                    .await
-            }
-        }
     }
 }
 

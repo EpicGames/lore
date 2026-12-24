@@ -4358,7 +4358,7 @@ async fn a_mknod_of_a_view_excluded_file_makes_an_empty_local_file() {
 /// the view hides, makes the directory over the hidden one, as a MKDIR does, and the file in it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operation_write_below_a_view_excluded_directory_makes_it() {
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
 
     let instance = Instance::new(&[("keep.txt", b"k"), ("hid/a.txt", b"a")]).await;
     LORE_CONTEXT
@@ -15328,7 +15328,7 @@ async fn renamed_through(
     from: &str,
     to: &str,
 ) -> Arc<lore_revision::repository::RepositoryContext> {
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
 
     let context = instance.command_context(fs, Some(token.share()));
     let operation = context
@@ -17006,7 +17006,7 @@ async fn a_reset_of_files_to_another_revision_holding_their_served_content_repor
 /// reports the time the operation answers for the file, not the time recorded before it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_inode_made_before_a_restoring_operation_ends_reports_its_time() {
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::operation::FuseOperation;
     use lore_revision::util::path::RelativePath;
 
@@ -17050,7 +17050,7 @@ async fn an_inode_made_before_a_restoring_operation_ends_reports_its_time() {
 /// serves from the store after it writes another local reports a later time than that file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restoring_operation_reads_its_time_as_it_first_serves_a_file_from_the_store() {
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::operation::FuseOperation;
     use lore_revision::util::path::RelativePath;
 
@@ -20870,7 +20870,7 @@ async fn a_reset_sync_replaces_a_directory_at_a_tracked_file_in_a_directory_made
         .scope(fuse_fixture::setup_test_execution(), async {
             let fs = provider(&instance).await;
             lookup_path(&fs, "keep/k.txt").await.expect("k.txt");
-            use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+            use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
             let keep = lore_revision::util::path::RelativePath::new_from_initial_path("keep")
                 .expect("path");
             lore_revision::fs::fuse::operation::FuseOperation::new(fs.clone())
@@ -22027,7 +22027,7 @@ async fn reset_of_a_tracked_file_a_symlink_replaced_serves_the_revisions_file() 
 /// rather than serving it from the store, and it survives a remount.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operation_reads_the_deletion_list_again_once_a_write_appended_to_it() {
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::operation::FuseOperation;
     use lore_revision::util::path::RelativePath;
 
@@ -22080,7 +22080,7 @@ async fn an_operation_reads_the_deletion_list_again_once_a_write_appended_to_it(
 async fn an_operation_that_cannot_read_the_deletion_list_writes_a_restored_file() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::operation::FuseOperation;
     use lore_revision::util::path::RelativePath;
 
@@ -22333,7 +22333,7 @@ async fn an_instance_write_racing_a_create_in_the_same_directory_leaves_both() {
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
 
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::filesystem::WriteStep;
     use lore_revision::fs::fuse::operation::FuseOperation;
 
@@ -24745,7 +24745,7 @@ async fn an_instance_write_larger_than_a_chunk_writes_every_chunk_at_its_offset(
     use std::sync::atomic::Ordering;
 
     use bytes::Bytes;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::filesystem::WriteStep;
     use lore_revision::fs::fuse::operation::FuseOperation;
 
@@ -24796,7 +24796,7 @@ async fn an_instance_write_whose_directory_another_writer_made_meanwhile_goes_on
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
 
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::filesystem::WriteStep;
     use lore_revision::fs::fuse::operation::FuseOperation;
 
@@ -24957,7 +24957,7 @@ async fn instance_writes_racing_to_make_their_directory(writes: usize) {
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
 
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::filesystem::WriteStep;
     use lore_revision::fs::fuse::operation::FuseOperation;
     use lore_revision::util::path::RelativePath;
@@ -26183,8 +26183,9 @@ async fn a_link_pin_change_on_the_mount_reads_neither_revision() {
             )
             .await
             .expect("the realize opening its operation");
-            lore_revision::fs::filesystem_provider::with_operation(
-                repository.file_system(),
+            lore_revision::fs::filesystem_provider::with_write_operation(
+                &repository,
+                &token,
                 async |operation| {
                     lore_revision::link::realize_link_pin_change_in_operation(
                         &operation,
@@ -26241,7 +26242,8 @@ async fn a_stage_below_a_link_whose_revision_is_not_held_stages_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_below_a_link_is_refused_as_one_to_the_read_only_link() {
     use lore_revision::fs::filesystem_provider::FsError;
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
+    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::util::path::RelativePath;
 
     /// The refusal of a write of each of `paths` through `fs`, as `NotSupported`'s message.
@@ -26250,9 +26252,11 @@ async fn a_write_below_a_link_is_refused_as_one_to_the_read_only_link() {
         fs: &Arc<FuseFilesystem>,
         paths: &[&str],
     ) -> Vec<String> {
-        let repository = instance.command_context(fs, None);
-        lore_revision::fs::filesystem_provider::with_operation(
-            repository.file_system(),
+        let token = RepositoryWriteToken::acquire(&instance.fixture.path).await;
+        let repository = instance.command_context(fs, Some(token.share()));
+        lore_revision::fs::filesystem_provider::with_write_operation(
+            &repository,
+            &token,
             async |operation| {
                 let mut refusals = Vec::new();
                 for path in paths {
@@ -26647,8 +26651,9 @@ async fn a_link_pin_change_on_the_mount_serves_the_new_pin_at_once() {
                 .expect("the new pin is served");
             assert_eq!(lookup(&fs, vendor, "l.txt").await, Err(Errno::ENOENT));
 
-            lore_revision::fs::filesystem_provider::with_operation(
-                repository.file_system(),
+            lore_revision::fs::filesystem_provider::with_write_operation(
+                &repository,
+                &token,
                 async |operation| {
                     lore_revision::link::realize_link_pin_change_in_operation(
                         &operation,
@@ -26818,6 +26823,7 @@ async fn place_a_link_through(
     path: &str,
     force: bool,
 ) -> Result<(), lore_revision::fs::filesystem_provider::FsError> {
+    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::util::path::RelativePath;
 
     use crate::helper::in_memory;
@@ -26826,9 +26832,11 @@ async fn place_a_link_through(
     let pin = in_memory::linked_revision(&in_memory_writer(instance), linked).await;
     let path = RelativePath::new_from_initial_path(path).expect("a link path");
     let link = in_memory::link_node(path.name(), linked, pin);
-    let repository = instance.command_context(fs, None);
-    lore_revision::fs::filesystem_provider::with_operation(
-        repository.file_system(),
+    let token = RepositoryWriteToken::acquire(&instance.fixture.path).await;
+    let repository = instance.command_context(fs, Some(token.share()));
+    lore_revision::fs::filesystem_provider::with_write_operation(
+        &repository,
+        &token,
         async |operation| operation.place_link(&path, Some(&link), force).await,
     )
     .await
@@ -26911,6 +26919,7 @@ async fn removing_a_nested_link_on_the_mount_takes_it_away_at_once() {
 /// calls the command makes on the mount: the nested link moved, then the outermost link.
 #[tokio::test(flavor = "multi_thread")]
 async fn moving_a_nested_link_on_the_mount_serves_its_new_pin_at_once() {
+    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::util::path::RelativePath;
 
     use crate::helper::in_memory;
@@ -26956,9 +26965,11 @@ async fn moving_a_nested_link_on_the_mount_serves_its_new_pin_at_once() {
                 .expect("the outermost link");
             link.address.hash = outer_holding(moved).await;
             let path = |path: &str| RelativePath::new_from_initial_path(path).expect("a path");
-            let repository = instance.command_context(&fs, None);
-            lore_revision::fs::filesystem_provider::with_operation(
-                repository.file_system(),
+            let token = RepositoryWriteToken::acquire(&instance.fixture.path).await;
+            let repository = instance.command_context(&fs, Some(token.share()));
+            lore_revision::fs::filesystem_provider::with_write_operation(
+                &repository,
+                &token,
                 async |operation| {
                     operation
                         .repin_link(&path("vendor/inner"), moved, ROOT_NODE)

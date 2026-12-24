@@ -42,6 +42,7 @@ use super::filesystem_provider::FsError;
 use super::filesystem_provider::InstanceCloneError;
 use super::filesystem_provider::InstanceOperation;
 use super::filesystem_provider::InstanceOperationImpl;
+use super::filesystem_provider::InstanceWriteOperation;
 use super::filesystem_provider::ListedEntry;
 use super::filesystem_provider::StaticDispatchDirectoryListing;
 use super::filesystem_provider::StaticDispatchInstanceOperation;
@@ -226,20 +227,20 @@ impl OsOperation {
         Ok(entries)
     }
 
-    /// Checks what [`InstanceOperation::rename`] of `from` to `to`, another spelling of its name,
-    /// checks, and moves nothing, for a dry run: a file the move would replace with other content
-    /// fails it as it fails the rename. Each path the move would have filled is noted with the
-    /// path that still holds its content, and every later read through the operation answers
-    /// from there ([`Self::absolute`]), so the dry run reads what the rename would have left.
-    /// A file the rename would drop for holding what `to` holds stays, `to` answering for it.
+    /// Checks a dry-run rename from `from` to `to`, another spelling of its name, without moving
+    /// anything. It makes the same checks as [`InstanceWriteOperation::rename`]. Both fail if the
+    /// rename would replace a file with different content. For each path the rename would fill, it
+    /// notes the path that still holds the content. Every later read through the operation uses
+    /// [`Self::absolute`] to read what the rename would have left. A file the rename would remove
+    /// because its content matches `to` stays in place. Reads for that file use `to`.
     ///
-    /// Walks a directory held under both spellings child by child, as the rename does, failing
-    /// where either holds an entry a listing describes under a name that is not text
-    /// ([`listed_name`]). The children of `from` include those an earlier answered move left
-    /// there, read from where the file system holds them. Notes cannot lead into one another: each
-    /// names a path the file system holds, and a read follows a single note. A cold path, boxed by
-    /// its caller: only a dry run meeting a spelling the tree does not carry takes it, and it
-    /// allocates a path per child of such a directory.
+    /// Like the rename, it walks directories present under both spellings child by child. It fails
+    /// if either listing contains an entry whose name is not text ([`listed_name`]). The children
+    /// of `from` include those placed there by an earlier simulated move. It reads them from their
+    /// locations on disk. Notes cannot form chains: each names a path on disk, and a read follows
+    /// a single note. The caller boxes this cold path. Only a dry run that encounters a spelling
+    /// absent from the tree uses it. It allocates a path per child of a directory present under
+    /// both spellings.
     pub(crate) async fn respell_unmoved(
         &self,
         from: &RelativePath,
@@ -271,20 +272,20 @@ impl OsOperation {
         Ok(())
     }
 
-    /// Renames `from` to `to`, another spelling of its name, as [`InstanceOperation::rename`] does
-    /// for a stage: where the system refuses the rename and the two are directories to merge, a
-    /// name that is not text in a directory both hold fails it before anything moves
-    /// ([`refuse_names_not_text_in_merge`]). It repeats the start of [`rename_unifying`] to place
-    /// that check between the refusal and the merge; [`InstanceOperation::rename`] checks no name.
+    /// Renames `from` to `to`, another spelling of its name, as [`InstanceWriteOperation::rename`]
+    /// does for a stage. If the system refuses the rename and the two are directories to merge,
+    /// [`refuse_names_not_text_in_merge`] rejects a non-text name in a directory common to both
+    /// before anything moves. This repeats the start of [`rename_unifying`] to check names after
+    /// the refusal and before the merge. [`InstanceWriteOperation::rename`] checks no names.
     ///
-    /// Only the directories both hold are checked. A directory below only one of them moves whole,
-    /// and a rename onto an empty directory, which the system takes without refusing it, moves all
-    /// of `from`: a name that is not text there fails the stage once the walk lists it, after the
-    /// move. The stage then stages nothing and no file is lost, but the directory may already be
-    /// respelled on disk. A dry run moves nothing ([`Self::respell_unmoved`]).
+    /// The check covers only directories common to both sides. A directory on only one side moves
+    /// whole. The system accepts a rename onto an empty directory and moves all of `from`. In
+    /// either case, the stage fails when the walk lists a non-text name after the move. The stage
+    /// then stages nothing and no file is lost, but the directory may already have its new spelling
+    /// on disk. A dry run moves nothing ([`Self::respell_unmoved`]).
     ///
-    /// A cold path, boxed by its caller: only a stage meeting a spelling the tree does not carry
-    /// takes it.
+    /// The caller boxes this cold path. Only a stage that encounters a spelling absent from the
+    /// tree takes it.
     pub(crate) async fn respell(
         &self,
         from: &RelativePath,
@@ -301,10 +302,10 @@ impl OsOperation {
         Ok(())
     }
 
-    /// Renames `from` to `to` as [`InstanceOperation::rename`] does, but a file moved onto a file
-    /// of other content replaces it, at `to` itself and among the children a merge of two
-    /// directories meets ([`HeldFiles::Replaced`]). A file against a directory is refused as the
-    /// rename refuses it.
+    /// Renames `from` to `to` like [`InstanceWriteOperation::rename`], but a file moved onto a file
+    /// of different content replaces it ([`HeldFiles::Replaced`]). This applies at `to` itself and
+    /// to children when merging two directories. Like the rename, it rejects conflicts
+    /// between a file and a directory.
     pub(crate) async fn rename_replacing(
         &self,
         from: &RelativePath,
@@ -315,11 +316,11 @@ impl OsOperation {
         Ok(())
     }
 
-    /// Checks what [`InstanceOperation::rename`] of `from` to `to`, another spelling of its name,
-    /// checks before it moves anything, and moves nothing ([`check_merge`]): answers the paths below
-    /// `to` of the files of other content the rename would meet, and
-    /// [`FsError::LocalModifications`] where it would meet an entry of another kind, or a file at a
-    /// path that is not text.
+    /// Runs the checks that [`InstanceWriteOperation::rename`] of `from` to `to`, another spelling
+    /// of its name, makes before moving anything. It moves nothing ([`check_merge`]). It returns
+    /// the paths below `to` where the rename would find files with different content. It returns
+    /// [`FsError::LocalModifications`] if the rename would find an entry of a different kind or a
+    /// file whose path is not text.
     pub(crate) async fn check_respelling(
         &self,
         from: &RelativePath,
@@ -342,8 +343,8 @@ impl OsOperation {
             .collect()
     }
 
-    /// Deletes a directory and its contents as [`InstanceOperation::remove_recursive`] does, but
-    /// keeps each nested repository in it, with the directories leading to one.
+    /// Deletes a directory and its contents like [`InstanceWriteOperation::remove_recursive`],
+    /// but keeps each nested repository and the directories leading to it.
     pub(crate) async fn remove_recursive_keeping_repositories(
         &self,
         path: &RelativePath,
@@ -572,6 +573,20 @@ impl InstanceOperation for OsOperation {
         Ok(crate::state::node_comparison(matched))
     }
 
+    /// Answers from the file system's own identity of the file each path names, following symbolic
+    /// links, as [`lore_io::IoDriver::names_one_entry`] does.
+    async fn names_one_entry(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Option<bool>, FsError> {
+        Ok(lore_io::IoDriver::global()
+            .names_one_entry(self.absolute(from)?, self.absolute(to)?)
+            .await?)
+    }
+}
+
+impl InstanceWriteOperation for OsOperation {
     async fn make_executable(&self, path: &RelativePath, executable: bool) -> Result<(), FsError> {
         util::fs::set_executable(self.absolute(path)?, None, executable).await?;
         Ok(())
@@ -603,18 +618,6 @@ impl InstanceOperation for OsOperation {
         }
         rename_unifying(&from, &to, HeldFiles::Kept).await?;
         Ok(())
-    }
-
-    /// Read from the file system's own identity of the file each path names, symbolic links
-    /// followed, as [`lore_io::IoDriver::names_one_entry`] reads it.
-    async fn names_one_entry(
-        &self,
-        from: &RelativePath,
-        to: &RelativePath,
-    ) -> Result<Option<bool>, FsError> {
-        Ok(lore_io::IoDriver::global()
-            .names_one_entry(self.absolute(from)?, self.absolute(to)?)
-            .await?)
     }
 
     async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
@@ -938,13 +941,13 @@ async fn copy_and_unlink(from_path: &Path, to_path: &Path) -> std::io::Result<()
     Ok(())
 }
 
-/// The OS arm of [`InstanceOperation::rename`]: moves what the file system holds at `from_path` to
-/// `to_path`, by rename where one lands and by [`unify_refused_rename`] where none does. On
-/// Windows a directory renamed onto a file lands: the system's rename replaces the file with the
-/// directory.
+/// The OS implementation of [`InstanceWriteOperation::rename`] tries to rename the entry at
+/// `from_path` to `to_path`. If the rename fails, it uses [`unify_refused_rename`]. On Windows,
+/// renaming a directory onto a file succeeds: the system replaces the file with the directory.
 ///
-/// Only a refused rename is boxed, the unification recursing through it, so a rename that lands
-/// boxes no future. Not an `async fn`, which would hold a second copy of its arguments.
+/// It boxes only the future for a refused rename because unification recurses through that
+/// future. A successful rename boxes no future. This is not an `async fn`, which would hold a
+/// second copy of its arguments.
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn rename_unifying<'a>(

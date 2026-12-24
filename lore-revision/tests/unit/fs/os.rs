@@ -14,6 +14,7 @@ use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::InstanceOperation;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::os::*;
 use lore_revision::infer::ConflictMarkers;
 use lore_revision::node::Node;

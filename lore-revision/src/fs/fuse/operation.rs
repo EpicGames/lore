@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The `InstanceOperation` of a FUSE-mounted instance. Every query is answered from the
-//! filesystem State, a local-content node from its host file under `write/`, never through the
-//! kernel, and a diff against the working tree is a diff of that State. A write runs the
-//! provider's own request handlers, as the same request through the kernel would, then drops
-//! what the kernel cached of the names and files it changed.
+//! `InstanceOperation` and `InstanceWriteOperation` for a FUSE-mounted instance. Every query is
+//! answered from the filesystem State, or for a local-content node from its host file under
+//! `write/`, never through the kernel. A diff against the working tree is a diff of that State. A
+//! write runs the provider's own request handlers, as the same request through the kernel would,
+//! then clears the kernel cache entries for the names and files it changed.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -39,6 +39,7 @@ use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::InstanceOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::filesystem_provider::StaticDispatchDirectoryListing;
 use crate::fs::fuse::FuseProviderError;
@@ -1452,7 +1453,7 @@ impl FuseOperation {
                 lore_error!("{path} has local changes the link placed there replaces");
                 return Err(LocalModifications.into());
             }
-            InstanceOperation::remove_recursive(self, &replaced).await?;
+            InstanceWriteOperation::remove_recursive(self, &replaced).await?;
         }
         self.place_at(path, hold::Placing::Link(link), ACTION).await
     }
@@ -1850,6 +1851,59 @@ impl InstanceOperation for FuseOperation {
         Ok(comparison)
     }
 
+    /// Both name the same entry of the served tree, which finds a child by any spelling of its
+    /// name: their paths as the State spells them are one.
+    async fn names_one_entry(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Option<bool>, FsError> {
+        let Some(from) = self.entry_at(from).await?.map(|found| found.spelled) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.entry_at(to)
+                .await?
+                .is_some_and(|found| found.spelled == from),
+        ))
+    }
+
+    async fn infer_is_diffable(&self, path: &RelativePath) -> Result<bool, FsError> {
+        // Boxing keeps the 4 KiB buffer in one allocation, not in every caller's future.
+        Box::pin(async {
+            let entry = match self.file_source(path).await? {
+                Some(FileSource::Local(host)) => {
+                    return Ok(
+                        crate::infer::infer_is_diffable(&ContentSource::owned_file(host))
+                            .await
+                            .unwrap_or(false),
+                    );
+                }
+                Some(FileSource::Tracked(entry)) => entry,
+                None => return Ok(false),
+            };
+            let repository = self.filesystem.served().repository.clone();
+            let len =
+                usize::try_from(entry.size).map_or(DIFFABLE_HEAD, |size| size.min(DIFFABLE_HEAD));
+            let mut buffer = [0u8; DIFFABLE_HEAD];
+            let options = crate::immutable::read_options_from_repository(&repository);
+            self.filesystem
+                .scoped(crate::immutable::read_into(
+                    repository,
+                    entry.address,
+                    Some(0..len),
+                    &mut buffer[..len],
+                    options,
+                ))
+                .await
+                .forward_any::<FsError>("reading the start of a mounted file")?;
+            Ok(crate::infer::infer_is_diffable_by_slice(&buffer[..len]))
+        })
+        .await
+    }
+}
+
+impl InstanceWriteOperation for FuseOperation {
     async fn make_executable(&self, path: &RelativePath, executable: bool) -> Result<(), FsError> {
         const ACTION: &str = "making a file executable";
         self.writable(ACTION)?;
@@ -1909,23 +1963,6 @@ impl InstanceOperation for FuseOperation {
         let renamed = Box::pin(self.rename_at(&mut changed.batch, from, to)).await;
         changed.send().await;
         written(renamed, ACTION, from)
-    }
-
-    /// Both name the same entry of the served tree, which finds a child by any spelling of its
-    /// name: their paths as the State spells them are one.
-    async fn names_one_entry(
-        &self,
-        from: &RelativePath,
-        to: &RelativePath,
-    ) -> Result<Option<bool>, FsError> {
-        let Some(from) = self.entry_at(from).await?.map(|found| found.spelled) else {
-            return Ok(None);
-        };
-        Ok(Some(
-            self.entry_at(to)
-                .await?
-                .is_some_and(|found| found.spelled == from),
-        ))
     }
 
     async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
@@ -2116,40 +2153,6 @@ impl InstanceOperation for FuseOperation {
                 owed.release();
             }
             Ok(())
-        })
-        .await
-    }
-
-    async fn infer_is_diffable(&self, path: &RelativePath) -> Result<bool, FsError> {
-        // Boxed so the 4 KiB buffer lives in one allocation, not in every caller's future.
-        Box::pin(async {
-            let entry = match self.file_source(path).await? {
-                Some(FileSource::Local(host)) => {
-                    return Ok(
-                        crate::infer::infer_is_diffable(&ContentSource::owned_file(host))
-                            .await
-                            .unwrap_or(false),
-                    );
-                }
-                Some(FileSource::Tracked(entry)) => entry,
-                None => return Ok(false),
-            };
-            let repository = self.filesystem.served().repository.clone();
-            let len =
-                usize::try_from(entry.size).map_or(DIFFABLE_HEAD, |size| size.min(DIFFABLE_HEAD));
-            let mut buffer = [0u8; DIFFABLE_HEAD];
-            let options = crate::immutable::read_options_from_repository(&repository);
-            self.filesystem
-                .scoped(crate::immutable::read_into(
-                    repository,
-                    entry.address,
-                    Some(0..len),
-                    &mut buffer[..len],
-                    options,
-                ))
-                .await
-                .forward_any::<FsError>("reading the start of a mounted file")?;
-            Ok(crate::infer::infer_is_diffable_by_slice(&buffer[..len]))
         })
         .await
     }

@@ -23,6 +23,7 @@ use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
 use crate::fs::filesystem_provider::InstanceOperation as _;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceWriteOperation as _;
 use crate::fs::fuse::filesystem::FuseFilesystem;
 use crate::fs::fuse::inode::InodeKind;
 use crate::fs::fuse::inode::InodeTable;

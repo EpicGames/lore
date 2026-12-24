@@ -5,14 +5,14 @@ authors:
   - matthew.hoffman
 status: Accepted
 created: 2026-10-29
-updated: 2026-12-02
+updated: 2026-12-24
 ---
 
 # SWFS Support Through the FilesystemProvider Interface
 
 ## Summary
 
-Lore materializes every file of a revision onto the local disk, so a clone of a large repository writes the whole tree before the user can open any of it. SWFS (Split Write File System) is a virtual filesystem driver: it presents a directory whose reads Lore answers on demand from its stores, and it sends the user's writes to a separate backing directory. This proposal connects SWFS to Lore through one internal seam, the `FilesystemProvider` / `InstanceOperation` traits in `lore-revision/src/fs/filesystem_provider.rs`. Every working-tree read and write that a Lore command makes goes through that seam. The OS-backed provider sits behind it first, introduced as a series of behavior-preserving changes. SWFS then arrives in five stages: clone and create, sync, commit, links and layers, and finally every remaining command and edge case. The seam sits low enough that SWFS and on-disk instances share each command's logic. It also sits high enough that SWFS can answer whole patterns, such as "what changed in this tree" or "write this node", in the way its freeze/thaw model suits, instead of emulating the OS file API call by call.
+Lore materializes every file of a revision onto the local disk, so a clone of a large repository writes the whole tree before the user can open any of it. SWFS (Split Write File System) is a virtual filesystem driver: it presents a directory whose reads Lore answers on demand from its stores, and it sends the user's writes to a separate backing directory. This proposal connects SWFS to Lore through one internal seam, the `FilesystemProvider`, `InstanceOperation` and `InstanceWriteOperation` traits in `lore-revision/src/fs/filesystem_provider.rs`. Every working-tree read and write that a Lore command makes goes through that seam. The OS-backed provider sits behind it first, introduced as a series of behavior-preserving changes. SWFS then arrives in five stages: clone and create, sync, commit, links and layers, and finally every remaining command and edge case. The seam sits low enough that SWFS and on-disk instances share each command's logic. It also sits high enough that SWFS can answer whole patterns, such as "what changed in this tree" or "write this node", in the way its freeze/thaw model suits, instead of emulating the OS file API call by call.
 
 ## Motivation
 
@@ -58,14 +58,15 @@ An integration that treats the mount as an ordinary directory and writes files i
 
 ### The seam: provider and operation
 
-The interface has two traits (`lore-revision/src/fs/filesystem_provider.rs`):
+The interface has three traits (`lore-revision/src/fs/filesystem_provider.rs`):
 
 - **`FilesystemProvider`** creates operations. `begin_operation` returns an `Arc<InstanceOperationImpl>`. For `OsFilesystem` this is a stateless wrapper around the working-tree root. For `SwfsFilesystem` it is where the provider freezes the mount. One provider covers a whole mounted filesystem, so links and layers below it share the operation their parent holds.
-- **`InstanceOperation`** performs reads and writes against the operation's view of the working tree.
+- **`InstanceOperation`** reads the operation's view of the working tree.
+- **`InstanceWriteOperation`** declares methods that change what the working tree presents and tell the provider what a commit stored. A write operation, `InstanceOperationImpl`, implements this trait and reads through the read operation it holds. A read operation, `InstanceReadOperation`, implements only `InstanceOperation`, so a call through it that changes the working tree doesn't compile.
 
-`with_operation(filesystem, work)` and `with_operation_if(filesystem, needed, work)` are the only ways commands open an operation. They call `finalize` whether or not `work` succeeds, so a failure never leaves a mount frozen. They report the work's own error ahead of a finalize error (G3). `with_operation_if` lets a command that reads the tree only under some conditions skip the freeze entirely.
+`with_read_operation(filesystem, work)` and `with_write_operation(repository, token, work)` are how commands open an operation. They call `finalize` whether or not `work` succeeds, so a failure never leaves a mount frozen. They report the work's own error ahead of a finalize error (G3). A command that finalizes its operation itself, as clone does, begins it with `begin_write_operation(repository, token)` instead. It must then finalize the operation on every path, and keep the token until it does. Outside tests, `FilesystemProvider::begin_operation` is called only through these three functions. A command that reads the tree only under some conditions opens no operation when they do not hold, and so skips the freeze entirely.
 
-`InstanceOperationImpl` wraps a `StaticDispatchInstanceOperation` enum (`Os`, `Swfs`, and `Test` under the `test-util` feature). It forwards each trait method through a `match`. `InstanceOperation`'s async methods return `impl Future` and are not boxed, so the OS path compiles to direct calls (G6). Concerns that every provider shares live in the wrapper and not in each provider:
+`InstanceReadOperation` wraps a `StaticDispatchInstanceOperation` enum (`Os`, `Swfs`, `Fuse` on Linux, and `Test` under the `test-util` feature). It forwards each read method through a `match`. `InstanceOperationImpl` holds an `InstanceReadOperation` and dereferences to it for the read methods. It forwards each write method through a `match` on that read operation's enum. The async methods of both traits return `impl Future` and aren't boxed, so the OS path compiles to direct calls (G6). Concerns that every provider shares live in these wrappers and not in each provider:
 
 - **Dry run.** Every write method returns early when the execution context is a dry run. No provider has to implement dry-run handling itself.
 - **Change tracking.** Each write records that it happened (`record_change`), and `finalize` passes `changes_made` to the provider. SWFS uses this to decide whether the thaw invalidates anything.
@@ -97,7 +98,7 @@ The rules that make two providers behave the same stay in the commands: filter f
 This phase addresses G4 and G6. It ships before any SWFS behavior and changes nothing a user can observe.
 
 1. **Introduce the traits and `OsFilesystem`/`OsOperation`** (`lore-revision/src/fs/os/mod.rs`). Each `OsOperation` method calls the same `lore-io` driver call the command made before. `RepositoryContext` gains a `file_system` field defaulting to `OsFilesystem::new(path)`, and server contexts get an empty-path provider. Nothing calls the new code yet.
-2. **Move call sites one command at a time.** Each change wraps a command's working-tree access in `with_operation(repository.file_system(), …)` and replaces direct I/O with operation methods: `file/info.rs`, `file/hash.rs`, `file/dirty.rs`, `file/stage.rs`, `file/unstage.rs`, `file/reset.rs`, `file/write.rs`, `file/obliterate.rs`, `file/diff.rs`, `diff.rs`, `commit.rs`, `branch/merge.rs`, `revision/sync.rs` and `fs/realize.rs`. With only `OsOperation` behind the seam, each change is a refactor. The existing unit and smoke tests are the oracle, and a regression can be traced to one reviewable, revertible change.
+2. **Move call sites one command at a time.** Each change wraps a command's working-tree access in `with_read_operation(repository.file_system(), …)`, or in `with_write_operation(repository, token, …)` for a command that writes. Each change also replaces direct I/O with operation methods: `file/info.rs`, `file/hash.rs`, `file/dirty.rs`, `file/stage.rs`, `file/unstage.rs`, `file/reset.rs`, `file/write.rs`, `file/obliterate.rs`, `file/diff.rs`, `diff.rs`, `commit.rs`, `branch/merge.rs`, `revision/sync.rs` and `fs/realize.rs`. With only `OsOperation` behind the seam, each change is a refactor. The existing unit and smoke tests are the oracle, and a regression can be traced to one reviewable, revertible change.
 3. **Lift the shared concerns into `InstanceOperationImpl`** (dry run, change tracking, modified times) as separate changes, each removing the duplicate handling from the command it replaces.
 4. **Add a test provider** (`StaticDispatchInstanceOperation::Test`, `filesystem_provider::test_util`). Tests use it to assert operation boundaries: each command finalizes exactly once, reports `changes_made` correctly, and finalizes after a failure. See `lore-revision/tests/unit/fs/filesystem_provider.rs`.
 
@@ -190,7 +191,7 @@ What users get: an SWFS instance that behaves like an on-disk one for every comm
 |---|---|
 | G1 | The seam; policy stays in commands; the ordinary realize and commit paths shared by both providers in stages 2–4; stage 5's shared test suite |
 | G2 | Interface altitude table; stage 3's list-driven diff; stage 1's no-byte writes |
-| G3 | `with_operation` / `with_operation_if`; freeze in `begin_operation`, thaw in `finalize` |
+| G3 | `with_read_operation` / `with_write_operation`; freeze in `begin_operation`, thaw in `finalize` |
 | G4 | Phase 0 |
 | G5 | Stages 1–5 |
 | G6 | `StaticDispatchInstanceOperation`; unboxed async methods |
@@ -247,7 +248,7 @@ None of this design exposes new data to other parties. Every structure the provi
 
 ## Drawbacks
 
-- Every working-tree method now passes through a `match` over providers, and adding a provider means touching every forwarding arm in `InstanceOperationImpl`.
+- Every working-tree method now passes through a `match` over providers, and adding a provider means touching every forwarding arm in `InstanceReadOperation` and `InstanceOperationImpl`.
 - SWFS instances depend on the Lore service and a shared store, which on-disk instances do not.
 - On SWFS, an empty directory the user made survives a purge, a forced sync and a link or layer removal, until SWFS offers a way to remove it. It shows in `status` as an add. Files the user made are removed.
 
@@ -294,6 +295,8 @@ Make `InstanceOperation` object-safe and box each async method's future.
 - **SWFS behavior assumed.** The text assumes the SWFS contracts in `swfs.h`: a thaw changes a node's type or spelling in one step, a move lists its origin, and a thaw that names a changed path commits it. See Risks and Assumptions.
 
 **2026-12-02.** The mount limit and the values a mount passes to `swfsInit` are settings of the `[service.swfs]` table of the user-level `config.toml`, read when the service starts. The limit of 64 mounts and the two write threads are their defaults. See Limits under SWFS plumbing, and Compatibility.
+
+**2026-12-24.** The interface has all four hooks the 2026-11-02 entry lists as removed. `HoldOptions` and `fs/hold.rs` exist too. `FilesystemProvider` declares `holds_state`. `InstanceOperationImpl` has `hold_state`. `InstanceWriteOperation` declares `stored` and `committed`.
 
 ## Prior Art
 

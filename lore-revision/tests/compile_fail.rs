@@ -12,6 +12,12 @@
 //! - The future of `with_write_operation` borrows the write token, so the caller cannot drop
 //!   the token before the operation is finalized.
 //!
+//! The tests also check this boundary for the operations a command uses to read and write
+//! the working tree:
+//!
+//! - `InstanceReadOperation` does not implement `InstanceWriteOperation`, so a read
+//!   operation cannot write.
+//!
 //! A target of its own, behind the `compile_fail_tests` feature, so a plain `cargo test` leaves it
 //! out: each case runs the compiler.
 

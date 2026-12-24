@@ -1,0 +1,5 @@
+error[E0599]: no method named `write_file` found for reference `&InstanceReadOperation` in the current scope
+  --> tests/compile_fail/read_operation_no_write.rs:12:23
+   |
+12 |     let _ = operation.write_file(todo!(), todo!()).await;
+   |                       ^^^^^^^^^^ method not found in `&InstanceReadOperation`

@@ -1224,7 +1224,7 @@ async fn a_merge_adding_only_a_new_name_lists_it_through_the_mount() {
 /// kernel never looked up too.
 #[tokio::test(flavor = "multi_thread")]
 async fn instance_namespace_changes_show_in_a_listing_the_kernel_cached() {
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::operation::FuseOperation;
     use lore_revision::util::path::RelativePath;
 
@@ -1283,7 +1283,7 @@ async fn instance_content_changes_reach_what_the_kernel_cached_of_the_file() {
     use std::os::unix::fs::FileExt as _;
     use std::os::unix::fs::PermissionsExt as _;
 
-    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+    use lore_revision::fs::filesystem_provider::InstanceWriteOperation as _;
     use lore_revision::fs::fuse::operation::FuseOperation;
     use lore_revision::util::path::RelativePath;
 

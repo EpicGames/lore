@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use lore_base::test_util::TempDir;
-use lore_revision::fs::filesystem_provider::InstanceOperation;
+use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::swfs::api_interface::SwfsInterface;
 use lore_revision::fs::swfs::filesystem::SwfsOperation;
 use lore_revision::fs::swfs::mount_resources::MountResources;
