@@ -42,7 +42,7 @@ Also see: chain latest, behind, caught up.
 
 ### Ahead
 
-A branch's relation to an unmergeable file's chain latest when the file's history on the branch holds the chain latest's content and the branch has changed the file since. A branch that's ahead contains every concluded edit to the file, so the caught-up check grants it a lock.
+A branch's relation to an unmergeable file's chain latest when the file's history on the branch changes the file to the chain latest's content in a revision numbered no lower than the one that produced it, and the branch has changed the file since. A branch that's ahead contains every concluded edit to the file, so the caught-up check grants it a lock.
 
 Compare to: caught up, behind.
 
@@ -94,7 +94,7 @@ Also see: three-way merge, branch point.
 
 ### Behind
 
-A branch's relation to an unmergeable file's chain latest when the file's history on the branch, walked back to the revision that produced the chain latest's content, never holds that content, so the branch is missing a concluded edit. Under strict chain enforcement, the branch's lock request for the file is denied until it merges that content in.
+A branch's relation to an unmergeable file's chain latest when the branch isn't caught up and the file's history on it changes the file to the chain latest's content only in revisions numbered below the one that produced it, or never, so the branch is missing a concluded edit. Under strict chain enforcement, the branch's lock request for the file is denied until it's caught up or its history changes the file to that content at or above that revision number, normally by merging the branch that concluded the edit.
 
 Compare to: caught up, ahead.
 
@@ -159,7 +159,7 @@ See content-defined chunking.
 
 ### Chain latest
 
-The record of an unmergeable file's edit chain in one scope: the file's content when the last session on it there concluded, or the content backfill seeded it with, and the revision that produced that content — the one that authored it, not a later revision that only carried it. When that session deleted the file, the record is a tombstone that keeps the last concluded content and marks the file deleted. It's stored as the file's latest entry in the lock store.
+The record of an unmergeable file's edit chain in one scope. It holds the file's content when the last session on it there concluded, or the content backfill seeded it with, and the revision that produced that content: the one that authored it, not a later revision that only carried it. Where the authoring revision is numbered below the chain latest a conclusion replaces, the most recent merge on the file's history back to it that took the file from its other parent produced the content; with no such merge, the authoring revision did. When that session deleted the file, the record is a tombstone that keeps the last concluded content and marks the file deleted. It's stored as the file's latest entry in the lock store.
 
 Compare to: latest.
 
