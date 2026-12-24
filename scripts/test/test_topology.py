@@ -17,11 +17,19 @@ from lore_server import (
 
 logger = logging.getLogger(__name__)
 
+# A push can return before the server has copied its fragments to its peers: the copies are
+# tasks the push does not wait for. These are the bound and the poll interval of
+# wait_for_fragment_on_server, which waits for a peer to have a copy.
+REPLICATION_WAIT_SECONDS = 5.0
+REPLICATION_POLL_SECONDS = 0.1
 
-def ensure_fragment_exists_output(
-    remote_flag: bool, wants_exists: bool, json_output: str
-):
-    """Checks to see if the fragment exists in the remote store"""
+
+def count_fragment_query_results(
+    remote_flag: bool, json_output: str
+) -> tuple[int, int]:
+    """Counts the store queries in `json_output` that report a status other than 3 (not found)
+    and those that report status 3, among the remote queries if `remote_flag` is set, else among
+    the local ones."""
     num_found = 0
     num_not_found = 0
 
@@ -37,6 +45,40 @@ def ensure_fragment_exists_output(
                     num_found = num_found + 1
                 else:
                     num_not_found = num_not_found + 1
+
+    return num_found, num_not_found
+
+
+def wait_for_fragment_on_server(repo, server: str, address: str):
+    """Queries the server `repo` pushes to for the fragment at `address`, waiting
+    REPLICATION_POLL_SECONDS between queries, until a query reports a status other than 3 (not
+    found). Fails at once if a query reports no remote result. Fails if a query that reports
+    status 3 returns REPLICATION_WAIT_SECONDS or more after the first query started. The bound is
+    checked only after a query returns, so it limits how long the test keeps asking, and a slow or
+    retried query can make the whole wait longer. `server` names that server in the failure
+    messages."""
+    start = time.monotonic()
+    while True:
+        output = repo.repository_store_immutable_query(address, json=True)
+        num_found, num_not_found = count_fragment_query_results(True, output)
+        assert (num_found > 0) or (num_not_found > 0), (
+            f"The query on {server} reported no remote result: {output}"
+        )
+        if num_found > 0:
+            return
+        waited = time.monotonic() - start
+        assert waited < REPLICATION_WAIT_SECONDS, (
+            f"{server} did not have fragment {address} after a wait of {waited:.1f} s "
+            f"(the bound is {REPLICATION_WAIT_SECONDS} s)"
+        )
+        time.sleep(REPLICATION_POLL_SECONDS)
+
+
+def ensure_fragment_exists_output(
+    remote_flag: bool, wants_exists: bool, json_output: str
+):
+    """Checks to see if the fragment exists in the remote store"""
+    num_found, num_not_found = count_fragment_query_results(remote_flag, json_output)
 
     assert (num_found > 0) or (num_not_found > 0), (
         f"Could not confirm exists={wants_exists} in {json_output}"
@@ -308,14 +350,8 @@ class TestTopology:
         )
         ensure_fragment_exists_remotely(True, server_2_output)
 
-        # give it time to replicate
-        time.sleep(0.1)
-
         logger.info("Checking server 1")
-        server_1_output = server_1_repo.repository_store_immutable_query(
-            server_2_file_address, json=True
-        )
-        ensure_fragment_exists_remotely(True, server_1_output)
+        wait_for_fragment_on_server(server_1_repo, "server 1", server_2_file_address)
 
     def test_server_2_replicates_large_fragments_to_server_1(
         self, same_repo_id_different_remotes
@@ -338,14 +374,8 @@ class TestTopology:
         )
         ensure_fragment_exists_remotely(True, server_2_output)
 
-        # give it time to replicate
-        time.sleep(0.1)
-
         logger.info("Checking server 1")
-        server_1_output = server_1_repo.repository_store_immutable_query(
-            server_2_file_address, json=True
-        )
-        ensure_fragment_exists_remotely(True, server_1_output)
+        wait_for_fragment_on_server(server_1_repo, "server 1", server_2_file_address)
 
     # todo(plockhart) we need to artificially slow down this durable local store to make the test work
     @pytest.mark.skip(
@@ -645,17 +675,10 @@ class TestCompositeTopology:
         )
         ensure_fragment_exists_remotely(True, composite_output)
 
-        # give it time to replicate
-        time.sleep(0.1)
-
         logger.info("Checking server 1 (SameRegion) received the replica")
-        server_1_output = server_1_repo.repository_store_immutable_query(
-            file_address, json=True
-        )
-        ensure_fragment_exists_remotely(True, server_1_output)
+        wait_for_fragment_on_server(server_1_repo, "server 1", file_address)
 
         logger.info("Checking other-region server received the replica")
-        other_output = other_region_repo.repository_store_immutable_query(
-            file_address, json=True
+        wait_for_fragment_on_server(
+            other_region_repo, "the other-region server", file_address
         )
-        ensure_fragment_exists_remotely(True, other_output)
