@@ -89,19 +89,23 @@ pub enum MergeTextMode<'a> {
 /// to be written.
 ///
 /// A conflict yields text like any other merge, the conflicting regions carrying markers, so the
-/// caller writes it either way. Bytes that are not text are read lossily, there being no
-/// encoding to refuse them under.
+/// caller writes it either way. A side that is not valid UTF-8 is a conflict with nothing
+/// written, so its bytes are never rewritten through a lossy decode.
 fn merge3_text_outcome(
     base: &[u8],
     mine: &[u8],
     theirs: &[u8],
     mode: &MergeTextMode<'_>,
 ) -> (bool, Option<String>) {
-    let base = String::from_utf8_lossy(base);
-    let mine = String::from_utf8_lossy(mine);
-    let theirs = String::from_utf8_lossy(theirs);
+    let (Ok(base), Ok(mine), Ok(theirs)) = (
+        std::str::from_utf8(base),
+        std::str::from_utf8(mine),
+        std::str::from_utf8(theirs),
+    ) else {
+        return (true, None);
+    };
 
-    let merged = merge3_text(&base, &mine, &theirs, None, None, None);
+    let merged = merge3_text(base, mine, theirs, None, None, None);
     let conflicted = merged.is_err();
     let output = matches!(mode, MergeTextMode::Write(_)).then(|| match merged {
         Err(text) | Ok(text) => text,
