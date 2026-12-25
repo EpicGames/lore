@@ -525,30 +525,27 @@ impl MergeStartOptions {
     }
 }
 
-/// The revisions a merge's three-way diff ran between, other than the target.
 /// Result of merging a single repository (main or linked).
 pub struct MergeRepositoryResult {
     pub signature: Hash,
     pub has_conflicts: bool,
     pub state_staged: Arc<State>,
-    /// Conflict-realization context: the 3-way merge inputs and the conflict
-    /// pairs from the diff. Surfaced so `merge_start_all` can spell them from
-    /// the link's mount and call `realize_conflicts` without re-running
-    /// diff3. `None` when no conflicts (`!has_conflicts`).
+    /// Conflict-realization context: the conflict pairs from the diff. Surfaced
+    /// so `merge_start_all` can spell them from the link's mount and call
+    /// `realize_conflicts` without re-running diff3. `None` when no conflicts
+    /// (`!has_conflicts`).
     pub conflict_context: Option<ConflictRealizeContext>,
 }
 
-/// Inputs needed to materialise conflict markers and `.mine`/`.theirs`/
-/// `.base` sidecars on disk after a merge. Produced by `merge_repository`,
-/// consumed by [`realize_link_conflicts`] after `stage_link_pin` has placed the
-/// link's pre-merge content on disk.
+/// A merge's conflicts, kept to write on disk once the merge ends. Produced by
+/// [`apply_prepared_merge`], consumed by [`realize_link_conflicts`] after `stage_link_pin` has
+/// placed the link's pre-merge content on disk.
 #[derive(Clone)]
 pub struct ConflictRealizeContext {
-    pub state_base: Arc<State>,
-    pub state_from: Arc<State>,
-    pub state_to: Arc<State>,
-    /// Paths are relative to the merged repository's root, which for a linked repo merge is not
-    /// the working tree: [`mount_conflicts`] names each by its node to spell it from the mount.
+    /// The conflict pairs of the merge's diff, the merged branch's change first, from which the
+    /// conflict markers and the merge copies are written. Paths are relative to the merged
+    /// repository's root, which for a merge of a linked repository is not the working tree:
+    /// [`mount_conflicts`] names each by its node to spell it from the mount.
     pub conflicts: Arc<Vec<(NodeChange, NodeChange)>>,
 }
 
@@ -982,11 +979,6 @@ async fn apply_prepared_merge(
     })
     .send();
 
-    // Capture the diff's revision endpoints before `apply_prepared_diff` consumes
-    // it — `merge_start_all` needs the corresponding states to realize conflict
-    // markers at a remapped mount path without re-running diff3.
-    let (diff_base, diff_source, diff_target) = (diff.base, diff.source, diff.target);
-
     let ApplyDiffResults {
         signature,
         conflicts,
@@ -1028,25 +1020,7 @@ async fn apply_prepared_merge(
         .await;
     }
 
-    let conflict_context = if has_conflicts {
-        let state_base = state::State::deserialize(repository.clone(), diff_base)
-            .await
-            .forward::<MergeError>("deserializing diff base state")?;
-        let state_from = state::State::deserialize(repository.clone(), diff_source)
-            .await
-            .forward::<MergeError>("deserializing diff source state")?;
-        let state_to = state::State::deserialize(repository.clone(), diff_target)
-            .await
-            .forward::<MergeError>("deserializing diff target state")?;
-        Some(ConflictRealizeContext {
-            state_base,
-            state_from,
-            state_to,
-            conflicts,
-        })
-    } else {
-        None
-    };
+    let conflict_context = has_conflicts.then_some(ConflictRealizeContext { conflicts });
 
     Ok(MergeRepositoryResult {
         signature,
@@ -5897,9 +5871,6 @@ async fn realize_link_conflicts(
     sync::realize_conflicts(
         pending.link_context.clone(),
         token,
-        context.state_base.clone(),
-        context.state_from.clone(),
-        context.state_to.clone(),
         None, // staging already happened inside apply_diff for the link state
         conflicts.clone(),
         false,
@@ -7092,14 +7063,12 @@ async fn restart_reset_conflicts(
     .forward::<MergeError>("realizing reset changes")
 }
 
-/// What realizing a diff writes with: the trees the three-way merge reads and the staged
-/// tree it records into.
+/// What realizing a diff writes with: the target's tree the diff applies to and the staged tree
+/// it records into.
 struct RealizeDiff<'a> {
     operation: &'a Arc<InstanceWriteOperationImpl>,
     repository: &'a Arc<RepositoryContext>,
     state_staged: &'a Arc<State>,
-    state_base: &'a Arc<State>,
-    state_from: &'a Arc<State>,
     state_to: &'a Arc<State>,
     /// The staged state of the merge this one resumes.
     resumed: Option<&'a Arc<State>>,
@@ -7107,12 +7076,12 @@ struct RealizeDiff<'a> {
     conflicts: &'a Arc<Vec<(NodeChange, NodeChange)>>,
     merge_type: MergeType,
     stats: &'a Arc<sync::SyncRealizeStats>,
-    /// Record the changes in the staged tree without writing the working copy, which a dry
+    /// Record the changes in the staged tree without writing the working tree, which a dry
     /// run asks for and a linked context requires.
     skip_filesystem: bool,
 }
 
-/// Write the diff over the working copy, non-conflicting changes first so a conflict's
+/// Write the diff over the working tree, non-conflicting changes first so a conflict's
 /// siblings land beside content already in place.
 ///
 /// The times the writes land with are dropped: a merge leaves a staged tree rather than the
@@ -7142,9 +7111,6 @@ async fn realize_diff_over_filesystem(args: RealizeDiff<'_>) -> Result<(), Merge
     crate::fs::realize::realize_conflicts(
         args.repository.clone(),
         args.operation.clone(),
-        args.state_base.clone(),
-        args.state_from.clone(),
-        args.state_to.clone(),
         Some(args.state_staged.clone()),
         args.conflicts.clone(),
         args.skip_filesystem,
@@ -7421,9 +7387,6 @@ async fn apply_prepared_diff(
     let state_to = state::State::deserialize(repository.clone(), target)
         .await
         .forward::<MergeError>("deserializing diff target state")?;
-    let state_base = state::State::deserialize(repository.clone(), base)
-        .await
-        .forward::<MergeError>("deserializing diff base state")?;
 
     // Prepare the merged staged state
     let state_staged = state::State::deserialize(repository.clone(), target)
@@ -7468,8 +7431,6 @@ async fn apply_prepared_diff(
             operation: &operation,
             repository: &repository,
             state_staged: &state_staged,
-            state_base: &state_base,
-            state_from: &state_from,
             state_to: &state_to,
             resumed: resumed.as_ref(),
             changes: &changes,
@@ -7571,7 +7532,6 @@ async fn apply_prepared_diff(
                 )
                 .await?;
 
-                // Set REVERTED_FROM metadata to the revision being reverted (state_base)
                 let metadata_hash = state_staged.metadata_hash();
                 let mut metadata = if metadata_hash.is_zero() {
                     Metadata::new()
@@ -7581,8 +7541,9 @@ async fn apply_prepared_diff(
                         .forward::<MergeError>("deserializing metadata")?
                 };
 
+                // A revert's diff takes the reverted revision as its base.
                 metadata
-                    .set_hash(metadata::REVERTED_FROM, state_base.revision())
+                    .set_hash(metadata::REVERTED_FROM, base)
                     .forward::<MergeError>("setting reverted-from metadata")?;
 
                 let new_metadata_hash = metadata
@@ -9014,7 +8975,7 @@ pub async fn merge_restart(
         .forward::<MergeError>("loading merge revision metadata")?;
 
     let diff = Box::pin(branch::diff3_collect_with_graft(
-        repository.clone(),
+        repository.to_full_tree_context(),
         state_merge_metadata.branch,
         state_staged.parent_other(),
         branch,
@@ -9022,7 +8983,9 @@ pub async fn merge_restart(
         None,
         true,  /* Include identical changes for merge tracking */
         false, /* Do not autoresolve, this is done later */
-        None,
+        // As in the merge it restarts, the diff takes whole each subtree the view leaves out that
+        // the current branch left as it was.
+        Some(repository.filter.clone()),
         // The merge settles each link's row, as the merge it restarts does.
         LinkSettlement::Rows,
     ))
@@ -9040,7 +9003,7 @@ pub async fn merge_restart(
 }
 
 /// Applies `diff` again to `paths`, the paths of the merge in progress `state_staged` records that
-/// the caller restarts.
+/// the caller restarts, except the subtrees `diff` grafts, which the merge staged whole.
 ///
 /// A cancel of the call stops it at one check just before its first write, the reset of the
 /// conflicting paths; from there to the end, which `paths` bound, it takes no cancel.
@@ -9053,7 +9016,7 @@ pub async fn apply_restart_diff(
     merge_type: MergeType,
 ) -> Result<(), MergeError> {
     // Filter diff found to passed in paths
-    let mut relative_paths = vec![];
+    let mut relative_paths = HashSet::with_capacity(paths.as_slice().len());
     for path in paths.as_slice().iter() {
         let Ok(relative_path) =
             RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
@@ -9063,14 +9026,14 @@ pub async fn apply_restart_diff(
             continue;
         };
 
-        relative_paths.push(relative_path);
+        relative_paths.insert(relative_path);
     }
 
     let changes: Vec<_> = diff
         .changes
         .iter()
         .filter_map(|change| {
-            if relative_paths.contains(change.path()) {
+            if change.action != FileAction::Graft && relative_paths.contains(change.path()) {
                 Some(change.clone())
             } else {
                 None
@@ -9100,15 +9063,9 @@ pub async fn apply_restart_diff(
     let dry_run = execution_context().globals().dry_run();
 
     if !changes.is_empty() || !conflicts.is_empty() {
-        let state_from = state::State::deserialize(repository.clone(), diff.source)
-            .await
-            .forward::<MergeError>("deserializing diff source state")?;
         let state_to = state::State::deserialize(repository.clone(), diff.target)
             .await
             .forward::<MergeError>("deserializing diff target state")?;
-        let state_base = state::State::deserialize(repository.clone(), diff.base)
-            .await
-            .forward::<MergeError>("deserializing diff base state")?;
 
         let stats = Arc::new(sync::SyncRealizeStats::default());
         let changes = Arc::new(changes);
@@ -9123,8 +9080,6 @@ pub async fn apply_restart_diff(
                 operation: &operation,
                 repository: &repository,
                 state_staged: &state_staged,
-                state_base: &state_base,
-                state_from: &state_from,
                 state_to: &state_to,
                 resumed: None,
                 changes: &changes,

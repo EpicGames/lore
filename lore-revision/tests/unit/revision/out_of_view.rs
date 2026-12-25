@@ -10,7 +10,6 @@ use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::branch::merge::MergeError;
 use lore_revision::link;
-use lore_revision::revision::revert;
 
 use super::instance::Edit;
 use super::instance::Instance;
@@ -27,6 +26,7 @@ use super::instance::set_view;
 use super::instance::start_merge;
 use super::instance::switch_to;
 use super::instance::try_cherry_pick;
+use super::instance::try_revert;
 use super::instance::working_tree;
 use super::instance::write;
 
@@ -67,20 +67,6 @@ async fn revert(instance: &Instance, reverted: Hash) -> Hash {
     try_revert(instance, reverted)
         .await
         .expect("Failed to revert")
-}
-
-/// Reverts `reverted` and commits the revert, answering what the revert answers.
-async fn try_revert(instance: &Instance, reverted: Hash) -> Result<Hash, MergeError> {
-    revert::revert_boxed(
-        instance.repository.clone(),
-        &instance.write_token,
-        reverted,
-        revert::RevertOptions {
-            message: "Revert".to_string(),
-            no_commit: false,
-        },
-    )
-    .await
 }
 
 /// Asserts that `refused` refuses the command for local work, that the working tree still holds

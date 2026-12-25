@@ -6,6 +6,47 @@
 #[allow(dead_code)]
 pub static LOG_CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The entries of the history of the file at `path`, a path in the working tree of `repository`,
+/// from `revision`, as `lore file history` reports them. It runs in an execution of its own, whose
+/// events it collects: draining an execution's events closes its channel.
+#[allow(dead_code)]
+pub async fn file_history(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    path: &std::path::Path,
+    revision: lore_base::types::Hash,
+) -> Vec<lore_revision::file::history::LoreFileHistoryEventData> {
+    let entries = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorder = entries.clone();
+    let execution = std::sync::Arc::new(lore_revision::interface::ExecutionContext::new_client(
+        lore_revision::interface::LoreGlobalArgs::default().set_offline(),
+        lore_revision::relay::EventDispatcher::new(Some(Box::new(
+            move |event: &lore_revision::interface::LoreEvent| {
+                if let lore_revision::interface::LoreEvent::FileHistory(entry) = event {
+                    recorder.lock().push(entry.clone());
+                }
+            },
+        ))),
+    ));
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            execution.clone(),
+            Box::pin(lore_revision::file::history::history(
+                repository.clone(),
+                path.to_string_lossy().into_owned(),
+                lore_revision::file::history::HistoryOptions {
+                    revision: Some(revision.to_string()),
+                    branch: None,
+                    length: 0,
+                    depth: 0,
+                },
+            )),
+        )
+        .await
+        .expect("Failed to read the file history");
+    execution.dispatcher.drain().await;
+    std::mem::take(&mut *entries.lock())
+}
+
 #[allow(dead_code)]
 pub async fn test_store_create() -> Result<
     (

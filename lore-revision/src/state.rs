@@ -115,7 +115,7 @@ use serde::Serialize;
 pub use stream::ChangeSender;
 pub use stream::ChangeStream;
 use stream::ChunkedChanges;
-use stream::Deletes;
+pub(crate) use stream::Deletes;
 pub(crate) use stream::emit;
 use tokio::join;
 use tokio::sync::Semaphore;
@@ -9542,6 +9542,13 @@ pub async fn whole_move(change: &NodeChange) -> Result<Option<NodeChange>, State
         FileAction::Delete => moved(change.from.clone(), other),
         _ => moved(other, change.to.clone()),
     }))
+}
+
+/// The move of a file from where `delete` takes it, a walk's delete of it or a change putting
+/// another file in its place, to where `add` puts it, a walk's add of it or a change putting it in
+/// place of another file: the two halves of one file's move, which its file ID ties.
+pub(crate) fn paired_move(delete: &NodeChange, add: &NodeChange) -> NodeChange {
+    moved(delete.from.clone(), add.to.clone())
 }
 
 /// Path resolution stops at a link into `linked` that the link read policy of `repository` denies,

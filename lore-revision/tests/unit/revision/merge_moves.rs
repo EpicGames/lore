@@ -15,6 +15,7 @@ use lore_revision::branch;
 use lore_revision::change;
 use lore_revision::filter::FilterMode;
 use lore_revision::metadata::MetadataInherit;
+use lore_revision::node::Node;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::revision::cherry_pick::CherryPickOptions;
 use lore_revision::revision::cherry_pick::cherry_pick_boxed;
@@ -103,8 +104,30 @@ async fn staged(instance: &Instance) -> (Vec<String>, Vec<String>) {
 /// The paths `revision` marks as in conflict, a deletion's included, and the paths of the files it
 /// holds.
 async fn held(instance: &Instance, revision: Hash) -> (Vec<String>, Vec<String>) {
-    let state = revision_state(instance, revision).await;
+    held_among(&nodes(instance, revision).await)
+}
+
+/// The paths of `nodes`, each a node with its path, that are marked as in conflict, a deletion's
+/// included, and the paths of the files among them.
+pub(super) fn held_among(nodes: &[(String, Node)]) -> (Vec<String>, Vec<String>) {
     let (mut conflicts, mut files) = (Vec::new(), Vec::new());
+    for (path, node) in nodes {
+        if node.is_staged_merge_conflict() {
+            conflicts.push(path.clone());
+        }
+        if !node.is_staged_delete() && !node.is_directory() {
+            files.push(path.clone());
+        }
+    }
+    conflicts.sort();
+    files.sort();
+    (conflicts, files)
+}
+
+/// Each node `revision` holds, with its path, none below a directory it stages for deletion.
+pub(super) async fn nodes(instance: &Instance, revision: Hash) -> Vec<(String, Node)> {
+    let state = revision_state(instance, revision).await;
+    let mut found = Vec::new();
     let mut pending = vec![(ROOT_NODE, String::new())];
     while let Some((parent, prefix)) = pending.pop() {
         for child in state
@@ -125,22 +148,13 @@ async fn held(instance: &Instance, revision: Hash) -> (Vec<String>, Vec<String>)
             } else {
                 format!("{prefix}/{name}")
             };
-            if node.is_staged_merge_conflict() {
-                conflicts.push(path.clone());
+            if node.is_directory() && !node.is_staged_delete() {
+                pending.push((child, path.clone()));
             }
-            if node.is_staged_delete() {
-                continue;
-            }
-            if node.is_directory() {
-                pending.push((child, path));
-            } else {
-                files.push(path);
-            }
+            found.push((path, node));
         }
     }
-    conflicts.sort();
-    files.sort();
-    (conflicts, files)
+    found
 }
 
 /// Commits `feature` on a branch of that name and `main` on the main branch, both made on the
@@ -615,10 +629,10 @@ async fn the_same_case_only_rename_below_another_rename_merges() {
 
 /// What a merge that conflicts leaves: the path it marks as in conflict, the files of the working
 /// tree with what each holds, and the files of the staged revision.
-struct Conflicted {
-    conflict: &'static str,
-    tree: &'static [(&'static str, &'static str)],
-    staged: &'static [&'static str],
+pub(super) struct Conflicted {
+    pub(super) conflict: &'static str,
+    pub(super) tree: &'static [(&'static str, &'static str)],
+    pub(super) staged: &'static [&'static str],
 }
 
 /// Merges `feature` into `main` as [`merge`] does, and checks that the merge leaves `expected`.
@@ -628,9 +642,15 @@ async fn merge_conflicts(
     main: &[Edit],
     expected: &Conflicted,
 ) {
-    let (committed, tree) = merge(instance, feature, main).await;
+    let (committed, _) = merge(instance, feature, main).await;
     let context = format!("{feature:?} into {main:?}");
     assert!(!committed, "{context}: the merge committed");
+    assert_conflicted(instance, expected, &context).await;
+}
+
+/// Checks that the merge the instance holds staged leaves `expected`, `context` naming the case.
+pub(super) async fn assert_conflicted(instance: &Instance, expected: &Conflicted, context: &str) {
+    let tree = working_tree(&instance.path);
     let expected_tree: BTreeMap<String, Vec<u8>> = expected
         .tree
         .iter()
@@ -906,12 +926,17 @@ async fn moves_to_names_differing_only_in_case_conflict() {
 }
 
 /// A file deleted on one branch conflicts with the other branch's move of it, where the move put
-/// it, whichever branch deletes.
+/// it, whichever branch deletes, and the base's copy beside it holds the base's content where the
+/// move edited the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_against_a_move_conflicts() {
     const DELETE: [Edit; 1] = [Edit::Delete("Dir/a.txt")];
     const MOVE: [Edit; 1] = [Edit::Move("Dir/a.txt", "Dir/z.txt")];
-    const CASES: [(&[Edit], &[Edit], Conflicted); 2] = [
+    const MOVE_EDITED: [Edit; 2] = [
+        Edit::Move("Dir/a.txt", "Dir/z.txt"),
+        Edit::Write("Dir/z.txt", "main"),
+    ];
+    const CASES: [(&[Edit], &[Edit], Conflicted); 3] = [
         (
             &DELETE,
             &MOVE,
@@ -936,6 +961,21 @@ async fn a_delete_against_a_move_conflicts() {
                     ("Dir/Sub/c.txt", "Dir/Sub/c.txt"),
                     ("Dir/b.txt", "Dir/b.txt"),
                     ("Dir/z.txt", "Dir/a.txt"),
+                    ("Top.txt", "Top.txt"),
+                ],
+                staged: &["Dir/Sub/c.txt", "Dir/b.txt", "Dir/z.txt", "Top.txt"],
+            },
+        ),
+        (
+            &DELETE,
+            &MOVE_EDITED,
+            Conflicted {
+                conflict: "Dir/z.txt",
+                tree: &[
+                    ("Dir/Sub/c.txt", "Dir/Sub/c.txt"),
+                    ("Dir/b.txt", "Dir/b.txt"),
+                    ("Dir/z.txt", "main"),
+                    ("Dir/z.txt~base", "Dir/a.txt"),
                     ("Top.txt", "Top.txt"),
                 ],
                 staged: &["Dir/Sub/c.txt", "Dir/b.txt", "Dir/z.txt", "Top.txt"],

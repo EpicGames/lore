@@ -327,6 +327,7 @@ fn filter_from_source_changes(source_changes: &[NodeChange], repository: Reposit
 /// Threshold above which `diff3_collect` skips building a source-derived
 /// path filter for target's walk. Tuned to bound filter-construction
 /// cost; above this the unfiltered walk is cheaper.
+#[lore_macro::test_pub]
 const SOURCE_FILTER_THRESHOLD: usize = 10_000;
 
 #[allow(clippy::doc_overindented_list_items)]
@@ -350,9 +351,11 @@ const SOURCE_FILTER_THRESHOLD: usize = 10_000;
 ///    of a file the source changed, and a target add at a path the
 ///    source changed, are halves of the target's move of the file where
 ///    the other tree holds the node with its ID, a file of the same
-///    identity; the move pairs once, and where the source changed both
-///    ends, the delete joins where the file stood. The same move on both
-///    sides conflicts only where both edit the file.
+///    identity, or a file of its file ID that the target's walk or one
+///    more finds ([`join_set_aside`]); the move pairs once, and where
+///    the source changed both ends, the delete joins where the file
+///    stood. The same move on both sides conflicts only where both
+///    edit the file.
 /// 4. Buffer joined output internally to fold three post-merge passes
 ///    (moved nodes, directory-delete overlap, history-walk resolution)
 ///    before emitting. History-walk runs in parallel via
@@ -617,6 +620,7 @@ pub async fn diff3_with_source_cap(
             churn_met: _,
             link_settlement: _,
             below_source_mounts,
+            set_aside: _,
         } = Box::pin(join_target_walk(
             target_walk,
             &source_changes,
@@ -624,6 +628,7 @@ pub async fn diff3_with_source_cap(
             &mut target_mounts,
             &mut conflicting_mounts,
             (&state_base, &state_target),
+            (&repository, path.as_ref()),
             include_same,
             link_settlement,
         ))
@@ -1218,11 +1223,14 @@ fn mount_conflict_change(from: change::NodeChangeState, to: change::NodeChangeSt
 /// The target's changes as `target_walk` streams them in, joined with the source's changes at their
 /// paths, `source_changes` sorted by path. A target delete of a file the source changed, or moved
 /// away from, and a target add at a path the source changed, are halves of the target's move of
-/// the file where the other tree holds the node with its ID, a file of the same identity; the move
+/// the file where the other tree holds the node with its ID, a file of the same identity. The move
 /// pairs with the source's changes once. Where the source changed both ends of the move, the delete
-/// joins where the file stood, as with no move. Records the target's mounts, and the source's
-/// mounts the target changed below, in `target_mounts` and `conflicting_mounts`, and settles two
-/// links as `link_settlement` asks.
+/// joins where the file stood, as with no move. A half whose node ID the other tree doesn't hold
+/// as that file is set aside in [`Joined::set_aside`] and joins once the walk ends
+/// ([`join_set_aside`]), which pairs the halves among themselves or finds their other halves in
+/// one more walk of the diff's scope, `rewalk`'s repository and path.
+/// Records the target's mounts, and the source's mounts the target changed below, in
+/// `target_mounts` and `conflicting_mounts`, and settles two links as `link_settlement` asks.
 #[allow(clippy::too_many_arguments)]
 #[lore_macro::test_pub]
 async fn join_target_walk<Summary: Default + Send + 'static>(
@@ -1232,6 +1240,7 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
     target_mounts: &mut Vec<RelativePath>,
     conflicting_mounts: &mut Vec<RelativePath>,
     (state_base, state_target): (&Arc<State>, &Arc<State>),
+    rewalk: (&Arc<RepositoryContext>, Option<&RelativePath>),
     include_same: bool,
     link_settlement: LinkSettlement,
 ) -> Result<Joined, StateError> {
@@ -1291,28 +1300,17 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
                 }
                 _ => false,
             };
-            let moved = if half_of_move {
-                state::whole_move(&target_change).await?
+            if !half_of_move {
+                (target_change, at)
             } else {
-                None
-            };
-            match (target_change.action, moved) {
-                // The source changed both ends of the move, so neither of its changes can follow
-                // it.
-                (FileAction::Delete, Some(moved))
-                    if at.is_ok() && index_at(source_changes, moved.path().as_str()).is_ok() =>
-                {
-                    (target_change, at)
-                }
-                // The walk lists the moved path too where the source changed it, and joins it
-                // there.
-                (FileAction::Delete, Some(mut moved)) => {
-                    moved.flags |= change::Flags::ToTarget;
-                    joined.target_moves.push(moved);
+                let Some(moved) = state::whole_move(&target_change).await? else {
+                    joined.set_aside.push((target_change, at));
                     continue;
+                };
+                match place_target_move(&mut joined, source_changes, target_change, at, moved) {
+                    Some(placed) => placed,
+                    None => continue,
                 }
-                (_, Some(moved)) => (moved, at),
-                (_, None) => (target_change, at),
             }
         };
         joined
@@ -1324,7 +1322,359 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
     if !joined.churn_met.is_empty() {
         Box::pin(joined.settle_churn_met()).await?;
     }
+    if !joined.set_aside.is_empty() {
+        Box::pin(join_set_aside(
+            &mut joined,
+            source_changes,
+            rewalk,
+            (state_base, state_target),
+            include_same,
+        ))
+        .await?;
+    }
     Ok(joined)
+}
+
+/// The target's change `target_change`, a half of the move `moved` of a file the source changed,
+/// as the join takes it: a delete itself where the source changed both ends of the move, so neither
+/// of its changes can follow it; `None` for a delete, which the target's moves take, as the walk
+/// lists the moved path too where the source changed it and joins it there; else the move.
+fn place_target_move(
+    joined: &mut Joined,
+    source_changes: &[NodeChange],
+    target_change: NodeChange,
+    at: Result<usize, usize>,
+    mut moved: NodeChange,
+) -> Option<(NodeChange, Result<usize, usize>)> {
+    if target_change.action != FileAction::Delete {
+        return Some((moved, at));
+    }
+    if at.is_ok() && index_at(source_changes, moved.path().as_str()).is_ok() {
+        return Some((target_change, at));
+    }
+    moved.flags |= change::Flags::ToTarget;
+    joined.target_moves.push(moved);
+    None
+}
+
+/// Whether the extra walk of [`join_set_aside`] searches for the other half of `target_change`, a
+/// half set aside that pairs with none of the others, the source's change at its path standing at
+/// `at`. It searches for that of every delete, one the source makes too included, as the delete of
+/// a moved file conflicts, and of an add unless the source adds a node at its path.
+fn searches_other_half(
+    source_changes: &[NodeChange],
+    target_change: &NodeChange,
+    at: Result<usize, usize>,
+) -> bool {
+    target_change.action == FileAction::Delete
+        || at
+            .ok()
+            .and_then(|index| source_changes.get(index))
+            .is_some_and(|source| source.action != FileAction::Add)
+}
+
+/// Joins the target's deletes and adds the join set aside ([`Joined::set_aside`]), each with the
+/// index the source's change at its path has or would have: possible halves of moves of files the
+/// source changed whose node ID the other tree didn't hold as the file, as where the target gave
+/// the file another node ID. Each pairs by file ID with another of them, and else, where
+/// [`searches_other_half`] says so, with the target's other half of the move ([`take_half`]) from
+/// one more walk of the base against the target over `repository` and `path`, the diff's scope,
+/// which stops once it found every half wanted. A pair joins as the move it makes
+/// ([`place_target_move`]), a half nothing pairs with as it stands. Each half's locals end before
+/// its join, so the future holds no half beside the join's.
+///
+/// An add against the source's add pairs only with a delete set aside, else joins as an add: the
+/// extra walk doesn't search for its other half, also where the target moved its file onto the path
+/// under another node ID. The extra walk covers the diff's scope alone, where the read of the node
+/// ID it stands in for ([`state::whole_move`]) reads the whole tree: a half whose other half lies
+/// outside `path` or the filter of `repository` pairs with nothing and joins as it stands. It takes
+/// up to every change from the base to the target in that scope: in a merge, the target's changes
+/// since the base; in a cherry-pick or a revert, whose base is the picked revision's parent or the
+/// reverted revision, every change between that tree and the target, however far apart they lie.
+///
+/// Boxed by its caller, which only a 3-way diff that sets a half aside reaches.
+#[lore_macro::test_pub]
+async fn join_set_aside(
+    joined: &mut Joined,
+    source_changes: &[NodeChange],
+    (repository, path): (&Arc<RepositoryContext>, Option<&RelativePath>),
+    (state_base, state_target): (&Arc<State>, &Arc<State>),
+    include_same: bool,
+) -> Result<(), StateError> {
+    check_cancelled()?;
+    let set_aside = std::mem::take(&mut joined.set_aside);
+    let mut moves = set_aside_moves(
+        &set_aside,
+        source_changes,
+        (repository, path),
+        (state_base, state_target),
+    )
+    .await?
+    .into_iter();
+    let mut halves = set_aside.into_iter().enumerate();
+    loop {
+        let (change, at) = {
+            let Some((index, (change, at))) = halves.next() else {
+                break;
+            };
+            check_cancelled()?;
+            let moved = if moves
+                .as_slice()
+                .first()
+                .is_some_and(|(half, _)| *half == index)
+            {
+                moves.next().map(|(_, moved)| moved)
+            } else {
+                None
+            };
+            let placed = match moved {
+                Some(moved) => place_target_move(joined, source_changes, change, at, moved),
+                None => Some((change, at)),
+            };
+            let Some(placed) = placed else {
+                continue;
+            };
+            placed
+        };
+        joined
+            .join(source_changes, change, at, include_same)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The move each half of `set_aside` makes with its other half, as [`join_set_aside`] pairs them,
+/// with the index of the half, in the order of the halves, and none for a half nothing pairs with.
+async fn set_aside_moves(
+    set_aside: &[(NodeChange, Result<usize, usize>)],
+    source_changes: &[NodeChange],
+    (repository, path): (&Arc<RepositoryContext>, Option<&RelativePath>),
+    (state_base, state_target): (&Arc<State>, &Arc<State>),
+) -> Result<Vec<(usize, NodeChange)>, StateError> {
+    let partners = set_aside_partners(set_aside);
+    let searched = |(change, at): &(NodeChange, Result<usize, usize>)| {
+        searches_other_half(source_changes, change, *at)
+    };
+    let unpaired: HashMap<Context, FileAction> = set_aside
+        .iter()
+        .zip(&partners)
+        .filter(|(aside, partner)| partner.is_none() && searched(aside))
+        .map(|((change, _), _)| {
+            let wanted = if change.action == FileAction::Delete {
+                FileAction::Add
+            } else {
+                FileAction::Delete
+            };
+            (change.move_identity(), wanted)
+        })
+        .collect();
+    lore_debug!(
+        "Joining {} target halves set aside, {} left to search for, the extra walk {}",
+        set_aside.len(),
+        unpaired.len(),
+        if unpaired.is_empty() {
+            "does not run"
+        } else {
+            "runs"
+        }
+    );
+    let found = if unpaired.is_empty() {
+        HashMap::new()
+    } else {
+        target_halves(repository, path, (state_base, state_target), &unpaired).await?
+    };
+    Ok(set_aside
+        .iter()
+        .zip(&partners)
+        .enumerate()
+        .filter_map(|(index, (aside, partner))| {
+            let change = &aside.0;
+            let other = match partner {
+                Some(paired) => set_aside.get(*paired).map(|(half, _)| half),
+                None if searched(aside) => found.get(&change.move_identity()),
+                None => None,
+            }?;
+            let moved = match change.action {
+                FileAction::Delete => state::paired_move(change, other),
+                _ => state::paired_move(other, change),
+            };
+            Some((index, moved))
+        })
+        .collect())
+}
+
+/// The index of the change each of `set_aside`, the target's deletes and adds, pairs with among
+/// them by file ID: a delete with the first add of its file ID, each once.
+///
+/// Kept apart from the pairing of a diff's adds and deletes into moves
+/// ([`state::detect_and_coalesce_moves`]), which runs on every diff and rewrites the list in
+/// place: a form shared with this one would add a list of partners to that path.
+fn set_aside_partners(set_aside: &[(NodeChange, Result<usize, usize>)]) -> Vec<Option<usize>> {
+    let mut deletes: HashMap<Context, usize> = HashMap::new();
+    let mut partners: Vec<Option<usize>> = vec![None; set_aside.len()];
+    for (index, (change, _)) in set_aside.iter().enumerate() {
+        if change.action == FileAction::Delete {
+            deletes.entry(change.move_identity()).or_insert(index);
+        }
+    }
+    for (index, (change, _)) in set_aside.iter().enumerate() {
+        if change.action != FileAction::Delete
+            && let Some(delete) = deletes.remove(&change.move_identity())
+        {
+            partners[delete] = Some(index);
+            partners[index] = Some(delete);
+        }
+    }
+    partners
+}
+
+/// Keeps `change` in `found` where it is the target's change `unpaired` wants for its file ID, of
+/// a file of the diff's own tree: for a wanted add, an add of the file, or a change putting it in
+/// place of another file at a path, which a walk reports as kept there; for a wanted delete, a
+/// delete of the file, or a change putting another file in its place.
+fn take_half(
+    found: &mut HashMap<Context, NodeChange>,
+    unpaired: &HashMap<Context, FileAction>,
+    change: &NodeChange,
+    (state_base, state_target): (&Arc<State>, &Arc<State>),
+) {
+    let mut take = |identity: Context, half: FileAction| {
+        if unpaired.get(&identity) == Some(&half) {
+            found.entry(identity).or_insert_with(|| change.clone());
+        }
+    };
+    match change.action {
+        FileAction::Delete if state::changes_own_file(state_target, change) => {
+            take(change.move_identity(), FileAction::Delete);
+        }
+        FileAction::Add if state::changes_own_file(state_base, change) => {
+            take(change.move_identity(), FileAction::Add);
+        }
+        FileAction::Delete | FileAction::Add => {}
+        _ if replaces_file(change, (state_base, state_target)) => {
+            take(change.to.address.context, FileAction::Add);
+            take(change.from.address.context, FileAction::Delete);
+        }
+        _ => {}
+    }
+}
+
+/// Whether `change`, a change of the diff's own tree from `state_base` to `state_target`, puts
+/// one file in place of another at a path, each with a file ID of its own.
+fn replaces_file(
+    change: &NodeChange,
+    (state_base, state_target): (&Arc<State>, &Arc<State>),
+) -> bool {
+    replaces(change)
+        && Arc::ptr_eq(&change.from.mapping.state, state_base)
+        && change.from.mapping.node.is_valid_node_id()
+        && Arc::ptr_eq(&change.to.mapping.state, state_target)
+        && change.to.flags.contains(NodeFlags::File)
+        && change.to.mapping.node.is_valid_node_id()
+        && !change.to.address.context.is_zero()
+}
+
+/// The target's halves of the moves of the files `unpaired` wants, by file ID ([`take_half`]): from
+/// a walk of the base against the target over `repository` and `path`, which reports links and
+/// reads none of the repositories they mount, sends no filter-exclusion events, as the source's
+/// walk over the same scope sent them, and stops once it found every one. A directory the target
+/// deleted is one change, and the walk enters it only where a half wanted is a delete. It leaves
+/// out what lies outside `path` or the filter of `repository`, and finds no half there.
+async fn target_halves(
+    repository: &Arc<RepositoryContext>,
+    path: Option<&RelativePath>,
+    (state_base, state_target): (&Arc<State>, &Arc<State>),
+    unpaired: &HashMap<Context, FileAction>,
+) -> Result<HashMap<Context, NodeChange>, StateError> {
+    let (walk_repository, path) = (repository.clone(), path.cloned());
+    let (base, target) = (state_base.clone(), state_target.clone());
+    let deletes = if unpaired
+        .values()
+        .any(|wanted| *wanted == FileAction::Delete)
+    {
+        state::Deletes::Each
+    } else {
+        state::Deletes::Whole
+    };
+    let mut walk = state::ChangeStream::spawn_quiet(deletes, async move |changes| {
+        state::diff_flagged(
+            walk_repository.clone(),
+            base,
+            walk_repository,
+            target,
+            path,
+            None,
+            state::DiffFlags::ReportsLinkNodes,
+            &changes,
+            FilterMode::View,
+        )
+        .await
+    });
+    let mut found = HashMap::new();
+    loop {
+        let Some(change) = walk.next().await else {
+            break;
+        };
+        #[cfg(feature = "test-util")]
+        test_util::took_extra_walk_change(repository.id);
+        take_half(&mut found, unpaired, &change, (state_base, state_target));
+        if found.len() == unpaired.len() {
+            walk.abandon().await;
+            check_cancelled()?;
+            return Ok(found);
+        }
+    }
+    walk.finish().await?;
+    check_cancelled()?;
+    Ok(found)
+}
+
+/// A test point in the extra walk of a 3-way diff ([`target_halves`]): the count of the changes it
+/// takes, for each repository a test armed.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use crate::lore::RepositoryId;
+
+    /// The changes the extra walks of each armed repository took.
+    static TAKEN: LazyLock<parking_lot::Mutex<HashMap<RepositoryId, u64>>> =
+        LazyLock::new(Default::default);
+
+    /// How many repositories [`TAKEN`] holds, read without its lock.
+    static ARMED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Arms the count of the changes the extra walks of the 3-way diffs of `repository` take,
+    /// from none.
+    pub fn count_extra_walk_changes(repository: RepositoryId) {
+        if TAKEN.lock().insert(repository, 0).is_none() {
+            ARMED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The changes the extra walks of `repository` took since [`count_extra_walk_changes`] armed
+    /// the count, which this disarms; `None` where it wasn't armed.
+    pub fn take_extra_walk_changes(repository: RepositoryId) -> Option<u64> {
+        let taken = TAKEN.lock().remove(&repository);
+        if taken.is_some() {
+            ARMED.fetch_sub(1, Ordering::Relaxed);
+        }
+        taken
+    }
+
+    /// Counts a change the extra walk of a 3-way diff of `repository` took, where a test armed
+    /// the count; returns at once where no test armed one.
+    pub(crate) fn took_extra_walk_change(repository: RepositoryId) {
+        if ARMED.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some(taken) = TAKEN.lock().get_mut(&repository) {
+            *taken += 1;
+        }
+    }
 }
 
 /// Whether `change` puts another file in place of its node, holding the content and the mode the
@@ -2118,6 +2468,11 @@ struct Joined {
     /// The target's changes at, below or out of the source's mounts, which
     /// [`LinkSettlement::CarryingFolders`] reads to carry a folder into a link.
     below_source_mounts: Vec<NodeChange>,
+    /// The target's deletes of files the source changed or moved away from, and its adds at paths
+    /// the source changed, each with the index the source's change at its path has or would have,
+    /// that a read of the file's node ID in the other tree did not pair into a move, for
+    /// [`join_set_aside`].
+    set_aside: Vec<(NodeChange, Result<usize, usize>)>,
 }
 
 impl Joined {
@@ -2135,6 +2490,7 @@ impl Joined {
             churn_met: Vec::new(),
             link_settlement,
             below_source_mounts: Vec::new(),
+            set_aside: Vec::new(),
         }
     }
 

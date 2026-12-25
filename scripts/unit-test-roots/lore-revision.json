@@ -93,6 +93,7 @@
         "revision/merge_file_ids",
         "revision/merge_modes",
         "revision/merge_moves",
+        "revision/merge_renumbered",
         "revision/mode_flags",
         "revision/out_of_view",
         "revision/tree_walk"

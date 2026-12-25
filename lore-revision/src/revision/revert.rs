@@ -316,7 +316,7 @@ pub(crate) async fn revert_restart(
     // where source_revision is the revision being reverted and base_revision is its parent
     let include_same = true;
     let diff = revision::diff3_collect(
-        repository.clone(),
+        repository.to_full_tree_context(),
         state_revert.revision(),
         state_revert.parent_self(),
         state_current.revision(),

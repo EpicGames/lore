@@ -1658,13 +1658,11 @@ pub async fn realize_changes(
     .map(discard_modified_times)?
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Realizes `conflicts` as [`crate::fs::realize::realize_conflicts`] does, in a filesystem
+/// operation of its own, whose modified times it discards.
 pub async fn realize_conflicts(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
-    state_base: Arc<State>,
-    state_from: Arc<State>,
-    state_to: Arc<State>,
     state_stage: Option<Arc<State>>,
     conflicts: Arc<Vec<(NodeChange, NodeChange)>>,
     dry_run: bool,
@@ -1675,9 +1673,6 @@ pub async fn realize_conflicts(
         crate::fs::realize::realize_conflicts(
             repository.clone(),
             operation,
-            state_base,
-            state_from,
-            state_to,
             state_stage,
             conflicts,
             dry_run,

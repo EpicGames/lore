@@ -3471,13 +3471,12 @@ async fn stage_conflict_parents(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Realizes `conflicts`, each a pair of changes a merge leaves in conflict, the merged branch's
+/// first: writes the merge copies and merges a text file where it can, and stages each on
+/// `state_stage` where given. Each side's node is read in the tree its change names.
 pub async fn realize_conflicts(
     repository: Arc<RepositoryContext>,
     operation: Arc<InstanceWriteOperationImpl>,
-    state_base: Arc<State>,
-    state_from: Arc<State>,
-    state_to: Arc<State>,
     state_stage: Option<Arc<State>>,
     conflicts: Arc<Vec<(NodeChange, NodeChange)>>,
     dry_run: bool,
@@ -3495,9 +3494,6 @@ pub async fn realize_conflicts(
     realize_changes_merge(
         repository.clone(),
         operation,
-        state_base.clone(),
-        state_from.clone(),
-        state_to.clone(),
         state_stage.clone(),
         conflicts.clone(),
         dry_run,
@@ -5902,9 +5898,6 @@ pub(crate) async fn carry_staged_mode(
 async fn realize_changes_merge(
     repository: Arc<RepositoryContext>,
     operation: Arc<InstanceWriteOperationImpl>,
-    state_base: Arc<State>,
-    state_from: Arc<State>,
-    state_to: Arc<State>,
     state_stage: Option<Arc<State>>,
     merges: Arc<Vec<(NodeChange, NodeChange)>>,
     dry_run: bool,
@@ -5920,9 +5913,6 @@ async fn realize_changes_merge(
             realize_file_merge(
                 repository.clone(),
                 operation.clone(),
-                state_base.clone(),
-                state_from.clone(),
-                state_to.clone(),
                 state_stage.clone(),
                 merges.clone(),
                 index,
@@ -5972,9 +5962,6 @@ async fn realize_changes_merge(
 fn realize_file_merge(
     repository: Arc<RepositoryContext>,
     operation: Arc<InstanceWriteOperationImpl>,
-    state_base: Arc<State>,
-    state_from: Arc<State>,
-    _state_to: Arc<State>,
     state_stage: Option<Arc<State>>,
     merges: Arc<Vec<(NodeChange, NodeChange)>>,
     index: usize,
@@ -6009,16 +5996,9 @@ fn realize_file_merge(
 
         if change_from.path() == change_to.path() {
             if in_view {
-                (size, resolved) = merge_file_in_view(
-                    &repository,
-                    &operation,
-                    &state_base,
-                    &state_from,
-                    change_from,
-                    change_to,
-                    dry_run,
-                )
-                .await?;
+                (size, resolved) =
+                    merge_file_in_view(&repository, &operation, change_from, change_to, dry_run)
+                        .await?;
                 conflict = !resolved;
                 if !dry_run && let Some(mode) = change::merged_mode(change_from, change_to) {
                     carry_file_mode(&operation, change_to.path(), change_to.to.mode, mode).await?;
@@ -6148,6 +6128,27 @@ fn realize_file_merge(
     }
 }
 
+/// The base side of a conflict, the merged branch's change `change_from` first: `change_from.from`,
+/// or `change_to.from` where the join put `change_from.from` on the current branch's node
+/// ([`change::Flags::FromTarget`]) and both name one nonzero file ID. `None` otherwise, or where
+/// that side holds no node.
+#[lore_macro::test_pub]
+fn base_side<'a>(
+    change_from: &'a NodeChange,
+    change_to: &'a NodeChange,
+) -> Option<&'a NodeChangeState> {
+    let base = if !change_from.flags.contains(change::Flags::FromTarget) {
+        &change_from.from
+    } else if !change_from.from.address.context.is_zero()
+        && change_to.from.address.context == change_from.from.address.context
+    {
+        &change_to.from
+    } else {
+        return None;
+    };
+    base.mapping.node.is_valid_node_id().then_some(base)
+}
+
 /// Writes the sidecars of a file both sides changed at the same in-view path, and merges them as
 /// text into the file where it is diffable and theirs is a file. Removes the sidecars once merged
 /// without conflict, and in a dry run. Returns the size of theirs, 0 where it is no file, and
@@ -6158,8 +6159,6 @@ fn realize_file_merge(
 async fn merge_file_in_view(
     repository: &Arc<RepositoryContext>,
     operation: &Arc<InstanceWriteOperationImpl>,
-    state_base: &State,
-    state_from: &State,
     change_from: &NodeChange,
     change_to: &NodeChange,
     dry_run: bool,
@@ -6176,14 +6175,11 @@ async fn merge_file_in_view(
             "Change from has valid to node, realize theirs file {}",
             &theirs_path
         );
-        let node_to = state_from
-            .block(
-                repository.clone(),
-                NodeBlock::index(change_from.to.mapping.node),
-            )
+        let node_to = change_from
+            .to
+            .get_node()
             .await
-            .forward::<SyncError>("Failed deserializing state node block")?
-            .node(Node::index(change_from.to.mapping.node));
+            .forward::<SyncError>("reading the merged branch's node")?;
 
         // TODO(vri): Implement merging links/link nodes
 
@@ -6221,19 +6217,12 @@ async fn merge_file_in_view(
                 absolute_path.display()
             );
 
-            if change_from.from.mapping.node.is_valid_node_id() {
-                lore_trace!(
-                    "Change from has valid from node, realize base file {}",
-                    &base_path
-                );
-                let node_from = state_base
-                    .block(
-                        repository.clone(),
-                        NodeBlock::index(change_from.from.mapping.node),
-                    )
+            if let Some(base) = base_side(change_from, change_to) {
+                lore_trace!("Realize base file {}", &base_path);
+                let node_from = base
+                    .get_node()
                     .await
-                    .forward::<SyncError>("Failed deserializing state node block")?
-                    .node(Node::index(change_from.from.mapping.node));
+                    .forward::<SyncError>("reading the base's node")?;
                 realize_sidecar_file(
                     repository.clone(),
                     operation.clone(),
@@ -6243,7 +6232,10 @@ async fn merge_file_in_view(
                 )
                 .await?;
             } else {
-                lore_trace!("Change from has no valid from node, empty base file");
+                lore_trace!(
+                    "No base of the file in the conflict, empty base file {}",
+                    &base_path
+                );
                 let _ = operation.write_file(&base_path, Bytes::new()).await;
             }
 
@@ -6312,16 +6304,12 @@ async fn merge_file_in_view(
             );
 
             // Realize the base file for binary conflicts so users can compare
-            if change_from.from.mapping.node.is_valid_node_id() {
+            if let Some(base) = base_side(change_from, change_to) {
                 lore_trace!("Realize base file for binary conflict {}", &base_path);
-                let node_from = state_base
-                    .block(
-                        repository.clone(),
-                        NodeBlock::index(change_from.from.mapping.node),
-                    )
+                let node_from = base
+                    .get_node()
                     .await
-                    .forward::<SyncError>("Failed deserializing state node block")?
-                    .node(Node::index(change_from.from.mapping.node));
+                    .forward::<SyncError>("reading the base's node")?;
                 if node_from.is_file() {
                     realize_sidecar_file(
                         repository.clone(),

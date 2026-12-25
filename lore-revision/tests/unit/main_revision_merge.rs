@@ -90,6 +90,7 @@ mod revision {
     #[cfg(unix)]
     pub(crate) mod merge_modes;
     pub(crate) mod merge_moves;
+    pub(crate) mod merge_renumbered;
     pub(crate) mod mode_flags;
     pub(crate) mod out_of_view;
     #[allow(dead_code, unused_imports)]

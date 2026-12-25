@@ -341,7 +341,7 @@ pub(crate) async fn cherry_pick_restart(
 
     let include_same = true;
     let diff = revision::diff3_collect(
-        repository.clone(),
+        repository.to_full_tree_context(),
         state_merge.parent_self(),
         state_merge.revision(),
         state_current.revision(),

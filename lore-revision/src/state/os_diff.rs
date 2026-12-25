@@ -3600,6 +3600,7 @@ async fn diff_filesystem_missing_nodes(
             &ctx.from.path,
             ctx.from_states,
             deletion_mode,
+            changes,
             async |_| Ok(false),
         )
         .await?

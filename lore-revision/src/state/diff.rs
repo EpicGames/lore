@@ -932,6 +932,7 @@ fn diff_subtree_node_walk(
                 filter_mode.at_staged(paired.is_some_and(|to_named_node| {
                     to_named_node.flags().contains(NodeFlags::Staged)
                 })),
+                changes,
                 // The from side is the tree the to side was built on, so its node is tracked,
                 // and what is staged or marked on its counterpart is the change below it. Where
                 // the to side is a working tree's State, the from side is lore's tree, which
@@ -1281,6 +1282,7 @@ async fn add_change_for_solo_to_node(
             context.flags,
             false,
         ),
+        changes,
         |flags| to_tracks(to_nodes, to_named_node.node, flags, context.flags, false),
     )
     .await?
@@ -2346,7 +2348,8 @@ async fn get_node_and_path(
 
 /// [`get_node_and_path`] for a walk standing in `path`: `parent_states` is the
 /// filter's verdict for it, and the child's own is returned alongside the node
-/// for the walk to carry below.
+/// for the walk to carry below. A node the filter leaves out is reported as excluded where
+/// `changes` announces exclusions ([`ChangeSender::announces`]).
 ///
 /// The node is asked about in the mode [`FilterMode::at`] answers, past the ignore rules where
 /// `tracked` answers, from the node's flags, that its tree tracks a change at or below it. It is
@@ -2359,6 +2362,7 @@ pub async fn get_filtered_node_and_path<F>(
     path: &RelativePath,
     parent_states: FilterStates,
     filter_mode: FilterMode,
+    changes: &ChangeSender,
     tracked: impl FnOnce(NodeFlags) -> F,
 ) -> Result<Option<(NodeSearchResult, FilterStates)>, StateError>
 where
@@ -2378,7 +2382,12 @@ where
             || tracked(flags),
         )
         .await?;
-    if Filter::emit(&result.path, reason) {
+    let excluded = if changes.announces() {
+        Filter::emit(&result.path, reason)
+    } else {
+        reason.is_some()
+    };
+    if excluded {
         lore_trace!("Path excluded by filter: {}", path);
         return Ok(None);
     }

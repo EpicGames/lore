@@ -13,6 +13,7 @@ use std::sync::Arc;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_base::types::Hash;
+use lore_base::types::TypedBytes as _;
 use lore_revision::branch;
 use lore_revision::branch::merge::MergeError;
 use lore_revision::commit;
@@ -27,6 +28,7 @@ use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::Node;
+use lore_revision::node::NodeDelta;
 use lore_revision::node::NodeFileMetadata;
 use lore_revision::node::NodeFileMetadataBlock;
 use lore_revision::node::NodeFileMode;
@@ -356,6 +358,20 @@ pub(super) async fn revision_state(instance: &Instance, revision: Hash) -> Arc<S
         .expect("Failed to read the revision")
 }
 
+/// The entries of the delta of `revision`, each its node, its action and its flags.
+pub(super) async fn delta(instance: &Instance, revision: Hash) -> Vec<(u32, u16, u16)> {
+    revision_state(instance, revision)
+        .await
+        .delta_block(instance.repository.clone())
+        .await
+        .expect("the delta")
+        .to_aligned::<NodeDelta>()
+        .as_type_slice::<NodeDelta>()
+        .iter()
+        .map(|entry| (entry.node, entry.action, entry.flags))
+        .collect()
+}
+
 /// The node `revision` holds at `path`.
 pub(super) async fn node_at(instance: &Instance, revision: Hash, path: &str) -> Node {
     let state = revision_state(instance, revision).await;
@@ -501,6 +517,20 @@ pub(super) async fn try_cherry_pick(
             message: message.to_string(),
             no_commit: false,
             inherit_metadata: MetadataInherit::default(),
+        },
+    )
+    .await
+}
+
+/// Reverts `reverted` and commits the revert, answering what the revert answers.
+pub(super) async fn try_revert(instance: &Instance, reverted: Hash) -> Result<Hash, MergeError> {
+    lore_revision::revision::revert::revert_boxed(
+        instance.repository.clone(),
+        &instance.write_token,
+        reverted,
+        lore_revision::revision::revert::RevertOptions {
+            message: "Revert".to_string(),
+            no_commit: false,
         },
     )
     .await

@@ -1125,45 +1125,23 @@ async fn delta_changes(fixture: &DiffFixture, revision: Hash) -> Vec<(String, u1
 }
 
 /// The history of the file at `path` from `revision`, as the path, action and
-/// path moved from of each entry. It runs in an execution of its own, whose
-/// events it collects: draining an execution's events closes its channel.
+/// path moved from of each entry.
 async fn file_history(
     fixture: &DiffFixture,
     revision: Hash,
     path: &str,
 ) -> Vec<(String, String, String)> {
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let recorder = recorded.clone();
-    let execution = Arc::new(lore_revision::interface::ExecutionContext::new_client(
-        lore_revision::interface::LoreGlobalArgs::default().set_offline(),
-        EventDispatcher::new(Some(Box::new(move |event: &LoreEvent| {
-            if let LoreEvent::FileHistory(entry) = event {
-                recorder.lock().expect("Recorded history poisoned").push((
-                    entry.path.to_string(),
-                    format!("{:?}", entry.action),
-                    entry.from_path.to_string(),
-                ));
-            }
-        }))),
-    ));
-    LORE_CONTEXT
-        .scope(
-            execution.clone(),
-            Box::pin(file::history::history(
-                fixture.repository.clone(),
-                fixture.repo_path.join(path).to_string_lossy().into_owned(),
-                file::history::HistoryOptions {
-                    revision: Some(revision.to_string()),
-                    branch: None,
-                    length: 0,
-                    depth: 0,
-                },
-            )),
-        )
+    crate::helper::file_history(&fixture.repository, &fixture.repo_path.join(path), revision)
         .await
-        .expect("Failed to read the file history");
-    execution.dispatcher.drain().await;
-    std::mem::take(&mut *recorded.lock().expect("Recorded history poisoned"))
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.path.to_string(),
+                format!("{:?}", entry.action),
+                entry.from_path.to_string(),
+            )
+        })
+        .collect()
 }
 
 /// A change main makes in an adoption test.

@@ -22,6 +22,7 @@ use lore_revision::util::path::RelativePath;
 
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
+use crate::helper::in_place;
 
 // The children whose tests are in `unit_revision_merge` are declared by that binary's root.
 mod case_rename;
@@ -232,7 +233,7 @@ async fn the_target_walk_holds_no_change_beside_the_join() {
             ));
             let state = State::new();
             let side = NodeChangeState {
-                mapping: NodeMapping::root(repository, state.clone()),
+                mapping: NodeMapping::root(repository.clone(), state.clone()),
                 observed: None,
                 flags: NodeFlags::NoFlags,
                 address: Address::default(),
@@ -253,6 +254,7 @@ async fn the_target_walk_holds_no_change_beside_the_join() {
                 &mut target_mounts,
                 &mut conflicting_mounts,
                 (&state, &state),
+                (&repository, None),
                 false,
                 LinkSettlement::Tree,
             );
@@ -268,6 +270,54 @@ async fn the_target_walk_holds_no_change_beside_the_join() {
             );
         })
         .await;
+}
+
+/// The join of the halves a 3-way diff set aside holds each half only until the join takes it, so
+/// while it joins a half it holds less than another half beside the join.
+#[tokio::test]
+async fn the_join_of_the_halves_set_aside_holds_no_half_beside_the_join() {
+    in_place(LORE_CONTEXT.scope(setup_test_execution(), async {
+        let (immutable_store, mutable_store, _execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let repository = Arc::new(RepositoryContext::new_null_context(
+            immutable_store,
+            mutable_store,
+            allow_all_repositories(),
+        ));
+        let state = State::new();
+        let side = NodeChangeState {
+            mapping: NodeMapping::root(repository.clone(), state.clone()),
+            observed: None,
+            flags: NodeFlags::NoFlags,
+            address: Address::default(),
+            mode: 0,
+        };
+        let change = NodeChange {
+            action: FileAction::Keep,
+            flags: Flags::None,
+            from: side.clone(),
+            to: side,
+        };
+
+        let mut set_aside = Joined::new(0, LinkSettlement::Tree);
+        let halves = join_set_aside(
+            &mut set_aside,
+            &[],
+            (&repository, None),
+            (&state, &state),
+            false,
+        );
+        let mut joined = Joined::new(0, LinkSettlement::Tree);
+        let join = joined.join(&[], change, Err(0), false);
+
+        assert!(
+            size_of_val(&halves) < size_of_val(&join) + size_of::<NodeChange>(),
+            "the join of the halves holds {} bytes beside a join of {}",
+            size_of_val(&halves),
+            size_of_val(&join)
+        );
+    }))
+    .await;
 }
 
 /// A change standing at `at`, which is all [`conflicting_replacements`] reads of one.

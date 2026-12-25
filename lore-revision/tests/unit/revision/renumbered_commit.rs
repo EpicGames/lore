@@ -6,7 +6,6 @@
 //! the first parent, and the next revision's history points at the new ID.
 
 use lore_base::types::Hash;
-use lore_base::types::TypedBytes as _;
 use lore_revision::change::FileAction;
 use lore_revision::change::Flags;
 use lore_revision::commit::test_util::RenumberTarget;
@@ -15,37 +14,22 @@ use lore_revision::commit::test_util::arm_renumbering;
 use lore_revision::commit::test_util::take_renumbered;
 use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::NodeBlock;
-use lore_revision::node::NodeDelta;
 
 use super::instance::Edit;
 use super::instance::Instance;
 use super::instance::commit;
 use super::instance::commit_edits;
 use super::instance::current;
+use super::instance::delta;
 use super::instance::first_parent_history;
 use super::instance::node_at;
 use super::instance::node_id_at;
-use super::instance::revision_state;
 use super::instance::run;
 use super::instance::stage;
 use super::instance::stage_and_commit;
 use super::instance::sync_to;
 use super::instance::with_flags;
 use super::instance::write;
-
-/// The entries of the delta of `revision`, each its node, its action and its flags.
-async fn delta(instance: &Instance, revision: Hash) -> Vec<(u32, u16, u16)> {
-    revision_state(instance, revision)
-        .await
-        .delta_block(instance.repository.clone())
-        .await
-        .expect("the delta")
-        .to_aligned::<NodeDelta>()
-        .as_type_slice::<NodeDelta>()
-        .iter()
-        .map(|entry| (entry.node, entry.action, entry.flags))
-        .collect()
-}
 
 /// The files the fixture starts from, each holding its own path.
 const TREE: [&str; 4] = ["Dir/a.txt", "Dir/b.txt", "Dir/Sub/c.txt", "Top.txt"];

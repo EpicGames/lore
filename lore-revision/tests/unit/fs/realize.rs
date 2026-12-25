@@ -5220,3 +5220,54 @@ async fn a_deleted_directory_check_holds_its_references_once() {
     }))
     .await;
 }
+
+/// The base side of a conflict ([`base_side`]), the merged branch's change first: that change's own
+/// `from`; where the join put it onto the current branch's node, the current branch's `from` of the
+/// same file; and none where the current branch's side holds another file, where neither holds a
+/// file ID, or where the base side holds no node.
+#[tokio::test]
+async fn a_conflict_takes_its_base_from_the_side_that_holds_the_same_file() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-base-side-");
+        let repository = working_tree_repository(dir.path()).await;
+        let edit = |node: NodeID, file: lore_base::types::Context, flags: change::Flags| {
+            let mut edit = add_of(&repository, "Dir/a.txt", node);
+            edit.action = FileAction::Keep;
+            edit.flags = flags;
+            edit.to.address.context = file;
+            edit.from = edit.to.clone();
+            edit
+        };
+        let file = lore_base::types::Context::from(uuid::Uuid::now_v7());
+        let other = lore_base::types::Context::from(uuid::Uuid::now_v7());
+        let none = lore_base::types::Context::default();
+        let theirs = edit(5, file, change::Flags::None);
+        let mine = edit(6, file, change::Flags::None);
+        let on_mine = edit(6, file, change::Flags::FromTarget);
+        let mut no_node = theirs.clone();
+        no_node.from.mapping.node = INVALID_NODE;
+
+        assert!(
+            base_side(&theirs, &mine).is_some_and(|base| std::ptr::eq(base, &theirs.from)),
+            "the merged branch's own base"
+        );
+        assert!(
+            base_side(&on_mine, &mine).is_some_and(|base| std::ptr::eq(base, &mine.from)),
+            "the current branch's base of the same file"
+        );
+        assert!(
+            base_side(&on_mine, &edit(7, other, change::Flags::None)).is_none(),
+            "another file"
+        );
+        assert!(
+            base_side(
+                &edit(6, none, change::Flags::FromTarget),
+                &edit(7, none, change::Flags::None)
+            )
+            .is_none(),
+            "no file ID"
+        );
+        assert!(base_side(&no_node, &mine).is_none(), "no node");
+    }))
+    .await;
+}
