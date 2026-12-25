@@ -124,3 +124,79 @@ async fn removed_uncommitted_directory_is_discarded_not_deleted() {
     }))
     .await;
 }
+
+/// An unresolved delete/modify merge conflict exists in `state_staged` with
+/// `StagedMergeConflict`, is absent from `state_current` (deleted locally), and
+/// has no working-tree file on disk. A scan must keep the conflict node instead
+/// of discarding it as a reverted uncommitted add.
+#[tokio::test]
+async fn scan_keeps_unresolved_delete_modify_merge_conflict() {
+    use lore_revision::filter::FilterMode;
+    use lore_revision::node::Node;
+    use lore_revision::node::NodeFlags;
+    use lore_revision::stage::stage_single_node;
+    use lore_revision::util::path::RelativePathBuf;
+    use std::sync::Arc;
+
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+    let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+    in_place(LORE_CONTEXT.scope(execution.clone(), async move {
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
+        let repository = fixture.repository.clone();
+        let (state_current, state_staged) = test_anchor_states(&repository).await;
+
+        let mut file_path = RelativePathBuf::new();
+        file_path.push("f.txt");
+        let conflict_node = Node {
+            flags: (NodeFlags::File | NodeFlags::StagedMergeConflict).bits(),
+            ..Node::default()
+        };
+        stage_single_node(
+            repository.clone(),
+            state_staged.clone(),
+            file_path.freeze(),
+            conflict_node,
+            Arc::default(),
+            None,
+            FilterMode::View,
+        )
+        .await
+        .expect("Failed to stage conflict node");
+
+        let link = state_staged
+            .find_node_link(repository.clone(), "f.txt")
+            .await
+            .expect("Conflict node must exist before scan");
+
+        let changes = test_scan(
+            repository.clone(),
+            state_staged.clone(),
+            state_current.clone(),
+        )
+        .await;
+        assert!(
+            changes.iter().all(|c| c.path().as_str() != "f.txt"),
+            "scan must not emit a delete for an unresolved merge conflict, found: {:?}",
+            changes
+                .iter()
+                .map(|c| (c.path().as_str().to_string(), c.action))
+                .collect::<Vec<_>>()
+        );
+
+        let after = state_staged
+            .node(repository.clone(), link.node)
+            .await
+            .expect("Failed to read conflict node after scan");
+        assert!(
+            !after.is_discarded(),
+            "unresolved merge conflict node must not be discarded by scan"
+        );
+        assert!(
+            after.is_staged_merge_unresolved(),
+            "unresolved merge conflict flag must remain set after scan"
+        );
+    }))
+    .await;
+}
