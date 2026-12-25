@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+# SPDX-FileCopyrightText: 2026 yuhina0515
 # SPDX-License-Identifier: MIT
 import logging
 import os
@@ -7,6 +8,7 @@ import pytest
 
 from error_types import LockInvalidPath
 from lore import Lore
+from lore_parsers import parse_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -77,3 +79,21 @@ def test_lock(new_lore_repo):
         and not results[1].invalid_path
         and not results[2].invalid_path
     )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("command", ["status", "query"])
+def test_lock_json_sends_one_complete(new_lore_repo, command):
+    """`--json lock status` and `--json lock query` send only their own events: one
+    `complete`, and none from looking up user names."""
+    repo: Lore = new_lore_repo("Lock")
+    repo.write_commit_push("first", {"text.txt": "One line\n"})
+    repo.lock_acquire("text.txt")
+
+    if command == "status":
+        output = repo.lock_status("text.txt", json=True)
+    else:
+        output = repo.lock_query(json=True)
+
+    assert [event["status"] for event in parse_jsonl(output, "complete")] == [0], output
+    assert parse_jsonl(output, "authUserInfo") == [], output
