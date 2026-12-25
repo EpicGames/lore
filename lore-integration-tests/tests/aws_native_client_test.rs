@@ -4,8 +4,8 @@
 //!
 //! `lore-aws`'s own tests cover the client against a scripted stub, which can assert what was
 //! *sent* but has to be told what a service would say back. These assert the other half: that
-//! `MinIO`, which verifies `SigV4` signatures, accepts what this client signs, and that every
-//! operation's wire format is what `MinIO` and `DynamoDB` Local expect. `DynamoDB` Local holds no
+//! `RustFS`, which verifies `SigV4` signatures, accepts what this client signs, and that every
+//! operation's wire format is what `RustFS` and `DynamoDB` Local expect. `DynamoDB` Local holds no
 //! secret to check a signature against, so its tests cover the wire format alone.
 //!
 //! Written against the client directly rather than through `lore-aws`'s facades.
