@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 #![allow(clippy::disallowed_methods)] // Test fixture writes; not subject to repository write-token discipline.
 
+#[cfg(debug_assertions)]
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use bytes::Bytes;
+#[cfg(debug_assertions)]
 use futures::FutureExt;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;

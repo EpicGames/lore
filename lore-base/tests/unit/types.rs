@@ -795,7 +795,9 @@ mod pass_through_hasher {
         );
     }
 
-    /// A write shorter than eight bytes, such as a flag's, would make a key hash to few values.
+    /// A write shorter than eight bytes, such as a flag's, would make a key hash to few values. Only
+    /// a build with debug assertions checks for one.
+    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "writes at least eight")]
     fn a_short_write_is_refused() {

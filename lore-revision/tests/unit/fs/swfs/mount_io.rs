@@ -49,6 +49,10 @@ fn pattern(size: usize) -> Bytes {
         .into()
 }
 
+/// Reads and listings of what the operation wrote, 40 at once, never hold more permits than the
+/// bound of two. The test takes both permits, which a bound admitting fewer refuses, and holds
+/// them until the task's next poll, once each read and listing has been polled and waits for a
+/// permit, so a bound that admits more fails whether or not the reads wait on their syscalls.
 #[tokio::test]
 async fn reads_of_what_the_operation_wrote_to_the_mount_never_exceed_the_bound() {
     in_context(async {
@@ -78,15 +82,20 @@ async fn reads_of_what_the_operation_wrote_to_the_mount_never_exceed_the_bound()
         });
         let directory = node("dir");
         let listings = (0..8).map(|_| operation.read_directory(&directory));
-        let (contents, listings) = futures::join!(join_all(reads), join_all(listings));
+        let held = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            (mount_io.permit().await, mount_io.permit().await)
+        })
+        .await
+        .expect("the bound admits two callers at once");
+        let (contents, listings, ()) =
+            futures::join!(join_all(reads), join_all(listings), async move {
+                tokio::task::yield_now().await;
+                drop(held);
+            });
 
         assert!(contents.iter().all(|content| *content == pattern(4096)));
         assert!(listings.into_iter().all(|listing| listing.is_ok()));
-        assert_eq!(
-            mount_io.most_in_flight(),
-            2,
-            "the reads either exceeded the bound or never reached it"
-        );
+        assert_eq!(mount_io.most_in_flight(), 2, "the reads exceeded the bound");
     })
     .await;
 }

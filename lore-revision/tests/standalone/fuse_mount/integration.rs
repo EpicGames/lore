@@ -528,7 +528,9 @@ mod needs_fuse {
 
     /// A name looked up again once the unmount's drain has emptied the table, as a desktop's file
     /// monitor does on a create, is invalidated again before the unmount goes on, so it finds no
-    /// lookup left.
+    /// lookup left. Only a plain unmount in a build with debug assertions drains the kernel's
+    /// lookups.
+    #[cfg(debug_assertions)]
     #[tokio::test(flavor = "multi_thread")]
     async fn unmount_drains_a_lookup_made_after_its_invalidations() {
         skip_without_fuse!();

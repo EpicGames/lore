@@ -4,6 +4,7 @@
 // test is how the provider reads it.
 #![allow(clippy::disallowed_methods)]
 
+#[cfg(debug_assertions)]
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use lore_revision::fs::filesystem_provider::InstanceReadOperationImpl;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
+#[cfg(debug_assertions)]
 use lore_revision::fs::filesystem_provider::begin_write_operation;
 use lore_revision::fs::filesystem_provider::create_empty_directory;
 use lore_revision::fs::filesystem_provider::test_util::TestOperation;

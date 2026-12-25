@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+#[cfg(debug_assertions)]
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use bytes::Bytes;
+#[cfg(debug_assertions)]
 use futures::FutureExt;
 use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;

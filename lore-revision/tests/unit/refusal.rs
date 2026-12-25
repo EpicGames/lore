@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Lookups and commands whose remote refuses the caller fail with the refusal.
 
+#[cfg(debug_assertions)]
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+#[cfg(debug_assertions)]
 use futures::FutureExt;
 use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
@@ -66,6 +68,7 @@ use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::repository::MountKind;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
+#[cfg(debug_assertions)]
 use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::revision::ResolveSearchLocation;
 use lore_revision::revision::history::require_remote_latest;
