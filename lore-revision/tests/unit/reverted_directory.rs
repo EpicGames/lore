@@ -131,12 +131,13 @@ async fn removed_uncommitted_directory_is_discarded_not_deleted() {
 /// of discarding it as a reverted uncommitted add.
 #[tokio::test]
 async fn scan_keeps_unresolved_delete_modify_merge_conflict() {
+    use std::sync::Arc;
+
     use lore_revision::filter::FilterMode;
     use lore_revision::node::Node;
     use lore_revision::node::NodeFlags;
     use lore_revision::stage::stage_single_node;
     use lore_revision::util::path::RelativePathBuf;
-    use std::sync::Arc;
 
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
