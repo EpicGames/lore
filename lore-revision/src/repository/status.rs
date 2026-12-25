@@ -872,9 +872,11 @@ async fn report_staged_changes(
         if !reported_by_state_diff(change, diff.show_scan) {
             continue;
         }
-        // A node that was never committed and is staged as deleted is not a change.
+        // A scan's add that was never committed and is now staged as deleted is not a change.
         if change.to.flags.contains(NodeFlags::StagedDelete)
+            && change.to.flags.contains(NodeFlags::Dirty)
             && !change.from.mapping.node.is_valid_node_id()
+            && !change.to.mapping.state.is_merge()
         {
             continue;
         }
