@@ -1427,6 +1427,40 @@ impl InstanceReadOperationImpl {
         self.failed.store(true, Ordering::Release);
     }
 
+    /// Compares the file at `path` against `previous`, keeping [`lore_storage::FileMatch::Indeterminate`]
+    /// distinct from a confirmed content mismatch so a caller can let a recorded modification time
+    /// stand when the store cannot settle the comparison.
+    pub(crate) async fn confirm_file_matches(
+        &self,
+        repository: Arc<RepositoryContext>,
+        path: &RelativePath,
+        mtime: u64,
+        previous: Address,
+        previous_size: u64,
+        established: &lore_storage::ContentHashes,
+    ) -> Result<lore_storage::FileMatch, FsError> {
+        if let StaticDispatchInstanceOperation::Os(this) = &self.dispatch {
+            this.file_match_against_store(repository, path, previous, previous_size, established)
+                .await
+        } else {
+            let comparison = self
+                .file_holds_content(
+                    repository,
+                    path,
+                    mtime,
+                    previous,
+                    previous_size,
+                    established,
+                )
+                .await?;
+            Ok(match comparison {
+                NodeComparison::Matches => lore_storage::FileMatch::Match,
+                NodeComparison::Differs => lore_storage::FileMatch::Differs,
+                NodeComparison::Unreadable => lore_storage::FileMatch::Unreadable,
+            })
+        }
+    }
+
     /// Finishes the operation, reporting to the provider behind it whether the work wrote.
     ///
     /// # Implementation notes

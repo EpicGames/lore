@@ -183,6 +183,25 @@ impl UnmovedPaths {
 }
 
 impl OsOperation {
+    pub(crate) async fn file_match_against_store(
+        &self,
+        repository: Arc<RepositoryContext>,
+        path: &RelativePath,
+        previous: Address,
+        previous_size: u64,
+        established: &lore_storage::ContentHashes,
+    ) -> Result<lore_storage::FileMatch, FsError> {
+        let source = lore_storage::ContentSource::owned_file(self.absolute(path)?);
+        crate::immutable::file_matches(
+            repository,
+            previous,
+            Some(previous_size as usize),
+            &source,
+            established,
+        )
+        .await
+        .forward_any::<FsError>("Failed to compare the file to stored content")
+    }
     /// Where `path` is on disk, under the root the operation was opened on -- the top-level
     /// repository every link and layer in it shares. In a dry run that answered for a move to
     /// `path` or above it without making it, where the file system holds what the move would
@@ -559,16 +578,9 @@ impl InstanceReadOperation for OsOperation {
         previous_size: u64,
         established: &lore_storage::ContentHashes,
     ) -> Result<NodeComparison, FsError> {
-        let source = lore_storage::ContentSource::owned_file(self.absolute(path)?);
-        let matched = crate::immutable::file_matches(
-            repository,
-            previous,
-            Some(previous_size as usize),
-            &source,
-            established,
-        )
-        .await
-        .forward_any::<FsError>("Failed to compare the file to stored content")?;
+        let matched = self
+            .file_match_against_store(repository, path, previous, previous_size, established)
+            .await?;
 
         Ok(crate::state::node_comparison(matched))
     }

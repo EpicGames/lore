@@ -5271,3 +5271,117 @@ async fn a_conflict_takes_its_base_from_the_side_that_holds_the_same_file() {
     }))
     .await;
 }
+
+/// A local edit that preserves file size and recorded modification time must still be detected by
+/// content hash before sync replaces or deletes the file.
+#[tokio::test]
+async fn verify_refuses_replace_and_delete_when_size_and_mtime_match_but_content_differs() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let path = relative("s.txt");
+        let realized = b"x\n";
+        let edited = b"y\n";
+        let incoming = b"zz\n";
+
+        write_working_file(&repository, &path, edited).await;
+        record_time(&repository, &path).await;
+
+        let current = state_holding(&repository, &path, file_node(realized), 1).await;
+        let target = state_holding(&repository, &path, file_node(incoming), 2).await;
+
+        let replace = Box::pin(verify_action(
+            &repository,
+            &path,
+            &current,
+            &target,
+            &current,
+            FileAction::Keep,
+        ))
+        .await;
+        assert!(
+            is_local_modifications(&replace),
+            "replacing a file edited with preserved size and mtime must fail, got {replace:?}"
+        );
+
+        let delete = Box::pin(verify_action(
+            &repository,
+            &path,
+            &current,
+            &target,
+            &current,
+            FileAction::Delete,
+        ))
+        .await;
+        assert!(
+            is_local_modifications(&delete),
+            "deleting a file edited with preserved size and mtime must fail, got {delete:?}"
+        );
+
+        write_working_file(&repository, &path, realized).await;
+        record_time(&repository, &path).await;
+
+        let unmodified = Box::pin(verify_action(
+            &repository,
+            &path,
+            &current,
+            &target,
+            &current,
+            FileAction::Keep,
+        ))
+        .await
+        .expect("an unmodified file must be allowed to realize");
+        assert_eq!(unmodified.0, Verdict::Realize);
+    }))
+    .await;
+}
+
+/// A local edit at a move source that preserves file size and recorded modification time must
+/// still be detected by content hash and refuse the move.
+#[tokio::test]
+async fn verify_refuses_move_when_size_and_mtime_match_but_content_differs() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let from = relative("from.txt");
+        let to = relative("to.txt");
+        let realized = b"x\n";
+        let edited = b"y\n";
+        let incoming = b"zz\n";
+
+        write_working_file(&repository, &from, edited).await;
+        record_time(&repository, &from).await;
+
+        let start = state_holding(&repository, &from, file_node(realized), 1).await;
+        let target = state_holding(&repository, &to, file_node(incoming), 2).await;
+        let operation = repository
+            .file_system()
+            .begin_operation()
+            .await
+            .expect("filesystem operation");
+        let mut change = NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::None,
+            from: side(&repository, &start, from),
+            to: side(&repository, &target, to),
+        };
+        let verified = Box::pin(verify_filesystem(
+            &mut change,
+            repository.clone(),
+            operation.read_operation().clone(),
+            NodeMapping::root(repository.clone(), start.state.clone()),
+            false,
+            false,
+            false,
+            Arc::default(),
+            FilterMode::Full,
+            &IncomingChanges::new(Arc::default()),
+        ))
+        .await;
+        assert!(
+            is_local_modifications(&verified),
+            "moving a file edited with preserved size and mtime must fail, got {verified:?}"
+        );
+    }))
+    .await;
+}
