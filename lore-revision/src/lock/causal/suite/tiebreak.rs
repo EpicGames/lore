@@ -41,6 +41,10 @@ const KEYS: usize = 40;
 /// The most acquisitions one transaction of a race makes before the test fails.
 const ACQUISITION_LIMIT: usize = 1_000;
 
+/// How long [`FirstTo`] delays a reservation before failing the test: two of the 60 s budgets
+/// the `DynamoDB` Local harness gives each client call, and less than the [`bounds`] deadline.
+const FIRST_TO_LIMIT: Duration = Duration::from_secs(120);
+
 /// A backoff of one to four milliseconds, spread across all of itself, for up to 2,000 waits.
 fn backoff() -> Retry {
     lore_base::retry::retry_with_jitter(1, 4, 2_000, 1.0)
@@ -175,6 +179,68 @@ impl Reserve for Interleaved<'_> {
     }
 }
 
+/// A store that delays every other transaction's reservation of `key` until `first`'s
+/// reservation of `key` returns, so those reservations reach the store after `first`'s. A
+/// reservation it delays for [`FIRST_TO_LIMIT`] fails the test.
+struct FirstTo<'a> {
+    store: &'a Interleaved<'a>,
+    first: TransactionId,
+    key: Hash,
+    returned: watch::Sender<bool>,
+}
+
+impl<'a> FirstTo<'a> {
+    fn new(store: &'a Interleaved<'a>, first: TransactionId, key: Hash) -> Self {
+        Self {
+            store,
+            first,
+            key,
+            returned: watch::Sender::new(false),
+        }
+    }
+}
+
+impl Reserve for FirstTo<'_> {
+    async fn reserve_one<'a>(
+        &'a self,
+        transaction: TransactionId,
+        holder: BranchId,
+        owner: &'a Arc<str>,
+        repository: RepositoryId,
+        scope: Context,
+        entry: &'a Reservation,
+    ) -> Result<Chain, ReservationFailure> {
+        if entry.key == self.key && transaction != self.first {
+            let mut returned = self.returned.subscribe();
+            tokio::time::timeout(FIRST_TO_LIMIT, returned.wait_for(|returned| *returned))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "the older transaction's reservation of its first key did not return \
+                         within {FIRST_TO_LIMIT:?}"
+                    )
+                })
+                .expect("the store outlives its waiters");
+        }
+        let outcome = self
+            .store
+            .reserve_one(transaction, holder, owner, repository, scope, entry)
+            .await;
+        if entry.key == self.key && transaction == self.first {
+            self.returned.send_replace(true);
+        }
+        outcome
+    }
+
+    async fn cancel<'a>(
+        &'a self,
+        transaction: TransactionId,
+        entries: &'a [(Hash, bool)],
+    ) -> Result<(), LockError> {
+        self.store.cancel(transaction, entries).await
+    }
+}
+
 /// [`KEYS`] reservations of the scene's scope, in ascending key order.
 fn ascending(scene: &Scene) -> Vec<Reservation> {
     let mut entries: Vec<Reservation> = scene.files(KEYS).iter().map(reservation).collect();
@@ -229,9 +295,10 @@ async fn complete(
 
 /// Two transactions over the same keys in opposite orders, round after round with either one
 /// first, meet on each other's reservations; the older takes every key each round and the newer
-/// ends with the older's confirmed locks.
+/// ends with the older's confirmed locks. The newer's reservation of the older's first key waits
+/// until the older's reservation of that key has returned, so the two meet whichever starts first.
 pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harness: &dyn Harness) {
-    let store = Interleaved::new(harness.store());
+    let interleaved = Interleaved::new(harness.store());
     for round in 0..8 {
         let scene = Scene::new();
         let older_entries = ascending(&scene);
@@ -241,6 +308,7 @@ pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harne
         let newer = TransactionId::now();
         let mut older_transaction = transaction(&scene, older, scene.a);
         let mut newer_transaction = transaction(&scene, newer, scene.b);
+        let store = FirstTo::new(&interleaved, older, older_entries[0].key);
 
         let run_older = async {
             let reserved = reserve_entries(&store, &mut older_transaction, &older_entries).await;
@@ -249,7 +317,7 @@ pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harne
                     .held(&older_entries)
                     .map(|(key, _)| (key, None))
                     .collect();
-                store.0.confirm(older, &entries).await.unwrap();
+                interleaved.0.confirm(older, &entries).await.unwrap();
             }
             reserved
         };
