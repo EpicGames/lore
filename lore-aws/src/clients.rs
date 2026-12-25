@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 Nils DEYBACH
 // SPDX-License-Identifier: MIT
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use crate::aws::ClientCore;
 use crate::aws::configured_endpoint;
 use crate::aws::creds::CachedCredentials;
 use crate::aws::creds::Credentials;
+use crate::aws::creds::ProfileProvider;
 use crate::aws::creds::ProvideCredentials;
 use crate::aws::creds::StaticProvider;
 use crate::aws::default_credentials_chain;
@@ -237,6 +239,17 @@ impl AwsClientBuilder<WantsAwsConfig> {
     /// Sign with these credentials rather than resolving the default chain.
     pub fn with_static_credentials(mut self, credentials: Credentials) -> Self {
         self.0.credentials = Some(Arc::new(StaticProvider::new(credentials)));
+
+        self
+    }
+
+    /// Use the named profile's static keys from the shared AWS credentials file.
+    ///
+    /// Leaves the credential provider unchanged when `None`.
+    pub fn maybe_profile(mut self, profile: Option<String>) -> Self {
+        if let Some(profile) = profile {
+            self.0.credentials = Some(Arc::new(ProfileProvider::named(profile)));
+        }
 
         self
     }

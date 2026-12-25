@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 Nils DEYBACH
 // SPDX-License-Identifier: MIT
 //! A `DynamoDB` and S3 client built on the HTTP stack Lore already ships.
 //!
@@ -617,11 +618,9 @@ type CredentialChains = RwLock<Vec<(Box<str>, Arc<CachedCredentials>)>>;
 ///
 /// Ordered so a deployment's own identity wins over a developer's leftover file.
 ///
-/// Shared rather than built per client, because every service client in a process resolves the same
-/// identity. A cache per client would refresh per client — a server holding an immutable, mutable
-/// and lock store builds four clients, so four `AssumeRoleWithWebIdentity` calls per expiry — and
-/// an `ExpiredToken` learned from the service by one would not reach the others, leaving them
-/// signing with a token both sides know is dead.
+/// Clients without explicit credentials share one identity. A cache per client would repeat
+/// `AssumeRoleWithWebIdentity` for each client at expiry. An `ExpiredToken` learned by one
+/// client would leave the others signing with a token the service has rejected.
 ///
 /// The link-local providers share a client that bypasses any proxy; STS gets one of its own that
 /// uses the proxy the environment configures.
@@ -654,7 +653,7 @@ pub fn default_credentials_chain(region: &str) -> Result<Arc<CachedCredentials>,
         Box::new(imds::ContainerProvider::new(metadata_http.clone())),
         Box::new(sts::WebIdentityProvider::new(sts_http, region.to_owned())),
         Box::new(imds::ImdsProvider::new(metadata_http)),
-        Box::new(creds::ProfileProvider),
+        Box::new(creds::ProfileProvider::default()),
     ]);
 
     let mut chains = CHAINS.write();

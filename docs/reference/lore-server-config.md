@@ -814,7 +814,7 @@ provider = "consul"
 Backends beyond the built-in store modes and topology providers documented above are supplied by **plugins**, selected with the same `mode` / `provider` fields.
 
 > [!IMPORTANT]
-> Plugins are compiled into the server binary, not loaded at runtime. The stock open-source `loreserver` registers **no** plugins, so selecting a plugin backend — `mode = "aws"`, `provider = "consul"`, and so on — fails at startup with a `PluginNotFound` error listing the plugins actually available (none, by default). Using a plugin requires a server binary built with that plugin registered. The `aws` and `consul` backends referenced elsewhere on this page are reference implementations that ship as source in this repository (the `lore-aws` and `lore-hashicorp` crates) but are **not** part of `loreserver`.
+> Plugins are compiled into the server binary, not loaded at runtime. The stock `loreserver` registers the `aws` store and `consul` topology plugins.
 
 ### How plugin selection works
 
@@ -832,13 +832,58 @@ When a selector names a plugin rather than a built-in, the server hands that plu
 
 ### Reference plugins
 
-This repository ships two reference plugin implementations as source. Both require a derived server binary that registers them; neither is compiled into `loreserver`.
-
-- **`lore-aws`** backs the immutable store with Amazon S3 and DynamoDB, and the mutable and lock stores with DynamoDB. AWS credentials do not come from the config file. They resolve from, in order: the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables, container credentials (ECS and EKS Pod Identity), web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`, as EKS IRSA sets them), the EC2 instance metadata service, and static keys in `~/.aws/credentials`, or `AWS_SHARED_CREDENTIALS_FILE`, for the profile `AWS_PROFILE` names (`default` when unset). `~/.aws/config` is not read, and a profile that takes its credentials from `role_arn`, SSO or `credential_process` does not resolve. Each store takes its region from its region setting, `AWS_REGION` or `AWS_DEFAULT_REGION`, and otherwise from the EC2 instance metadata service, unless `AWS_EC2_METADATA_DISABLED` is `true`. A store that finds no region fails to start.
+- **`lore-aws`** backs the immutable store with Amazon S3 and DynamoDB, and the mutable and lock stores with DynamoDB. Each client takes its region from its region setting, `AWS_REGION` or `AWS_DEFAULT_REGION`, and otherwise from the EC2 instance metadata service, unless `AWS_EC2_METADATA_DISABLED` is `true`. A store that finds no region fails to start.
 - **`lore-hashicorp`** provides a Consul topology that discovers peers from a service catalog. It only *reads* the catalog — each server must be registered in Consul externally (by your orchestrator or a Consul agent) — returns only passing or healthy nodes, and re-polls on a fixed interval. It leaves this server out of the peers it discovers by [`[topology] self_address`](#this-servers-address), which it requires.
 
-> [!NOTE]
-> Per-field configuration for these plugins depends on the binary that registers them and is out of scope for this page. A dedicated Server plugins guide — covering the plugin registry, the factory traits, and how to build a server binary with plugins compiled in — is planned.
+### Store credentials
+
+By default, every AWS store client uses the server's default AWS credentials. You can select static credentials for an individual client by naming a profile from `~/.aws/credentials` (or the file `AWS_SHARED_CREDENTIALS_FILE` names). Secret keys don't go in the server config.
+
+#### Separate credentials for object storage
+
+To store fragments in an S3-compatible service with its own keys while DynamoDB uses an AWS IAM role, add a profile to `~/.aws/credentials`:
+
+```ini
+[object-storage]
+aws_access_key_id = <access-key-id>
+aws_secret_access_key = <secret-access-key>
+```
+
+Select that profile on the immutable store's S3 client:
+
+```toml
+[plugins.aws.immutable_store]
+s3_endpoint_url = "https://s3.example.com"
+s3_region = "us-east-1"
+s3_profile = "object-storage"
+```
+
+The S3 client signs requests with `[object-storage]`. Every DynamoDB client leaves `dynamodb_profile` unset and continues using the server's default credential chain. To read profiles from a different file, set `AWS_SHARED_CREDENTIALS_FILE` in the server environment.
+
+#### Available profile settings
+
+| Setting | Table | Applies to |
+| --- | --- | --- |
+| `s3_profile` | `[plugins.aws.immutable_store]` | S3 object storage |
+| `dynamodb_profile` | `[plugins.aws.immutable_store]` | Fragment index and state tables |
+| `dynamodb_profile` | `[plugins.aws.mutable_store]` | Mutable store table |
+| `dynamodb_profile` | `[plugins.aws.lock_store]` | Lock and causal lock tables |
+
+Setting `dynamodb_profile` in `[plugins.aws]` applies that profile to every DynamoDB store unless a store's own table overrides it.
+
+#### Credential resolution
+
+When a client has a profile setting, it uses only that profile's static keys from the shared credentials file. If the file is unreadable, the profile is missing, or either key is empty, the store fails to start instead of falling back to another identity.
+
+When a client has no profile setting, Lore tries these sources in order:
+
+1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+2. Container credentials (ECS and EKS Pod Identity).
+3. Web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`, as EKS IRSA sets them).
+4. The EC2 instance metadata service.
+5. Static keys from the shared credentials file for the profile `AWS_PROFILE` names (`default` when unset).
+
+Lore doesn't read `~/.aws/config` or resolve profiles through `role_arn`, SSO, or `credential_process`.
 
 ## Hook system config
 
