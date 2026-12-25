@@ -2301,6 +2301,16 @@ async fn commit_staged_revision(
         )
         .await?;
 
+        #[cfg(feature = "test-util")]
+        test_util::renumber_armed(
+            &repository,
+            &state_staged,
+            based_on,
+            &operation,
+            changes.as_type_slice::<NodeDelta>(),
+        )
+        .await?;
+
         state_staged
             .node_sweep_detached(&repository)
             .await
@@ -8091,12 +8101,18 @@ fn delta_push(delta: &mut BytesMut, node_id: NodeID, flags: u16) {
 
 /// Keeps in `delta` only the entries of the nodes `keeps` answers true for, in their order.
 fn delta_retain(delta: &mut BytesMut, keeps: impl Fn(NodeID) -> bool) {
+    delta_edit(delta, |entry| keeps(entry.node));
+}
+
+/// Edits the entries of `delta` in one pass, in their order: `edit` changes each in place and
+/// answers whether to keep it, and the entries kept close up over those dropped.
+fn delta_edit(delta: &mut BytesMut, mut edit: impl FnMut(&mut NodeDelta) -> bool) {
     let size = size_of::<NodeDelta>();
     let mut kept = 0;
     let mut start = 0;
-    while let Ok((entry, _)) = NodeDelta::read_from_prefix(&delta[start..]) {
-        if keeps(entry.node) {
-            delta.copy_within(start..start + size, kept);
+    while let Ok((mut entry, _)) = NodeDelta::read_from_prefix(&delta[start..]) {
+        if edit(&mut entry) {
+            delta[kept..kept + size].copy_from_slice(entry.as_bytes());
             kept += size;
         }
         start += size;
@@ -10319,4 +10335,247 @@ async fn freeze_node(
         .forward::<CommitError>("Failed deserializing state block")?;
     state.node_clear_own(&block, node_id, OwnFlags::Change);
     Ok(())
+}
+
+/// A test point in the commit of an instance's staged changes that renumbers the nodes a test
+/// armed, giving them other node IDs between the revision's first parent and the revision.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::LazyLock;
+
+    use bytes::BytesMut;
+    use lore_error_set::prelude::*;
+    use zerocopy::IntoBytes as _;
+
+    use super::BasedOn;
+    use super::CommitError;
+    use super::delta_edit;
+    use super::generate_delta_block;
+    use crate::change::FileAction;
+    use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
+    use crate::lore::RepositoryId;
+    use crate::node::NodeBlock;
+    use crate::node::NodeDelta;
+    use crate::node::NodeID;
+    use crate::node::ROOT_NODE;
+    use crate::repository::RepositoryContext;
+    use crate::state;
+    use crate::state::RenumberTo;
+    use crate::state::State;
+
+    /// Where an armed renumbering takes the node's new slot.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RenumberTarget {
+        /// A free slot of the block that holds the node.
+        SameBlock,
+        /// A free slot of the lowest block other than the node's that can give one up.
+        OtherBlock,
+        /// A free slot of a block the commit adds: the block an earlier renumbering of the same
+        /// commit added while it has room, else a new one.
+        FreshBlock,
+        /// A free slot of the block at this index.
+        Block(usize),
+        /// A free slot of the block the earlier renumbering at this index of the same commit left:
+        /// the slot it left, where nothing freed or took a slot in that block since and the block
+        /// held other nodes, as a block whose last node leaves starts over from its first slot.
+        /// Where that renumbering was left out, a slot of the block its node stands in.
+        BlockLeftBy(usize),
+    }
+
+    /// A node an armed commit renumbers: the one at `path` in the committed tree.
+    #[derive(Clone, Debug)]
+    pub struct Renumbering {
+        pub path: String,
+        pub to: RenumberTarget,
+    }
+
+    /// What an armed commit renumbered: the path, and the node's ID before and after, `None`
+    /// where the block the renumbering named could give up no slot.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Renumbered {
+        pub path: String,
+        pub from: NodeID,
+        pub to: Option<NodeID>,
+    }
+
+    /// The renumberings armed for the next commit of each repository.
+    static ARMED: LazyLock<parking_lot::Mutex<HashMap<RepositoryId, Vec<Renumbering>>>> =
+        LazyLock::new(Default::default);
+
+    /// What the last armed commit of each repository renumbered.
+    static DONE: LazyLock<parking_lot::Mutex<HashMap<RepositoryId, Vec<Renumbered>>>> =
+        LazyLock::new(Default::default);
+
+    /// Arms `renumberings` for the next commit of the staged changes of `repository`, which
+    /// renumbers them in order once it has woven the revision's history, leaving out each whose
+    /// block can give up no slot. Discards what [`take_renumbered`] would answer for `repository`.
+    /// Arm only a commit that leaves no change unstaged: the dirty marks a commit carries past it
+    /// name nodes by their IDs before it. A commit of a tree built on another revision than its
+    /// first parent, or through a provider that holds its State, refuses them. A commit that fails
+    /// before it has woven the revision's history leaves them armed for the next; one that has
+    /// woven it takes them, whether it renumbers them or fails. A link committed within its
+    /// parent's commit takes none of them.
+    pub fn arm_renumbering(repository: RepositoryId, renumberings: Vec<Renumbering>) {
+        ARMED.lock().insert(repository, renumberings);
+        DONE.lock().remove(&repository);
+    }
+
+    /// What the commit armed last for `repository` renumbered, taken: nothing until its renumbering
+    /// and the rewrite of its delta complete, and what it renumbered once they have, whether or
+    /// not it then stores the revision.
+    pub fn take_renumbered(repository: RepositoryId) -> Vec<Renumbered> {
+        DONE.lock().remove(&repository).unwrap_or_default()
+    }
+
+    /// Renumbers the nodes armed for `repository`'s commit of `staged`, then, where it moved one,
+    /// writes `delta`, the delta the commit recorded, again as the delta of `staged` with each
+    /// entry but a deletion naming its node's new ID. A deletion names the node's ID in the first
+    /// parent, which the renumbering doesn't change. Nothing where none is armed. A tree
+    /// [based on](BasedOn) another revision than its first parent records another delta than its
+    /// staged changes, so its commit refuses a renumbering, and so does a commit through
+    /// `operation` where its provider holds its State ([`InstanceReadOperationImpl::holds_state`]),
+    /// as the FUSE provider does, which goes on serving the node IDs it read before the renumbering.
+    ///
+    /// [`InstanceReadOperationImpl::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperationImpl::holds_state
+    pub(crate) async fn renumber_armed(
+        repository: &Arc<RepositoryContext>,
+        staged: &Arc<State>,
+        based_on: BasedOn,
+        operation: &InstanceWriteOperationImpl,
+        delta: &[NodeDelta],
+    ) -> Result<(), CommitError> {
+        let Some(renumberings) = ARMED.lock().remove(&repository.id) else {
+            return Ok(());
+        };
+        if based_on != BasedOn::FirstParent {
+            return Err(CommitError::internal(
+                "a renumbering is armed for a tree built on another revision",
+            ));
+        }
+        if operation.holds_state() {
+            return Err(CommitError::internal(
+                "a renumbering is armed for a commit through a provider that holds its State",
+            ));
+        }
+        let mut done: Vec<Renumbered> = Vec::with_capacity(renumberings.len());
+        let mut moved: HashMap<NodeID, NodeID> = HashMap::new();
+        let mut original: HashMap<NodeID, NodeID> = HashMap::new();
+        let mut fresh: Option<usize> = None;
+        for renumbering in renumberings {
+            let node = state::node_at_path(repository, staged, ROOT_NODE, &renumbering.path)
+                .await
+                .forward::<CommitError>("finding the node to renumber")?
+                .ok_or_else(|| {
+                    CommitError::internal(format!("no node to renumber at {}", renumbering.path))
+                })?;
+            let to = match renumbering.to {
+                RenumberTarget::SameBlock => {
+                    free_block(repository, staged, Some(NodeBlock::index(node))).await?
+                }
+                RenumberTarget::Block(index) => free_block(repository, staged, Some(index)).await?,
+                RenumberTarget::FreshBlock => Some(
+                    free_block(repository, staged, fresh)
+                        .await?
+                        .unwrap_or(RenumberTo::FreshBlock),
+                ),
+                RenumberTarget::OtherBlock => other_block(repository, staged, node)
+                    .await?
+                    .map(RenumberTo::Block),
+                RenumberTarget::BlockLeftBy(index) => {
+                    let left = done.get(index).ok_or_else(|| {
+                        CommitError::internal(format!("no renumbering at index {index}"))
+                    })?;
+                    free_block(repository, staged, Some(NodeBlock::index(left.from))).await?
+                }
+            };
+            let renumbered = match to {
+                Some(to) => Some(
+                    staged
+                        .node_renumber(repository, node, to)
+                        .await
+                        .forward::<CommitError>("renumbering a node")?,
+                ),
+                None => None,
+            };
+            if let Some(renumbered) = renumbered {
+                if to == Some(RenumberTo::FreshBlock) {
+                    fresh = Some(NodeBlock::index(renumbered));
+                }
+                let first = original.remove(&node).unwrap_or(node);
+                moved.insert(first, renumbered);
+                original.insert(renumbered, first);
+            }
+            done.push(Renumbered {
+                path: renumbering.path,
+                from: node,
+                to: renumbered,
+            });
+        }
+
+        if !moved.is_empty() {
+            let mut renumbered = BytesMut::from(delta.as_bytes());
+            delta_edit(&mut renumbered, |entry| {
+                if entry.action != FileAction::Delete as u16
+                    && let Some(&to) = moved.get(&entry.node)
+                {
+                    entry.node = to;
+                }
+                true
+            });
+            generate_delta_block(
+                repository.clone(),
+                staged.clone(),
+                renumbered.freeze(),
+                None,
+            )
+            .await?;
+        }
+        DONE.lock().insert(repository.id, done);
+        Ok(())
+    }
+
+    /// The lowest block of `state` but `node`'s that can give up a free slot. `None` where no
+    /// block can.
+    async fn other_block(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        node: NodeID,
+    ) -> Result<Option<usize>, CommitError> {
+        let own = NodeBlock::index(node);
+        for index in (0..state.block_count()).filter(|&index| index != own) {
+            if slot_free(repository, state, index).await? {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether block `index` of `state` can give up a free slot to a renumbered node.
+    async fn slot_free(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        index: usize,
+    ) -> Result<bool, CommitError> {
+        state
+            .renumber_slot_free(repository, index)
+            .await
+            .forward::<CommitError>("reading a block to renumber into")
+    }
+
+    /// A renumbering into block `index` of `state`, where one is given and it can give up a slot
+    /// ([`slot_free`]).
+    async fn free_block(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        index: Option<usize>,
+    ) -> Result<Option<RenumberTo>, CommitError> {
+        Ok(match index {
+            Some(index) if slot_free(repository, state, index).await? => {
+                Some(RenumberTo::Block(index))
+            }
+            _ => None,
+        })
+    }
 }

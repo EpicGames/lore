@@ -33,7 +33,9 @@
 //!   task with no other reference to the State. Under a shared claim (the C API's add, modify, move
 //!   and delete) writers run in parallel and no published slot is freed. Under an exclusive claim
 //!   (stage, commit, merge, reset, unstage, the scan, `lore dirty` and the other commands that
-//!   write a State) the slots of subtrees no other task references may be freed.
+//!   write a State) the slots of subtrees no other task references may be freed, and, with nothing
+//!   else running on the State, a node may be renumbered to another slot (`State::node_renumber`,
+//!   built only with `test-util`).
 //! - **Discard** (`node_discard_pending`): the C API delete's detach of a subtree its handle added,
 //!   which marks no parent, adding the subtree's root having marked it already.
 //!
@@ -66,7 +68,8 @@
 //! - **One chain.** A live node is in exactly one chain at every moment. No node is ever in two.
 //! - **Publishing.** A node is filled in whole while in flight, still `Discarded`; publishing
 //!   it clears the flag and prepends it in one section under its parent's and its own block write
-//!   locks, so nothing sees a node before it is whole.
+//!   locks, so nothing sees a node before it is whole. A renumbered node is published in its old
+//!   slot's place in the chain, in the section that frees the old slot.
 //! - **Slots.** No published slot is freed under a shared claim, nor on a served State but by a
 //!   sweep where the provider has paused its requests (Sweeps); its owner may release an in-flight
 //!   slot. A detached record keeps its `sibling`, so a reader that copied its predecessor walks on
@@ -76,10 +79,12 @@
 //!   State's reclaim count, making every older mark, lookup index entry and absence proof stale
 //!   (an exclusive discard empties the freed directory's chain log and logs a detach on its
 //!   parent's chain log when watched). Staging, under its exclusive claim, defers its discards to
-//!   its end, so its marks never meet one either.
+//!   its end, so its marks never meet one either. Renumbering frees the slot a node leaves as the
+//!   exclusive discard does, moving no reclaim count, so it runs only where no chain mark, listing
+//!   or copy of the node's ID outlives it.
 //! - **Order in a chain.** Adds and attaches prepend. Reattaching a node, and moving it to
 //!   another directory, re-prepend it; renaming it in place (`node_rename`, or `node_move` within
-//!   its directory) keeps its position. A search for a name added since a mark
+//!   its directory) and renumbering it keep its position. A search for a name added since a mark
 //!   (`find_subnode_added_since`) takes a [`ChainMark`](crate::state::ChainMark): the directory's
 //!   head and change count, read together where its listing began, with the directory's block held
 //!   so the count cannot restart under the mark. The search walks from the head to the mark's head,
@@ -103,15 +108,18 @@
 //!   out, or renaming it to another name hash, counts
 //!   [`REATTACH_CHANGES`](crate::state::REATTACH_CHANGES), and respelling it in place counts 0.
 //!   Respelling through a reattach re-prepends: detaching counts a move and prepending 1. A
-//!   replaced holder's detach counts a move across directories and 0 within one. A discard's detach
-//!   of its root (`node_discard_fused`, `node_discard_free`) counts nothing, though where its
-//!   parent has a chain log it appends a detach patch so indexed lookups drop the root; a build's
-//!   private add and abandoning a build count and log nothing. Counts belong to the slot and
-//!   survive freeing and taking it again. A count is a `u32` per directory, kept in memory per
-//!   block and restarting when the block loads again, so every comparison carries the block's `Arc`
-//!   and compares it by pointer. A false "unchanged" needs the count to come back to the same
-//!   value, 65,536 moves out within one comparison window: accepted. Counts are stored with Release
-//!   and loaded with Acquire, since some readers load them without the block lock.
+//!   replaced holder's detach counts a move across directories and 0 within one. Renumbering a
+//!   node counts a move out of its old slot and 1 for its new one, though the new slot takes the
+//!   old one's place in the chain, and skips the directory's log forward, as a patch would put the
+//!   new slot at the head. A discard's detach of its root (`node_discard_fused`,
+//!   `node_discard_free`) counts nothing, though where its parent has a chain log it appends a
+//!   detach patch so indexed lookups drop the root; a build's private add and abandoning a build
+//!   count and log nothing. Counts belong to the slot and survive freeing and taking it again. A
+//!   count is a `u32` per directory, kept in memory per block and restarting when the block loads
+//!   again, so every comparison carries the block's `Arc` and compares it by pointer. A false
+//!   "unchanged" needs the count to come back to the same value, 65,536 moves out within one
+//!   comparison window: accepted. Counts are stored with Release and loaded with Acquire, since
+//!   some readers load them without the block lock.
 //! - **Walks.** A walk whose head and count were read together, and whose count is unchanged at
 //!   its end, has a valid answer. A caller walking a parent it reads anyway takes the parent's
 //!   record from the walk (`with_parent`, `with_parent_in`). A caller holding a record read earlier
@@ -201,7 +209,8 @@
 //!   - A block that frees a slot while full stays registered until a save threads it onto the
 //!     unused chain. The save threads such blocks right behind the chain's head, under the
 //!     unused-slot permit, never in front of it: a full head behind another block would be threaded
-//!     a second time and close a cycle.
+//!     a second time and close a cycle. A renumbering that puts a new block in front of a head with
+//!     room takes the head's mark first, so no marked block stands behind another.
 //!   - A save repacks a block's name table where a name was appended to it, skipping only free
 //!     slots, so detached and in-flight records keep their names.
 //!   - Every path that turns a block dirty marks the State on that transition and registers the
@@ -372,6 +381,8 @@ pub(in crate::state) mod locks;
 pub(in crate::state) mod mark;
 pub(in crate::state) mod pending;
 pub(in crate::state) mod relocate;
+#[cfg(feature = "test-util")]
+pub(in crate::state) mod renumber;
 pub(in crate::state) mod rewrite;
 pub(in crate::state) mod slots;
 pub(in crate::state) mod sweep;

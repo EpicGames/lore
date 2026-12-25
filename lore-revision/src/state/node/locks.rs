@@ -215,6 +215,21 @@ impl<'a> BlockLocks<'a> {
         self.note(directory, weight, PatchKind::Detached, name_hash, node_id);
     }
 
+    /// For a change no patch describes, adds `weight` to `directory`'s chain change count and
+    /// skips its log forward, so every listing and lookup index entry of the directory answers
+    /// stale.
+    #[cfg(feature = "test-util")]
+    pub(in crate::state) fn note_unlogged(&mut self, directory: NodeID, weight: u32) {
+        let index = Node::index(directory);
+        let Some(held) = self.entry(directory) else {
+            return;
+        };
+        held.writer.note_chain_changes(index, weight);
+        if let Some(log) = held.writer.chain_log_mut(index) {
+            log.skip(PatchKind::Detached);
+        }
+    }
+
     /// Counts a rename in place under `directory` that kept the name hash.
     pub(in crate::state) fn note_respell(&mut self, directory: NodeID) {
         if let Some(held) = self.entry(directory)

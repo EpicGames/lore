@@ -47,6 +47,7 @@ mod lookup_index;
 mod namespace;
 mod pending;
 mod relocate;
+mod renumber;
 mod reparent;
 mod repository_tests;
 mod save;
@@ -289,6 +290,138 @@ async fn record(state: &State, repository: &Arc<RepositoryContext>, node: NodeID
         .node(repository.clone(), node)
         .await
         .expect("the node reads")
+}
+
+/// Runs two slow misses on `dir` so it crosses the second-slow-scan gate and builds its index.
+pub(crate) async fn trigger_index(state: &State, repository: &Arc<RepositoryContext>, dir: NodeID) {
+    for _ in 0..2 {
+        assert!(
+            state
+                .find_subnode(
+                    repository.clone(),
+                    dir,
+                    hash::hash_string("__trigger_absent__.txt")
+                )
+                .await
+                .is_err()
+        );
+    }
+}
+
+/// The children of `parent`, head first, read from the records. Panics on a chain that cycles.
+pub(crate) async fn chain(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    parent: NodeID,
+) -> Vec<NodeID> {
+    let mut cycle = SiblingCycleGuard::new(parent);
+    let mut children = Vec::new();
+    let mut next = record(state, repository, parent).await.child();
+    while let Some(child) = next {
+        assert!(cycle.observe(child).is_ok(), "the chain of {parent} cycles");
+        children.push(child);
+        next = record(state, repository, child).await.sibling();
+    }
+    children
+}
+
+/// The chain change count of directory `dir`.
+pub(crate) async fn changes(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    dir: NodeID,
+) -> u32 {
+    state
+        .block(repository.clone(), NodeBlock::index(dir))
+        .await
+        .expect("the directory's block")
+        .chain_changes(Node::index(dir))
+}
+
+/// The name of `node`.
+pub(crate) async fn name(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    node: NodeID,
+) -> String {
+    state
+        .node_name_clone(repository.clone(), node)
+        .await
+        .expect("the node's name")
+}
+
+/// Grows the name table of `node`'s block until it holds `room` bytes fewer than
+/// [`NODE_NAME_MAX_SIZE`].
+pub(crate) async fn fill_name_table(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    node: NodeID,
+    room: usize,
+) {
+    let block = state
+        .block_with_nametable(repository.clone(), NodeBlock::index(node))
+        .await
+        .expect("the node's block");
+    let mut writer = block.write_for_tests();
+    let filler = "f".repeat(1000);
+    let (offset, stored) = writer.node_name_store("f", 0, 0).expect("a name stores");
+    let mut length = (offset + stored) as usize;
+    while length + filler.len() + room <= NODE_NAME_MAX_SIZE {
+        let (offset, stored) = writer
+            .node_name_store(&filler, 0, 0)
+            .expect("a name stores");
+        length = (offset + stored) as usize;
+    }
+    let last = NODE_NAME_MAX_SIZE - room - length;
+    if last > 0 {
+        writer
+            .node_name_store(&"f".repeat(last), 0, 0)
+            .expect("the last name stores");
+    }
+}
+
+/// The blocks the tree's unused chain reaches, in chain order, asserting none twice.
+pub(crate) async fn unused_chain(state: &State, repository: &Arc<RepositoryContext>) -> Vec<usize> {
+    let tree = state.tree(repository.clone()).await.expect("the tree");
+    let mut chain = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut at = tree.block_unused_first;
+    while (at as usize) < tree.block_count as usize {
+        assert!(
+            seen.insert(at),
+            "block {at} is on the unused chain twice, after {chain:?}"
+        );
+        chain.push(at as usize);
+        let block = state
+            .block(repository.clone(), at as usize)
+            .await
+            .expect("the block");
+        at = block.read().node_block().block_unused_next;
+    }
+    chain
+}
+
+/// The slots on block `index`'s free list, which holds as many as the block's count of unused
+/// slots.
+pub(crate) async fn free_list_slots(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    index: usize,
+) -> std::collections::BTreeSet<usize> {
+    let block = state
+        .block(repository.clone(), index)
+        .await
+        .expect("the block");
+    let reader = block.read();
+    let data = reader.node_block();
+    let free: std::collections::BTreeSet<usize> = data.free_list().collect();
+    assert_eq!(
+        free.len(),
+        data.node_unused_count as usize,
+        "the free list of block {index} doesn't hold the slots it counts: it holds a slot twice, or \
+         stops before its end"
+    );
+    free
 }
 
 /// A sibling chain that leaves a block and comes back to it holds the block once, so its
@@ -4443,10 +4576,7 @@ async fn an_attach_whose_absence_turns_out_held_hands_its_slot_back() {
         .block(repository.clone(), NodeBlock::index(taken))
         .await
         .expect("the block slots come from");
-    let free = || {
-        let reader = slots.read();
-        BLOCK_NODE_COUNT - reader.node_count() + reader.raw().node_unused_count as usize
-    };
+    let free = || slots.read().node_block().free_slots();
     let before = free();
 
     assert_eq!(attach().await, AttachOutcome::Exists(taken));

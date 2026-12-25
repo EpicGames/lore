@@ -42,6 +42,7 @@ use lore_revision::state::node_discard_walk;
 use lore_revision::state::step_counting;
 use lore_storage::hash::hash_string;
 
+use super::trigger_index;
 use crate::helper::in_memory;
 use crate::helper::in_memory::add;
 use crate::helper::in_memory::branch_id;
@@ -62,22 +63,6 @@ where
             test(in_memory::repository(immutable, mutable)).await;
         })
         .await;
-}
-
-/// Runs two slow misses on `dir` so it crosses the second-slow-scan gate and builds its index.
-async fn trigger_index(state: &State, repository: &Arc<RepositoryContext>, dir: NodeID) {
-    for _ in 0..2 {
-        assert!(
-            state
-                .find_subnode(
-                    repository.clone(),
-                    dir,
-                    hash_string("__trigger_absent__.txt")
-                )
-                .await
-                .is_err()
-        );
-    }
 }
 
 #[tokio::test]

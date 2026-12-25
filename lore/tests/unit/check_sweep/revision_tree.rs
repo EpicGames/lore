@@ -373,9 +373,7 @@ async fn free_slots(handle: LoreRevisionTree) -> usize {
             .block(repository.clone(), index)
             .await
             .expect("the block");
-        let reader = block.read();
-        let data = reader.node_block();
-        free += data.node_unused_count as usize + BLOCK_NODE_COUNT - data.node_count as usize;
+        free += block.read().node_block().free_slots();
     }
     free
 }

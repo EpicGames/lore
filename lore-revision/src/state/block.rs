@@ -970,6 +970,13 @@ impl ReadBoxFromImmutable for NodeBlockData {}
 block_payload_on_tree_heap!(NodeBlockData, ZeroHeapAlloc, CloneHeapAlloc);
 
 impl NodeBlockData {
+    /// How many slots the block can still give: those on its free list and those past its node
+    /// count.
+    #[cfg(feature = "test-util")]
+    pub fn free_slots(&self) -> usize {
+        BLOCK_NODE_COUNT.saturating_sub(self.node_count as usize) + self.node_unused_count as usize
+    }
+
     /// The slots on the free list, from its head along each slot's sibling link. The walk takes
     /// at most the stored unused count and at most [`BLOCK_NODE_COUNT`] steps, the most a list of
     /// distinct slots holds, and ends at a link that leaves the block, such as [`INVALID_NODE`]. A

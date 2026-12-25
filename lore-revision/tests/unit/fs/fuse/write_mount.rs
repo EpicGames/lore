@@ -55,6 +55,7 @@ use crate::fs::fuse::fuse_fixture;
 use crate::fs::fuse::fuse_test_util;
 use crate::fs::fuse::holding_store;
 use crate::fs::fuse::staged_state;
+use crate::helper::in_place;
 
 mod needs_fuse;
 
@@ -27233,4 +27234,54 @@ async fn renaming_the_last_local_file_out_of_a_hidden_directory_keeps_it_listed(
             assert!(lists(&fs, a, "d").await, "a/d still holds a local change");
         })
         .await;
+}
+
+/// A commit through a provider that holds its State, armed to renumber a node, is refused as
+/// internal, since the provider would go on serving the node IDs it read: it renumbers nothing and
+/// takes the renumbering, so the same commit then stores the revision with the node at its ID.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_through_a_provider_holding_its_state_refuses_an_armed_renumbering() {
+    use lore_revision::commit::test_util::RenumberTarget;
+    use lore_revision::commit::test_util::Renumbering;
+    use lore_revision::commit::test_util::arm_renumbering;
+    use lore_revision::commit::test_util::take_renumbered;
+
+    let instance = Instance::new(&[("dir/a.txt", b"alpha"), ("dir/b.txt", b"beta")]).await;
+    in_place(
+        LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async {
+            let fs = provider(&instance).await;
+            let dir = lookup(&fs, ROOT_INO, "dir").await.expect("dir");
+            create_with(&fs, dir, "c.txt", b"gamma").await;
+            let node = node_at(&instance, &fs, "dir/a.txt").await;
+            stage_through(&instance, &fs).await.expect("stage");
+            let token =
+                lore_revision::repository::RepositoryWriteToken::acquire(&instance.fixture.path)
+                    .await;
+            arm_renumbering(
+                instance.fixture.repository.id,
+                vec![Renumbering {
+                    path: "dir/a.txt".into(),
+                    to: RenumberTarget::FreshBlock,
+                }],
+            );
+
+            let refused = try_commit_staged_holding(&instance, &fs, &token).await;
+
+            assert!(
+                refused.as_ref().is_err_and(|error| error.is_internal()),
+                "{refused:?}"
+            );
+            assert!(take_renumbered(instance.fixture.repository.id).is_empty());
+            let revision = try_commit_staged_holding(&instance, &fs, &token)
+                .await
+                .expect("the commit unarmed");
+            assert_eq!(
+                revision_content(&instance, revision, "dir/c.txt").await,
+                Some(b"gamma".to_vec())
+            );
+            let stored = provider_at(&instance, revision).await;
+            assert_eq!(node_at(&instance, &stored, "dir/a.txt").await, node);
+        }),
+    )
+    .await;
 }

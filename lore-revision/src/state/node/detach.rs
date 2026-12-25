@@ -32,9 +32,10 @@ use crate::state::node::hooks::log;
 
 /// A directory's chain as a caller read it before walking its children: the directory, the block
 /// its chain change count was read from, and the count. A detach given it
-/// ([`Detach::IfUnchanged`]) goes ahead only where the chain took no change since. Every prepend,
-/// removal and reattach of the directory's chain counts under its block's write lock, which the
-/// detach holds when it compares; the block must be the one the count came from, as a block
+/// ([`Detach::IfUnchanged`]) goes ahead only where the chain counted no change since. Every
+/// prepend, removal and reattach of the directory's chain but those the clause Counts and logs
+/// exempts, an exclusive discard's detach among them, counts under its block's write lock, which
+/// the detach holds when it compares; the block must be the one the count came from, as a block
 /// loaded again counts from zero. Holding the block keeps it from being dropped meanwhile.
 #[derive(Clone)]
 pub struct IfUnchanged {
@@ -69,7 +70,7 @@ impl IfUnchanged {
         )
     }
 
-    /// The weighted changes the directory's chain took since this was read (1 for a prepend or
+    /// The weighted changes the directory's chain counted since this was read (1 for a prepend or
     /// a removal, [`REATTACH_CHANGES`](crate::state::REATTACH_CHANGES) for a reattach out of or
     /// within it), wrapping.
     pub fn changes_since(&self) -> u32 {
@@ -83,9 +84,9 @@ impl IfUnchanged {
         self.directory
     }
 
-    /// Whether `directory`'s chain, held in `block`, took no change since this was read.
+    /// Whether `directory`'s chain, held in `block`, counted no change since this was read.
     #[inline]
-    fn holds(&self, block: &Arc<NodeBlock>, directory: NodeID) -> bool {
+    pub(in crate::state) fn holds(&self, block: &Arc<NodeBlock>, directory: NodeID) -> bool {
         self.directory == directory
             && Arc::ptr_eq(&self.block, block)
             && block.chain_changes(Node::index(directory)) == self.count
@@ -123,7 +124,7 @@ pub enum Detach<'a> {
     IfClean,
     /// Only where the node has no child.
     IfEmpty,
-    /// Only where the directory's chain took no change since it was read, as RMDIR's emptiness
+    /// Only where the directory's chain counted no change since it was read, as RMDIR's emptiness
     /// check read it, so a create or a swap attaching below meanwhile refuses it.
     IfUnchanged(&'a IfUnchanged),
 }

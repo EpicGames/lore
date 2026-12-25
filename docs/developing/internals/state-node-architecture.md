@@ -234,6 +234,7 @@ A race shows only in rare interleavings, and a broken tree raises no error, so c
 - `lore-revision/src/state/node/mark.rs` and `clear.rs` — flagging, clearing and settling.
 - `lore-revision/src/state/node/discard.rs`, `pending.rs` and `slots.rs` — freeing, the pending queue and slot allocation.
 - `lore-revision/src/state/node/sweep.rs` — sweeping detached slots, unserved and served.
+- `lore-revision/src/state/node/renumber.rs` — moving a node to another slot, which gives it another node ID, for tests; compiled only with lore-revision's `test-util` feature.
 - `lore-revision/src/state/node/hooks.rs` and `hooks/log.rs` — scheduling points and the log.
 - `lore-revision/src/fs/fuse/listing.rs` — the VFS listing that replays chain logs and shows names absent, in the provider for Linux.
 - `lore-revision/examples/state_stress/` — the stress harness: the deterministic and chaos schedulers, the log's collector, the model, the invariants and the mixes of operations.

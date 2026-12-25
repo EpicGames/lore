@@ -177,15 +177,20 @@ impl State {
                 return Ok(Some(node_id));
             }
 
-            let (idx, block) = self.allocate_fresh_block()?;
-            let node_id = self.try_grab_in(&block, idx).ok_or_else(|| {
-                StateError::internal(
-                    "grab_node_unused returned INVALID on a freshly-allocated block",
-                )
-            })?;
-            self.push_unused_block_list(idx, &block);
-            return Ok(Some(node_id));
+            return self.grab_in_fresh_block().map(Some);
         }
+    }
+
+    /// Takes the first free slot of a new block and puts the block at the head of the unused chain.
+    /// The caller holds the allocation permit, and the chain's head, if any, is a block with room
+    /// that carries no mark of a slot freed while it was full (`take_first_unused_node`).
+    pub(in crate::state) fn grab_in_fresh_block(&self) -> Result<NodeID, StateError> {
+        let (idx, block) = self.allocate_fresh_block()?;
+        let node_id = self.try_grab_in(&block, idx).ok_or_else(|| {
+            StateError::internal("grab_node_unused returned INVALID on a freshly-allocated block")
+        })?;
+        self.push_unused_block_list(idx, &block);
+        Ok(node_id)
     }
 
     /// Whether an attach is sure to take its slot without reading the store, as on a State

@@ -6,7 +6,6 @@
 //! the State's dirty mark, set with every registration and clear once a save wrote everything
 //! registered.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use lore_base::types::Hash;
@@ -22,28 +21,9 @@ use super::add;
 use super::directory;
 use super::file;
 use super::fill;
+use super::unused_chain;
 use super::with_repository;
 use super::with_state;
-
-/// The blocks the tree's unused chain reaches, in chain order, asserting none twice.
-async fn unused_chain(state: &State, repository: &Arc<RepositoryContext>) -> Vec<usize> {
-    let mut chain = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut at = state.unused_head();
-    while (at as usize) < state.block_count() {
-        assert!(
-            seen.insert(at),
-            "block {at} is on the unused chain twice, after {chain:?}"
-        );
-        chain.push(at as usize);
-        let block = state
-            .block(repository.clone(), at as usize)
-            .await
-            .expect("the block");
-        at = block.read().node_block().block_unused_next;
-    }
-    chain
-}
 
 /// Saves `state`, checking that the unused chain it stored is the one it holds: a block threaded
 /// after its image would be on the live chain alone. Answers the signature.
@@ -56,10 +36,6 @@ async fn save(state: &Arc<State>, repository: &Arc<RepositoryContext>) -> Hash {
     let stored = State::deserialize(repository.clone(), signature)
         .await
         .expect("the State loads");
-    stored
-        .tree(repository.clone())
-        .await
-        .expect("the stored tree loads");
     assert_eq!(
         unused_chain(&stored, repository).await,
         unused_chain(state, repository).await,

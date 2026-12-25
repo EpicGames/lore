@@ -5,7 +5,6 @@
 //! marks and absences stale.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use lore_revision::node::*;
@@ -22,30 +21,10 @@ use super::add;
 use super::counted_steps;
 use super::directory;
 use super::file;
+use super::free_list_slots;
 use super::record;
 use super::reload;
 use super::with_state;
-
-/// The slots on block `index`'s free list.
-async fn free_slots(
-    state: &State,
-    repository: &Arc<RepositoryContext>,
-    index: usize,
-) -> BTreeSet<usize> {
-    let block = state
-        .block(repository.clone(), index)
-        .await
-        .expect("the block");
-    let reader = block.read();
-    let data = reader.node_block();
-    let mut free = BTreeSet::new();
-    let mut at = data.node_unused as usize;
-    for _ in 0..data.node_unused_count {
-        assert!(free.insert(at), "slot {at} is on the free list twice");
-        at = data.node[at].sibling as usize;
-    }
-    free
-}
 
 /// Whether `node`'s slot holds no node: on its block's free list, or past its node count, as a
 /// block whose every slot is freed resets.
@@ -57,7 +36,7 @@ async fn is_free(state: &State, repository: &Arc<RepositoryContext>, node: NodeI
         .read()
         .node_count();
     Node::index(node) >= node_count
-        || free_slots(state, repository, NodeBlock::index(node))
+        || free_list_slots(state, repository, NodeBlock::index(node))
             .await
             .contains(&Node::index(node))
 }
@@ -270,7 +249,8 @@ async fn a_sweep_frees_a_pending_subtree_once() {
         let counts = sweep(&state, &repository).await;
 
         assert_eq!((counts.file_count, counts.directory_count), (2, 1));
-        // `free_slots` fails on a slot listed twice.
+        // Every slot of block 0 but the root's is free, so the block resets: `is_free` finds `p`
+        // past its node count and doesn't call `free_list_slots`.
         assert!(is_free(&state, &repository, p).await);
         // A slot taken again stays taken: the sweep drained the queue, so no later drain frees it.
         let reused = add(
@@ -319,7 +299,7 @@ async fn a_sweep_ends_a_chain_at_a_freed_slot() {
         }
         state.block_modified_for_tests(block.clone(), 0);
         assert_eq!(record(&state, &repository, d).await.child, f2);
-        let before = free_slots(&state, &repository, 0).await;
+        let before = free_list_slots(&state, &repository, 0).await;
         state.mark_served();
         let asked = RefCell::new(Vec::new());
 
@@ -342,7 +322,7 @@ async fn a_sweep_ends_a_chain_at_a_freed_slot() {
             [d],
             "no walk takes the freed slot or starts at a free one"
         );
-        let after = free_slots(&state, &repository, 0).await;
+        let after = free_list_slots(&state, &repository, 0).await;
         let mut expected = before;
         expected.insert(Node::index(d));
         assert_eq!(after, expected);

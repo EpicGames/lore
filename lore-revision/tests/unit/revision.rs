@@ -40,6 +40,7 @@ mod merge_base;
 mod merge_local_work;
 mod moved_out;
 mod remote_comparison;
+mod renumbered_commit;
 mod replaced_mounts;
 mod resolve;
 mod specifier_tests;

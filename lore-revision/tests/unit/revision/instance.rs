@@ -27,9 +27,12 @@ use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::Node;
+use lore_revision::node::NodeFileMetadata;
+use lore_revision::node::NodeFileMetadataBlock;
 use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
+use lore_revision::node::node_to_file_metadata;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository;
 use lore_revision::repository::BranchSwitchOptions;
@@ -501,4 +504,45 @@ pub(super) async fn try_cherry_pick(
         },
     )
     .await
+}
+
+/// The revision and the node in it that the first-parent history of the file at `path` names, in
+/// the tree of `revision`.
+pub(super) async fn first_parent_history(
+    instance: &Instance,
+    revision: Hash,
+    path: &str,
+) -> (Hash, NodeID) {
+    let state = revision_state(instance, revision).await;
+    let node = state
+        .find_node_link(instance.repository.clone(), path)
+        .await
+        .expect("Failed to find the file")
+        .node;
+    let metadata_node = node_to_file_metadata(node);
+    let block = state
+        .block_file_metadata(
+            instance.repository.clone(),
+            NodeFileMetadataBlock::index(metadata_node),
+        )
+        .await
+        .expect("Failed to read the file metadata");
+    let history = block.node(NodeFileMetadata::index(metadata_node));
+    (history.revision[0], history.node[0])
+}
+
+/// Runs `command` under the offline global arguments `flags` sets, as a command given those flags
+/// runs.
+pub(super) async fn with_flags<T>(
+    flags: impl FnOnce(&mut LoreGlobalArgs),
+    command: impl Future<Output = T>,
+) -> T {
+    let mut globals = LoreGlobalArgs::default().set_offline();
+    flags(&mut globals);
+    let execution = Arc::new(ExecutionContext::new_client(
+        globals,
+        EventDispatcher::no_dispatch(),
+    ));
+    execution.set_user_id("operator@example.com").await;
+    LORE_CONTEXT.scope(execution, command).await
 }

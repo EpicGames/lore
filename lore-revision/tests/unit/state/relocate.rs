@@ -21,38 +21,15 @@ use lore_storage::hash::hash_string;
 
 use super::InMemoryMarker;
 use super::add;
+use super::chain;
+use super::changes;
 use super::directory;
 use super::file;
+use super::fill_name_table;
+use super::name;
 use super::record;
 use super::with_repository;
 use super::with_state;
-
-/// The children of `parent`, head first, read from the records.
-async fn chain(state: &State, repository: &Arc<RepositoryContext>, parent: NodeID) -> Vec<NodeID> {
-    let mut children = Vec::new();
-    let mut next = record(state, repository, parent).await.child();
-    while let Some(child) = next {
-        children.push(child);
-        next = record(state, repository, child).await.sibling();
-    }
-    children
-}
-
-/// The chain change count of directory `dir`.
-async fn changes(state: &State, repository: &Arc<RepositoryContext>, dir: NodeID) -> u32 {
-    state
-        .block(repository.clone(), NodeBlock::index(dir))
-        .await
-        .expect("the directory's block")
-        .chain_changes(Node::index(dir))
-}
-
-async fn name(state: &State, repository: &Arc<RepositoryContext>, node: NodeID) -> String {
-    state
-        .node_name_clone(repository.clone(), node)
-        .await
-        .expect("the node's name")
-}
 
 /// A move to another parent takes the node out of its chain and prepends it to the new one,
 /// renamed, with its own flags, in one critical section: the old parent's count moves by the
@@ -1276,36 +1253,6 @@ async fn a_staged_move_notes_a_tracked_node_moved_into_an_added_directory() {
         );
     })
     .await;
-}
-
-/// Grows the name table of `node`'s block until it holds `room` bytes fewer than
-/// [`NODE_NAME_MAX_SIZE`].
-async fn fill_name_table(
-    state: &State,
-    repository: &Arc<RepositoryContext>,
-    node: NodeID,
-    room: usize,
-) {
-    let block = state
-        .block_with_nametable(repository.clone(), NodeBlock::index(node))
-        .await
-        .expect("the node's block");
-    let mut writer = block.write_for_tests();
-    let filler = "f".repeat(1000);
-    let (offset, stored) = writer.node_name_store("f", 0, 0).expect("a name stores");
-    let mut length = (offset + stored) as usize;
-    while length + filler.len() + room <= NODE_NAME_MAX_SIZE {
-        let (offset, stored) = writer
-            .node_name_store(&filler, 0, 0)
-            .expect("a name stores");
-        length = (offset + stored) as usize;
-    }
-    let last = NODE_NAME_MAX_SIZE - room - length;
-    if last > 0 {
-        writer
-            .node_name_store(&"f".repeat(last), 0, 0)
-            .expect("the last name stores");
-    }
 }
 
 /// Stores `node`'s name again as the last of its block's name table, and points the node at it.

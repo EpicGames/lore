@@ -106,6 +106,8 @@ pub use node::relocate::MovesPermit;
 pub use node::relocate::NameChange;
 pub use node::relocate::ReattachCheck;
 pub use node::relocate::Reattached;
+#[cfg(feature = "test-util")]
+pub use node::renumber::RenumberTo;
 pub use node::rewrite::Content;
 pub use node::rewrite::LevelMark;
 pub use node::rewrite::Rewrite;
@@ -2980,12 +2982,12 @@ impl State {
     /// until then, onto the tree's unused chain right behind its head, under the unused permit,
     /// so no retire or push moves the head meanwhile, and none is written over.
     ///
-    /// The head never moves for it: grabs take only the head's slots, so a block behind the head
-    /// never fills, and a full head never ends up behind another block, where no grab retires it
-    /// and the slot it later frees would thread it a second time, a cycle. A grab filling the
-    /// head meanwhile is the usual case: the next grab retires it onto the blocks threaded
-    /// behind it. Where the chain is empty the blocks threaded make it, its head set under the
-    /// permit, which a grab finding no head waits for.
+    /// The head never moves for it: no block but the head gives up its last free slot, so a block
+    /// behind the head never fills, and a full head never ends up behind another block, where no
+    /// grab retires it and the slot it later frees would thread it a second time, a cycle. A grab
+    /// filling the head meanwhile is the usual case: the next grab retires it onto the blocks
+    /// threaded behind it. Where the chain is empty the blocks threaded make it, its head set
+    /// under the permit, which a grab finding no head waits for.
     ///
     /// Not threaded: the head, full when it freed its slot (it would follow itself), and a marked
     /// block full again, its slot taken back while it was the head before a grab retired it. A

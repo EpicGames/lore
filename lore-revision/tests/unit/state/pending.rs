@@ -20,6 +20,7 @@ use super::add;
 use super::directory;
 use super::file;
 use super::fill;
+use super::free_list_slots;
 use super::link;
 use super::null_repository;
 use super::record;
@@ -38,20 +39,6 @@ async fn added(
         .node_add_staged(repository.clone(), parent, node, name)
         .await
         .expect("a staged add succeeds")
-}
-
-/// The slots on block 0's free list.
-async fn free_slots(state: &State, repository: &Arc<RepositoryContext>) -> BTreeSet<usize> {
-    let block = state.block(repository.clone(), 0).await.expect("block 0");
-    let reader = block.read();
-    let data = reader.node_block();
-    let mut free = BTreeSet::new();
-    let mut at = data.node_unused as usize;
-    for _ in 0..data.node_unused_count {
-        free.insert(at);
-        at = data.node[at].sibling as usize;
-    }
-    free
 }
 
 const DELETED: Mark = Mark::staged_and_dirty(NodeFlags::StagedDelete, NodeFlags::DirtyDelete);
@@ -106,7 +93,7 @@ async fn a_staged_add_refuses_a_parent_staged_for_deletion_or_discarded() {
             .await
             .expect("the delete's detach")
             .expect("n stands where it was found");
-        let before = free_slots(&state, &repository).await;
+        let before = free_list_slots(&state, &repository, 0).await;
 
         let staged = state
             .node_add_staged(repository.clone(), t, file("x"), "x")
@@ -118,7 +105,7 @@ async fn a_staged_add_refuses_a_parent_staged_for_deletion_or_discarded() {
             .await
             .expect_err("refused under a discarded parent");
         assert!(discarded.is_node_not_found(), "{discarded}");
-        assert_eq!(free_slots(&state, &repository).await, before);
+        assert_eq!(free_list_slots(&state, &repository, 0).await, before);
     })
     .await;
 }
@@ -218,7 +205,7 @@ async fn a_pending_discard_keeps_its_subtree_until_the_drain_frees_it() {
             "and a directory its chain"
         );
         assert!(
-            free_slots(&state, &repository).await.is_empty(),
+            free_list_slots(&state, &repository, 0).await.is_empty(),
             "nothing is freed yet"
         );
 
@@ -229,13 +216,13 @@ async fn a_pending_discard_keeps_its_subtree_until_the_drain_frees_it() {
 
         assert_eq!((counts.file_count, counts.directory_count), (2, 2));
         let freed: BTreeSet<usize> = [n, c, m, e].into_iter().map(Node::index).collect();
-        assert_eq!(free_slots(&state, &repository).await, freed);
+        assert_eq!(free_list_slots(&state, &repository, 0).await, freed);
         let again = state
             .node_free_pending(&repository)
             .await
             .expect("a second drain");
         assert_eq!((again.file_count, again.directory_count), (0, 0));
-        assert_eq!(free_slots(&state, &repository).await, freed);
+        assert_eq!(free_list_slots(&state, &repository, 0).await, freed);
     })
     .await;
 }
@@ -638,7 +625,7 @@ async fn a_pending_discard_and_its_drain_fail_at_a_misparented_child() {
         let e = added(&state, &repository, m, file("e"), "e").await;
         let block = state.block(repository.clone(), 0).await.expect("block 0");
         state.node_edit_for_tests(&block, e, |node| node.parent = ROOT_NODE);
-        let before = free_slots(&state, &repository).await;
+        let before = free_list_slots(&state, &repository, 0).await;
 
         let marked = state
             .node_discard_pending(
@@ -660,7 +647,7 @@ async fn a_pending_discard_and_its_drain_fail_at_a_misparented_child() {
         let drained = state.node_free_pending(&repository).await;
         assert!(drained.is_err(), "the drain meets the broken chain too");
         assert_eq!(
-            free_slots(&state, &repository).await,
+            free_list_slots(&state, &repository, 0).await,
             before,
             "and frees nothing"
         );
@@ -751,7 +738,7 @@ async fn a_drain_meeting_a_later_block_first_frees_each_root() {
             .expect("the drain");
 
         assert_eq!((counts.file_count, counts.directory_count), (2, 2));
-        let free = free_slots(&state, &repository).await;
+        let free = free_list_slots(&state, &repository, 0).await;
         for node in [early, early_child] {
             assert!(
                 free.contains(&Node::index(node)),
@@ -868,7 +855,7 @@ fn a_drain_whose_chain_leads_back_to_its_root_fails_and_keeps_it() {
                 .await
                 .expect("the discard")
                 .expect("n stands where it was found");
-            let before = free_slots(&state, &repository).await;
+            let before = free_list_slots(&state, &repository, 0).await;
             let sibling = record(&state, &repository, c).await.sibling;
             let block = state.block(repository.clone(), 0).await.expect("block 0");
             state.node_edit_for_tests(&block, c, |node| node.sibling = n);
@@ -907,7 +894,7 @@ fn a_drain_whose_chain_leads_back_to_its_root_fails_and_keeps_it() {
     );
     runtime().block_on(LORE_CONTEXT.scope(setup_test_execution(), async {
         assert_eq!(
-            free_slots(&state, &repository).await,
+            free_list_slots(&state, &repository, 0).await,
             before,
             "the drain frees nothing"
         );

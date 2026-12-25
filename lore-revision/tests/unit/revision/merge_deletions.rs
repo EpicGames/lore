@@ -9,23 +9,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::change;
 use lore_revision::change::FileAction;
-use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreArray;
-use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::node::Node;
-use lore_revision::node::NodeFileMetadata;
-use lore_revision::node::NodeFileMetadataBlock;
 use lore_revision::node::NodeFlags;
-use lore_revision::node::NodeID;
-use lore_revision::node::node_to_file_metadata;
-use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::status::StatusOptions;
 use lore_revision::repository::status::status_boxed;
 use lore_revision::state::State;
@@ -36,6 +28,7 @@ use super::instance::commit;
 use super::instance::commit_edits;
 use super::instance::create_branch;
 use super::instance::current;
+use super::instance::first_parent_history;
 use super::instance::named;
 use super::instance::node_at;
 use super::instance::revision_state;
@@ -44,6 +37,7 @@ use super::instance::stage;
 use super::instance::start_merge;
 use super::instance::switch_to;
 use super::instance::sync_to;
+use super::instance::with_flags;
 use super::instance::working_tree;
 use super::instance::write;
 use crate::helper::test_filter;
@@ -168,43 +162,6 @@ async fn merge_diverged(instance: &Instance, local: Hash, latest: Hash) {
     main(latest, local)
         .await
         .expect("Failed to move the branch back");
-}
-
-/// Runs `command` under the offline global arguments `flags` sets, as a command given those flags
-/// runs.
-async fn with_flags<T>(
-    flags: impl FnOnce(&mut LoreGlobalArgs),
-    command: impl Future<Output = T>,
-) -> T {
-    let mut globals = LoreGlobalArgs::default().set_offline();
-    flags(&mut globals);
-    let execution = Arc::new(ExecutionContext::new_client(
-        globals,
-        EventDispatcher::no_dispatch(),
-    ));
-    execution.set_user_id("operator@example.com").await;
-    LORE_CONTEXT.scope(execution, command).await
-}
-
-/// The revision and the node in it that the first-parent history of the file at `path` names, in
-/// the tree of `revision`.
-async fn first_parent_history(instance: &Instance, revision: Hash, path: &str) -> (Hash, NodeID) {
-    let state = revision_state(instance, revision).await;
-    let node = state
-        .find_node_link(instance.repository.clone(), path)
-        .await
-        .expect("Failed to find the file")
-        .node;
-    let metadata_node = node_to_file_metadata(node);
-    let block = state
-        .block_file_metadata(
-            instance.repository.clone(),
-            NodeFileMetadataBlock::index(metadata_node),
-        )
-        .await
-        .expect("Failed to read the file metadata");
-    let history = block.node(NodeFileMetadata::index(metadata_node));
-    (history.revision[0], history.node[0])
 }
 
 /// A file this branch deletes and the incoming branch changes is staged deleted in conflict, an
