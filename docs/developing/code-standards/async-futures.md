@@ -123,6 +123,7 @@ loop {
 - Dispatch over many variants by pinning each variant's future in a non-inlined frame of its own and awaiting it as `Pin<&mut dyn Future>`. An enum future is as large as its largest variant.
 - Take a large value by reference. Passing it by value copies it onto the stack.
 - Mark `#[inline]` a plain `fn` that does work before returning a large future. Called from another codegen unit without inlining, it makes its caller build the future in a stack temporary and copy it.
+- Build a large future that a per-item path awaits in place, in the awaiting future's state: bind the call with `let`, and shadow the binding at once, in the same block, with `unsafe { Pin::new_unchecked(&mut future) }`, as `commit_file` does with its file write. `pin!(call())` builds the future in a stack temporary and copies it into the awaiting future's state. `tokio::pin!` and `call().await` also take it by value; their copies weren't measured. Have the callee return the future itself: a combinator such as `map` around it copies it once more, in whole or in part, when the combinator is built. A size test can't see the copy. Pin in place only where a count of the copies against the base shows it, and keep the safety argument of [ADR-00073](../decisions/00073-pin-a-large-per-item-future-in-place-where-pin-copies-it.md) in a `// SAFETY:` comment at the site. The ADR describes the count.
 
 ```rust
 #[inline(never)]

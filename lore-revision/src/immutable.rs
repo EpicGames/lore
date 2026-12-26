@@ -668,31 +668,54 @@ pub fn write_with_tracker(
 /// Write a file to the immutable store, returning its address and the size of the content that
 /// address stands for.
 ///
-/// Returns [`write_from_file_with_tracker`]'s future itself: a future of its own would hold the
-/// arguments again beside it.
+/// Returns [`lore_storage::write_from_file`]'s future mapped by [`written_from_file`], holding
+/// `repository` until it completes, without a future of its own.
 pub fn write_from_file(
     repository: Arc<RepositoryContext>,
     source: &lore_storage::ContentSource<'_>,
     context: Context,
     flags: WriteOptions,
 ) -> impl Future<Output = Result<(Address, u64), ImmutableError>> {
-    write_from_file_with_tracker(repository, source, context, flags, None)
+    store_write_from_file(&repository, source, context, flags, None).map(move |written| {
+        drop(repository);
+        written_from_file(written)
+    })
 }
 
-/// Tracker-aware variant of [`write_from_file`].
+/// Write a file to the immutable store, dispatching its background writes into `tracker`.
 ///
-/// Returns [`lore_storage::write_from_file`]'s future mapped to the address and size, holding
-/// `repository` until it completes, without a future of its own.
+/// Returns [`lore_storage::write_from_file`]'s future itself, with no combinator around it, so a
+/// caller can build it where it awaits it: its output is the storage crate's, which
+/// [`written_from_file`] maps to the address and size [`write_from_file`] returns.
+///
+/// The future borrows `repository` until it completes: a session the write takes resolves through
+/// the repository context, which the session holds only weakly.
 #[inline]
-pub fn write_from_file_with_tracker(
-    repository: Arc<RepositoryContext>,
-    source: &lore_storage::ContentSource<'_>,
+pub fn write_from_file_with_tracker<'r, 'a, 'b>(
+    repository: &'r Arc<RepositoryContext>,
+    source: &'a lore_storage::ContentSource<'b>,
     context: Context,
     flags: WriteOptions,
     tracker: Option<Arc<lore_storage::write_tracker::WriteTracker>>,
-) -> impl Future<Output = Result<(Address, u64), ImmutableError>> {
+) -> impl Future<Output = Result<lore_storage::StoreResult, lore_storage::StorageError>> + use<'r, 'a, 'b>
+{
+    store_write_from_file(repository, source, context, flags, tracker)
+}
+
+/// [`lore_storage::write_from_file`] into `repository`'s immutable store, with the session the
+/// flags call for. The future does not hold `repository`: the caller keeps it until the future
+/// completes.
+#[inline]
+fn store_write_from_file<'a, 'b>(
+    repository: &Arc<RepositoryContext>,
+    source: &'a lore_storage::ContentSource<'b>,
+    context: Context,
+    flags: WriteOptions,
+    tracker: Option<Arc<lore_storage::write_tracker::WriteTracker>>,
+) -> impl Future<Output = Result<lore_storage::StoreResult, lore_storage::StorageError>> + use<'a, 'b>
+{
     let session = if flags.remote_write {
-        resolve_session(&repository)
+        resolve_session(repository)
     } else {
         None
     };
@@ -705,12 +728,16 @@ pub fn write_from_file_with_tracker(
         session,
         write_context(tracker),
     )
-    .map(move |written| {
-        drop(repository);
-        written
-            .map(|written| (written.address, written.size_content))
-            .forward::<ImmutableError>("writing immutable content from file")
-    })
+}
+
+/// The address and the size of the content behind it that [`lore_storage::write_from_file`]
+/// wrote, with its error forwarded.
+pub fn written_from_file(
+    written: Result<lore_storage::StoreResult, lore_storage::StorageError>,
+) -> Result<(Address, u64), ImmutableError> {
+    written
+        .map(|written| (written.address, written.size_content))
+        .forward::<ImmutableError>("writing immutable content from file")
 }
 
 /// The hash of the address the content of `source` would be stored under.

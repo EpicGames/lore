@@ -6873,20 +6873,26 @@ fn commit_file(
                 if let Some(stored) = immutable::virtual_immutable(&source) {
                     stored
                 } else {
-                    let written = immutable::write_from_file_with_tracker(
-                        repository.clone(),
+                    let mut write = immutable::write_from_file_with_tracker(
+                        &repository,
                         &source,
                         node.address.context,
                         immutable::write_options_from_repository(repository.clone()),
                         Some(tracker),
-                    )
-                    .await
-                    .forward_with::<CommitError, _>(|| {
-                        format!(
-                            "Failed writing file {} to immutable store",
-                            relative_path.as_str()
-                        )
-                    })?;
+                    );
+                    // SAFETY: `write` is a local of this async block, shadowed at once by its
+                    // pinned reference, so it is never named or moved again. The block's future
+                    // is polled only pinned, so `write` keeps its address until it is dropped in
+                    // place at the end of its scope, and it is never forgotten. Bound with `let`
+                    // rather than pinned with `pin!`, the future is built in place, not copied in.
+                    let write = unsafe { Pin::new_unchecked(&mut write) };
+                    let written = immutable::written_from_file(write.await)
+                        .forward_with::<CommitError, _>(|| {
+                            format!(
+                                "Failed writing file {} to immutable store",
+                                relative_path.as_str()
+                            )
+                        })?;
                     stats.file_read(written.1);
                     written
                 };

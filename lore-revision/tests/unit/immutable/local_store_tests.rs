@@ -1222,3 +1222,53 @@ async fn read_into_file_single_level() {
         })
         .await;
 }
+
+/// The file write with a tracker is the store's future itself, with no combinator around it, so
+/// its caller can build it in place.
+#[tokio::test]
+async fn file_write_with_tracker_is_the_store_future_itself() {
+    let tempdir = generate_tempdir();
+    let dir = tempdir.to_path_buf();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new(
+                default_repository_creation_args(immutable_store, mutable_store)
+                    .with_path(dir.as_path())
+                    .with_id(random()),
+            ));
+            let path = dir.join("file.bin");
+            let source = ContentSource::file(path.as_path());
+            let context = random::<Context>();
+            let flags = WriteOptions::default().no_remote_write();
+            let tracker = Arc::new(lore_storage::write_tracker::WriteTracker::new());
+
+            let write = immutable::write_from_file_with_tracker(
+                &repository,
+                &source,
+                context,
+                flags,
+                Some(tracker.clone()),
+            );
+            let store_write = lore_storage::write_from_file(
+                repository.immutable_store(),
+                repository.id,
+                &source,
+                context,
+                flags,
+                None,
+                immutable::write_context(Some(tracker)),
+            );
+
+            assert_eq!(
+                size_of_val(&write),
+                size_of_val(&store_write),
+                "the write with a tracker holds {} bytes for a store write of {}",
+                size_of_val(&write),
+                size_of_val(&store_write)
+            );
+        })
+        .await;
+}
