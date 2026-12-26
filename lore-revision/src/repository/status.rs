@@ -872,6 +872,15 @@ async fn report_staged_changes(
         if !reported_by_state_diff(change, diff.show_scan) {
             continue;
         }
+        // A scan's add that was never committed and is now staged as deleted is not a change.
+        if change.to.flags.contains(NodeFlags::StagedDelete)
+            && change.to.flags.contains(NodeFlags::Dirty)
+            && !change.from.mapping.node.is_valid_node_id()
+            && !change.to.mapping.state.is_merge()
+        {
+            continue;
+        }
+
         if let Some(current) = diff.moves_from.as_ref()
             && adds_a_dirty_moved_directory(change)
             && Box::pin(report_staged_directory_move(
