@@ -10,6 +10,7 @@ use lore_base::error::Disconnected;
 use lore_base::error::NoRemote;
 use lore_base::error::NotAuthenticated;
 use lore_base::test_util::TempDir;
+use lore_credential::UserInfo;
 use lore_credential::token_store::store_user_token;
 use lore_credential::unsigned_identity_token;
 use lore_error_set::FfiError;
@@ -460,6 +461,40 @@ async fn user_info_for_the_current_user_does_not_connect_when_local() {
     let reported = reported.lock();
     assert_eq!(reported.status, 0);
     assert_eq!(reported.infos, ["alice"]);
+}
+
+#[tokio::test]
+async fn send_user_info_prefers_full_name_to_preferred_username() {
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_revision::interface::ExecutionContext;
+    use lore_revision::relay::EventDispatcher;
+
+    let infos = Arc::new(Mutex::new(Vec::new()));
+    let sink = infos.clone();
+    let callback: lore_revision::interface::LoreEventCallback =
+        Some(Box::new(move |event: &LoreEvent| {
+            if let LoreEvent::AuthUserInfo(data) = event {
+                sink.lock().push(data.name.to_string());
+            }
+        }));
+    let execution = Arc::new(ExecutionContext::new_client(
+        LoreGlobalArgs::default(),
+        EventDispatcher::new(callback),
+    ));
+
+    LORE_CONTEXT
+        .scope(execution.clone(), async {
+            lore::auth::send_user_info(UserInfo {
+                id: "alice".to_string(),
+                name: "Alice Example".to_string(),
+                preferred_username: "alice.e".to_string(),
+                ..Default::default()
+            });
+            execution.dispatcher.drain().await;
+        })
+        .await;
+
+    assert_eq!(*infos.lock(), ["Alice Example"]);
 }
 
 #[tokio::test]
