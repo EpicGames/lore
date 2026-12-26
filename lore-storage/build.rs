@@ -12,7 +12,6 @@ fn main() {
 
         let platform = env::var("CARGO_CFG_TARGET_OS").expect("No target OS set");
         let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("No target arch set");
-        let profile = env::var("PROFILE").expect("No profile set");
 
         match platform.as_str() {
             "macos" => {
@@ -45,9 +44,6 @@ fn main() {
                     oodle_lib_dir.join("win64").display()
                 );
                 println!("cargo:rustc-link-lib=static=oo2core_win64");
-                if profile == "debug" {
-                    println!("cargo:rustc-link-lib=msvcrtd");
-                }
             }
             _ => {
                 panic!("Unknown platform");

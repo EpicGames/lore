@@ -270,13 +270,16 @@ zerocopy = { version = "0.8.26", features = [
 # crate being linked, which in a `release-lto` build hold all of its Rust code, so a macOS
 # `release-lto` build has debug information only as the macOS note in .cargo/config.toml says.
 
-# Unoptimized builds, and the `test` profile that inherits from this one. Every
-# test target links the whole workspace, so the debug information a link copies
-# goes into each of them: it adds to link time, the size of the target directory
-# and the linker's peak memory. Line tables keep file and line in a backtrace,
-# which is what a failing test reports, and drop the type and variable
-# information a debugger would use.
+# `cargo build`, `cargo run` and `cargo check`, and through the `test` profile, which inherits from
+# this one, `cargo test`. It optimizes as `release` does, keeps Cargo's debug assertions, integer
+# overflow checks, unwinding and incremental compilation, and leaves out link-time optimization, so
+# tests run optimized code while a rebuild after an edit stays short.
 [profile.dev]
+opt-level = 3
+# Every test target links the whole workspace, so the debug information a link copies goes into
+# each of them: it adds to link time, the size of the target directory and the linker's peak
+# memory. Line tables keep file and line in a backtrace, which is what a failing test reports, and
+# drop the type and variable information a debugger would use.
 debug = "line-tables-only"
 # On Linux, rustc keeps most of each crate's debug information in `.dwo` files in the target
 # directory, and each binary keeps its line tables and the paths of those files. A binary run where
@@ -287,6 +290,10 @@ debug = "line-tables-only"
 # binary run where they can't be read reports no file and line. Windows builds ignore this setting
 # and keep their debug information in a `.pdb` file.
 split-debuginfo = "unpacked"
+# Off, even the thin link-time optimization that rustc applies by default across the code
+# generation units of each crate above opt-level 0: with that, a crate rebuilt after an edit
+# generates about half of its units again or more. See ADR-00066.
+lto = "off"
 
 # Tests and local builds. It builds faster than the shipped `release-lto`, and its code runs slower.
 [profile.release]
@@ -332,11 +339,17 @@ panic = "abort"
 #opt-level = 0
 
 # Quinn sometimes debug asserts on something, silence it for now until we can investigate
+[profile.dev.package.quinn]
+debug-assertions = false
+
 [profile.release.package.quinn]
 debug-assertions = false
 
 # Built with debug assertions, tokio boxes every spawned future over 2 KiB rather than over 16 KiB,
 # a second allocation per spawn that release-lto does not make.
+[profile.dev.package.tokio]
+debug-assertions = false
+
 [profile.release.package.tokio]
 debug-assertions = false
 

@@ -42,19 +42,9 @@ fn main() {
             // The C runtime is not linked here: the binary's own `+crt-static` supplies it, and
             // linking `msvcrt` would make the binary depend on the dynamic runtime DLLs.
             if arch == "x86_64" {
-                // Cargo sets `PROFILE` to "debug" for the `dev` profile and every profile that
-                // inherits from it, and to "release" for every other profile.
-                let swfs_lib = match env::var("PROFILE").expect("No profile set").as_str() {
-                    "debug" => "swfs_d",
-                    _ => "swfs",
-                };
-                println!(
-                    "cargo:rerun-if-changed={}/{swfs_lib}.lib",
-                    swfs_lib_dir.display()
-                );
-
+                println!("cargo:rerun-if-changed={}/swfs.lib", swfs_lib_dir.display());
                 println!("cargo:rustc-link-search={}", swfs_lib_dir.display());
-                println!("cargo:rustc-link-lib=static={swfs_lib}");
+                println!("cargo:rustc-link-lib=static=swfs");
             }
         }
         _ => {

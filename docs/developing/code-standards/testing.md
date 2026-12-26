@@ -560,8 +560,7 @@ The mounting tests in `test_swfs.py` carry the `swfs` marker and run on Windows,
 where they need two preconditions, the second of which is arranged outside the
 harness and not visible from it:
 
-1. The SWFS library, which every x86-64 Windows build links: `swfs_d.lib` for a
-   `dev` profile build and `swfs.lib` for any other. It is read from
+1. The SWFS library, `swfs.lib`, which every x86-64 Windows build links. It is read from
    `lore-revision/native/swfs/win64` unless `SWFS_LIB_DIR` names another
    directory.
 2. The `epicvfs` filesystem driver running. It installs from `EpicVFS.exe` and is

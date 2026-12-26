@@ -13,6 +13,7 @@ ones being measured.
 Each allocation is charged to the shallowest frame in `lore-revision/src` that is not the
 allocator itself, which is the line that asked for the memory:
 
+    cargo test -p lore-revision --test standalone --no-run --config profile.dev.opt-level=0
     test=path_allocations::tests::a_scan_of_an_unchanged_tree_reports_its_allocations
     LORE_ALLOCATOR=tracking LORE_SCAN_FILES=200 LORE_TEST_OWN_PROCESS=$test \
         target/debug/deps/standalone-<hash> $test --exact --ignored
@@ -21,9 +22,10 @@ allocator itself, which is the line that asked for the memory:
 (`LORE_TEST_OWN_PROCESS`, naming the test, runs it in place rather than in a child process, so
 one process writes the dump.)
 
-Needs a debug build: a release build inlines the walk into anonymous async frames that carry
-no usable line. It also needs `MAX_CALLSTACK_FRAMES` in `lore-base/src/allocator/tracking.rs`
-raised from its default, which a debug build spends entirely on the allocator's own frames;
+Needs an unoptimized build, as above: an optimized build inlines the walk into anonymous async
+frames that carry no usable line. It also needs `MAX_CALLSTACK_FRAMES` in
+`lore-base/src/allocator/tracking.rs` raised from its default, which an unoptimized build spends
+entirely on the allocator's own frames;
 the record declares how many it carries, so this reads either.
 """
 
