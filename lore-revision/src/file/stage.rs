@@ -9,7 +9,6 @@ use lore_error_set::prelude::*;
 use tokio::task::JoinSet;
 
 use crate::MAX_CONCURRENT_TREE_TASKS;
-use crate::errors::NodeNotFound;
 use crate::event;
 use crate::file::existing_node_outside_links;
 use crate::file::node_outside_links;
@@ -2083,7 +2082,7 @@ pub async fn stage_move(
         )));
     }
 
-    let (is_directory, is_file, added, deleted, staged) = {
+    let (is_directory, is_file, added, deleted) = {
         let node = state
             .node(repository.clone(), from_node)
             .await
@@ -2093,15 +2092,8 @@ pub async fn stage_move(
             node.is_file(),
             node.is_added(),
             node.is_deleted(),
-            node.is_staged(),
         )
     };
-
-    // A path a scan listed as untracked carries a dirty add no revision holds and nothing staged
-    // claims, so it is no move's source.
-    if added && !staged {
-        return Err(NodeNotFound.into());
-    }
 
     if !execution_context().globals().force()
         && repository
