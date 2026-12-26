@@ -1744,6 +1744,51 @@ async fn a_staged_move_onto_the_root_is_invalid() {
     .await;
 }
 
+/// A `stage move` of a path a status scan listed as untracked stages it as added at its
+/// destination, not as a move from the empty path: no revision holds the path, so the move keeps
+/// it an addition at the place it lands, as it keeps a file `lore file dirty` marked added.
+#[tokio::test]
+async fn a_stage_move_of_a_scanned_untracked_directory_stages_it_added() {
+    with_instance(|instance| async move {
+        committed(&instance, &["B/keep.txt"]).await;
+        written(&instance, &["U/u1.txt", "U/u2.txt"]);
+
+        scanned(&instance).await;
+
+        let (_, staged, _) = State::deserialize_current_and_staged(instance.repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let staged = staged.expect("The scan persists the node it created");
+        let untracked = staged
+            .find_node_link(instance.repository.clone(), "U")
+            .await
+            .expect("The scan listed U")
+            .node;
+        let node = staged
+            .node(instance.repository.clone(), untracked)
+            .await
+            .expect("Failed to read the scanned node");
+        assert!(
+            node.is_dirty_add() && !node.is_staged(),
+            "the scan left U a dirty add, unstaged"
+        );
+
+        let state = staged_moved(&instance, "U", "B/U").await;
+        let moved = node_at(&instance, &state, "B/U").await;
+        assert!(
+            moved.is_staged_add() && !moved.is_staged_move(),
+            "the moved directory stays added, flags {:#x}",
+            moved.flags
+        );
+        assert!(!holds(&instance, &state, "U").await);
+        let revision = test_commit(&instance, "Added").await;
+        assert!(holds(&instance, &revision, "B/U/u1.txt").await);
+        assert!(holds(&instance, &revision, "B/U/u2.txt").await);
+        assert!(!holds(&instance, &revision, "U").await);
+    })
+    .await;
+}
+
 /// A new directory marked dirty while empty is staged as itself: a file created in it afterwards,
 /// which nothing marked, stays out of the stage.
 #[tokio::test]
