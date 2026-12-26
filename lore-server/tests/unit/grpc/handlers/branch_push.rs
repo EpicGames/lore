@@ -2028,8 +2028,7 @@ mod push {
         let delta = state
             .delta_block(repository.clone())
             .await
-            .expect("read the delta")
-            .to_aligned::<NodeDelta>();
+            .expect("read the delta");
         let mut entries = Vec::new();
         for entry in delta.as_type_slice::<NodeDelta>() {
             if entry.action == FileAction::Delete as u16 {
@@ -2052,7 +2051,7 @@ mod push {
 
     /// The revisions the first-parent and the second-parent history of the file at `path` name in
     /// `revision`.
-    async fn history_of(
+    pub(super) async fn history_of(
         repository: &Arc<RepositoryContext>,
         revision: Hash,
         path: &str,
@@ -3143,6 +3142,14 @@ mod missing_content {
 }
 
 mod cancelled_push {
+    use std::path::Path;
+
+    use lore_base::cancellation::test_util::Sweep;
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::start_sweep;
+    use lore_base::cancellation::test_util::start_sweep_at;
+    use lore_revision::commit::test_util::second_parent_diffs;
+    use lore_revision::commit::test_util::second_parent_diffs_stopped;
     use lore_revision::runtime::Cancellation;
     use lore_server::test_util::PushStep;
     use lore_server::test_util::step_push;
@@ -3234,44 +3241,22 @@ mod cancelled_push {
             )
             .await;
 
-            let cancellation = Cancellation::new();
-            let request = with_request_cancellation(cancellation.clone(), async {
-                setup_execution("test", String::default(), String::default())
-            })
+            let (result, steps) = push_stepped(
+                &repository,
+                branch,
+                divergent.revision(),
+                |step, cancellation| {
+                    if step == PushStep::MergeDiffed {
+                        cancellation.cancel();
+                    }
+                },
+            )
             .await;
-            let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
-            let resume = Arc::new(tokio::sync::Notify::new());
-
-            let mut report = PushReport::new(
-                PushHandler::Legacy,
-                Default::default(),
-                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            assert_eq!(
+                steps,
+                [PushStep::MergeDiffed],
+                "the push stops before the merge"
             );
-            let pushing = LORE_CONTEXT.scope(
-                request,
-                step_push(
-                    reached_tx,
-                    resume.clone(),
-                    push(
-                        repository.clone(),
-                        None,
-                        branch,
-                        divergent.revision(),
-                        crate::util::test_support::PUSH_ANY,
-                        false,
-                        true,
-                        DEFAULT_HISTORY_STEP_SIZE,
-                        RevisionListAcceleration::default(),
-                        &mut report,
-                    ),
-                ),
-            );
-            let cancelling = async {
-                assert_eq!(reached.recv().await, Some(PushStep::MergeDiffed));
-                cancellation.cancel();
-                resume.notify_one();
-            };
-            let (result, ()) = tokio::join!(pushing, cancelling);
             let Err(status) = result else {
                 panic!("a push cancelled before its merge is applied stops");
             };
@@ -3281,6 +3266,379 @@ mod cancelled_push {
                 .await
                 .expect("the branch has a latest revision");
             assert_eq!(latest, chain[1], "no merge is stored");
+        }))
+        .await;
+    }
+
+    /// Commits `dir/a.txt` on a new branch, then, as the branch's latest revision, deletes it and
+    /// adds it again at `dir/z.txt` after a new file, `dir/y.txt`. Answers the branch and an edit of
+    /// `dir/a.txt` committed on the first revision and not pushed.
+    async fn an_edit_of_a_file_the_latest_readded_elsewhere(
+        repository: &Arc<RepositoryContext>,
+    ) -> (BranchId, Hash) {
+        let branch = create_test_branch(repository).await;
+        let first = commit_files(
+            repository,
+            branch,
+            Hash::default(),
+            &[Change::Add("dir/a.txt")],
+        )
+        .await;
+        let file = file_at(repository, first, "dir/a.txt").await;
+        let deleted = commit_files(repository, branch, first, &[Change::Delete("dir/a.txt")]).await;
+        commit_files(
+            repository,
+            branch,
+            deleted,
+            &[
+                Change::Add("dir/y.txt"),
+                Change::AddNaming("dir/z.txt", file.address, file.size),
+            ],
+        )
+        .await;
+        let pushed = commit_unpushed(
+            repository,
+            branch,
+            first,
+            &[edit_of(repository, "dir/a.txt", file.address.context, b"edited").await],
+        )
+        .await;
+        (branch, pushed)
+    }
+
+    /// A change of the file at `path`, whose file ID is `context`, to `content`, written to the
+    /// store.
+    async fn edit_of(
+        repository: &Arc<RepositoryContext>,
+        path: &'static str,
+        context: Context,
+        content: &'static [u8],
+    ) -> Change {
+        let edit = lore_revision::immutable::write(
+            repository.clone(),
+            context,
+            bytes::Bytes::from_static(content),
+            lore_storage::WriteOptions::default(),
+        )
+        .await
+        .expect("write the edit");
+        Change::Write(path, edit, content.len() as u64)
+    }
+
+    /// A branch whose latest revision edits `dir/b.txt` of its first, and a revision on that first,
+    /// not pushed, that edits `dir/a.txt`. A push of it merges, and each file either side changed
+    /// holds one node ID on both, so the merge's history weave runs no diff. Answers the branch and
+    /// the revision not pushed.
+    async fn an_edit_beside_an_edit_of_the_latest(
+        repository: &Arc<RepositoryContext>,
+    ) -> (BranchId, Hash) {
+        let branch = create_test_branch(repository).await;
+        let first = commit_files(
+            repository,
+            branch,
+            Hash::default(),
+            &[Change::Add("dir/a.txt"), Change::Add("dir/b.txt")],
+        )
+        .await;
+        let mut edits = Vec::new();
+        for (path, content) in [("dir/a.txt", b"edited a"), ("dir/b.txt", b"edited b")] {
+            let context = file_at(repository, first, path).await.address.context;
+            edits.push(edit_of(repository, path, context, content).await);
+        }
+        let Some(edit_of_b) = edits.pop() else {
+            unreachable!("an edit of each file");
+        };
+        commit_files(repository, branch, first, &[edit_of_b]).await;
+        let pushed = commit_unpushed(repository, branch, first, &edits).await;
+        (branch, pushed)
+    }
+
+    /// The file at `path` in `revision`.
+    async fn file_at(repository: &Arc<RepositoryContext>, revision: Hash, path: &str) -> Node {
+        let state = State::deserialize(repository.clone(), revision)
+            .await
+            .expect("load the revision");
+        let node = node_at(repository, &state, path).await;
+        state
+            .node(repository.clone(), node)
+            .await
+            .expect("read the file")
+    }
+
+    /// Pushes `revision` to `branch` with a fast-forward merge, as a request over whose cancellation
+    /// the sweep `sweep` starts once the merge is diffed. Answers the push's result, the sweep,
+    /// ended, and the steps the push reached.
+    async fn push_swept_once_merge_diffed(
+        repository: &Arc<RepositoryContext>,
+        branch: BranchId,
+        revision: Hash,
+        sweep: impl FnOnce(&Cancellation) -> Arc<Sweep>,
+    ) -> (Result<PushResult, tonic::Status>, Arc<Sweep>, Vec<PushStep>) {
+        let mut sweep = Some(sweep);
+        let mut started = None;
+        let (result, steps) = push_stepped(repository, branch, revision, |step, cancellation| {
+            if step == PushStep::MergeDiffed
+                && let Some(sweep) = sweep.take()
+            {
+                started = Some(sweep(cancellation));
+            }
+        })
+        .await;
+        let sweep = started.expect("the push diffs the merge");
+        end_sweep(&sweep);
+        (result, sweep, steps)
+    }
+
+    /// Pushes `revision` to `branch` with a fast-forward merge, as a request whose cancellation
+    /// `drive` is given at each step the push reaches, in order; the push goes on from the step
+    /// once `drive` returns. Answers the push's result and the steps it reached.
+    async fn push_stepped(
+        repository: &Arc<RepositoryContext>,
+        branch: BranchId,
+        revision: Hash,
+        mut drive: impl FnMut(PushStep, &Cancellation),
+    ) -> (Result<PushResult, tonic::Status>, Vec<PushStep>) {
+        let cancellation = Cancellation::new();
+        let request = with_request_cancellation(cancellation.clone(), async {
+            setup_execution("test", String::default(), String::default())
+        })
+        .await;
+        let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let mut report = PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        );
+        let pushing = LORE_CONTEXT.scope(
+            request,
+            step_push(
+                reached_tx,
+                resume.clone(),
+                push(
+                    repository.clone(),
+                    None,
+                    branch,
+                    revision,
+                    crate::util::test_support::PUSH_ANY,
+                    false,
+                    true,
+                    DEFAULT_HISTORY_STEP_SIZE,
+                    RevisionListAcceleration::default(),
+                    &mut report,
+                ),
+            ),
+        );
+        let stepping = async {
+            let mut steps = Vec::new();
+            while let Some(step) = reached.recv().await {
+                drive(step, &cancellation);
+                steps.push(step);
+                resume.notify_one();
+            }
+            steps
+        };
+        tokio::join!(pushing, stepping)
+    }
+
+    /// A push whose fast-forward merge edits a file the pushed revision holds at neither its path
+    /// nor its node ID records the pushed edit on the file, which one diff of the merge against the
+    /// pushed revision finds, stopping there. Cancelled at the check of that diff, which follows
+    /// the push's last check before it applies the merge, it answers `CANCELLED` and leaves the
+    /// latest revision where it was.
+    #[tokio::test]
+    async fn a_push_cancelled_in_the_diff_of_its_merges_history_weave_answers_cancelled() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = || {
+                Arc::new(RepositoryContext::new_server_context(
+                    immutable_store.clone(),
+                    mutable_store.clone(),
+                    random::<RepositoryId>(),
+                    lore_revision::state::allow_all_repositories(),
+                ))
+            };
+
+            let counted = repository();
+            let (branch, pushed) = an_edit_of_a_file_the_latest_readded_elsewhere(&counted).await;
+            let (result, counting, _) =
+                push_swept_once_merge_diffed(&counted, branch, pushed, |cancellation| {
+                    start_sweep(cancellation, 0)
+                })
+                .await;
+            let merged = result.expect("the push merges");
+            assert_eq!(merged.outcome, HeadOutcome::FastForwardMerged);
+            assert_eq!(
+                second_parent_diffs(counted.id),
+                1,
+                "the weave diffs the merge against the pushed revision"
+            );
+            assert_eq!(
+                second_parent_diffs_stopped(counted.id),
+                1,
+                "the diff stops once it found the file on both sides"
+            );
+            assert_eq!(
+                super::push::history_of(&counted, merged.revision, "dir/z.txt").await[1],
+                pushed,
+                "the merge records the pushed edit on the file the latest added again"
+            );
+            assert!(
+                super::push::history_of(&counted, merged.revision, "dir/y.txt").await[1].is_zero(),
+                "the merge records no second-parent history on the file the latest added beside it"
+            );
+            let site = counting
+                .sites()
+                .into_iter()
+                .find(|site| Path::new(site.file()).ends_with("lore-revision/src/state/diff.rs"))
+                .expect("the weave's diff checks for a cancel");
+
+            let cancelled = repository();
+            let (branch, pushed) = an_edit_of_a_file_the_latest_readded_elsewhere(&cancelled).await;
+            let latest = branch::load_latest(cancelled.clone(), branch)
+                .await
+                .expect("the branch has a latest revision");
+            let (result, sweep, steps) =
+                push_swept_once_merge_diffed(&cancelled, branch, pushed, |cancellation| {
+                    start_sweep_at(cancellation, site)
+                })
+                .await;
+            assert_eq!(sweep.stopped_at(), Some(site));
+            assert_eq!(
+                steps,
+                [PushStep::MergeDiffed],
+                "the push stops in the weave, before it writes the merge"
+            );
+            assert_eq!(second_parent_diffs(cancelled.id), 1);
+            let Err(status) = result else {
+                panic!("a push cancelled in its merge's history weave stops");
+            };
+            assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+            assert_eq!(
+                branch::load_latest(cancelled.clone(), branch)
+                    .await
+                    .expect("the branch has a latest revision"),
+                latest,
+                "no merge is stored"
+            );
+        }))
+        .await;
+    }
+
+    /// A push whose fast-forward merge needs no diff in its history weave, as each file either side
+    /// changed holds one node ID on both, cancelled at the last place the weave checks for a cancel
+    /// before a change it records, answers `CANCELLED` and leaves the latest revision where it was.
+    #[tokio::test]
+    async fn a_push_cancelled_in_the_weave_of_a_merge_that_runs_no_diff_answers_cancelled() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = || {
+                Arc::new(RepositoryContext::new_server_context(
+                    immutable_store.clone(),
+                    mutable_store.clone(),
+                    random::<RepositoryId>(),
+                    lore_revision::state::allow_all_repositories(),
+                ))
+            };
+
+            let counted = repository();
+            let (branch, pushed) = an_edit_beside_an_edit_of_the_latest(&counted).await;
+            let (result, counting, _) =
+                push_swept_once_merge_diffed(&counted, branch, pushed, |cancellation| {
+                    start_sweep(cancellation, 0)
+                })
+                .await;
+            let merged = result.expect("the push merges");
+            assert_eq!(merged.outcome, HeadOutcome::FastForwardMerged);
+            assert_eq!(
+                file_at(&counted, merged.revision, "dir/a.txt")
+                    .await
+                    .address,
+                file_at(&counted, pushed, "dir/a.txt").await.address,
+                "the merge holds the pushed edit"
+            );
+            assert_eq!(second_parent_diffs(counted.id), 0, "the weave runs no diff");
+            let sites = counting.sites();
+            let site = *sites
+                .iter()
+                .rfind(|site| Path::new(site.file()).ends_with("lore-revision/src/commit.rs"))
+                .unwrap_or_else(|| panic!("the weave checks for a cancel: {sites:?}"));
+
+            let cancelled = repository();
+            let (branch, pushed) = an_edit_beside_an_edit_of_the_latest(&cancelled).await;
+            let latest = branch::load_latest(cancelled.clone(), branch)
+                .await
+                .expect("the branch has a latest revision");
+            let (result, sweep, steps) =
+                push_swept_once_merge_diffed(&cancelled, branch, pushed, |cancellation| {
+                    start_sweep_at(cancellation, site)
+                })
+                .await;
+            assert_eq!(sweep.stopped_at(), Some(site));
+            assert_eq!(
+                steps,
+                [PushStep::MergeDiffed],
+                "the push stops in the weave, before it writes the merge"
+            );
+            assert_eq!(second_parent_diffs(cancelled.id), 0);
+            let Err(status) = result else {
+                panic!("a push cancelled in its merge's history weave stops");
+            };
+            assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+            assert_eq!(
+                branch::load_latest(cancelled.clone(), branch)
+                    .await
+                    .expect("the branch has a latest revision"),
+                latest,
+                "no merge is stored"
+            );
+        }))
+        .await;
+    }
+
+    /// A push whose fast-forward merge is cancelled once the merge revision is written, after the
+    /// last check of its history weave, answers `CANCELLED` and leaves the latest revision where it
+    /// was: the merge it wrote is never stored as the latest.
+    #[tokio::test]
+    async fn a_push_cancelled_once_its_merge_is_written_stores_no_merge() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let (branch, pushed) = an_edit_beside_an_edit_of_the_latest(&repository).await;
+            let latest = branch::load_latest(repository.clone(), branch)
+                .await
+                .expect("the branch has a latest revision");
+
+            let (result, steps) =
+                push_stepped(&repository, branch, pushed, |step, cancellation| {
+                    if step == PushStep::MergeWritten {
+                        cancellation.cancel();
+                    }
+                })
+                .await;
+            assert_eq!(steps, [PushStep::MergeDiffed, PushStep::MergeWritten]);
+            let Err(status) = result else {
+                panic!("a push cancelled once its merge is written stops");
+            };
+            assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+            assert_eq!(
+                branch::load_latest(repository.clone(), branch)
+                    .await
+                    .expect("the branch has a latest revision"),
+                latest,
+                "no merge is stored"
+            );
         }))
         .await;
     }

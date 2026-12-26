@@ -550,3 +550,73 @@ def test_file_history_of_a_cherry_picked_file_in_a_reused_slot_starts_at_the_che
     assert [(entry["revision"], entry["action"]) for entry in entries] == [
         (revision, "add")
     ], entries
+
+
+def _bring_in_a_file_the_remote_adds(remote: Lore, local: Lore) -> tuple[str, str]:
+    """Has `remote` add `Dir/x.txt` while `local` adds `Dir/y.txt`, syncs `local`, whose merge of
+    the divergent history brings `Dir/x.txt` in, then has `remote` edit `Dir/x.txt`. Answers the
+    revisions of the add and of the edit."""
+    remote.write_commit_push("Add x", {"Dir/x.txt": "x\n"})
+    added = remote.branch_info("main").local_latest
+    local.write_commit_push("Add y", {"Dir/y.txt": "y\n"}, offline=True)
+    local.sync()
+    remote.write_commit_push("Edit x", {"Dir/x.txt": "edited\n"})
+    return added, remote.branch_info("main").local_latest
+
+
+def _file_history(repo: Lore, path: str) -> list[tuple[str, str]]:
+    """The revision and action of each entry of the history of `path`."""
+    entries = parse_jsonl(repo.file_history(path, json=True), "fileHistory")
+    return [(entry["revision"], entry["action"]) for entry in entries]
+
+
+@pytest.mark.smoke
+def test_file_history_of_a_merged_file_moved_on_the_local_side_holds_the_remote_edit(
+    new_lore_repo,
+):
+    """A file the remote side added and edited, which a sync's merge of divergent history brought
+    into the local tree, and which the local side moved before the next sync, has the remote side's
+    edit in its history once that sync merges it, between the merge's move and the add, and so has
+    the path it left."""
+    remote: Lore = new_lore_repo()
+    remote.write_commit_push("Base", {"Dir/a.txt": "a\n", "Top.txt": "top\n"})
+    local = remote.clone()
+    added, edited = _bring_in_a_file_the_remote_adds(remote, local)
+    local.move("Dir/x.txt", "Dir/z.txt")
+    local.stage_move("Dir/x.txt", "Dir/z.txt", offline=True)
+    local.commit("Move x", offline=True)
+    local.sync()
+    merge = local.branch_info("main").local_latest
+
+    history = [(merge, "move"), (edited, "keep"), (added, "add")]
+    assert _file_history(local, "Dir/z.txt") == history
+    assert _file_history(local, "Dir/x.txt") == history
+
+
+@pytest.mark.smoke
+def test_a_merge_records_the_remote_edit_on_the_moved_file_and_not_on_a_file_at_its_old_path_in_another_case(
+    new_lore_repo,
+):
+    """Where the local side moved a file a sync's merge of divergent history brought in, and during
+    the next sync's merge, stopped on a conflict, writes another file at the path the file left
+    spelled in another case, the commit of the merge records the remote side's edit on the moved
+    file, and none on the other file."""
+    remote: Lore = new_lore_repo()
+    remote.write_commit_push("Base", {"Dir/a.txt": "a\n", "Top.txt": "top\n"})
+    local = remote.clone()
+    added, edited = _bring_in_a_file_the_remote_adds(remote, local)
+    remote.write_commit_push("Edit top", {"Top.txt": "remote\n"})
+    local.move("Dir/x.txt", "Dir/z.txt")
+    local.stage_move("Dir/x.txt", "Dir/z.txt", offline=True)
+    local.write_commit_push("Move x", {"Top.txt": "local\n"}, offline=True)
+    local.sync()
+    with local.open_file("Top.txt") as top:
+        assert "<<<<<<<" in top.read(), "the sync stops on the conflict on Top.txt"
+    local.write_files({"Dir/X.txt": "another file\n", "Top.txt": "merged\n"})
+    local.stage("Dir/X.txt", offline=True)
+    local.branch_merge_resolve("Top.txt", offline=True)
+    local.commit("Merge", offline=True)
+    merge = local.branch_info("main").local_latest
+
+    assert _file_history(local, "Dir/z.txt") == [(edited, "keep"), (added, "add")]
+    assert [revision for revision, _ in _file_history(local, "Dir/X.txt")] == [merge]

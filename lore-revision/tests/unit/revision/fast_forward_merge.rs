@@ -123,7 +123,6 @@ async fn recorded(instance: &Instance, revision: Hash) -> Recorded {
         .delta_block(repository.clone())
         .await
         .expect("Failed to read the delta")
-        .to_aligned::<NodeDelta>()
         .as_type_slice::<NodeDelta>()
         .iter()
         .map(|entry| (entry.node, entry.action, entry.flags))

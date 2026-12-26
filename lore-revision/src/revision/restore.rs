@@ -469,9 +469,7 @@ pub(crate) async fn restore(
         commit::weave_changes(
             repository.clone(),
             new_state.clone(),
-            commit::BasedOn::FirstParent,
             delta.as_type_slice::<NodeDelta>(),
-            None,
         )
         .await
         .forward::<RestoreError>("weaving history")?;

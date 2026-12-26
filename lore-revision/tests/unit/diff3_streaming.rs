@@ -1105,8 +1105,7 @@ async fn delta_changes(fixture: &DiffFixture, revision: Hash) -> Vec<(String, u1
     let delta = merged
         .delta_block(repository.clone())
         .await
-        .expect("Failed to read the delta")
-        .to_aligned::<lore_revision::node::NodeDelta>();
+        .expect("Failed to read the delta");
     let mut changes = Vec::new();
     for entry in delta.as_type_slice::<lore_revision::node::NodeDelta>() {
         let tree = if entry.action == FileAction::Delete as u16 {

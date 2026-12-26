@@ -122,12 +122,13 @@ async fn diverged_from_the_remote_with_a_link(root: &Path) -> DivergedFromTheRem
 /// the remote latest, the search for their common ancestor and the three-way diff, and at the check
 /// before the apply; and, where it takes no cancel, in the realize of the apply, between the
 /// fragments of the file it writes, and in the commit of the merge, the fragments of the file it
-/// commits included.
+/// commits, each change its history weave takes from either parent, and its read of the second
+/// parent, included.
 const SYNC_MERGE_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 1),
-        ("lore-revision/src/commit.rs", 18),
+        ("lore-revision/src/commit.rs", 36),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/history.rs", 1),
@@ -171,7 +172,7 @@ const SYNC_MERGE_CARRYING_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 2),
-        ("lore-revision/src/commit.rs", 18),
+        ("lore-revision/src/commit.rs", 36),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/history.rs", 1),
@@ -259,12 +260,13 @@ async fn the_sweep_stops_a_sync_that_merges_with_a_conflict_before_the_merge_app
 }
 
 /// Where a sync that merges on an instance with a link checks: as a sync that merges on an instance
-/// with none, and at five more checks in the commit of the merge, where it takes no cancel.
+/// with none, and at six more checks in the commit of the merge, one of them before the link's
+/// change its history weave takes, where it takes no cancel.
 const SYNC_MERGE_LINK_CHECKS: Checks = Checks {
     counted: &[
         ("lore-revision/src/branch.rs", 6),
         ("lore-revision/src/branch/merge.rs", 1),
-        ("lore-revision/src/commit.rs", 23),
+        ("lore-revision/src/commit.rs", 42),
         ("lore-revision/src/find.rs", 3),
         ("lore-revision/src/fs/realize.rs", 8),
         ("lore-revision/src/history.rs", 1),

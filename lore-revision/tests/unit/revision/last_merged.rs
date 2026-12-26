@@ -9,7 +9,6 @@ use lore_revision::change;
 use lore_revision::change::FileAction;
 use lore_revision::change::NodeChange;
 use lore_revision::change::NodeChangeState;
-use lore_revision::commit::BasedOn;
 use lore_revision::lore::BranchId;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
@@ -433,9 +432,13 @@ async fn the_last_merged_revision_is_found_past_a_woven_merge_of_divergent_histo
         )
         .await;
         let remote_commit = commit(&repository, &remote, branch_point, target).await;
-        let remote = revision_state(&repository, remote_commit).await;
-        remote.set_parent_other(merged_from_source);
-        in_memory::weave_recorded_delta(&repository, &remote, BasedOn::FirstParent).await;
+        let remote = in_memory::weave_as_merge(
+            &repository,
+            remote_commit,
+            (branch_point, merged_from_source),
+            &[],
+        )
+        .await;
         let remote_latest = remote
             .serialize(repository.clone(), &token())
             .await
@@ -465,10 +468,9 @@ async fn the_last_merged_revision_is_found_past_a_woven_merge_of_divergent_histo
         let merged = commit(&repository, &merge, local_latest, local).await;
         assert_ne!(shared_in_merge, shared_in_remote);
 
-        let merge = revision_state(&repository, merged).await;
-        merge.set_parent_self(remote_latest);
-        merge.set_parent_other(local_latest);
-        in_memory::weave_recorded_delta(&repository, &merge, BasedOn::Other).await;
+        let merge =
+            in_memory::weave_as_divergent_merge(&repository, merged, remote_latest, local_latest)
+                .await;
 
         let found = find_last_merged_revision(
             &change_at(&repository, &merge, shared_in_merge, "shared.txt"),

@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 
 use lore::interface::LoreGlobalArgs;
 use lore::revision_graph::locations::local_read_context;
+use lore::revision_graph::locations::local_write_context;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddEntry;
 use lore::revision_tree::add::add;
@@ -32,11 +33,13 @@ use lore_base::error::InvalidArguments;
 use lore_base::error::NotAuthorized;
 use lore_base::types::Address;
 use lore_base::types::BranchId;
+use lore_base::types::BranchPoint;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_base::types::TypedBytes as _;
 use lore_revision::branch;
+use lore_revision::branch::BranchLatestStatus;
 use lore_revision::change;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
@@ -68,14 +71,17 @@ use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
 use crate::revision_graph::support::NamingRevision;
 use crate::revision_graph::support::QueryAnswer;
+use crate::revision_graph::support::create;
 use crate::revision_graph::support::handle_failing;
 use crate::revision_graph::support::handle_failing_with;
+use crate::revision_graph::support::in_setup_context;
 use crate::revision_graph::support::latest_in;
 use crate::revision_graph::support::store_with_remote_storage;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::load_tree;
 use crate::revision_tree::support::load_tree_at;
+use crate::revision_tree::support::move_into;
 use crate::revision_tree::support::release;
 use crate::revision_tree::support::set_branch;
 
@@ -129,6 +135,25 @@ async fn add_file(
     name: &str,
     content_hash: u64,
 ) -> NodeID {
+    add_file_holding(
+        handle,
+        entry_id,
+        name,
+        Address {
+            hash: Hash::from_u64(content_hash),
+            context: Context::from(uuid::Uuid::now_v7()),
+        },
+    )
+    .await
+}
+
+/// [`add_file`], the file holding `address`, its content and its file ID.
+async fn add_file_holding(
+    handle: LoreRevisionTree,
+    entry_id: u64,
+    name: &str,
+    address: Address,
+) -> NodeID {
     let (sink, callback) = recording_callback();
     let status = add(
         LoreGlobalArgs::default(),
@@ -143,10 +168,7 @@ async fn add_file(
                 kind: LoreNodeType::File as u32,
                 mode: 0o644,
                 size: 12,
-                address: Address {
-                    hash: Hash::from_u64(content_hash),
-                    context: Context::from(uuid::Uuid::now_v7()),
-                },
+                address,
             }]),
         },
         callback,
@@ -1520,6 +1542,12 @@ async fn merge_fixture(
 
 /// The revision the second-parent history of the file at `path` names, in the tree of `handle`.
 async fn second_parent_history(handle: LoreRevisionTree, path: &str) -> Hash {
+    second_parent_record(handle, path).await.0
+}
+
+/// The revision and the node in it that the second-parent history of the file at `path` names, in
+/// the tree of `handle`.
+async fn second_parent_record(handle: LoreRevisionTree, path: &str) -> (Hash, NodeID) {
     let state = handle_state(handle);
     let repository = handle_repository(handle);
     let node = state
@@ -1532,10 +1560,8 @@ async fn second_parent_history(handle: LoreRevisionTree, path: &str) -> Hash {
         .block_file_metadata(repository, NodeFileMetadataBlock::index(metadata_node))
         .await
         .expect("the file's history");
-    block
-        .read()
-        .node(NodeFileMetadata::index(metadata_node))
-        .revision[1]
+    let history = *block.read().node(NodeFileMetadata::index(metadata_node));
+    (history.revision[1], history.node[1])
 }
 
 /// Committing with a second parent records a merge revision: both parents, the number one above the
@@ -1572,8 +1598,7 @@ async fn committing_with_a_second_parent_records_a_merge() {
     let delta = state
         .delta_block(handle_repository(handle))
         .await
-        .expect("the merge revision's delta")
-        .to_aligned::<NodeDelta>();
+        .expect("the merge revision's delta");
     let entries = delta.as_type_slice::<NodeDelta>();
     assert!(!entries.is_empty(), "the merge revision records its change");
     assert!(
@@ -1586,6 +1611,85 @@ async fn committing_with_a_second_parent_records_a_merge() {
     assert_eq!(second_parent_history(handle, "theirs.bin").await, other);
 
     release(handle, store_handle_id);
+}
+
+/// Committing with a second parent whose revision edited a file records the edit on the file where
+/// the handle's tree moved it, onto another node by a delete and an add of the file, or keeping its
+/// node by a move, and not on another file the tree put at the path the file left: the edit finds
+/// the file in the handle's tree by its node ID, or by its file ID where the node ID misses, before
+/// its path.
+#[tokio::test]
+async fn committing_with_a_second_parent_records_its_edit_on_a_file_the_tree_moved() {
+    for (label, on_another_node) in [
+        ("commit-merge-moved-to-another-node", true),
+        ("commit-merge-moved", false),
+    ] {
+        let repository = Partition::from([0x5au8; 16]);
+        let store = in_memory_for_tests(label).await;
+        let store_handle = storage_handle::register(store.clone());
+        let handle = load_tree(store_handle, repository).await;
+        let address = Address {
+            hash: Hash::from_u64(0x11),
+            context: Context::from(uuid::Uuid::now_v7()),
+        };
+        let edited = add_file_holding(handle, 1, "a.bin", address).await;
+        let main = Context::from(uuid::Uuid::now_v7());
+        set_branch(handle, main).await;
+        let (status, events) = run_commit(handle, 2).await;
+        assert_eq!(
+            status, 0,
+            "{label}: the initial revision must commit, got {events:?}"
+        );
+        let initial = commit_outcome(&events, 2).0;
+
+        let feature = Context::from(uuid::Uuid::now_v7());
+        in_setup_context(create(
+            &local_write_context(&store, repository),
+            feature,
+            "feature",
+            "tests",
+            vec![BranchPoint {
+                branch: main,
+                revision: initial,
+            }],
+            initial,
+            BranchLatestStatus::Convergent,
+        ))
+        .await;
+        let other = load_tree_at(store_handle, repository, initial).await;
+        modify_file(other, 3, edited, 0x33).await;
+        set_branch(other, feature).await;
+        let (status, events) = run_commit(other, 4).await;
+        assert_eq!(status, 0, "{label}: the edit must commit, got {events:?}");
+        let edit = commit_outcome(&events, 4).0;
+        rt_handle::unregister(other);
+
+        let moved = if on_another_node {
+            delete_node(handle, edited).await;
+            add_file_holding(handle, 5, "z.bin", address).await
+        } else {
+            move_into(handle, edited, ROOT_NODE, "z.bin").await;
+            edited
+        };
+        assert_eq!(moved != edited, on_another_node, "{label}: the file's node");
+        add_file(handle, 6, "a.bin", 0x66).await;
+
+        let (status, events) = run_merge_commit(handle, 7, edit).await;
+
+        assert_eq!(status, 0, "{label}: the merge must commit, got {events:?}");
+        assert_eq!(
+            second_parent_record(handle, "z.bin").await,
+            (edit, edited),
+            "{label}: the moved file's second-parent history"
+        );
+        assert_ne!(
+            second_parent_history(handle, "a.bin").await,
+            edit,
+            "{label}: the other file's second-parent history"
+        );
+
+        release(handle, store_handle.handle_id);
+    }
 }
 
 /// A second parent alone is something to commit: a merge revision that changes no file, with no

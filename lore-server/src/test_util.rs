@@ -15,6 +15,8 @@ pub enum PushStep {
     /// A fast-forward merge has diffed the pushed revision against the latest and not yet
     /// applied the diff.
     MergeDiffed,
+    /// A fast-forward merge has written the merge revision and not yet stored it as the latest.
+    MergeWritten,
 }
 
 /// Where a held task reports each step it reaches, and what it waits for to go on.
@@ -29,8 +31,8 @@ tokio::task_local! {
 }
 
 /// Runs `future`, stopping at each [`PushStep`] it reaches: the step is sent on `reached`, and
-/// the task waits for a notification of `resume` before it goes on. Tasks `future` spawns don't
-/// stop.
+/// the task waits for a notification of `resume` before it goes on. A step whose send fails, as
+/// `reached`'s receiver is gone, doesn't stop. Tasks `future` spawns don't stop.
 pub fn step_push<F: Future>(
     reached: UnboundedSender<PushStep>,
     resume: Arc<Notify>,

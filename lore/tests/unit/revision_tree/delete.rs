@@ -56,6 +56,7 @@ use crate::revision_tree::support::link_rows;
 use crate::revision_tree::support::linked_revision;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::load_tree_at;
+use crate::revision_tree::support::move_into;
 use crate::revision_tree::support::node_info_event;
 use crate::revision_tree::support::obliterate_link_list;
 use crate::revision_tree::support::register_link_row;
@@ -1551,30 +1552,6 @@ async fn a_close_waits_for_a_dropped_deletes_task() {
     storage_handle::unregister(lore::storage::handle::LoreStore {
         handle_id: dropped.store_handle_id,
     });
-}
-
-/// Moves `node` under `destination` as `name` in a call of its own, which must succeed.
-async fn move_into(handle: LoreRevisionTree, node: NodeID, destination: NodeID, name: &str) {
-    use lore::revision_tree::move_node::LoreRevisionTreeMoveArgs;
-    use lore::revision_tree::move_node::LoreRevisionTreeMoveEntry;
-    use lore::revision_tree::move_node::move_node;
-
-    let status = move_node(
-        LoreGlobalArgs::default(),
-        LoreRevisionTreeMoveArgs {
-            batch_id: 3,
-            handle,
-            entries: LoreArray::from_vec(vec![LoreRevisionTreeMoveEntry {
-                entry_id: 1,
-                node_id: node,
-                destination_parent_id: destination,
-                dst_name: LoreString::from_str(name),
-            }]),
-        },
-        None,
-    )
-    .await;
-    assert_eq!(status, 0, "the move into {destination} must succeed");
 }
 
 /// A tracked node moved into an added directory and deleted there does not make the directory's

@@ -1178,6 +1178,7 @@ macro_rules! impl_filter_cancelled {
 
 impl_filter_cancelled!(
     BranchError,
+    CommitError,
     DiffError,
     LinkError,
     RepositoryError,

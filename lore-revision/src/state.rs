@@ -43,9 +43,16 @@ use std::sync::atomic::Ordering;
 
 use bitflags::bitflags;
 use bytes::Bytes;
+#[cfg(not(feature = "test-util"))]
+pub(crate) use counterpart::ChangedFiles;
+pub(crate) use counterpart::FileIds;
+#[cfg(not(feature = "test-util"))]
+pub(crate) use counterpart::Matched;
+pub(crate) use counterpart::MovedFiles;
 pub(crate) use counterpart::find_counterpart_node;
 pub(crate) use counterpart::node_at_path;
 pub(crate) use counterpart::same_file_counterpart;
+pub(crate) use counterpart::side_file;
 pub(crate) use diff::DiffFlags;
 pub use diff::DiffWalkStats;
 pub use diff::GraftOracle;
@@ -123,6 +130,10 @@ use tokio::task::JoinSet;
 use zerocopy::FromZeros;
 use zerocopy::Immutable;
 
+#[cfg(feature = "test-util")]
+pub use self::counterpart::ChangedFiles;
+#[cfg(feature = "test-util")]
+pub use self::counterpart::Matched;
 use crate::bitflagsops;
 use crate::branch;
 use crate::change;
@@ -3438,8 +3449,8 @@ impl State {
         Ok(())
     }
 
-    /// The delta of this revision, refused as [`Oversized`] past [`DELTA_MAX_SIZE`] or where it
-    /// holds more entries than the tree's `delta_count`.
+    /// The delta of this revision, aligned to [`NodeDelta`], refused as [`Oversized`] past
+    /// [`DELTA_MAX_SIZE`] or where it holds more entries than the tree's `delta_count`.
     pub async fn delta_block(
         &self,
         repository: Arc<RepositoryContext>,
@@ -3450,14 +3461,15 @@ impl State {
             .with_cache()
             .with_priority()
             .with_max_content_size(counted.min(DELTA_MAX_SIZE));
-        immutable::read(
+        Ok(immutable::read(
             repository,
             Address::zero_context_hash(tree.hash_delta),
             None, /* Full range */
             options,
         )
         .await
-        .forward::<StateError>("Failed to deserialize delta block")
+        .forward::<StateError>("Failed to deserialize delta block")?
+        .to_aligned::<NodeDelta>())
     }
 
     /// The entry the delta of this revision records for `node`, a node it holds: one that isn't a
@@ -3468,7 +3480,8 @@ impl State {
         repository: Arc<RepositoryContext>,
         node: NodeID,
     ) -> Result<Option<NodeDelta>, StateError> {
-        self.node_delta(repository, node, false).await
+        let delta_block = self.delta_block(repository).await?;
+        Ok(delta_change(delta_block.as_type_slice::<NodeDelta>(), node))
     }
 
     /// The deletion the delta of this revision records for `node`, a node of its first parent
@@ -3478,7 +3491,11 @@ impl State {
         repository: Arc<RepositoryContext>,
         node: NodeID,
     ) -> Result<Option<NodeDelta>, StateError> {
-        self.node_delta(repository, node, true).await
+        let delta_block = self.delta_block(repository).await?;
+        Ok(delta_deletion(
+            delta_block.as_type_slice::<NodeDelta>(),
+            node,
+        ))
     }
 
     /// The entries the delta of this revision records for changes other than deletions, sorted by
@@ -3487,10 +3504,7 @@ impl State {
         &self,
         repository: Arc<RepositoryContext>,
     ) -> Result<Vec<NodeDelta>, StateError> {
-        let delta_block = self
-            .delta_block(repository)
-            .await?
-            .to_aligned::<NodeDelta>();
+        let delta_block = self.delta_block(repository).await?;
         let mut entries: Vec<NodeDelta> = delta_block
             .as_type_slice::<NodeDelta>()
             .iter()
@@ -3499,28 +3513,6 @@ impl State {
             .collect();
         entries.sort_unstable_by_key(|entry| entry.node);
         Ok(entries)
-    }
-
-    /// The entry the delta of this revision records for `node` that is a deletion where `deletion`
-    /// says, and one that isn't otherwise.
-    async fn node_delta(
-        &self,
-        repository: Arc<RepositoryContext>,
-        node: NodeID,
-        deletion: bool,
-    ) -> Result<Option<NodeDelta>, StateError> {
-        let delta_block = self
-            .delta_block(repository.clone())
-            .await?
-            .to_aligned::<NodeDelta>();
-
-        Ok(delta_block
-            .as_type_slice::<NodeDelta>()
-            .iter()
-            .find(|entry| {
-                entry.node == node && (entry.action == FileAction::Delete as u16) == deletion
-            })
-            .copied())
     }
 
     /// Node blocks the tree has, whether or not any of them is in memory.
@@ -7847,6 +7839,23 @@ pub async fn rebase_staged_state(
     .await
 }
 
+/// The entry `delta`, the delta of a revision, records for `node` that isn't a deletion
+/// ([`State::node_change`]).
+pub(crate) fn delta_change(delta: &[NodeDelta], node: NodeID) -> Option<NodeDelta> {
+    delta
+        .iter()
+        .find(|entry| entry.node == node && entry.action != FileAction::Delete as u16)
+        .copied()
+}
+
+/// The deletion `delta`, the delta of a revision, records for `node` ([`State::node_deletion`]).
+pub(crate) fn delta_deletion(delta: &[NodeDelta], node: NodeID) -> Option<NodeDelta> {
+    delta
+        .iter()
+        .find(|entry| entry.node == node && entry.action == FileAction::Delete as u16)
+        .copied()
+}
+
 /// [`rebase_staged_state`] reading the working tree through `operation`, for the tree of the
 /// layer `layer` places, or the repository's own where `None`.
 ///
@@ -8179,13 +8188,13 @@ impl DirtyPathSink for Vec<RelativePath> {
     }
 }
 
-/// The node block a sibling chain is being read from.
+/// The node block last read, for reads of nodes that mostly share a block, such as a walk of a
+/// sibling chain.
 ///
-/// A chain is walked one node at a time, and [`State::node`] resolves each from
-/// its block: a lock on the block table, a bounds check and a weak upgrade, for
-/// what is usually the block just read. Nodes are allocated as a tree is built,
-/// so siblings and their children land together and a chain rarely leaves one
-/// block. Holding it makes the common step an index comparison.
+/// [`State::node`] resolves each node from its block: a lock on the block table, a bounds check
+/// and a weak upgrade, for what is usually the block just read. Nodes are allocated as a tree is
+/// built, so siblings and their children land together and a chain rarely leaves one block.
+/// Holding it makes the common step an index comparison.
 ///
 /// A held block cannot be evicted, so [`State::block`] keeps returning the one
 /// held here and a node read through the cursor is the node [`State::node`]
@@ -8676,7 +8685,7 @@ impl TreeAttribution {
             return Ok(());
         }
         let delta = match self.state.delta_block(self.repository.clone()).await {
-            Ok(delta) => delta.to_aligned::<NodeDelta>(),
+            Ok(delta) => delta,
             Err(err) => {
                 self.clear(walk);
                 return walk.attribution_failures.failed_unless_refused(err);

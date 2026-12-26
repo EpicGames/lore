@@ -1448,8 +1448,7 @@ async fn delta_of(instance: &TestRepository, revision: &State) -> Vec<(NodeID, u
     let delta = revision
         .delta_block(instance.repository.clone())
         .await
-        .expect("the delta")
-        .to_aligned::<NodeDelta>();
+        .expect("the delta");
     delta
         .as_type_slice::<NodeDelta>()
         .iter()

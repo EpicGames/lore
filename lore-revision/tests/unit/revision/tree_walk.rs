@@ -352,7 +352,8 @@ async fn a_walk_places_each_entry_in_its_repository() {
 
 /// The merge a sync stages for divergent history, with the remote latest as first parent and the
 /// local latest as second, where each side adds a different file at the same node ID. Each entry is
-/// attributed by its path, not its node ID.
+/// attributed by its path, not its node ID: the local file, which the merge brings in, to the merge,
+/// and the remote side's add and edit to the revisions that made them on the first parent's line.
 #[tokio::test]
 async fn a_walk_attributes_a_divergent_sync_merge_by_path() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
@@ -438,9 +439,9 @@ async fn a_walk_attributes_a_divergent_sync_merge_by_path() {
 
         let entries = attributed(&walk(&repository, sync_merge, 0, true).await);
         assert_eq!(entries["base.txt"], (repository.id, base));
-        assert_eq!(entries["local.txt"], (repository.id, local));
-        assert_eq!(entries["early.txt"], (repository.id, sync_merge));
-        assert_eq!(entries["remote.txt"], (repository.id, sync_merge));
+        assert_eq!(entries["local.txt"], (repository.id, sync_merge));
+        assert_eq!(entries["early.txt"], (repository.id, remote_early));
+        assert_eq!(entries["remote.txt"], (repository.id, remote_latest));
     }))
     .await;
 }

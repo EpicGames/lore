@@ -16,6 +16,7 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::runtime::Cancellation;
 
 use crate::helper::cancellable_test_execution;
+use crate::helper::in_place;
 
 /// What one commit of a sweep came to.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,13 +36,65 @@ pub(crate) async fn swept<T>(
     stop: usize,
     work: impl Future<Output = T>,
 ) -> (T, Option<&'static Location<'static>>, usize) {
-    let call = Cancellation::new();
-    let sweep = test_util::start_sweep(&call, stop);
-    let output = LORE_CONTEXT
-        .scope(cancellable_test_execution(call), work)
-        .await;
-    test_util::end_sweep(&sweep);
+    let (output, sweep) = swept_by(|call| test_util::start_sweep(call, stop), work).await;
     (output, sweep.stopped_at(), sweep.sites().len())
+}
+
+/// Runs `work` as a call under the sweep `start` starts on it, and answers what `work` answered
+/// with the sweep, ended.
+pub(crate) async fn swept_by<T>(
+    start: impl FnOnce(&Cancellation) -> Arc<test_util::Sweep>,
+    work: impl Future<Output = T>,
+) -> (T, Arc<test_util::Sweep>) {
+    let call = Cancellation::new();
+    let sweep = start(&call);
+    let output = in_place(LORE_CONTEXT.scope(cancellable_test_execution(call), work)).await;
+    test_util::end_sweep(&sweep);
+    (output, sweep)
+}
+
+/// Sweeps the history weave that `weave` runs, in a call of its own each time: counts the checks
+/// for a cancel it makes in the weave's file, `lore-revision/src/commit.rs`, `checks` in all at
+/// `sites` distinct places, then stops it at the last check made at each of those places, where it
+/// fails with `Cancelled`. `checks` pins how many times each site checks, which `sites` alone does
+/// not.
+pub(crate) async fn assert_weave_stops_at_each_check<F, Fut>(weave: F, sites: usize, checks: usize)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<(), CommitError>>,
+{
+    let (woven, counting) = swept_by(|call| test_util::start_sweep(call, 0), weave()).await;
+    woven.expect("the weave succeeds");
+    let counted = counting.sites();
+    let mut in_weave: Vec<_> = counted
+        .iter()
+        .copied()
+        .filter(|site| std::path::Path::new(site.file()).ends_with("lore-revision/src/commit.rs"))
+        .collect();
+    assert_eq!(in_weave.len(), checks, "the weave's checks, of {counted:?}");
+    in_weave.sort_by_key(|site| (site.line(), site.column()));
+    let mut hits = Vec::new();
+    for site in in_weave {
+        match hits.last_mut() {
+            Some((last, count)) if *last == site => *count += 1,
+            _ => hits.push((site, 1)),
+        }
+    }
+    assert_eq!(hits.len(), sites, "the weave's check sites, of {counted:?}");
+
+    for (site, hit) in hits {
+        let (woven, stopping) = swept_by(
+            |call| test_util::start_sweep_at_hit(call, site, hit),
+            weave(),
+        )
+        .await;
+        assert_eq!(stopping.stopped_at(), Some(site));
+        assert!(
+            matches!(woven, Err(CommitError::Cancelled(_))),
+            "stopped at {site}: {:?}",
+            woven.err()
+        );
+    }
 }
 
 /// The files the sweeps of a test stopped a call in, by their paths with `/` between their parts.

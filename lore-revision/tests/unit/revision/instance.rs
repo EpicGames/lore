@@ -29,12 +29,9 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::Node;
 use lore_revision::node::NodeDelta;
-use lore_revision::node::NodeFileMetadata;
-use lore_revision::node::NodeFileMetadataBlock;
 use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
-use lore_revision::node::node_to_file_metadata;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository;
 use lore_revision::repository::BranchSwitchOptions;
@@ -365,7 +362,6 @@ pub(super) async fn delta(instance: &Instance, revision: Hash) -> Vec<(u32, u16,
         .delta_block(instance.repository.clone())
         .await
         .expect("the delta")
-        .to_aligned::<NodeDelta>()
         .as_type_slice::<NodeDelta>()
         .iter()
         .map(|entry| (entry.node, entry.action, entry.flags))
@@ -543,22 +539,35 @@ pub(super) async fn first_parent_history(
     revision: Hash,
     path: &str,
 ) -> (Hash, NodeID) {
+    parent_history(instance, revision, path, 0).await
+}
+
+/// The revision and the node in it that the history of the file at `path` names on the line of
+/// parent `parent`, 0 the first and 1 the second, in the tree of `revision`.
+pub(super) async fn parent_history(
+    instance: &Instance,
+    revision: Hash,
+    path: &str,
+    parent: usize,
+) -> (Hash, NodeID) {
     let state = revision_state(instance, revision).await;
     let node = state
         .find_node_link(instance.repository.clone(), path)
         .await
         .expect("Failed to find the file")
         .node;
-    let metadata_node = node_to_file_metadata(node);
-    let block = state
-        .block_file_metadata(
-            instance.repository.clone(),
-            NodeFileMetadataBlock::index(metadata_node),
-        )
-        .await
-        .expect("Failed to read the file metadata");
-    let history = block.node(NodeFileMetadata::index(metadata_node));
-    (history.revision[0], history.node[0])
+    node_history(instance, &state, node, parent).await
+}
+
+/// The revision and the node in it that the history of node `node` of `state` names on the line
+/// of parent `parent`, 0 the first and 1 the second.
+pub(super) async fn node_history(
+    instance: &Instance,
+    state: &State,
+    node: NodeID,
+    parent: usize,
+) -> (Hash, NodeID) {
+    crate::helper::node_history(&instance.repository, state, node, parent).await
 }
 
 /// Runs `command` under the offline global arguments `flags` sets, as a command given those flags

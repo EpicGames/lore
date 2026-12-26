@@ -170,6 +170,35 @@ pub(crate) async fn load_handle(label: &str, repository: Partition) -> (LoreRevi
     )
 }
 
+/// Moves `node` under `destination` as `name` in a call of its own, which must succeed.
+pub(crate) async fn move_into(
+    handle: LoreRevisionTree,
+    node: NodeID,
+    destination: NodeID,
+    name: &str,
+) {
+    use lore::revision_tree::move_node::LoreRevisionTreeMoveArgs;
+    use lore::revision_tree::move_node::LoreRevisionTreeMoveEntry;
+    use lore::revision_tree::move_node::move_node;
+
+    let status = move_node(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeMoveArgs {
+            batch_id: 3,
+            handle,
+            entries: LoreArray::from_vec(vec![LoreRevisionTreeMoveEntry {
+                entry_id: 1,
+                node_id: node,
+                destination_parent_id: destination,
+                dst_name: LoreString::from_str(name),
+            }]),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(status, 0, "the move into {destination} must succeed");
+}
+
 /// Unregisters the revision tree `handle` and the store handle `store_handle_id`.
 pub(crate) fn release(handle: LoreRevisionTree, store_handle_id: u64) {
     rt_handle::unregister(handle);

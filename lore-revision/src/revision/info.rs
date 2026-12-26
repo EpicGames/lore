@@ -271,7 +271,6 @@ pub(crate) async fn info(
             .await
             .forward::<InfoError>("deserializing delta block")
         {
-            let delta_buffer = delta_buffer.to_aligned::<NodeDelta>();
             let cancellation = CancellationCheck::current();
             for delta in delta_buffer.as_type_slice::<NodeDelta>().iter() {
                 cancellation.check()?;
@@ -569,6 +568,9 @@ pub fn info_boxed(
 /// ([`state::find_counterpart_node`]), as a tree built on another revision than its first parent
 /// does not share its node IDs. A directory's move is recorded only by a tree that shares them, so
 /// its own ID names it there. Empty where `parent` holds no counterpart or its path can't be read.
+/// No files are searched by their file ID, as the delta records no node of `parent` for a move: a
+/// file such a tree both renamed and holds at another node ID than `parent` takes the node `parent`
+/// holds at its new path, if any.
 async fn move_source(
     repository: &Arc<RepositoryContext>,
     state: &State,
@@ -578,17 +580,21 @@ async fn move_source(
 ) -> String {
     let counterpart = if is_file {
         match parent.tree(repository.clone()).await {
-            Ok(tree) => {
-                state::find_counterpart_node(repository, state, node_id, parent, tree.block_count)
-                    .await
-                    .inspect_err(|err| {
-                        lore_debug!(
-                            "Node {node_id} has no counterpart in the parent revision: {err}"
-                        );
-                    })
-                    .ok()
-                    .flatten()
-            }
+            Ok(tree) => state::find_counterpart_node(
+                repository,
+                state,
+                node_id,
+                parent,
+                tree.block_count,
+                &state::MovedFiles::None,
+            )
+            .await
+            .inspect_err(|err| {
+                lore_debug!("Node {node_id} has no counterpart in the parent revision: {err}");
+            })
+            .ok()
+            .and_then(|counterpart| counterpart.found)
+            .map(|(counterpart, _)| counterpart),
             Err(err) => {
                 lore_debug!("Failed reading the parent revision's tree: {err}");
                 None

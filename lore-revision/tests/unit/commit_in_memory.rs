@@ -765,8 +765,7 @@ async fn commit_in_memory_revision_records_the_deletions_its_parent_holds() {
         let delta = published
             .delta_block(repository)
             .await
-            .expect("the delta must read back")
-            .to_aligned::<NodeDelta>();
+            .expect("the delta must read back");
         let deleted: Vec<NodeID> = delta
             .as_type_slice::<NodeDelta>()
             .iter()
@@ -842,8 +841,7 @@ async fn commit_in_memory_revision_records_each_node_below_a_deleted_directory_a
         let delta = published
             .delta_block(repository)
             .await
-            .expect("the delta must read back")
-            .to_aligned::<NodeDelta>();
+            .expect("the delta must read back");
         let mut recorded: Vec<(NodeID, u16)> = delta
             .as_type_slice::<NodeDelta>()
             .iter()

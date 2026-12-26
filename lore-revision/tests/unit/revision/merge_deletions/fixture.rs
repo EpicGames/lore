@@ -20,8 +20,7 @@ pub(in crate::revision) async fn delta_entries(
     let delta = state
         .delta_block(instance.repository.clone())
         .await
-        .expect("Failed to read the delta")
-        .to_aligned::<NodeDelta>();
+        .expect("Failed to read the delta");
     let mut entries = Vec::new();
     for entry in delta.as_type_slice::<NodeDelta>() {
         let tree = if entry.action == FileAction::Delete as u16 {

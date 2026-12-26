@@ -15,6 +15,7 @@ use crate::link::LinkedState;
 use crate::lore::Address;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
+use crate::lore::TypedBytes as _;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::metadata::Metadata;
@@ -292,6 +293,15 @@ async fn history_state(
     Ok(())
 }
 
+/// Finds the node at `relative_path` in `parent`, a parent of `state`, or in the nearest of its
+/// first-parent ancestors that holds the path, within `options.depth` revisions (10 where it is
+/// zero), and answers it with the state that holds it. Unless a link holds it, reports what the
+/// revision after the one that holds it did to it: the change that revision records for its
+/// counterpart ([`counterpart_change`]), else a deletion. That revision holds nothing at the path,
+/// so a counterpart is the same file, and outranks a deletion the delta records for the node: a
+/// revision whose tree was started from another revision records a file it moved onto the path of
+/// a file it deleted as a deletion of the file's node in its first parent, and as a change of the
+/// file in place of the deleted one.
 async fn history_parent(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -326,20 +336,19 @@ async fn history_parent(
             // Node exists in 'state_parent' but not in 'state'.
             // What happened to it?
 
-            let (nodes, node_id, action) = if state
-                .node_deletion(repository.clone(), *node)
+            let delta_block = state
+                .delta_block(repository.clone())
                 .await
-                .forward::<FileHistoryError>("Invalid node")?
-                .is_some()
-            {
-                (&state_parent, *node, FileAction::Delete as u16)
-            } else if let Some(change) =
-                counterpart_change(&repository, &state_parent, *node, &state).await?
-            {
-                (&state, change.node, change.action)
-            } else {
-                (&state_parent, INVALID_NODE, FileAction::Delete as u16)
-            };
+                .forward::<FileHistoryError>("Failed reading the revision's delta")?;
+            let delta = delta_block.as_type_slice::<NodeDelta>();
+            let (nodes, node_id, action) =
+                match counterpart_change(&repository, &state_parent, *node, &state, delta).await? {
+                    Some(change) => (&state, change.node, change.action),
+                    None if state::delta_deletion(delta, *node).is_some() => {
+                        (&state_parent, *node, FileAction::Delete as u16)
+                    }
+                    None => (&state_parent, INVALID_NODE, FileAction::Delete as u16),
+                };
             history_state(repository.clone(), state.clone(), nodes, node_id, action).await?;
 
             return Ok(found);
@@ -353,31 +362,37 @@ async fn history_parent(
     Ok(None)
 }
 
-/// The change `state` records for the counterpart in its tree ([`state::find_counterpart_node`]) of
-/// node `node` of `parent`, a parent revision; `None` where `state` holds no counterpart or records
-/// no change of it.
+/// The change `delta`, the delta of `state`, records for the counterpart in the tree of `state`
+/// ([`state::find_counterpart_node`]) of node `node` of `parent`, a parent revision. A file is
+/// looked up by its file ID among the files `delta` names in entries other than deletions. `None`
+/// where `state` holds no counterpart or records no change of it.
 async fn counterpart_change(
     repository: &Arc<RepositoryContext>,
     parent: &State,
     node: NodeID,
     state: &State,
+    delta: &[NodeDelta],
 ) -> Result<Option<NodeDelta>, FileHistoryError> {
     let block_count = state
         .tree(repository.clone())
         .await
         .forward::<FileHistoryError>("Failed reading the revision's tree")?
         .block_count;
-    let Some(counterpart) =
-        state::find_counterpart_node(repository, parent, node, state, block_count)
-            .await
-            .forward::<FileHistoryError>("Failed finding the file in the revision")?
+    let Some((counterpart, _)) = state::find_counterpart_node(
+        repository,
+        parent,
+        node,
+        state,
+        block_count,
+        &state::MovedFiles::Delta(delta),
+    )
+    .await
+    .forward::<FileHistoryError>("Failed finding the file in the revision")?
+    .found
     else {
         return Ok(None);
     };
-    state
-        .node_change(repository.clone(), counterpart)
-        .await
-        .forward::<FileHistoryError>("Invalid node")
+    Ok(state::delta_change(delta, counterpart))
 }
 
 async fn find_start_revision(

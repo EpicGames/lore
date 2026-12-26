@@ -224,8 +224,10 @@ async fn assert_left_and_carry_on<Again, Fut>(
 /// start, before it checks the staged links; before it loads the staged and current states to
 /// commit them; in the walk, before each child of the root and of each of its four directories and
 /// once each finds none left, thirteen times; before each of the four files the fragmenting takes;
-/// before the rehash; and before it saves the revision's state.
-const COMMIT_CHECKS: &[(&str, usize)] = &[("lore-revision/src/commit.rs", 1 + 1 + 13 + 4 + 1 + 1)];
+/// before the rehash; in the history weave, before each change the commit it is made on recorded,
+/// the four files and their four directories; and before it saves the revision's state.
+const COMMIT_CHECKS: &[(&str, usize)] =
+    &[("lore-revision/src/commit.rs", 1 + 1 + 13 + 4 + 1 + 8 + 1)];
 
 /// Sweeps the commit of a change of every file: each stopped commit completes as cancelled and
 /// leaves the instance as [`assert_left_and_carry_on`] asserts.

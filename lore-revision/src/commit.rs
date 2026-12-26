@@ -2153,9 +2153,10 @@ async fn layer_commit_root(
 /// [`commit_files_and_rehash`] has freed the nodes staged for deletion and before it serializes the
 /// committed state: nothing else frees such a slot, and a save writes it as it is.
 ///
-/// A cancel of the call stops it in the walk, before the rehash and before it serializes the
-/// committed state. Every failure, a cancel included, waits for the fragment writes in flight and
-/// moves back each linked branch the commit moved ([`LinkCommits::roll_back`]).
+/// A cancel of the call stops it in the walk, before the rehash, in the history weave
+/// ([`weave_changes`], [`weave_changes_built_on_other`]) and before it serializes the committed
+/// state. Every failure, a cancel included, waits for the fragment writes in flight and moves back
+/// each linked branch the commit moved ([`LinkCommits::roll_back`]).
 #[allow(clippy::too_many_arguments)]
 async fn commit_staged_revision(
     operation: &Arc<InstanceWriteOperationImpl>,
@@ -2293,10 +2294,9 @@ async fn commit_staged_revision(
             lore_debug!("Force commit of identical merkle tree");
         }
 
-        weave_changes(
+        weave_staged(
             repository.clone(),
             state_staged.clone(),
-            based_on,
             changes.as_type_slice::<NodeDelta>(),
             first_parent,
         )
@@ -3171,7 +3171,8 @@ pub(crate) async fn staged_for_deletion(
 /// A tree [based on](BasedOn) its first parent records `delta`. A tree based on another revision
 /// records its change from the first parent ([`self_parent_delta`]), as every reader of a delta
 /// takes it: the staged changes are its change from the revision it was built on. The first
-/// parent's tree, read for that diff, is answered for the weave to read it once.
+/// parent's tree and the files both trees hold at different paths, read for that diff, are answered
+/// for the weave of such a tree ([`FirstParentRead`], [`weave_changes_built_on_other`]).
 ///
 /// A cancel of the call fails it with `Cancelled` before it rehashes the directories.
 async fn rehash_and_record_delta(
@@ -3194,11 +3195,8 @@ async fn rehash_and_record_delta(
     let (recorded, first_parent) = match based_on {
         BasedOn::FirstParent => (staged.clone(), None),
         BasedOn::Other => {
-            let parent = State::deserialize(repository.clone(), state.parent_self())
-                .await
-                .forward_any::<CommitError>("Failed reading the first parent's tree")?;
-            let recorded = Box::pin(self_parent_delta(&repository, &state, parent.clone())).await?;
-            (recorded, Some(parent))
+            let (recorded, first_parent) = read_first_parent(&repository, &state).await?;
+            (recorded, Some(first_parent))
         }
     };
     generate_delta_block(repository, state, recorded, Some(tracker)).await?;
@@ -3209,10 +3207,43 @@ async fn rehash_and_record_delta(
 }
 
 /// The changes staged on the tree of a revision being committed, for the history weave
-/// ([`weave_changes`]), and the first parent's tree where it was read to record the delta.
+/// ([`weave_changes`]), and, for a tree built on another revision, the first parent's tree and the
+/// files both trees hold at different paths that recording its delta read, for the weave of such a
+/// tree ([`FirstParentRead`], [`weave_changes_built_on_other`]).
 pub(crate) struct StagedChanges {
     pub(crate) delta: Bytes,
-    pub(crate) first_parent: Option<Arc<State>>,
+    pub(crate) first_parent: Option<FirstParentRead>,
+}
+
+/// The first parent's tree that committing a tree built on another revision read to record its
+/// delta ([`self_parent_delta`]), and the files the change from it to the tree holds at different
+/// paths, by their IDs on each side ([`state::ChangedFiles`]), by which the weave finds
+/// counterparts. The files are boxed, read once each time such a tree is committed, so that the
+/// futures carrying this stay small.
+#[lore_macro::test_pub]
+pub(crate) struct FirstParentRead {
+    state: Arc<State>,
+    files: Box<state::ChangedFiles>,
+}
+
+/// The delta of `state`, a tree built on another revision than its first parent, as its change
+/// from the first parent ([`self_parent_delta`]), and what recording it read of the first parent,
+/// for the weave ([`FirstParentRead`]).
+async fn read_first_parent(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+) -> Result<(Bytes, FirstParentRead), CommitError> {
+    let parent = State::deserialize(repository.clone(), state.parent_self())
+        .await
+        .forward_any::<CommitError>("Failed reading the first parent's tree")?;
+    let (recorded, files) = Box::pin(self_parent_delta(repository, state, parent.clone())).await?;
+    Ok((
+        recorded,
+        FirstParentRead {
+            state: parent,
+            files,
+        },
+    ))
 }
 
 /// The node delta of `state`, a tree built on another revision than its first parent
@@ -3224,21 +3255,16 @@ pub(crate) struct StagedChanges {
 /// delta of a revision committed on its first parent records each directory its staged changes
 /// reach. Every change of a revision with a second parent is marked as merged.
 ///
+/// Answers too the files both trees hold at different paths ([`state::ChangedFiles`]), for the
+/// weave.
+///
 /// Boxed by its caller: only a revision whose tree was started from another revision reaches it.
 async fn self_parent_delta(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     parent: Arc<State>,
-) -> Result<Bytes, CommitError> {
-    let walk_repository = repository.clone();
-    let to = state.clone();
-    let mut changes = state::ChangeStream::spawn(async move |changes| {
-        state::diff_for_delta(walk_repository, parent, to, &changes).await
-    })
-    .collect()
-    .await
-    .forward_any::<CommitError>("Failed diffing the tree against its first parent")?;
-    state::detect_and_coalesce_moves(&mut changes);
+) -> Result<(Bytes, Box<state::ChangedFiles>), CommitError> {
+    let changes = first_parent_changes(repository, state, parent).await?;
     let directories = directories_above(repository, state, &changes).await?;
 
     let merged = if state.parent_other().is_zero() {
@@ -3271,7 +3297,29 @@ async fn self_parent_delta(
         };
         delta.extend_from_slice(entry.as_bytes());
     }
-    Ok(delta.freeze())
+    Ok((
+        delta.freeze(),
+        Box::new(state::ChangedFiles::of_changes(&changes)),
+    ))
+}
+
+/// The diff of `parent`, the first parent's tree, against the tree of `state`
+/// ([`state::diff_for_delta`]), with adds and deletes of one file paired into moves.
+async fn first_parent_changes(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    parent: Arc<State>,
+) -> Result<Vec<change::NodeChange>, CommitError> {
+    let walk_repository = repository.clone();
+    let to = state.clone();
+    let mut changes = state::ChangeStream::spawn(async move |changes| {
+        state::diff_for_delta(walk_repository, parent, to, &changes).await
+    })
+    .collect()
+    .await
+    .forward_any::<CommitError>("Failed diffing the tree against its first parent")?;
+    state::detect_and_coalesce_moves(&mut changes);
+    Ok(changes)
 }
 
 /// The directories of `state` above the paths `changes` reach, a move's source included, below the
@@ -7724,10 +7772,9 @@ async fn commit_link(
                     .forward::<CommitError>("Failed to write commit metadata")?,
             );
 
-            weave_changes(
+            weave_staged(
                 repository.clone(),
                 state.clone(),
-                based_on,
                 changes.as_type_slice::<NodeDelta>(),
                 first_parent,
             )
@@ -8177,34 +8224,30 @@ pub(crate) enum BasedOn {
     Other,
 }
 
-/// Records in the file metadata of `state` what its parents changed. A node the first parent's
-/// own delta changed records the first parent as its last change on the first-parent line. A
-/// node the merge changed records the second parent's history of it, and a node the second
-/// parent's own delta changed records the second parent on the second-parent line. A node
-/// `changes` record as added starts with no history, and every other node keeps the history of
-/// the tree `state` was built from.
+/// Records in the file metadata of `state`, whose tree is [based on](BasedOn) its first parent,
+/// what its parents changed. A node the first parent's own delta changed records the first parent
+/// as its last change on the first-parent line, by node ID. A node the merge changed records the
+/// second parent's history of it, and a node the second parent's own delta changed records the
+/// second parent on the second-parent line. A node `changes` record as added starts with no
+/// history: it is cleared after the first parent's delta is recorded and before the second
+/// parent's history is ([`clear_added_history`]). Every other node keeps the history of the tree
+/// `state` was built from.
 ///
-/// `changes` are the changes staged on the tree of `state`, in its node IDs, which
-/// name the nodes merging changed. They are the delta `state` records where its tree is
-/// [based on](BasedOn) the first parent; a tree based on another revision records its change from
-/// the first parent instead ([`self_parent_delta`]). Their adds are read for every revision with a
-/// first parent, the rest of them only for a tree based on another revision and for a revision
-/// with a second parent. `first_parent` is the first parent's tree where it was read to record the
-/// delta ([`StagedChanges`]); the weave reads it otherwise.
+/// `changes` are the delta `state` records, the changes staged on its tree, which name the nodes
+/// merging changed. Their adds are read for every revision with a first parent, the rest of them
+/// only for a revision with a second parent, whose history and delta are recorded on the
+/// [counterparts](state::find_counterpart_node) of the nodes. The files the searches by node ID and
+/// path don't find as the same file are looked for by their file ID in one diff of the merge
+/// against the second parent ([`weave_second_parent`]).
 ///
-/// The first parent's delta is recorded by node ID when the tree of `state` is based on the first
-/// parent. Otherwise it is recorded on the [counterpart](state::find_counterpart_node) of each
-/// node, and a node merging changed first takes the first parent's history of its counterpart.
-/// The second parent's history is recorded on the node at the same path. An added node's history
-/// is cleared ([`clear_added_history`]) after the first parent's delta is recorded by node ID, and
-/// before any history is recorded on a counterpart or from the second parent.
+/// A cancel of the call fails it with `Cancelled` before each change it records from either
+/// parent, before it reads the second parent, and in that diff. The history it records is in memory
+/// alone until `state` is written.
 #[lore_macro::test_pub]
 pub(crate) async fn weave_changes(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
-    based_on: BasedOn,
     changes: &[NodeDelta],
-    first_parent: Option<Arc<State>>,
 ) -> Result<(), CommitError> {
     let [parent_self, parent_other] = state.parents();
     let mut history_count = 0;
@@ -8212,239 +8255,731 @@ pub(crate) async fn weave_changes(
 
     if !parent_self.is_zero() {
         lore_debug!("Weave branch history");
-        let state_parent = match first_parent.filter(|parent| parent.revision() == parent_self) {
-            Some(parent) => parent,
-            None => State::deserialize(repository.clone(), parent_self)
-                .await
-                .forward_with::<CommitError, _>(|| {
-                    format!("Failed deserializing parent state {parent_self} when weaving history")
-                })?,
-        };
-
-        revision_number = std::cmp::max(state_parent.revision_number(), revision_number);
-
-        let delta_buffer = state_parent
-            .delta_block(repository.clone())
-            .await
-            .forward::<CommitError>(
-                "Failed deserializing parent state delta block when weaving history",
-            )?
-            .to_aligned::<NodeDelta>();
-
-        let delta_slice = delta_buffer.as_type_slice::<NodeDelta>();
-
-        lore_debug!("Weaving {} delta entries", delta_slice.len());
-        if based_on == BasedOn::Other {
-            history_count += Box::pin(weave_first_parent_counterparts(
-                &repository,
-                &state,
-                &state_parent,
-                changes,
-                delta_slice,
-            ))
-            .await?;
-        } else {
-            for delta in delta_slice.iter() {
-                if delta.action == FileAction::Delete as u16 {
-                    // Deleted files no longer exist in the tree node
-                    continue;
-                }
-
-                let metadata_node = node::node_to_file_metadata(delta.node);
-                let block_index = NodeFileMetadataBlock::index(metadata_node);
-                let file_metadata_block = state
-                    .block_file_metadata(repository.clone(), block_index)
-                    .await
-                    .forward::<CommitError>("Failed deserializing file metadata block")?;
-                record_first_parent_change(
-                    &state,
-                    file_metadata_block,
-                    block_index,
-                    NodeFileMetadata::index(metadata_node),
-                    parent_self,
-                    delta,
-                );
-                history_count += 1;
-            }
-            clear_added_history(&repository, &state, changes).await?;
-        }
-    }
-
-    if !parent_other.is_zero() {
-        lore_debug!("Weave merge history");
-        let state_parent = State::deserialize(repository.clone(), parent_other)
+        let state_parent = State::deserialize(repository.clone(), parent_self)
             .await
             .forward_with::<CommitError, _>(|| {
-                format!("Failed deserializing parent state {parent_other} when weaving history")
+                format!("Failed deserializing parent state {parent_self} when weaving history")
             })?;
+        revision_number = state_parent.revision_number();
 
-        revision_number = std::cmp::max(state_parent.revision_number(), revision_number);
-
-        // The last block read is held into the next entry, so that entries sharing a block of the
-        // parent read it once: nothing else holds the parent's blocks.
-        let mut held = None;
-        for (idelta, delta) in changes.iter().enumerate() {
-            if delta.flags & change::Flags::Merge != 0 {
-                if delta.action == FileAction::Delete as u16 {
-                    // Deleted files no longer exist in the tree node
-                    continue;
-                }
-
-                let node_id = delta.node;
-                let node_path = state
-                    .node_path(repository.clone(), node_id)
-                    .await
-                    .forward::<CommitError>("Failed constructing node path when weaving history")?;
-
-                let Some(node_parent) =
-                    state::node_at_path(&repository, &state_parent, ROOT_NODE, node_path.as_str())
-                        .await
-                        .unwrap_or_default()
-                else {
-                    continue;
-                };
-
-                let metadata_node = node::node_to_file_metadata(node_parent);
-                let block_index = NodeFileMetadataBlock::index(metadata_node);
-                let node_index = NodeFileMetadata::index(metadata_node);
-
-                let file_metadata_block = state_parent
-                    .block_file_metadata(repository.clone(), block_index)
-                    .await
-                    .forward::<CommitError>("Failed deserializing file metadata block")?;
-
-                let merge_metadata = *file_metadata_block.read().node(node_index);
-                held = Some(file_metadata_block);
-
-                let metadata_node = node::node_to_file_metadata(node_id);
-                let block_index = NodeFileMetadataBlock::index(metadata_node);
-                let node_index = NodeFileMetadata::index(metadata_node);
-
-                let file_metadata_block = state
-                    .block_file_metadata(repository.clone(), block_index)
-                    .await
-                    .forward::<CommitError>("Failed deserializing file metadata block")?;
-
-                let dirtied = {
-                    let mut block_writer = file_metadata_block.write();
-                    let node = block_writer.node(node_index);
-
-                    node.revision[1] = merge_metadata.revision[0];
-                    node.node[1] = merge_metadata.node[0];
-                    node.flags[1] |= merge_metadata.flags[0] | change::Flags::Merge.bits();
-                    node.action[1] = merge_metadata.action[0];
-
-                    lore_trace!(
-                        "History {}/{}: node {} {:?}",
-                        idelta,
-                        changes.len(),
-                        node_id,
-                        node
-                    );
-
-                    block_writer.mark_dirty()
-                };
-
-                if dirtied {
-                    state.block_file_metadata_modified(file_metadata_block, block_index);
-                }
-            }
-        }
-
-        drop(held);
-
-        // Then weave in the node delta of the revision being merged in (again, other parent)
-        let delta_buffer = state_parent
-            .delta_block(repository.clone())
-            .await
-            .forward::<CommitError>(
-                "Failed deserializing parent state delta block when weaving history",
-            )?
-            .to_aligned::<NodeDelta>();
+        let delta_buffer = parent_delta(&repository, &state_parent).await?;
         let delta_slice = delta_buffer.as_type_slice::<NodeDelta>();
-        let mut idelta = 1;
 
         lore_debug!("Weaving {} delta entries", delta_slice.len());
+        let cancellation = CancellationCheck::current();
         for delta in delta_slice.iter() {
             if delta.action == FileAction::Delete as u16 {
                 // Deleted files no longer exist in the tree node
                 continue;
             }
+            cancellation.check()?;
 
-            let node_id = delta.node;
-            let Ok(node_path) =
-                state_parent
-                    .node_path(repository.clone(), node_id)
-                    .await
-                    .forward::<CommitError>("Failed constructing node path when weaving history")
-            else {
-                continue;
-            };
-
-            let Some(current_node_id) =
-                state::node_at_path(&repository, &state, ROOT_NODE, node_path.as_str())
-                    .await
-                    .unwrap_or_default()
-            else {
-                // This node does not exist in the current state, it was deleted as part of the
-                // merge conflict resolution, or deleted in the incoming branch revision.
-                // TODO(mjansson): For the rename case where the node as renamed/moved as part
-                //                 of the merge and now exist in a new node in current state
-                //                 with a new name, we need to find the correct target node
-                lore_debug!(
-                    "Ignore weaving history for path that does not exist in current state: {node_path}"
-                );
-                continue;
-            };
-
-            let metadata_node = node::node_to_file_metadata(current_node_id);
+            let metadata_node = node::node_to_file_metadata(delta.node);
             let block_index = NodeFileMetadataBlock::index(metadata_node);
-            let node_index = NodeFileMetadata::index(metadata_node);
-
-            let Ok(file_metadata_block) = state
+            let file_metadata_block = state
                 .block_file_metadata(repository.clone(), block_index)
                 .await
-                .forward::<CommitError>("Failed deserializing file metadata block")
-            else {
-                continue;
-            };
-
-            let dirtied = {
-                let mut block_writer = file_metadata_block.write();
-                let node = block_writer.node(node_index);
-
-                node.revision[1] = parent_other;
-                node.node[1] = node_id;
-                node.action[1] = delta.action;
-                node.flags[1] = delta.flags | change::Flags::Merge.bits();
-
-                lore_trace!(
-                    "History {}/{}: node {} {:?}",
-                    idelta,
-                    delta_slice.len(),
-                    current_node_id,
-                    node
-                );
-
-                block_writer.mark_dirty()
-            };
-
-            if dirtied {
-                state.block_file_metadata_modified(file_metadata_block, block_index);
-            }
-
-            idelta += 1;
+                .forward::<CommitError>("Failed deserializing file metadata block")?;
+            record_first_parent_change(
+                &state,
+                file_metadata_block,
+                block_index,
+                NodeFileMetadata::index(metadata_node),
+                parent_self,
+                delta,
+            );
             history_count += 1;
         }
+        clear_added_history(&repository, &state, changes).await?;
     }
 
+    if !parent_other.is_zero() {
+        lore_debug!("Weave merge history");
+        let (recorded, parent_number) = Box::pin(weave_second_parent(
+            &repository,
+            &state,
+            parent_other,
+            changes,
+        ))
+        .await?;
+        history_count += recorded;
+        revision_number = std::cmp::max(parent_number, revision_number);
+    }
+
+    finish_weave(&state, history_count, revision_number);
+    Ok(())
+}
+
+/// [`weave_changes`] for `state`, whose tree is based on another revision than its first parent
+/// ([`BasedOn::Other`]), given `first_parent`, what recording its delta, its change from the first
+/// parent ([`self_parent_delta`]), read of the first parent ([`FirstParentRead`]). `changes` are
+/// the changes staged on the tree, in its node IDs, which name the nodes merging changed.
+///
+/// The first parent's delta is recorded on the [counterpart](state::find_counterpart_node) of each
+/// node, and a node merging changed first takes the first parent's history of its counterpart
+/// ([`weave_first_parent_counterparts`]). Before either, a node `changes` record as added loses the
+/// history its slot held ([`clear_added_history`]). The tree shares the second parent's node IDs,
+/// so a file its node ID doesn't find there is one the other tree lacks: it takes the node at its
+/// path, if any, and is looked for by its file ID nowhere else, and no diff runs
+/// ([`weave_second_parent_sharing_node_ids`]).
+///
+/// A cancel of the call fails it with `Cancelled` before each change it records from either
+/// parent, and before it reads the second parent. The history it records is in memory alone until
+/// `state` is written.
+///
+/// Boxed by [`weave_staged`]: a tree is built on another revision than its first parent only for a
+/// merge reconciling divergent history and staged changes a commit moved onto another revision.
+#[lore_macro::test_pub]
+pub(crate) async fn weave_changes_built_on_other(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    changes: &[NodeDelta],
+    first_parent: FirstParentRead,
+) -> Result<(), CommitError> {
+    lore_debug!("Weave branch history");
+    let (mut history_count, mut revision_number) = {
+        let FirstParentRead {
+            state: state_parent,
+            files,
+        } = first_parent;
+        let delta_buffer = parent_delta(&repository, &state_parent).await?;
+        let delta_slice = delta_buffer.as_type_slice::<NodeDelta>();
+        lore_debug!("Weaving {} delta entries", delta_slice.len());
+        let recorded = weave_first_parent_counterparts(
+            &repository,
+            &state,
+            &state_parent,
+            changes,
+            delta_slice,
+            &files,
+        )
+        .await?;
+        (recorded, state_parent.revision_number())
+    };
+
+    let parent_other = state.parent_other();
+    if !parent_other.is_zero() {
+        lore_debug!("Weave merge history");
+        let (recorded, parent_number) = Box::pin(weave_second_parent_sharing_node_ids(
+            &repository,
+            &state,
+            parent_other,
+            changes,
+        ))
+        .await?;
+        history_count += recorded;
+        revision_number = std::cmp::max(parent_number, revision_number);
+    }
+
+    finish_weave(&state, history_count, revision_number);
+    Ok(())
+}
+
+/// The weave of `state`, given `changes`, the changes staged on its tree: [`weave_changes`] where
+/// `first_parent` is `None`, as its tree is based on its first parent, else
+/// [`weave_changes_built_on_other`], boxed, given what recording the delta read of the first
+/// parent.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[inline]
+fn weave_staged<'a>(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    changes: &'a [NodeDelta],
+    first_parent: Option<FirstParentRead>,
+) -> impl Future<Output = Result<(), CommitError>> + 'a {
+    match first_parent {
+        None => futures::future::Either::Left(weave_changes(repository, state, changes)),
+        Some(first_parent) => futures::future::Either::Right(Box::pin(
+            weave_changes_built_on_other(repository, state, changes, first_parent),
+        )),
+    }
+}
+
+/// The own delta of `parent`, a parent of a revision whose history the weave records, aligned to
+/// [`NodeDelta`].
+async fn parent_delta(
+    repository: &Arc<RepositoryContext>,
+    parent: &State,
+) -> Result<Bytes, CommitError> {
+    parent
+        .delta_block(repository.clone())
+        .await
+        .forward::<CommitError>(
+            "Failed deserializing parent state delta block when weaving history",
+        )
+}
+
+/// Ends the weave of `state`, which stored history for `history_count` nodes: numbers the revision
+/// one above `parent_number`, the higher of its parents' revision numbers.
+fn finish_weave(state: &State, history_count: u32, parent_number: u64) {
     if history_count > 0 && !execution_context().globals().dry_run() {
         lore_info!("Stored history for {history_count} nodes");
     }
+    state.set_revision_number(parent_number + 1);
+}
 
-    state.set_revision_number(revision_number + 1);
+/// The count of node blocks the tree of `state` has.
+async fn tree_block_count(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+) -> Result<u32, CommitError> {
+    Ok(state
+        .tree(repository.clone())
+        .await
+        .forward::<CommitError>("Failed reading tree when weaving history")?
+        .block_count)
+}
 
+/// The second parent of a revision whose history the weave records ([`weave_changes`]).
+struct SecondParent {
+    /// The second parent's tree.
+    state: Arc<State>,
+    /// The second parent's own delta, aligned to [`NodeDelta`].
+    delta: Bytes,
+    /// The count of node blocks of the second parent's tree.
+    block_count: u32,
+    /// The count of node blocks of the revision's tree.
+    merge_block_count: u32,
+}
+
+impl SecondParent {
+    /// The second parent `parent_other` of `state`.
+    async fn read(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        parent_other: Hash,
+    ) -> Result<Self, CommitError> {
+        let parent = State::deserialize(repository.clone(), parent_other)
+            .await
+            .forward_with::<CommitError, _>(|| {
+                format!("Failed deserializing parent state {parent_other} when weaving history")
+            })?;
+        let delta = parent_delta(repository, &parent).await?;
+        let merge_block_count = tree_block_count(repository, state).await?;
+        let block_count = tree_block_count(repository, &parent).await?;
+        Ok(Self {
+            state: parent,
+            delta,
+            block_count,
+            merge_block_count,
+        })
+    }
+}
+
+/// A file merging changed that neither its node ID nor its path finds as the same file in the
+/// second parent ([`weave_merged_nodes`]).
+struct Unfound {
+    /// The node in the merge.
+    node: NodeID,
+    /// The file's ID.
+    file_id: Context,
+    /// The node of the second parent at the node's path, another file or a directory, if any.
+    at_path: Option<NodeID>,
+}
+
+/// Gives each node of `state` merging changed, among `changes`, the history the second parent
+/// `parent` holds for its counterpart there, on the second-parent line. A file is found as the same
+/// file by its node ID, else at its path where the node there holds its file ID
+/// ([`state::find_counterpart_node`]), and noted in `identified`, which a change of the second
+/// parent's delta found at its path alone records nothing over ([`record_once`]). A node with no
+/// file ID, such as a directory, takes the node at its path, if any. Answers each file neither
+/// finds, which takes no history here ([`finish_second_parent_weave`]).
+async fn weave_merged_nodes(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    changes: &[NodeDelta],
+    (parent, identified): (&SecondParent, &mut HashSet<NodeID>),
+) -> Result<Vec<Unfound>, CommitError> {
+    let mut unfound = Vec::new();
+    // The last block read is held into the next entry, so that entries sharing a block of the
+    // parent read it once: nothing else holds the parent's blocks.
+    let mut held = None;
+    let cancellation = CancellationCheck::current();
+    for delta in changes {
+        if delta.flags & change::Flags::Merge == 0 || delta.action == FileAction::Delete as u16 {
+            continue;
+        }
+        cancellation.check()?;
+        let node_id = delta.node;
+        let counterpart = state::find_counterpart_node(
+            repository,
+            state,
+            node_id,
+            &parent.state,
+            parent.block_count,
+            &state::MovedFiles::None,
+        )
+        .await
+        .forward::<CommitError>("Failed finding a node's counterpart in the second parent")?;
+        let node_parent = match (counterpart.found, counterpart.file_id) {
+            (Some((node_parent, state::Matched::Identity)), _) => {
+                identified.insert(node_id);
+                node_parent
+            }
+            (at_path, Some(file_id)) => {
+                unfound.push(Unfound {
+                    node: node_id,
+                    file_id,
+                    at_path: at_path.map(|(node_parent, _)| node_parent),
+                });
+                continue;
+            }
+            (Some((node_parent, _)), None) => node_parent,
+            (None, None) => continue,
+        };
+        held = Some(
+            copy_second_parent_history(repository, (state, node_id), (&parent.state, node_parent))
+                .await?,
+        );
+    }
+    drop(held);
+    Ok(unfound)
+}
+
+/// The changes of a second parent's own delta that [`second_parent_delta_counterparts`] found at
+/// their path alone or not at all, which record once the search by file ID ends
+/// ([`weave_second_parent_delta`]).
+struct SecondParentDelta {
+    /// Each such change, in the delta's order.
+    deferred: Vec<SecondParentChange>,
+    /// The changes of files not found as the same file: each one's place in `deferred`, with the
+    /// file's ID.
+    missed: Vec<(u32, Context)>,
+    /// The count of nodes the changes found as the same file recorded on.
+    recorded: u32,
+}
+
+/// A change of a second parent's own delta not found as the same file by node ID or path, and the
+/// node of the merge it records on.
+struct SecondParentChange {
+    /// The change's index in the delta.
+    index: u32,
+    /// The node of the merge, if any.
+    node: Option<NodeID>,
+    /// How the node was found: at the path, or as the same file by a diff.
+    matched: state::Matched,
+}
+
+/// Records the second parent `parent`'s own delta on `state` for each node it changed, other than
+/// a deletion, that it finds as the same file in `state`, by node ID, then by its file ID at the
+/// same path ([`state::find_counterpart_node`]), noting the node in `identified`. Defers every
+/// other change, in the delta's order: one of a node with no file ID, found at its path, and one of
+/// a file not found as the same file, noted for [`second_parent_files`] to look for the file in all
+/// of `state`. Skips a node with no file ID and nothing at its path.
+///
+/// A node found as the same file is none of the nodes merging changed that
+/// [`finish_second_parent_weave`] gives the second parent's history: the search from its side, by
+/// node ID and path, finds the change's node as the same file ([`weave_merged_nodes`]). So the
+/// record stands as it would after that history.
+async fn second_parent_delta_counterparts(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    (parent, identified): (&SecondParent, &mut HashSet<NodeID>),
+) -> Result<SecondParentDelta, CommitError> {
+    let parent_other = parent.state.revision();
+    let delta_slice = parent.delta.as_type_slice::<NodeDelta>();
+    lore_debug!("Weaving {} delta entries", delta_slice.len());
+    let mut delta = SecondParentDelta {
+        deferred: Vec::new(),
+        missed: Vec::new(),
+        recorded: 0,
+    };
+    let cancellation = CancellationCheck::current();
+    for (index, entry) in (0..).zip(delta_slice) {
+        if entry.action == FileAction::Delete as u16 {
+            continue;
+        }
+        cancellation.check()?;
+        let counterpart = state::find_counterpart_node(
+            repository,
+            &parent.state,
+            entry.node,
+            state,
+            parent.merge_block_count,
+            &state::MovedFiles::None,
+        )
+        .await
+        .forward::<CommitError>("Failed finding a node's counterpart in the merge")?;
+        let node = match (counterpart.found, counterpart.file_id) {
+            (Some((node, state::Matched::Identity)), _) => {
+                identified.insert(node);
+                record_second_parent_change(repository, state, parent_other, entry, node).await?;
+                delta.recorded += 1;
+                continue;
+            }
+            (at_path, Some(file_id)) => {
+                delta.missed.push((delta.deferred.len() as u32, file_id));
+                at_path.map(|(node, _)| node)
+            }
+            (Some((node, _)), None) => Some(node),
+            (None, None) => {
+                lore_debug!(
+                    "Ignore weaving history for node {}, which has no file ID, and at whose path \
+                     the merge holds nothing",
+                    entry.node
+                );
+                continue;
+            }
+        };
+        delta.deferred.push(SecondParentChange {
+            index,
+            node,
+            matched: state::Matched::Path,
+        });
+    }
+    Ok(delta)
+}
+
+/// Records the second parent `parent_other`'s history and delta on `state`, a merge whose tree is
+/// based on its first parent ([`weave_changes`]). The nodes merging changed, among `changes`, and
+/// the changes of the second parent's delta find their counterparts by node ID and path
+/// ([`start_second_parent_weave`]). The files neither finds as the same file are looked for by
+/// their file ID in one diff of the merge against the second parent ([`second_parent_files`]), run
+/// only where there is such a file. Answers the count of nodes the second parent's delta recorded
+/// on, and the second parent's revision number.
+///
+/// Boxed by its caller: only a revision with a second parent reaches it.
+async fn weave_second_parent(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    parent_other: Hash,
+    changes: &[NodeDelta],
+) -> Result<(u32, u64), CommitError> {
+    let weave = start_second_parent_weave(repository, state, parent_other, changes).await?;
+    let found = if weave.unfound.is_empty() && weave.delta.missed.is_empty() {
+        SecondParentFiles::default()
+    } else {
+        second_parent_files(
+            repository,
+            state,
+            &weave.parent.state,
+            &weave.unfound,
+            &weave.delta.missed,
+        )
+        .await?
+    };
+    finish_second_parent_weave(repository, state, weave, &found).await
+}
+
+/// Records the second parent `parent_other`'s history and delta on `state`, a merge whose tree is
+/// based on another revision than its first parent and shares the second parent's node IDs
+/// ([`weave_changes_built_on_other`]). A file its node ID doesn't find there is one the other tree
+/// lacks, so the counterparts are found by node ID and path alone ([`start_second_parent_weave`]),
+/// and no diff looks for a file by its file ID. Answers what [`weave_second_parent`] answers.
+///
+/// Boxed by its caller: only a revision with a second parent reaches it.
+async fn weave_second_parent_sharing_node_ids(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    parent_other: Hash,
+    changes: &[NodeDelta],
+) -> Result<(u32, u64), CommitError> {
+    let weave = start_second_parent_weave(repository, state, parent_other, changes).await?;
+    finish_second_parent_weave(repository, state, weave, &SecondParentFiles::default()).await
+}
+
+/// The second parent's weave of a merge, once the searches by node ID and path ran
+/// ([`start_second_parent_weave`]).
+struct SecondParentWeave {
+    /// The second parent.
+    parent: SecondParent,
+    /// The nodes of the merge found as the same file as a node of the second parent.
+    identified: HashSet<NodeID>,
+    /// The files merging changed that neither their node ID nor their path finds as the same file.
+    unfound: Vec<Unfound>,
+    /// The changes of the second parent's delta not yet recorded.
+    delta: SecondParentDelta,
+}
+
+/// Reads the second parent `parent_other` of `state`, gives each node merging changed, among
+/// `changes`, the second parent's history of its counterpart: for a file, the one its node ID or
+/// path finds as the same file, and for any other node, the node at its path
+/// ([`weave_merged_nodes`]); then records each change of the second parent's delta on the node of
+/// `state` its node ID or path finds as the same file, deferring the others
+/// ([`second_parent_delta_counterparts`]). A cancel of the call fails it with `Cancelled` before it
+/// reads the second parent, whatever the merge changed, and before each change.
+async fn start_second_parent_weave(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    parent_other: Hash,
+    changes: &[NodeDelta],
+) -> Result<SecondParentWeave, CommitError> {
+    check_cancelled()?;
+    let parent = SecondParent::read(repository, state, parent_other).await?;
+    let mut identified = HashSet::new();
+    let unfound =
+        weave_merged_nodes(repository, state, changes, (&parent, &mut identified)).await?;
+    let delta =
+        second_parent_delta_counterparts(repository, state, (&parent, &mut identified)).await?;
+    Ok(SecondParentWeave {
+        parent,
+        identified,
+        unfound,
+        delta,
+    })
+}
+
+/// Finishes `weave` with `found`, what a diff of the merge `state` against the second parent found
+/// by file ID ([`second_parent_files`]), empty where none ran. A file merging changed that the
+/// searches before missed takes the history the second parent holds for the node `found` names for
+/// it, and is noted as found as the same file, else the history of the node at its path, if any. A
+/// missed change of the second parent's delta whose file `found` names records on that node as the
+/// same file, and keeps the node at its path, if any, otherwise. Then records the deferred changes
+/// of the second parent's delta ([`weave_second_parent_delta`]), and answers the count of nodes the
+/// second parent's delta recorded on and the second parent's revision number.
+async fn finish_second_parent_weave(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    weave: SecondParentWeave,
+    found: &SecondParentFiles,
+) -> Result<(u32, u64), CommitError> {
+    // The last block read is held into the next file, so that files sharing a block of the parent
+    // read it once. This scope ends `held`, `cancellation` and `unfound` before the delta's records
+    // are awaited.
+    let (parent, identified, mut delta) = {
+        let SecondParentWeave {
+            parent,
+            mut identified,
+            unfound,
+            delta,
+        } = weave;
+        let mut held = None;
+        let cancellation = CancellationCheck::current();
+        for file in &unfound {
+            cancellation.check()?;
+            let node_parent = if let Some(&node_parent) = found.in_parent.get(&file.node) {
+                identified.insert(file.node);
+                node_parent
+            } else if let Some(node_parent) = file.at_path {
+                node_parent
+            } else {
+                continue;
+            };
+            held = Some(
+                copy_second_parent_history(
+                    repository,
+                    (state, file.node),
+                    (&parent.state, node_parent),
+                )
+                .await?,
+            );
+        }
+        drop(held);
+        (parent, identified, delta)
+    };
+    for &(position, file_id) in &delta.missed {
+        if let Some(&node) = found.in_merge.get(&file_id)
+            && let Some(change) = delta.deferred.get_mut(position as usize)
+        {
+            change.node = Some(node);
+            change.matched = state::Matched::Identity;
+        }
+    }
+    let recorded =
+        weave_second_parent_delta(repository, state, &parent, &delta.deferred, identified).await?;
+    Ok((delta.recorded + recorded, parent.state.revision_number()))
+}
+
+/// Records the second parent `parent` on the second-parent line of each node of `state` that a
+/// change of `deferred`, changes of the second parent's own delta in its order, names. A node found
+/// at its path alone takes no record where an earlier change found it as the same file, or where
+/// `identified` notes it: a node [`weave_merged_nodes`], [`second_parent_delta_counterparts`] or
+/// [`finish_second_parent_weave`] found as the same file. A later change that finds it as the same
+/// file records over it ([`record_once`]). A change paired with no node records nothing. Answers
+/// the count of nodes recorded.
+async fn weave_second_parent_delta(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    parent: &SecondParent,
+    deferred: &[SecondParentChange],
+    mut identified: HashSet<NodeID>,
+) -> Result<u32, CommitError> {
+    let parent_other = parent.state.revision();
+    let mut history_count = 0;
+    let delta_slice = parent.delta.as_type_slice::<NodeDelta>();
+    let cancellation = CancellationCheck::current();
+    for change in deferred {
+        cancellation.check()?;
+        let Some(entry) = delta_slice.get(change.index as usize) else {
+            continue;
+        };
+        let Some(node_id) = change.node else {
+            lore_debug!(
+                "Ignore weaving history for node {}, whose file the merge does not hold",
+                entry.node
+            );
+            continue;
+        };
+        if !record_once(&mut identified, node_id, change.matched) {
+            continue;
+        }
+        record_second_parent_change(repository, state, parent_other, entry, node_id).await?;
+        history_count += 1;
+    }
+    Ok(history_count)
+}
+
+/// Records `entry`, a change of the own delta of the second parent `parent_other`, on the
+/// second-parent line of node `node_id` of `state`, marked as merged.
+async fn record_second_parent_change(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    parent_other: Hash,
+    entry: &NodeDelta,
+    node_id: NodeID,
+) -> Result<(), CommitError> {
+    let metadata_node = node::node_to_file_metadata(node_id);
+    let block_index = NodeFileMetadataBlock::index(metadata_node);
+    let file_metadata_block = state
+        .block_file_metadata(repository.clone(), block_index)
+        .await
+        .forward::<CommitError>("Failed deserializing file metadata block")?;
+    let dirtied = {
+        let mut block_writer = file_metadata_block.write();
+        let node = block_writer.node(NodeFileMetadata::index(metadata_node));
+        node.revision[1] = parent_other;
+        node.node[1] = entry.node;
+        node.action[1] = entry.action;
+        node.flags[1] = entry.flags | change::Flags::Merge.bits();
+        lore_trace!(
+            "Second-parent change of node {} on node {node_id}: {node:?}",
+            entry.node
+        );
+        block_writer.mark_dirty()
+    };
+    if dirtied {
+        state.block_file_metadata_modified(file_metadata_block, block_index);
+    }
     Ok(())
+}
+
+/// Sets the second-parent history of node `node_id` of `state` to the first-parent history the
+/// second parent `state_parent` holds for its node `node_parent`, marked as merged, its flags added
+/// to those the node holds. Answers the second parent's file metadata block it read, for the caller
+/// to hold into the next node.
+async fn copy_second_parent_history(
+    repository: &Arc<RepositoryContext>,
+    (state, node_id): (&State, NodeID),
+    (state_parent, node_parent): (&State, NodeID),
+) -> Result<Arc<NodeFileMetadataBlock>, CommitError> {
+    let metadata_node = node::node_to_file_metadata(node_parent);
+    let parent_block = state_parent
+        .block_file_metadata(
+            repository.clone(),
+            NodeFileMetadataBlock::index(metadata_node),
+        )
+        .await
+        .forward::<CommitError>("Failed deserializing file metadata block")?;
+    let merge_metadata = *parent_block
+        .read()
+        .node(NodeFileMetadata::index(metadata_node));
+
+    let metadata_node = node::node_to_file_metadata(node_id);
+    let block_index = NodeFileMetadataBlock::index(metadata_node);
+    let file_metadata_block = state
+        .block_file_metadata(repository.clone(), block_index)
+        .await
+        .forward::<CommitError>("Failed deserializing file metadata block")?;
+    let dirtied = {
+        let mut block_writer = file_metadata_block.write();
+        let node = block_writer.node(NodeFileMetadata::index(metadata_node));
+        node.revision[1] = merge_metadata.revision[0];
+        node.node[1] = merge_metadata.node[0];
+        node.flags[1] |= merge_metadata.flags[0] | change::Flags::Merge.bits();
+        node.action[1] = merge_metadata.action[0];
+        lore_trace!("Second-parent history of node {node_id}: {node:?}");
+        block_writer.mark_dirty()
+    };
+    if dirtied {
+        state.block_file_metadata_modified(file_metadata_block, block_index);
+    }
+    Ok(parent_block)
+}
+
+/// What one diff of a merge's tree against its second parent found by file ID
+/// ([`second_parent_files`]).
+#[derive(Default)]
+struct SecondParentFiles {
+    /// The second parent's node that holds the file ID of each file of the merge looked for there,
+    /// by the file's node in the merge.
+    in_parent: HashMap<NodeID, NodeID>,
+    /// Each file ID looked for in the merge, with the merge's node that holds it.
+    in_merge: state::FileIds,
+}
+
+/// Looks for files by their file ID in one diff of `state` against its second parent
+/// `state_parent` that stops once it found every one: each file of `unfound`, on the second
+/// parent's side of the changes, and the file of each change of `missed`, the second parent's
+/// changes noted with their file's ID ([`SecondParentDelta`]), on the side of `state`. A tree holds
+/// one node per file ID, so a file the two trees hold at different paths is at a path where the
+/// other tree holds another node or nothing, which the diff names.
+async fn second_parent_files(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    state_parent: &Arc<State>,
+    unfound: &[Unfound],
+    missed: &[(u32, Context)],
+) -> Result<SecondParentFiles, CommitError> {
+    let mut in_parent: state::FileIds = unfound
+        .iter()
+        .map(|file| (file.file_id, file.node))
+        .collect();
+    let mut in_merge: HashSet<Context> = missed.iter().map(|&(_, file_id)| file_id).collect();
+    #[cfg(feature = "test-util")]
+    test_util::count_second_parent_diff(repository.id);
+    let (walk_repository, from, to) = (repository.clone(), state.clone(), state_parent.clone());
+    let mut walk = state::ChangeStream::spawn(async move |changes| {
+        state::diff_for_delta(walk_repository, from, to, &changes).await
+    });
+    let mut found = SecondParentFiles {
+        in_parent: HashMap::with_capacity(in_parent.len()),
+        in_merge: state::FileIds::with_capacity(in_merge.len()),
+    };
+    let found_every_file = loop {
+        let Some(change) = walk.next().await else {
+            break false;
+        };
+        if let Some((file_id, node_parent)) = state::side_file(&change.to)
+            && let Some(node_id) = in_parent.remove(&file_id)
+        {
+            found.in_parent.insert(node_id, node_parent);
+        }
+        if let Some((file_id, node_id)) = state::side_file(&change.from)
+            && in_merge.remove(&file_id)
+        {
+            found.in_merge.insert(file_id, node_id);
+        }
+        if in_parent.is_empty() && in_merge.is_empty() {
+            break true;
+        }
+    };
+    if found_every_file {
+        #[cfg(feature = "test-util")]
+        test_util::count_second_parent_diff_stop(repository.id);
+        walk.abandon().await;
+    } else {
+        walk.finish()
+            .await
+            .forward_any::<CommitError>("Failed diffing the merge against its second parent")?;
+    }
+    Ok(found)
+}
+
+/// Whether a change of a parent's delta records on its counterpart `node`, found as `matched`
+/// says: always where it found the counterpart as the same file, which `identified` notes, and at
+/// the path alone only where no earlier change found `node` as the same file. A later change that
+/// finds it as the same file records over every field, so a record by path never outlasts a record
+/// by file, whatever their order.
+#[lore_macro::test_pub]
+fn record_once(identified: &mut HashSet<NodeID>, node: NodeID, matched: state::Matched) -> bool {
+    match matched {
+        state::Matched::Identity => {
+            identified.insert(node);
+            true
+        }
+        state::Matched::Path => !identified.contains(&node),
+    }
 }
 
 /// Clears the history of each node `changes` record as added in `state`, so the node starts with
@@ -8512,53 +9047,53 @@ fn clear_history(record: &mut NodeFileMetadata) -> bool {
     true
 }
 
-/// Records the first parent's history on a tree of `state` built from another revision. A node the
-/// merging changed, among `changes`, takes the history the first parent `state_parent` holds for its
-/// [counterpart](state::find_counterpart_node), and a node `delta_slice`, the first parent's own
-/// delta, changed records the first parent on its counterpart. A node either deletes is skipped.
-/// Returns the count of nodes recorded. A node `changes` record as added first loses the history
-/// its slot held ([`clear_added_history`]).
-///
-/// Boxed by the caller: a tree is built from another revision than its first parent only for a
-/// merge reconciling divergent history and a stage a commit moved onto another revision
-/// ([`BasedOn::Other`]).
+/// Records the first parent's history on a tree of `state` built from another revision. Before it
+/// records any, a node `changes` record as added loses the history its slot held
+/// ([`clear_added_history`]). A node the merging changed, among `changes`, takes the history the
+/// first parent `state_parent` holds for its [counterpart](state::find_counterpart_node), and a
+/// node `delta_slice`, the first parent's own delta, changed records the first parent on its
+/// counterpart, unless it found the counterpart at its path alone and an earlier node of either
+/// list found it as the same file ([`record_once`]). A node either deletes is skipped. `files`, the
+/// files the change from the first parent to the tree holds at different paths, finds a file's
+/// counterpart by its file ID. Returns the count of nodes recorded.
 async fn weave_first_parent_counterparts(
     repository: &Arc<RepositoryContext>,
     state: &State,
     state_parent: &State,
     changes: &[NodeDelta],
     delta_slice: &[NodeDelta],
+    files: &state::ChangedFiles,
 ) -> Result<u32, CommitError> {
     clear_added_history(repository, state, changes).await?;
-    let block_count = state
-        .tree(repository.clone())
-        .await
-        .forward::<CommitError>("Failed reading tree when weaving history")?
-        .block_count;
-    let parent_block_count = state_parent
-        .tree(repository.clone())
-        .await
-        .forward::<CommitError>("Failed reading parent tree when weaving history")?
-        .block_count;
+    let block_count = tree_block_count(repository, state).await?;
+    let parent_block_count = tree_block_count(repository, state_parent).await?;
     let mut history_count = 0;
+    let mut identified = HashSet::new();
+    let cancellation = CancellationCheck::current();
 
     for delta in changes {
         if delta.flags & change::Flags::Merge == 0 || delta.action == FileAction::Delete as u16 {
             continue;
         }
+        cancellation.check()?;
 
-        let Some(parent_node) = state::find_counterpart_node(
+        let Some((parent_node, matched)) = state::find_counterpart_node(
             repository,
             state,
             delta.node,
             state_parent,
             parent_block_count,
+            &state::MovedFiles::Known(&files.earlier),
         )
         .await
         .forward::<CommitError>("Failed finding a node's counterpart in the first parent")?
+        .found
         else {
             continue;
         };
+        if matched == state::Matched::Identity {
+            identified.insert(delta.node);
+        }
         copy_first_parent_history(repository, state, delta.node, state_parent, parent_node).await?;
         history_count += 1;
     }
@@ -8567,14 +9102,25 @@ async fn weave_first_parent_counterparts(
         if delta.action == FileAction::Delete as u16 {
             continue;
         }
+        cancellation.check()?;
 
-        let Some(node_id) =
-            state::find_counterpart_node(repository, state_parent, delta.node, state, block_count)
-                .await
-                .forward::<CommitError>("Failed finding a node's counterpart in the tree")?
+        let Some((node_id, matched)) = state::find_counterpart_node(
+            repository,
+            state_parent,
+            delta.node,
+            state,
+            block_count,
+            &state::MovedFiles::Known(&files.later),
+        )
+        .await
+        .forward::<CommitError>("Failed finding a node's counterpart in the tree")?
+        .found
         else {
             continue;
         };
+        if !record_once(&mut identified, node_id, matched) {
+            continue;
+        }
         let metadata_node = node::node_to_file_metadata(node_id);
         let block_index = NodeFileMetadataBlock::index(metadata_node);
         let file_metadata_block = state
@@ -9796,7 +10342,9 @@ fn string_key_is_unset(metadata: &Metadata, key: &str) -> bool {
 /// end it holds a `no_cancel` guard, so no check, in shared code included, stops it part way: it
 /// frees, snapshots, freezes and publishes as with no cancel. The detached subtrees it frees, the
 /// staged changes and the blocks they dirty, written twice, the snapshot to the local store only,
-/// bound that stretch.
+/// bound that stretch, and with a second parent, the diff of the tree against it that the history
+/// weave runs where a file either changed is at another path and node ID in the other, or not in
+/// it at all, to find it by its file ID ([`weave_changes`]).
 pub async fn commit_in_memory_revision(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -9887,9 +10435,7 @@ pub async fn commit_in_memory_revision(
         weave_changes(
             work_repository.clone(),
             state_staged.clone(),
-            BasedOn::FirstParent,
             delta.as_type_slice::<NodeDelta>(),
-            None,
         )
         .await?;
 
@@ -10108,7 +10654,9 @@ async fn reject_unusable_second_parent(
 /// ([`state::apply_tree_changes`]): the revision `state` was loaded from its first parent and
 /// `source`, the revision merged in, its second, the tree frozen against the first parent, the node
 /// delta of the merge written as the state's own, the file history of both parent lines woven
-/// from it, and the revision numbered one above the higher of its parents.
+/// from it, and the revision numbered one above the higher of its parents. A cancel of the call
+/// fails it with `Cancelled` in the history weave ([`weave_changes`]), once the merge's delta is
+/// written and before anything refers to it.
 pub async fn merge_tree_changes(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -10158,14 +10706,7 @@ async fn record_first_parent_delta(
     let delta = delta.write().split().freeze();
     generate_delta_block(repository.clone(), state.clone(), delta.clone(), None).await?;
     let delta = delta.to_aligned::<NodeDelta>();
-    weave_changes(
-        repository,
-        state,
-        BasedOn::FirstParent,
-        delta.as_type_slice::<NodeDelta>(),
-        None,
-    )
-    .await?;
+    weave_changes(repository, state, delta.as_type_slice::<NodeDelta>()).await?;
     Ok(delta)
 }
 
@@ -10430,8 +10971,10 @@ pub mod test_util {
 
     use super::BasedOn;
     use super::CommitError;
+    use super::FirstParentRead;
     use super::delta_edit;
     use super::generate_delta_block;
+    use super::read_first_parent;
     use crate::change::FileAction;
     use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
     use crate::lore::RepositoryId;
@@ -10506,6 +11049,56 @@ pub mod test_util {
     /// not it then stores the revision.
     pub fn take_renumbered(repository: RepositoryId) -> Vec<Renumbered> {
         DONE.lock().remove(&repository).unwrap_or_default()
+    }
+
+    /// The diffs of a merge against its second parent the history weave of each repository's
+    /// merges ran to find files by their file ID, and of those the diffs that stopped once they
+    /// found every file.
+    static SECOND_PARENT_DIFFS: LazyLock<
+        parking_lot::Mutex<HashMap<RepositoryId, (usize, usize)>>,
+    > = LazyLock::new(Default::default);
+
+    /// Counts a diff of a merge against its second parent the history weave of a merge in
+    /// `repository` ran.
+    pub(crate) fn count_second_parent_diff(repository: RepositoryId) {
+        SECOND_PARENT_DIFFS.lock().entry(repository).or_default().0 += 1;
+    }
+
+    /// Counts a diff of a merge against its second parent, of the history weave of a merge in
+    /// `repository`, that stopped once it found every file it looked for.
+    pub(crate) fn count_second_parent_diff_stop(repository: RepositoryId) {
+        SECOND_PARENT_DIFFS.lock().entry(repository).or_default().1 += 1;
+    }
+
+    /// The diffs of a merge against its second parent the history weave of `repository`'s merges
+    /// ran to find files by their file ID.
+    pub fn second_parent_diffs(repository: RepositoryId) -> usize {
+        SECOND_PARENT_DIFFS
+            .lock()
+            .get(&repository)
+            .map_or(0, |diffs| diffs.0)
+    }
+
+    /// The diffs of [`second_parent_diffs`] that stopped once they found every file they looked
+    /// for, reading no further change of the diff.
+    pub fn second_parent_diffs_stopped(repository: RepositoryId) -> usize {
+        SECOND_PARENT_DIFFS
+            .lock()
+            .get(&repository)
+            .map_or(0, |diffs| diffs.1)
+    }
+
+    impl FirstParentRead {
+        /// Records the delta of `state`, a tree built on another revision, as committing it does
+        /// ([`read_first_parent`]), and answers what that read of its first parent.
+        pub async fn record(
+            repository: &Arc<RepositoryContext>,
+            state: &Arc<State>,
+        ) -> Result<Self, CommitError> {
+            let (recorded, first_parent) = read_first_parent(repository, state).await?;
+            generate_delta_block(repository.clone(), state.clone(), recorded, None).await?;
+            Ok(first_parent)
+        }
     }
 
     /// Renumbers the nodes armed for `repository`'s commit of `staged`, then, where it moved one,

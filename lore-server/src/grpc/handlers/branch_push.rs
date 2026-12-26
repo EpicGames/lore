@@ -1646,6 +1646,12 @@ async fn store_new_head(
 /// repository or moves a link's pin, returns failure for the user to merge locally.
 ///
 /// Retries via CAS loop if the branch head moves again during processing.
+///
+/// A cancelled push stops at its checks, among them the one at the start of each pass, the one
+/// before the merge is applied, those of the merge's history weave (before it reads the incoming
+/// revision, before each change it records from either parent, and in the diff it can run), and
+/// the one before the merge is stored as the latest. Each leaves what the pass wrote unreferenced,
+/// as a push stopped after uploading leaves its fragments.
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip_all)]
 async fn try_fast_forward_merge(
@@ -1747,9 +1753,8 @@ async fn try_fast_forward_merge(
         report.fast_forward_merge_changes = Some(diff_result.changes.len() as u64);
         #[cfg(feature = "test-util")]
         crate::test_util::push_step(crate::test_util::PushStep::MergeDiffed).await;
-        // Applying the merge writes its tree, so a dropped push stops here rather than write a
-        // merge. A pass that loses the swap stops at the loop's next check, leaving the merge it
-        // wrote unreferenced, as a push stopped after uploading leaves its fragments.
+        // Applying the merge writes its node delta, so a cancelled push stops here rather than
+        // write any of the merge.
         check_request_cancelled()?;
 
         // Deserialize the current head state to use as base for the new merge revision
@@ -1770,6 +1775,7 @@ async fn try_fast_forward_merge(
         )
         .await
         .filter_slow_down()?
+        .filter_cancelled()?
         .warn_map_err(|err| {
             Status::internal(format!(
                 "Failed to merge tree changes for fast-forward merge: {err}"
@@ -1835,6 +1841,11 @@ async fn try_fast_forward_merge(
                     "Failed to serialize fast-forward merge state: {err}"
                 ))
             })?;
+        #[cfg(feature = "test-util")]
+        crate::test_util::push_step(crate::test_util::PushStep::MergeWritten).await;
+        // The last check before the store: once a store lands, the push returns without checking
+        // again.
+        check_request_cancelled()?;
 
         // CAS: attempt to set the new revision as branch head
         report.enter(PushPhase::Commit);

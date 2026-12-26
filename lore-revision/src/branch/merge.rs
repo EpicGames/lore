@@ -11061,9 +11061,7 @@ async fn commit_merge_into(
     commit::weave_changes(
         repository.clone(),
         state_staged.clone(),
-        commit::BasedOn::FirstParent,
         delta.as_type_slice::<NodeDelta>(),
-        None,
     )
     .await
     .forward::<MergeError>("weaving history")?;

@@ -1275,6 +1275,27 @@ pub async fn create_branch_on_instance(
     .await
 }
 
+/// The revision and the node in it that the history of node `node` of `state` names on the line of
+/// parent `parent`, 0 the first and 1 the second.
+#[allow(dead_code)]
+pub async fn node_history(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    state: &lore_revision::state::State,
+    node: lore_revision::node::NodeID,
+    parent: usize,
+) -> (lore_base::types::Hash, lore_revision::node::NodeID) {
+    let metadata_node = lore_revision::node::node_to_file_metadata(node);
+    let block = state
+        .block_file_metadata(
+            repository.clone(),
+            lore_revision::node::NodeFileMetadataBlock::index(metadata_node),
+        )
+        .await
+        .expect("Failed to read the file metadata");
+    let history = block.node(lore_revision::node::NodeFileMetadata::index(metadata_node));
+    (history.revision[parent], history.node[parent])
+}
+
 /// `names`, relative to `root`, as the paths a command is given.
 #[allow(dead_code)]
 pub fn path_arguments(
@@ -1752,8 +1773,10 @@ pub mod in_memory {
     use lore_base::types::Context;
     use lore_base::types::Hash;
     use lore_base::types::TypedBytes as _;
-    use lore_revision::commit::BasedOn;
+    use lore_revision::commit::CommitError;
+    use lore_revision::commit::FirstParentRead;
     use lore_revision::commit::weave_changes;
+    use lore_revision::commit::weave_changes_built_on_other;
     use lore_revision::link::LinkFlags;
     use lore_revision::lore::RepositoryId;
     use lore_revision::node::Node;
@@ -1966,41 +1989,103 @@ pub mod in_memory {
             .expect("staging the modification");
     }
 
-    /// `merged`, woven again as the merge a sync stages for divergent history: the remote latest
-    /// first, and the local latest, which the tree of `merged` was built from, second.
+    /// `merged`, committed again as the merge a sync stages for divergent history: the remote
+    /// latest first, and the local latest, which the tree of `merged` was built from, second, its
+    /// delta recorded as its change from the remote latest and its history woven as committing it
+    /// does.
     pub async fn weave_as_divergent_merge(
         repository: &Arc<RepositoryContext>,
         merged: Hash,
         remote_latest: Hash,
         local_latest: Hash,
     ) -> Arc<State> {
-        let state = revision_state(repository, merged).await;
-        state.set_parent_self(remote_latest);
-        state.set_parent_other(local_latest);
-        weave_recorded_delta(repository, &state, BasedOn::Other).await;
-        state
+        weave_as_divergent_merge_changing(repository, merged, (remote_latest, local_latest), &[])
+            .await
     }
 
-    /// Weaves the history of `state` as committing it does, from the node delta it records.
-    pub async fn weave_recorded_delta(
+    /// [`weave_as_divergent_merge`], the entries of its delta that name the nodes `merging` marked
+    /// as changes the merge made.
+    pub async fn weave_as_divergent_merge_changing(
         repository: &Arc<RepositoryContext>,
-        state: &Arc<State>,
-        based_on: BasedOn,
-    ) {
-        let delta = state
+        merged: Hash,
+        parents: (Hash, Hash),
+        merging: &[NodeID],
+    ) -> Arc<State> {
+        try_weave_as_divergent_merge(repository, merged, parents, merging)
+            .await
+            .expect("weaving the history")
+    }
+
+    /// [`weave_as_divergent_merge_changing`], answering what recording the delta or weaving the
+    /// history fails with.
+    pub async fn try_weave_as_divergent_merge(
+        repository: &Arc<RepositoryContext>,
+        merged: Hash,
+        (remote_latest, local_latest): (Hash, Hash),
+        merging: &[NodeID],
+    ) -> Result<Arc<State>, CommitError> {
+        let (state, delta) =
+            as_merge(repository, merged, (remote_latest, local_latest), merging).await;
+        let first_parent = FirstParentRead::record(repository, &state).await?;
+        weave_changes_built_on_other(repository.clone(), state.clone(), &delta, first_parent)
+            .await?;
+        Ok(state)
+    }
+
+    /// `merged`, woven again as a merge into the line `merged` was committed on, with `parents`:
+    /// its first parent, which its tree was built on, and its second parent; its delta's entries
+    /// naming the nodes `merging` marked as the merge's changes.
+    pub async fn weave_as_merge(
+        repository: &Arc<RepositoryContext>,
+        merged: Hash,
+        parents: (Hash, Hash),
+        merging: &[NodeID],
+    ) -> Arc<State> {
+        try_weave_as_merge(repository, merged, parents, merging)
+            .await
+            .expect("weaving the history")
+    }
+
+    /// [`weave_as_merge`], answering what weaving the history fails with.
+    pub async fn try_weave_as_merge(
+        repository: &Arc<RepositoryContext>,
+        merged: Hash,
+        (first, second): (Hash, Hash),
+        merging: &[NodeID],
+    ) -> Result<Arc<State>, CommitError> {
+        let (state, delta) = as_merge(repository, merged, (first, second), merging).await;
+        weave_changes(repository.clone(), state.clone(), &delta).await?;
+        Ok(state)
+    }
+
+    /// The tree of `merged` with the parents `first` and `second`, and the entries of the delta it
+    /// records, those naming the nodes `merging` marked as the merge's changes.
+    async fn as_merge(
+        repository: &Arc<RepositoryContext>,
+        merged: Hash,
+        (first, second): (Hash, Hash),
+        merging: &[NodeID],
+    ) -> (Arc<State>, Vec<NodeDelta>) {
+        let state = revision_state(repository, merged).await;
+        state.set_parent_self(first);
+        state.set_parent_other(second);
+        let mut delta = recorded_delta(repository, &state).await;
+        for entry in &mut delta {
+            if merging.contains(&entry.node) {
+                entry.flags |= lore_revision::change::Flags::Merge.bits();
+            }
+        }
+        (state, delta)
+    }
+
+    /// The entries of the node delta `state` records.
+    async fn recorded_delta(repository: &Arc<RepositoryContext>, state: &State) -> Vec<NodeDelta> {
+        state
             .delta_block(repository.clone())
             .await
             .expect("reading the delta")
-            .to_aligned::<NodeDelta>();
-        weave_changes(
-            repository.clone(),
-            state.clone(),
-            based_on,
-            delta.as_type_slice::<NodeDelta>(),
-            None,
-        )
-        .await
-        .expect("weaving the history");
+            .as_type_slice::<NodeDelta>()
+            .to_vec()
     }
 }
 

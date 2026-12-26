@@ -41,6 +41,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -2033,7 +2034,7 @@ const COMMIT_FILE: &str = "lore/src/revision_tree/commit.rs";
 const COMMIT_SOURCE: &str = include_str!("../../../src/revision_tree/commit.rs");
 
 /// The file the commit checks in once its validator has walked the staged tree, right before it
-/// starts to free and write.
+/// starts to free and write, and in its history weave.
 const IN_MEMORY_COMMIT_FILE: &str = "lore-revision/src/commit.rs";
 
 /// The file the commit's validator checks in, before each staged directory it walks.
@@ -2042,6 +2043,10 @@ const VERIFY_FILE: &str = "lore-revision/src/repository/verify.rs";
 /// The staged directories the validator of a commit of [`commit_tree`] walks: the root, `/moved`,
 /// `/moved/a`, `/c` and `/c/c1`.
 const STAGED_DIRECTORIES: usize = 5;
+
+/// The checks the history weave of a commit of [`commit_tree`] makes in [`IN_MEMORY_COMMIT_FILE`],
+/// before each change the parent's own delta records, in the stretch that takes no cancel.
+const WEAVE_CHECKS: usize = 4;
 
 /// The call id of every swept commit.
 const COMMIT_ID: u64 = 90;
@@ -2154,8 +2159,9 @@ async fn commit_tree(label: &str) -> (LoreRevisionTree, u64) {
 /// nothing: it reports `LORE_EVENT_REVISION_TREE_COMMIT_COMPLETE` once with the cancelled code and
 /// `COMPLETE` with the cancelled status, and the handle serves the same tree, on the same revision,
 /// with the same paths, free node slots and pending metadata, and keeps the upload choice the commit
-/// resolved. An add, a listing and a commit on the handle then succeed. The sweep stops the commit
-/// at every site it counted.
+/// resolved. An add, a listing and a commit on the handle then succeed. The checks its history
+/// weave makes after those come in the stretch that takes no cancel: a cancel there leaves the
+/// commit to complete. The sweep stops the commit at every site it counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_stopped_at_each_check_commits_nothing() {
     let token = lore::cancel::create();
@@ -2181,12 +2187,14 @@ async fn a_commit_stopped_at_each_check_commits_nothing() {
         by_file(&sites),
         BTreeMap::from([
             (VERIFY_FILE.to_string(), STAGED_DIRECTORIES),
-            (IN_MEMORY_COMMIT_FILE.to_string(), 1),
+            (IN_MEMORY_COMMIT_FILE.to_string(), 1 + WEAVE_CHECKS),
         ]),
         "the commit checks where it is documented to"
     );
     release(handle, store_handle_id);
 
+    let cancelling = STAGED_DIRECTORIES + 1;
+    let before_writes = sites[cancelling - 1];
     let mut stopped = BTreeSet::new();
     for stop in 1..=sites.len() {
         let (handle, store_handle_id) =
@@ -2198,12 +2206,30 @@ async fn a_commit_stopped_at_each_check_commits_nothing() {
         let (events, callback) = recording_callback();
         let status = commit_with(handle, token, callback).await;
         end_sweep(&sweep);
-        stopped.insert(
-            sweep
-                .stopped_at()
-                .unwrap_or_else(|| panic!("stopped at check {stop}"))
-                .to_string(),
-        );
+        let site = sweep
+            .stopped_at()
+            .unwrap_or_else(|| panic!("stopped at check {stop}"));
+        stopped.insert(site.to_string());
+        if stop > cancelling {
+            assert!(
+                Path::new(site.file()).ends_with(IN_MEMORY_COMMIT_FILE) && site != before_writes,
+                "the weave's check {stop}: {site}"
+            );
+            assert_eq!(status, 0, "the commit takes no cancel at check {stop}");
+            assert_completed_once(&events, 0);
+            assert_eq!(
+                commit_codes(&events),
+                [LoreErrorCode::None],
+                "the commit completes, stopped at check {stop}"
+            );
+            assert_ne!(
+                handle_at(handle).await.revision,
+                before.revision,
+                "the commit commits, stopped at check {stop}"
+            );
+            release(handle, store_handle_id);
+            continue;
+        }
         assert_eq!(status, Cancelled.ffi_code(), "stopped at check {stop}");
         assert_completed_once(&events, status);
         assert_eq!(
