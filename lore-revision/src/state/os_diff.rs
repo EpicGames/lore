@@ -3633,7 +3633,9 @@ async fn diff_filesystem_missing_nodes(
 
         // A walk that marks sees the nodes already staged for delete, and the file system still
         // not holding one says nothing new about it, but for staged flags a staging walk sets and
-        // it lacks.
+        // it lacks. It also leaves an unresolved merge conflict alone: a delete/modify conflict
+        // deleted locally is absent from both disk and `current`, and discarding it would drop
+        // the conflict silently.
         match ctx.intent.stage() {
             Some(stage)
                 if crate::stage::deletion_staged_already(
@@ -3643,7 +3645,11 @@ async fn diff_filesystem_missing_nodes(
             {
                 continue;
             }
-            None if from_node.node.is_staged_delete() => continue,
+            None if from_node.node.is_staged_delete()
+                || from_node.node.is_staged_merge_unresolved() =>
+            {
+                continue;
+            }
             _ => {}
         }
 
