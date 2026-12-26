@@ -14,7 +14,6 @@ use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
 use lore_revision::fs::filesystem_provider::StageIntent;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::NodeFlags;
-use lore_revision::node::NodeID;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::stage::StageStats;
 use lore_revision::stage::stage_delete;
@@ -23,6 +22,7 @@ use lore_revision::state::State;
 use lore_revision::util::path::RelativePath;
 
 use crate::fs::filesystem_provider::test_store_create;
+use crate::helper::node_at;
 use crate::helper::test_anchor_states;
 use crate::helper::test_commit_tree;
 use crate::helper::test_file_write;
@@ -35,15 +35,6 @@ const RESOLVED_MINE: NodeFlags = NodeFlags::from_bits_retain(
         | NodeFlags::StagedMergeMine.bits()
         | NodeFlags::StagedMergeResolved.bits(),
 );
-
-/// The node at `path` in `state`.
-async fn node_at(repository: &Arc<RepositoryContext>, state: &State, path: &str) -> NodeID {
-    state
-        .find_node_link(repository.clone(), path)
-        .await
-        .expect("the path")
-        .node
-}
 
 /// Stages the deletion of `path` with `node_flags`, answering how many files and directories the
 /// stage counted deleted.

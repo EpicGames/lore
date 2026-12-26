@@ -37,6 +37,7 @@ use crate::helper::in_memory::commit;
 use crate::helper::in_memory::file;
 use crate::helper::in_memory::revision_state;
 use crate::helper::in_place;
+use crate::helper::node_at;
 use crate::helper::test_store_create;
 
 const KELVIN: &str = "\u{212A}.txt";
@@ -107,15 +108,6 @@ enum Edit {
 
 /// The files of an [`Edit::Bulk`] past which they stand in directories of this many.
 const BULK_PER_DIRECTORY: u32 = 100;
-
-/// The node at `path` in `state`.
-async fn node_at(repository: &Arc<RepositoryContext>, state: &State, path: &str) -> NodeID {
-    state
-        .find_node_link(repository.clone(), path)
-        .await
-        .expect("resolving the path")
-        .node
-}
 
 /// A revision holding `File.txt`, `Other.txt`, a file named with the Kelvin sign, `Dir/a.txt`,
 /// `Dir/b.txt` and `Dir/Sub/c.txt`, each at version 1, and a link at `Mount`.

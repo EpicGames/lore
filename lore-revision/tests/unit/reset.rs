@@ -43,7 +43,6 @@ use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
-use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository;
@@ -1736,15 +1735,6 @@ async fn reset_to_revision(
         ResetOptions::default(),
     )
     .await
-}
-
-/// The node `state` holds at `path`.
-async fn node_at(repository: &Arc<RepositoryContext>, state: &state::State, path: &str) -> NodeID {
-    state
-        .find_node_link(repository.clone(), path)
-        .await
-        .unwrap_or_else(|_| panic!("The state holds {path}"))
-        .node
 }
 
 /// A tree numbers its nodes apart from another revision's, so a reset to an earlier revision

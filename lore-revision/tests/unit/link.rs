@@ -54,6 +54,7 @@ use crate::helper::in_memory::link_node;
 use crate::helper::in_memory::linked_revision;
 use crate::helper::in_memory::linked_revision_storing;
 use crate::helper::listed_paths;
+use crate::helper::node_at;
 use crate::helper::recorded;
 use crate::helper::relative_path;
 use crate::helper::stage_mounts;
@@ -504,15 +505,6 @@ enum SourceEdit {
     RenameLinkInCase,
     /// Adds a file beside the link.
     AddFile,
-}
-
-/// The node at `path` in `state`.
-async fn node_at(repository: &Arc<RepositoryContext>, state: &State, path: &str) -> NodeID {
-    state
-        .find_node_link(repository.clone(), path)
-        .await
-        .expect("resolving the path")
-        .node
 }
 
 /// Whether the diff of a merge whose merged branch makes `edit` on a base linking a repository at

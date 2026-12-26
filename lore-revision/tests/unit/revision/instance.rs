@@ -114,6 +114,20 @@ pub(super) fn write(instance: &Instance, path: &str, content: &str) {
     test_file_write(&absolute, content.as_bytes());
 }
 
+/// Writes `count` files below `Wide/`, 500 to a directory, each holding its index. A branch
+/// committing [`SOURCE_FILTER_THRESHOLD`](lore_revision::revision::SOURCE_FILTER_THRESHOLD) of them
+/// changes more paths than the threshold, so a 3-way diff of it walks the target's changes
+/// unscoped.
+pub(super) fn write_wide(instance: &Instance, count: usize) {
+    for index in 0..count {
+        write(
+            instance,
+            &format!("Wide/{}/{index}.txt", index / 500),
+            &index.to_string(),
+        );
+    }
+}
+
 /// Removes the file at `path` from the working tree.
 pub(super) fn remove(instance: &Instance, path: &str) {
     std::fs::remove_file(instance.path.join(path)).expect("Failed to remove the file");

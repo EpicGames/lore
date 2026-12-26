@@ -1771,6 +1771,20 @@ pub async fn sparse_files_marked(
     found
 }
 
+/// The node `state` holds at `path`.
+#[allow(dead_code)]
+pub async fn node_at(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    state: &lore_revision::state::State,
+    path: &str,
+) -> lore_revision::node::NodeID {
+    state
+        .find_node_link(repository.clone(), path)
+        .await
+        .unwrap_or_else(|err| panic!("resolving {path}: {err:?}"))
+        .node
+}
+
 /// Fixtures for revisions built in memory, on a path-less repository writing through an in-memory
 /// token, which is the shape the memory-based revision tree handle runs on.
 #[allow(dead_code)]

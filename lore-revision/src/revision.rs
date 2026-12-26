@@ -296,14 +296,12 @@ pub(crate) fn reported_metadata(
 }
 
 /// A filter whose view scopes target's walk to what `source_changes` touch:
-/// every path excluded, then each changed path and move source re-included
-/// with everything below it, through
+/// every path excluded, then each path of [`source_scope`] re-included with
+/// everything below it, through
 /// [`FilterInstance::add_path_inclusion`](crate::filter::FilterInstance::add_path_inclusion).
 /// Were the blanket exclusion refused, the filter would be empty, and target's
 /// walk would run unscoped and without the repository's view and ignore rules.
-///
-/// A change below a link is left out: the linked repository merges on its own, and the
-/// conflicts of this diff can only spell nodes of `repository`.
+#[lore_macro::test_pub]
 fn filter_from_source_changes(source_changes: &[NodeChange], repository: RepositoryId) -> Filter {
     let mut filter = match Filter::excluding_all_from_view() {
         Ok(filter) => filter,
@@ -312,21 +310,83 @@ fn filter_from_source_changes(source_changes: &[NodeChange], repository: Reposit
             return Filter::default();
         }
     };
-    for change in source_changes
-        .iter()
-        .filter(|change| change.resolved_side().mapping.repository.id == repository)
-    {
-        filter.view.add_path_inclusion(change.path());
-        if let Some(from_path) = change.move_source() {
-            filter.view.add_path_inclusion(from_path);
-        }
+    for path in source_scope(source_changes, repository) {
+        filter.view.add_path_inclusion(path);
     }
     filter
 }
 
-/// Threshold above which `diff3_collect` skips building a source-derived
-/// path filter for target's walk. Tuned to bound filter-construction
-/// cost; above this the unfiltered walk is cheaper.
+/// The paths a 3-way diff scopes target's walk to: the path of each of `source_changes` in
+/// `repository`, and its move source. A change below a link is left out: the linked repository
+/// merges on its own, and the conflicts of this diff can only spell nodes of `repository`.
+fn source_scope(
+    source_changes: &[NodeChange],
+    repository: RepositoryId,
+) -> impl Iterator<Item = &RelativePath> {
+    source_changes
+        .iter()
+        .filter(move |change| change.resolved_side().mapping.repository.id == repository)
+        .flat_map(|change| std::iter::once(change.path()).chain(change.move_source()))
+}
+
+/// Which of the target's changes a walk scoped to [`source_scope`] reports, for a target walk that
+/// runs unscoped: a change at or below a path of the scope, and a directory or a link above one,
+/// compared in lowercase as the scope's filter compares them ([`filter_from_source_changes`]). The
+/// two walks report the same changes in a context with no view or ignore rules, since the scope's
+/// filter holds none. The scope's paths are collected and sorted on the first change that stands at
+/// no path a source change of the repository stands at, so a diff whose target changed nothing else
+/// sorts none.
+#[lore_macro::test_pub]
+struct SourceScope<'a> {
+    source_changes: &'a [NodeChange],
+    repository: RepositoryId,
+    sorted: Option<Vec<&'a str>>,
+}
+
+impl<'a> SourceScope<'a> {
+    /// The scope of `source_changes`, which are in the order of their paths, in `repository`. Sorts
+    /// nothing yet.
+    #[lore_macro::test_pub]
+    fn new(source_changes: &'a [NodeChange], repository: RepositoryId) -> Self {
+        Self {
+            source_changes,
+            repository,
+            sorted: None,
+        }
+    }
+
+    /// Whether the scoped walk reports `change`, which stands at `at` among the source changes
+    /// ([`index_at`]). The scope's filter takes a path above a scope path only to walk below it, so
+    /// it reports a directory or a link there and leaves a file out.
+    #[lore_macro::test_pub]
+    fn reports(&mut self, change: &NodeChange, at: Result<usize, usize>) -> bool {
+        let (source_changes, repository) = (self.source_changes, self.repository);
+        if at.is_ok_and(|index| {
+            source_changes[index].resolved_side().mapping.repository.id == repository
+        }) {
+            return true;
+        }
+        let sorted = self.sorted.get_or_insert_with(|| {
+            let mut sorted = Vec::with_capacity(source_changes.len());
+            sorted.extend(
+                source_scope(source_changes, repository).map(RelativePath::as_lowercase_str),
+            );
+            sorted.sort_unstable();
+            sorted
+        });
+        let path = change.path().as_lowercase_str();
+        if change.resolved_side().flags.is_directory_or_link() {
+            overlaps_any(sorted, path)
+        } else {
+            covered_by_any(sorted, path)
+        }
+    }
+}
+
+/// Number of source changes from which `diff3_with_source_cap` skips building a source-derived
+/// path filter for target's walk. Tuned to bound filter-construction cost; from this count on, the
+/// unfiltered walk is cheaper, and the join drops the target's changes the filter would have left
+/// out ([`SourceScope`]).
 #[lore_macro::test_pub]
 const SOURCE_FILTER_THRESHOLD: usize = 10_000;
 
@@ -342,20 +402,22 @@ const SOURCE_FILTER_THRESHOLD: usize = 10_000;
 ///    changes, sort by path (matches today's `diff3_collect` head).
 /// 2. When source has fewer than `SOURCE_FILTER_THRESHOLD` changes,
 ///    derive a path-include filter and scope target's walk to
-///    source-touched paths (preserves today's optimization and its
-///    observable-output side-effect — see spec Open Question #1).
+///    source-touched paths. With that many or more, walk target unscoped
+///    and drop each target change the filter would have left out
+///    ([`SourceScope`]), so the output is the same either way in a
+///    context with no view or ignore rules.
 /// 3. Stream target via `state::diff` into a bounded channel. For each
 ///    target change, binary-search source by path. Equal-path pairs
-///    resolve via `is_conflict`; target-only changes emit if the
-///    filter is not active or path is filter-included. A target delete
-///    of a file the source changed, and a target add at a path the
-///    source changed, are halves of the target's move of the file where
-///    the other tree holds the node with its ID, a file of the same
-///    identity, or a file of its file ID that the target's walk or one
-///    more finds ([`join_set_aside`]); the move pairs once, and where
+///    resolve via `is_conflict`; target-only changes at or below a
+///    source-touched path emit, and directories and links above one. A
+///    target delete of a file the source changed, and a target add at a
+///    path the source changed, are halves of the target's move of the
+///    file where the other tree holds the node with its ID, a file of the
+///    same identity, or a file of its file ID that the target's walk or
+///    one more finds ([`join_set_aside`]); the move pairs once, and where
 ///    the source changed both ends, the delete joins where the file
-///    stood. The same move on both sides conflicts only where both
-///    edit the file.
+///    stood. The same move on both sides conflicts only where both edit
+///    the file.
 /// 4. Buffer joined output internally to fold three post-merge passes
 ///    (moved nodes, directory-delete overlap, history-walk resolution)
 ///    before emitting. History-walk runs in parallel via
@@ -574,7 +636,8 @@ pub async fn diff3_with_source_cap(
     let mut target_mounts: Vec<RelativePath> = Vec::new();
     let mut conflicting_mounts: Vec<RelativePath> = Vec::new();
 
-    let target_filter = if source_changes.len() < SOURCE_FILTER_THRESHOLD {
+    let scoped = source_changes.len() < SOURCE_FILTER_THRESHOLD;
+    let target_filter = if scoped {
         Arc::new(filter_from_source_changes(&source_changes, repository.id))
     } else {
         repository.filter.clone()
@@ -621,18 +684,22 @@ pub async fn diff3_with_source_cap(
             link_settlement: _,
             below_source_mounts,
             set_aside: _,
-        } = Box::pin(join_target_walk(
-            target_walk,
-            &source_changes,
-            &source_mounts,
-            &mut target_mounts,
-            &mut conflicting_mounts,
-            (&state_base, &state_target),
-            (&repository, path.as_ref()),
-            include_same,
-            link_settlement,
-        ))
-        .await?;
+        } = {
+            let mut scope = (!scoped).then(|| SourceScope::new(&source_changes, repository.id));
+            Box::pin(join_target_walk(
+                target_walk,
+                &source_changes,
+                scope.as_mut(),
+                &source_mounts,
+                &mut target_mounts,
+                &mut conflicting_mounts,
+                (&state_base, &state_target),
+                (&repository, path.as_ref()),
+                include_same,
+                link_settlement,
+            ))
+            .await?
+        };
         for (idx, consumed) in source_consumed.iter().enumerate() {
             if !*consumed {
                 joined_changes.push(source_changes[idx].clone());
@@ -1228,14 +1295,17 @@ fn mount_conflict_change(from: change::NodeChangeState, to: change::NodeChangeSt
 /// joins where the file stood, as with no move. A half whose node ID the other tree doesn't hold
 /// as that file is set aside in [`Joined::set_aside`] and joins once the walk ends
 /// ([`join_set_aside`]), which pairs the halves among themselves or finds their other halves in
-/// one more walk of the diff's scope, `rewalk`'s repository and path.
-/// Records the target's mounts, and the source's mounts the target changed below, in
+/// one more walk of the diff's scope, `rewalk`'s repository and path, which `scope` doesn't
+/// narrow. Records the target's mounts, and the source's mounts the target changed below, in
 /// `target_mounts` and `conflicting_mounts`, and settles two links as `link_settlement` asks.
+/// Where `target_walk` runs unscoped, `scope` drops each change a walk scoped to the source's
+/// paths would not report, before anything reads it.
 #[allow(clippy::too_many_arguments)]
 #[lore_macro::test_pub]
 async fn join_target_walk<Summary: Default + Send + 'static>(
     mut target_walk: state::ChangeStream<Summary>,
     source_changes: &[NodeChange],
+    mut scope: Option<&mut SourceScope<'_>>,
     source_mounts: &[RelativePath],
     target_mounts: &mut Vec<RelativePath>,
     conflicting_mounts: &mut Vec<RelativePath>,
@@ -1252,8 +1322,14 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
             let Some(target_change) = target_walk.next().await else {
                 break;
             };
+            let at = index_at(source_changes, target_change.path().as_str());
+            if let Some(scope) = scope.as_deref_mut()
+                && !scope.reports(&target_change, at)
+            {
+                continue;
+            }
             if is_file_id_only_churn(&target_change) {
-                joined.give_way_to_churn(source_changes, target_change);
+                joined.give_way_to_churn(source_changes, target_change, at);
                 continue;
             }
             if change::is_link_replacement(&target_change) {
@@ -1283,7 +1359,6 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
                 }
                 push_unique_path(conflicting_mounts, mount);
             }
-            let at = index_at(source_changes, target_change.path().as_str());
             let half_of_move = match target_change.action {
                 FileAction::Delete => {
                     (at.is_ok()
@@ -2494,10 +2569,16 @@ impl Joined {
         }
     }
 
-    /// Marks the source's change at the path of `target_change`, a change of a file's ID alone, as
-    /// given way where it changes the file's ID alone too, for [`Self::settle_churn_met`].
-    fn give_way_to_churn(&mut self, source_changes: &[NodeChange], target_change: NodeChange) {
-        if let Ok(index) = index_at(source_changes, target_change.path().as_str())
+    /// Marks the source's change at `at`, its index among `source_changes` by path, as given way to
+    /// `target_change`, a change of a file's ID alone, where it changes the file's ID alone too,
+    /// for [`Self::settle_churn_met`].
+    fn give_way_to_churn(
+        &mut self,
+        source_changes: &[NodeChange],
+        target_change: NodeChange,
+        at: Result<usize, usize>,
+    ) {
+        if let Ok(index) = at
             && is_file_id_only_churn(&source_changes[index])
         {
             self.source_consumed[index] = true;

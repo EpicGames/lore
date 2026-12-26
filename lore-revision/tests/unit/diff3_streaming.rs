@@ -442,8 +442,10 @@ async fn include_same_dedup() {
 /// `diff3` derives a view filter from the source changes
 /// (`filter_from_source_changes`) that scopes target's walk to
 /// source-touched paths, so a target-only path is filtered out before the
-/// join. Above the threshold the filter is disabled and such changes
-/// appear. That case is impractical to build here.
+/// join. At or above the threshold the walk runs unscoped and the join drops
+/// such changes, which the test
+/// `a_wide_merge_records_no_change_of_a_file_the_current_branch_alone_edited`
+/// of `revision::fast_forward_merge` covers.
 #[tokio::test]
 async fn target_only_change_dropped_by_source_path_filter() {
     let (_immutable_store, _mutable_store, execution) =

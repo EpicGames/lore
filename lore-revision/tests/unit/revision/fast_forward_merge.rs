@@ -33,6 +33,7 @@ use super::instance::run;
 use super::instance::stage;
 use super::instance::switch_to;
 use super::instance::write;
+use super::instance::write_wide;
 
 /// The fixtures of this module that tests of other unit test binaries share, each binary using a
 /// part of them.
@@ -155,11 +156,15 @@ fn differing<T: PartialEq + std::fmt::Debug>(
         .collect()
 }
 
-/// Asserts that each non-delete entry of the delta of `revision` names a node the revision holds
-/// at the path the entry resolves to.
-async fn assert_delta_names_held_nodes(instance: &Instance, revision: Hash) {
+/// Asserts that each non-delete entry of `delta`, the delta `revision` records, names a node the
+/// revision holds at the path the entry resolves to.
+async fn assert_delta_names_held_nodes(
+    instance: &Instance,
+    revision: Hash,
+    delta: &[(NodeID, u16, u16)],
+) {
     let state = revision_state(instance, revision).await;
-    for (node, action, _) in recorded(instance, revision).await.delta {
+    for &(node, action, _) in delta {
         if action == FileAction::Delete as u16 {
             continue;
         }
@@ -189,7 +194,7 @@ async fn assert_merges_as_a_client(
     create_branch(instance, "feature").await;
     let source = commit_edits(instance, feature, "Feature").await;
     let target = commit_main(instance, main).await;
-    let merged = assert_recorded(instance, base, source, target).await;
+    let (merged, _) = assert_recorded(instance, base, source, target).await;
     (merged, target, source)
 }
 
@@ -204,8 +209,13 @@ async fn commit_main(instance: &Instance, main: &[Edit]) -> Hash {
 /// does, and asserts that both record the same revision: the parents, the revision number, the
 /// tree node for node, the delta and the file metadata. Asserts too that the delta names only
 /// nodes the fast-forward merge holds and that the 2-way diff from `base` reports the same changes
-/// across both, and answers the fast-forward merge's revision.
-async fn assert_recorded(instance: &Instance, base: Hash, source: Hash, target: Hash) -> Hash {
+/// across both, and answers the fast-forward merge's revision and what it records.
+async fn assert_recorded(
+    instance: &Instance,
+    base: Hash,
+    source: Hash,
+    target: Hash,
+) -> (Hash, Recorded) {
     let merged = fast_forward_merge(instance, base, source, target, &[]).await;
     assert!(
         merge_branch(instance, "feature").await,
@@ -231,12 +241,12 @@ async fn assert_recorded(instance: &Instance, base: Hash, source: Hash, target: 
         Vec::<String>::new(),
         "history"
     );
-    assert_delta_names_held_nodes(instance, merged).await;
+    assert_delta_names_held_nodes(instance, merged, &server.delta).await;
     assert_eq!(
         changes_since(instance, base, merged).await,
         changes_since(instance, base, client).await
     );
-    merged
+    (merged, server)
 }
 
 /// Each change the 2-way diff from `base` to `revision` reports, by its action, the path it stands
@@ -588,11 +598,8 @@ async fn an_added_file_takes_its_file_metadata() {
                 .await
                 .expect("Failed to commit");
             let target = commit_main(&instance, &[Edit::Write("Top.txt", "main")]).await;
-            let merged = assert_recorded(&instance, base, source, target).await;
-            assert_ne!(
-                recorded(&instance, merged).await.history["Dir/new.txt"].0,
-                Hash::default()
-            );
+            let (_, merged) = assert_recorded(&instance, base, source, target).await;
+            assert_ne!(merged.history["Dir/new.txt"].0, Hash::default());
         },
     )
     .await;
@@ -615,12 +622,80 @@ async fn the_same_edit_on_both_sides_takes_the_file_metadata_of_the_push() {
                 .await
                 .expect("Failed to commit");
             let target = commit_main(&instance, &[Edit::Write("Top.txt", "same")]).await;
-            let merged = assert_recorded(&instance, base, source, target).await;
-            assert_ne!(
-                recorded(&instance, merged).await.history["Top.txt"].0,
-                Hash::default()
-            );
+            let (_, merged) = assert_recorded(&instance, base, source, target).await;
+            assert_ne!(merged.history["Top.txt"].0, Hash::default());
         },
     )
     .await;
+}
+
+/// What a merge records outside `Wide` and below it in `delta`, the delta `revision` records: each
+/// entry by the path of its node, with its action and flags.
+pub(super) async fn recorded_outside_wide(
+    instance: &Instance,
+    revision: Hash,
+    delta: &[(NodeID, u16, u16)],
+) -> Vec<(String, u16, u16)> {
+    let state = revision_state(instance, revision).await;
+    let mut entries = Vec::new();
+    for &(node, action, flags) in delta {
+        let path = state
+            .node_path(instance.repository.clone(), node)
+            .await
+            .expect("Failed to read a delta path");
+        if path.as_str() != "Wide" && !path.as_str().starts_with("Wide/") {
+            entries.push((path.as_str().to_owned(), action, flags));
+        }
+    }
+    entries.sort();
+    entries
+}
+
+/// A merge of a branch that edits a file and adds `wide` files beside it, into a branch that
+/// edited another file, as the fast-forward merge and `lore branch merge` record it: what it
+/// records outside `Wide/`, and whether its delta names the node of the file the current branch
+/// alone edited.
+async fn merge_beside(instance: &Instance, wide: usize) -> (Vec<(String, u16, u16)>, bool) {
+    let base = current(instance).await;
+    create_branch(instance, "feature").await;
+    write_wide(instance, wide);
+    let source = commit_edits(instance, &[Edit::Write("Dir/a.txt", "feature")], "Feature").await;
+    let target = commit_main(instance, &[Edit::Write("Dir/b.txt", "main")]).await;
+    let (merged, record) = assert_recorded(instance, base, source, target).await;
+    let edited = record.tree["Dir/b.txt"].0;
+    let names_edited = record.delta.iter().any(|(node, _, _)| *node == edited);
+    (
+        recorded_outside_wide(instance, merged, &record.delta).await,
+        names_edited,
+    )
+}
+
+/// A merge of a branch that changes as many paths as the threshold at which a 3-way diff walks the
+/// target unscoped, or more, as the fast-forward merge and `lore branch merge` record it, records
+/// no change of a file the current branch alone edited, and records outside the added files what a
+/// merge of a branch that adds a few records.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_merge_records_no_change_of_a_file_the_current_branch_alone_edited() {
+    let mut outcomes = Vec::new();
+    for wide in [10, lore_revision::revision::SOURCE_FILTER_THRESHOLD] {
+        outcomes.push(
+            run(
+                "a_wide_merge_records_no_change_of_a_file_the_current_branch_alone_edited",
+                &TREE,
+                move |instance| async move { merge_beside(&instance, wide).await },
+            )
+            .await,
+        );
+    }
+    assert!(
+        !outcomes[0].1,
+        "a narrow merge names Dir/b.txt: {:?}",
+        outcomes[0]
+    );
+    assert!(
+        !outcomes[1].1,
+        "a wide merge names Dir/b.txt: {:?}",
+        outcomes[1]
+    );
+    assert_eq!(outcomes[1].0, outcomes[0].0, "wide against narrow");
 }

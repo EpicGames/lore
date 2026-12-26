@@ -45,6 +45,7 @@ use lore_revision::runtime::Cancellation;
 use lore_revision::util::path::RelativePath;
 
 use super::fast_forward_merge::fast_forward_merge;
+use super::fast_forward_merge::recorded_outside_wide;
 use super::instance::Edit;
 use super::instance::Instance;
 use super::instance::cherry_pick;
@@ -66,6 +67,7 @@ use super::instance::try_merge_branch;
 use super::instance::try_revert;
 use super::instance::working_tree;
 use super::instance::write;
+use super::instance::write_wide;
 use super::merge_deletions::delta_entries;
 use super::merge_moves::Conflicted;
 use super::merge_moves::Side;
@@ -260,19 +262,6 @@ fn renamed_tree(content: &str) -> BTreeMap<String, Vec<u8>> {
             path => (path.to_string(), path.as_bytes().to_vec()),
         })
         .collect()
-}
-
-/// Writes [`SOURCE_FILTER_THRESHOLD`] files in directories of their own below `Wide/`, so that a
-/// branch committing them changes more paths than the threshold and a 3-way diff of it walks the
-/// target's changes unnarrowed.
-fn write_wide(instance: &Instance) {
-    for index in 0..SOURCE_FILTER_THRESHOLD {
-        write(
-            instance,
-            &format!("Wide/{}/{index}.txt", index / 500),
-            &index.to_string(),
-        );
-    }
 }
 
 /// An edit merged into a branch that renamed the file and renumbered it into any slot follows the
@@ -967,7 +956,7 @@ async fn an_add_at_the_path_of_a_renumbered_rename_merges_as_without_renumbering
                 move |instance, renumberings| async move {
                     create_branch(&instance, "feature").await;
                     if wide {
-                        write_wide(&instance);
+                        write_wide(&instance, SOURCE_FILTER_THRESHOLD);
                     }
                     commit_edits(&instance, feature, "Feature").await;
                     switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
@@ -1699,7 +1688,7 @@ async fn a_delete_against_a_renumbered_move_onto_a_like_files_path_conflicts_in_
             )
             .await;
             create_branch(&instance, "feature").await;
-            write_wide(&instance);
+            write_wide(&instance, SOURCE_FILTER_THRESHOLD);
             commit_edits(&instance, &[Edit::Delete("Dir/a.txt")], "Feature").await;
             switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
             let before = commit_renumbered(
@@ -1725,6 +1714,55 @@ async fn a_delete_against_a_renumbered_move_onto_a_like_files_path_conflicts_in_
         "the delete conflicts with the move: {:?}",
         kept.staged
     );
+}
+
+/// An edit merged into a branch that renamed the file to a path the merged branch doesn't change,
+/// and renumbered it, follows the rename with no conflict, in a merge of the edit alone and in one
+/// of [`SOURCE_FILTER_THRESHOLD`] more files, whose 3-way diff walks the target unscoped and drops
+/// the add at the new path, outside the merged branch's paths. In both, the extra walk covers the
+/// diff's whole scope and finds the add by the file's ID, and both merges record the same outside
+/// `Wide/`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_follows_a_renumbered_rename_out_of_the_merged_branchs_paths_in_a_narrow_and_a_wide_merge()
+ {
+    let mut recorded = Vec::new();
+    for wide in [false, true] {
+        let (left, outside_wide) = run(
+            "an_edit_follows_a_renumbered_rename_out_of_the_merged_branchs_paths_in_a_narrow_and_a_wide_merge",
+            &TREE,
+            move |instance| async move {
+                create_branch(&instance, "feature").await;
+                if wide {
+                    write_wide(&instance, SOURCE_FILTER_THRESHOLD);
+                }
+                commit_edits(&instance, &[Edit::Write("Dir/a.txt", "edited")], "Feature").await;
+                switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+                let before = commit_renumbered(
+                    &instance,
+                    &[Edit::Move("Dir/a.txt", "Dir/z.txt")],
+                    "Main",
+                    renaming("Dir/z.txt", RenumberTarget::FreshBlock),
+                )
+                .await;
+                let merged = try_merge_branch(&instance, "feature").await;
+                assert!(merged.is_ok(), "wide {wide}: {merged:?}");
+                let mut left = outcome(&instance, before).await;
+                left.tree.retain(|path, _| !path.starts_with("Wide/"));
+                let merged = current(&instance).await;
+                let delta = delta(&instance, merged).await;
+                (left, recorded_outside_wide(&instance, merged, &delta).await)
+            },
+        )
+        .await;
+        assert!(
+            left.committed,
+            "wide {wide}: {:?}",
+            left.staged.map(|(conflicts, _)| conflicts)
+        );
+        assert_eq!(left.tree, renamed_tree("edited"), "wide {wide}");
+        recorded.push(outside_wide);
+    }
+    assert_eq!(recorded[1], recorded[0], "wide against narrow");
 }
 
 /// Edits of one file on both branches, where one branch renamed the file, or its directory: the

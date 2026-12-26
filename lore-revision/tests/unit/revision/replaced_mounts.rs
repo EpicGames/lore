@@ -12,7 +12,6 @@ use lore_revision::change::NodeChange;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
-use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::DiffItem;
@@ -32,6 +31,7 @@ use crate::helper::in_memory::directory;
 use crate::helper::in_memory::file;
 use crate::helper::in_memory::link_node;
 use crate::helper::in_memory::linked_revision;
+use crate::helper::node_at;
 
 /// How one side changes the base.
 #[derive(Debug, Clone, Copy)]
@@ -50,14 +50,6 @@ enum Side {
     MoveFolder,
     /// Puts a file in place of the folder at `shared`.
     FileInPlace,
-}
-
-async fn node_at(repository: &Arc<RepositoryContext>, state: &State, path: &str) -> NodeID {
-    state
-        .find_node_link(repository.clone(), path)
-        .await
-        .expect("resolving the path")
-        .node
 }
 
 /// Puts `node` at `shared`, in place of the folder where `state` holds one.
