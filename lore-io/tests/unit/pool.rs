@@ -534,34 +534,17 @@ mod take_queue_high_water {
     }
 
     /// A push as the peak is taken counts in the next peak, however it falls against the take.
-    /// With the only thread held, so every job stays queued, a second thread pushes jobs with a
-    /// pause that varies from push to push, while this one takes peaks: every peak counts at least
-    /// the jobs pushed before the previous take.
+    /// With the only thread held, so every job stays queued, a second thread pushes jobs as
+    /// [`short_peaks_in_race`] races them against the takes: every peak counts at least the jobs
+    /// pushed before the previous take.
     #[tokio::test]
     async fn a_push_as_the_peak_is_taken_counts_in_the_next() {
         let pool = SyscallPool::new(1);
         let (release, blocker) = occupy_the_only_thread(&pool);
-        let pushed = AtomicUsize::new(0);
-        let done = AtomicBool::new(false);
-        let short = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for push in 0..PEAK_RACE_ROUNDS {
-                    drop(pool.submit_write(|| ()));
-                    pushed.fetch_add(1, Ordering::SeqCst);
-                    pause(push);
-                }
-                done.store(true, Ordering::SeqCst);
-            });
-            let mut floor = 0;
-            let mut short = 0;
-            while !done.load(Ordering::SeqCst) {
-                if pool.take_queue_high_water() < floor {
-                    short += 1;
-                }
-                floor = pushed.load(Ordering::SeqCst);
-            }
-            short
-        });
+        let short = short_peaks_in_race(
+            || drop(pool.submit_write(|| ())),
+            || pool.take_queue_high_water(),
+        );
         release.open();
         blocker.await;
 
@@ -575,12 +558,63 @@ mod take_queue_high_water {
 /// Rounds of the races between taking a peak and the event that raises it.
 const PEAK_RACE_ROUNDS: usize = 100_000;
 
-/// Spins for a while that varies with `round`, so the events of a peak race fall at every
-/// point of the takes.
+/// The most peaks a round of a peak race takes back to back, which bounds how long the takes can
+/// hold the peak's cache line from the round's event. The longest [`pause`] must end well within
+/// that many takes, or the event falls after them.
+const PEAK_RACE_TAKES_BACK_TO_BACK: usize = 1024;
+
+/// Spins for a while that varies with `round`, so the events of a peak race fall at different
+/// points of the takes.
 fn pause(round: usize) {
-    for _ in 0..(round * 7) % 1024 {
+    for _ in 0..(round * 7) % 256 {
         std::hint::spin_loop();
     }
+}
+
+/// Races `raise`, an event that raises a peak, against `take`, which takes the peak, and returns
+/// the peaks taken short of the events raised before the previous take.
+///
+/// A second thread runs one event per round, [`PEAK_RACE_ROUNDS`] in all, after a [`pause`] from
+/// the round's start. This thread starts each round, then takes peaks until that event has
+/// returned: the first [`PEAK_RACE_TAKES_BACK_TO_BACK`] back to back, and each later one after a
+/// yield, which gives the second thread a chance to run while the takes go on. The varied pauses
+/// and the yields sample many interleavings of an event with the takes; none of them guarantees
+/// that an event overlaps a take. The second thread yields while it waits for a round, so the
+/// rounds go on when both threads share a processor, where each round takes the back-to-back
+/// peaks first.
+fn short_peaks_in_race(raise: impl Fn() + Sync, mut take: impl FnMut() -> usize) -> usize {
+    let rounds_started = AtomicUsize::new(0);
+    let raised = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..PEAK_RACE_ROUNDS {
+                while rounds_started.load(Ordering::SeqCst) <= round {
+                    std::thread::yield_now();
+                }
+                pause(round);
+                raise();
+                raised.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut floor = 0;
+        let mut short = 0;
+        for round in 0..PEAK_RACE_ROUNDS {
+            rounds_started.store(round + 1, Ordering::SeqCst);
+            for takes in 1.. {
+                if take() < floor {
+                    short += 1;
+                }
+                floor = raised.load(Ordering::SeqCst);
+                if floor > round {
+                    break;
+                }
+                if takes >= PEAK_RACE_TAKES_BACK_TO_BACK {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        short
+    })
 }
 
 mod take_threads_high_water {
@@ -619,33 +653,15 @@ mod take_threads_high_water {
     }
 
     /// A thread that starts as the peak is taken counts in the next peak, however its start falls
-    /// against the take. A second thread counts thread starts with a pause that varies from start
-    /// to start, while this one takes peaks: every peak counts at least the threads started before
-    /// the previous take.
+    /// against the take. A second thread counts thread starts as [`short_peaks_in_race`] races them
+    /// against the takes: every peak counts at least the threads started before the previous take.
     #[test]
     fn a_thread_starting_as_the_peak_is_taken_counts_in_the_next() {
         let pool = SyscallPool::new(1);
-        let started = AtomicUsize::new(0);
-        let done = AtomicBool::new(false);
-        let short = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                for start in 0..PEAK_RACE_ROUNDS {
-                    pool.shared.thread_started();
-                    started.fetch_add(1, Ordering::SeqCst);
-                    pause(start);
-                }
-                done.store(true, Ordering::SeqCst);
-            });
-            let mut floor = 0;
-            let mut short = 0;
-            while !done.load(Ordering::SeqCst) {
-                if pool.take_threads_high_water() < floor {
-                    short += 1;
-                }
-                floor = started.load(Ordering::SeqCst);
-            }
-            short
-        });
+        let short = short_peaks_in_race(
+            || pool.shared.thread_started(),
+            || pool.take_threads_high_water(),
+        );
 
         assert_eq!(
             short, 0,
