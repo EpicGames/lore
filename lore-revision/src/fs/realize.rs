@@ -746,6 +746,12 @@ fn changes_in_dependency_set(
 /// whose partition its content lives in.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+struct MeasuredFile {
+    check: crate::fs::filesystem_provider::FileModifiedCheck,
+    repository_measured: Option<Arc<RepositoryContext>>,
+    answered_by_mtime: bool,
+}
+
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn modification_against_measured_node<'a>(
     operation: &'a Arc<InstanceReadOperationImpl>,
@@ -756,15 +762,18 @@ fn modification_against_measured_node<'a>(
     repository_path: &'a RelativePath,
     established: &'a lore_storage::ContentHashes,
     incoming: &'a IncomingChanges,
-) -> impl Future<Output = Result<crate::fs::filesystem_provider::FileModifiedCheck, SyncError>> + 'a
-{
+) -> impl Future<Output = Result<MeasuredFile, SyncError>> + 'a {
     async move {
         let info = operation.file_info(repository_path).await?;
         if !info.exists() {
-            return Ok(crate::fs::filesystem_provider::FileModifiedCheck {
-                info,
-                measured: None,
-                modification: None,
+            return Ok(MeasuredFile {
+                check: crate::fs::filesystem_provider::FileModifiedCheck {
+                    info,
+                    measured: None,
+                    modification: None,
+                },
+                repository_measured: None,
+                answered_by_mtime: false,
             });
         }
 
@@ -808,11 +817,11 @@ fn modification_against_measured_node<'a>(
             (None, repository, from_is_current)
         };
 
-        let modification = match node.as_ref() {
+        let (modification, repository_measured, answered_by_mtime) = match node.as_ref() {
             Some(node) if info.is_file() && node.is_file() => {
                 let modification = if force_full_check {
                     state::file_modification(
-                        repository_measured,
+                        repository_measured.clone(),
                         node,
                         info.mtime(),
                         info.size(),
@@ -824,7 +833,7 @@ fn modification_against_measured_node<'a>(
                     .await
                 } else {
                     state::file_modified_against_node(
-                        repository_measured,
+                        repository_measured.clone(),
                         node,
                         info.mtime(),
                         info.size(),
@@ -836,19 +845,30 @@ fn modification_against_measured_node<'a>(
                     .await
                 }
                 .forward::<SyncError>("Failed to check file modification")?;
+                let answered_by_mtime =
+                    matches!(modification, state::FileModification::UnmodifiedByMtime);
+                let repo = answered_by_mtime.then_some(repository_measured);
 
-                Some(crate::fs::filesystem_provider::FileDifferenceFromNode {
-                    modified: modification.is_modified(),
-                    mode_differs: info.mode_differs_from(node.mode),
-                })
+                (
+                    Some(crate::fs::filesystem_provider::FileDifferenceFromNode {
+                        modified: modification.is_modified(),
+                        mode_differs: info.mode_differs_from(node.mode),
+                    }),
+                    repo,
+                    answered_by_mtime,
+                )
             }
-            _ => None,
+            _ => (None, None, false),
         };
 
-        Ok(crate::fs::filesystem_provider::FileModifiedCheck {
-            info,
-            measured: node.map(|node| MeasuredNode { node, is_current }),
-            modification,
+        Ok(MeasuredFile {
+            check: crate::fs::filesystem_provider::FileModifiedCheck {
+                info,
+                measured: node.map(|node| MeasuredNode { node, is_current }),
+                modification,
+            },
+            repository_measured,
+            answered_by_mtime,
         })
     }
 }
@@ -869,7 +889,6 @@ async fn moved_file_holds_local_work(
     repository: Arc<RepositoryContext>,
     change: &NodeChange,
     current: &NodeMapping,
-    force_full_check: bool,
     source: &RelativePath,
     incoming: &IncomingChanges,
 ) -> Result<bool, SyncError> {
@@ -879,12 +898,13 @@ async fn moved_file_holds_local_work(
         repository,
         change,
         current,
-        force_full_check,
+        true,
         source,
         &established,
         incoming,
     )
-    .await?;
+    .await?
+    .check;
     let carried = measured
         .measured
         .as_ref()
@@ -2733,7 +2753,6 @@ pub async fn verify_filesystem(
             repository.clone(),
             change,
             &current,
-            force_full_check,
             source,
             incoming,
         ))
@@ -2772,7 +2791,11 @@ pub async fn verify_filesystem(
     // One file is measured against the node it was realized from, the incoming node and the
     // node the change starts at. What comparing it establishes serves all three.
     let established = lore_storage::ContentHashes::default();
-    let modifications = modification_against_measured_node(
+    let MeasuredFile {
+        check: modifications,
+        repository_measured,
+        answered_by_mtime,
+    } = modification_against_measured_node(
         &operation,
         repository.clone(),
         change,
@@ -2842,9 +2865,6 @@ pub async fn verify_filesystem(
     if let Some(modification) = modifications.modification {
         // Check if file is modified
         if !modification.modified {
-            if holds_the_content(change, modifications.measured.as_ref()) {
-                change.flags |= change::Flags::HoldsContent;
-            }
             // An add measures against the current revision only through the mount of a link the
             // change set deletes, whose removal keeps the file this leaves in place.
             if matches!(
@@ -2855,6 +2875,9 @@ pub async fn verify_filesystem(
                 && !measured.node.address.is_zero()
                 && measured.node.address == incoming_address(change).await
             {
+                if holds_the_content(change, modifications.measured.as_ref()) {
+                    change.flags |= change::Flags::HoldsContent;
+                }
                 if modifications.info.mtime() < operation.clock_floor(&repository).await {
                     operation.record_modified_time(
                         &change.from.mapping.repository,
@@ -2867,8 +2890,43 @@ pub async fn verify_filesystem(
                     modifications.info.mode(change.to.mode),
                 ));
             }
-            stats.file_retain.fetch_add(1, Ordering::Relaxed);
-            return Ok(Verdict::Realize);
+            // Before replacing or deleting a file, confirm by content hash when the initial check
+            // trusted only size and recorded modification time. An indeterminate result (such as
+            // a node whose chunk list is absent from the store) leaves the recorded time standing.
+            let still_matches = if answered_by_mtime
+                && let Some(measured) = modifications.measured.as_ref()
+                && let Some(repository_measured) = repository_measured.as_ref()
+            {
+                match Box::pin(operation.confirm_file_matches(
+                    repository_measured.clone(),
+                    &repository_path,
+                    modifications.info.mtime(),
+                    measured.node.address,
+                    measured.node.size,
+                    &established,
+                ))
+                .await
+                .forward::<SyncError>("Failed to check file modification")?
+                {
+                    lore_storage::FileMatch::Match | lore_storage::FileMatch::Indeterminate => true,
+                    lore_storage::FileMatch::Differs => false,
+                    lore_storage::FileMatch::Unreadable => {
+                        return Err(SyncError::internal(format!(
+                            "Failed to read {} to compare it against the incoming revision",
+                            change.path()
+                        )));
+                    }
+                }
+            } else {
+                true
+            };
+            if still_matches {
+                if holds_the_content(change, modifications.measured.as_ref()) {
+                    change.flags |= change::Flags::HoldsContent;
+                }
+                stats.file_retain.fetch_add(1, Ordering::Relaxed);
+                return Ok(Verdict::Realize);
+            }
         }
         stats.file_replace.fetch_add(1, Ordering::Relaxed);
     }
