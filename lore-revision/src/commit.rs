@@ -6678,18 +6678,14 @@ async fn commit_execute(
 /// A file written to while it is being fragmented then yields a time older than the content
 /// that was committed, costing that one file a hash on the next scan. A time read afterwards
 /// would describe content that was never committed, and the next scan would trust it.
-///
-/// `None` where the path holds nothing or a directory, which the commit takes alike
-/// ([`gone_file`]), ahead of the read that would fail on it.
 async fn info_before_fragmenting(
     operation: &InstanceWriteOperationImpl,
     path: &RelativePath,
-) -> Result<Option<FileInfo>, CommitError> {
-    let info = operation
+) -> Result<FileInfo, CommitError> {
+    operation
         .file_info(path)
         .await
-        .forward_with::<CommitError, _>(|| format!("Failed to get metadata for file {path}"))?;
-    Ok((info.exists() && !info.is_dir()).then_some(info))
+        .forward_with::<CommitError, _>(|| format!("Failed to get metadata for file {path}"))
 }
 
 /// What [`commit_file`] answers for the staged file `node` the working tree no longer holds at
@@ -6713,11 +6709,12 @@ fn gone_file(
 
 /// Whether a commit takes the content of the staged file `node` at `path` from the node rather
 /// than from the working tree: where a merge staged the file and the view excludes the path,
-/// unless a forced stage took the file from the working tree since. A sparse working tree holds no
-/// file at such a path, or a stale one, so the commit neither reads it nor looks for conflict
-/// markers in it. A file staged otherwise is read from the working tree, and recorded as deleted
-/// where the working tree holds none, unless it keeps its committed content
-/// ([`keeps_committed_content`]).
+/// unless a forced stage took the file from the working tree since ([`holds_merged_content`]). A
+/// sparse working tree holds no file at such a path, or a stale one, so the commit neither reads it
+/// nor looks for conflict markers in it. A file staged otherwise is read from the working tree, and
+/// recorded as deleted where the working tree holds none, unless it keeps its committed content
+/// ([`keeps_committed_content`]) or holds merged content where the working tree holds a directory
+/// the view leaves out ([`excludes_held_directory`]), as a resolve leaves one in place.
 ///
 /// A forced stage of such a file resolves the merge with the working tree's file: it drops the
 /// node's content hash, taking the working tree's size, keeping the file ID and the merge bits
@@ -6730,7 +6727,13 @@ pub(crate) fn takes_staged_content(
     path: &RelativePath,
     node: &Node,
 ) -> bool {
-    !(node.address.is_zero() && node.size != 0) && merged_past_the_view(repository, path, node)
+    holds_merged_content(node) && excluded_by_the_view(repository, path)
+}
+
+/// Whether the staged file `node` holds the content a merge staged, which a forced stage has not
+/// replaced with the working tree's ([`takes_staged_content`]).
+fn holds_merged_content(node: &Node) -> bool {
+    node.is_staged_merge() && !(node.address.is_zero() && node.size != 0)
 }
 
 /// Whether the commit keeps the content that the revision the staged tree is built on holds for
@@ -6813,15 +6816,30 @@ fn is_staged_as_modified_alone(node: &Node) -> bool {
 ///
 /// The test must stay identical to the one realize gates disk writes on (`fs/realize.rs`), because
 /// that is what decided whether the file was written.
-fn excluded_by_the_view(repository: &RepositoryContext, path: &RelativePath) -> bool {
+pub(crate) fn excluded_by_the_view(repository: &RepositoryContext, path: &RelativePath) -> bool {
     repository
         .filter
         .excludes_tree(path, false, FilterMode::View)
 }
 
+/// Whether `held`, what the working tree holds at `path`, is a directory the view itself excludes,
+/// as a rule for a directory alone does, whatever the view includes below it. A resolve whose side
+/// holds a file in place of such a directory leaves the directory in place and stages the file in
+/// the staged tree alone, and the commit, whose read of the path finds the directory, takes the
+/// file from the staged node ([`commit_file`]). `held` is the caller's read of the path; this reads
+/// nothing.
+pub(crate) fn excludes_held_directory(
+    repository: &RepositoryContext,
+    path: &RelativePath,
+    held: FileInfo,
+) -> bool {
+    held.is_dir() && repository.filter.excludes(path, true, FilterMode::View)
+}
+
 /// Commits one file node, recording the modified time it read the file at and telling the operation
 /// what it stored ([`InstanceWriteOperation::stored`]). A file whose content is taken from the
-/// staged node ([`takes_staged_content`], [`keeps_committed_content`]) records and tells nothing. A
+/// staged node ([`takes_staged_content`], [`keeps_committed_content`],
+/// [`excludes_held_directory`]) records and tells nothing. A
 /// file the working tree no longer holds at its spelling, a directory standing there or nothing,
 /// is otherwise answered as gone ([`gone_file`]), for [`commit_gone`], which refuses one held under
 /// another case ([`refuse_case_variants`]).
@@ -6895,7 +6913,13 @@ fn commit_file(
                 );
             }
 
-            let Some(info) = info_before_fragmenting(&operation, &relative_path).await? else {
+            let info = info_before_fragmenting(&operation, &relative_path).await?;
+            let FileInfo::File { .. } = info else {
+                if holds_merged_content(&node)
+                    && excludes_held_directory(&repository, &relative_path, info)
+                {
+                    break 'content (node.address, node.size, node.mode, None, None);
+                }
                 let kept =
                     keeps_committed_content(&repository, &state, node_id, &relative_path, &node)
                         .await?;

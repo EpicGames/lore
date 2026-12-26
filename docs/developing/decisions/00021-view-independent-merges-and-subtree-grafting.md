@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-07-29
-amended: 2026-11-11
+amended: 2026-12-23
 deciders: Raghav Narula
 ---
 
@@ -69,6 +69,6 @@ Validate any change here by measurement, not by reading the code. Merge the same
 
 One trap, because the bit layout hides it: `NodeFlags::StagedMergeResolved` contains the `StagedMergeConflict` bits, so setting "resolved" also sets "conflicted". An adopted node marked resolved reads as a conflict, and the commit then looks for conflict markers in a file a sparse working tree does not have. `StagedMergeTheirs` does not carry those bits and is the correct flag on its own.
 
-Two known gaps. `merge resolve theirs` does nothing at an out-of-view path, and such a path is absent from both the merge's conflict list and `lore status`. **Amended 2026-11-11:** `lore status` lists it as a staged change with the incoming side taken ([ADR-00027](00027-ignore-filter-applies-to-untracked-paths-only.md)). Adopting the incoming side means a merge no longer depends on either, but the conflict list and `merge resolve theirs` remain broken for anything else reaching a conflict there.
+Two known gaps. `merge resolve theirs` does nothing at an out-of-view path, and such a path is absent from both the merge's conflict list and `lore status`. **Amended 2026-11-11:** `lore status` lists it as a staged change with the incoming side taken ([ADR-00027](00027-ignore-filter-applies-to-untracked-paths-only.md)). Adopting the incoming side means a merge no longer depends on either, but the conflict list and `merge resolve theirs` remain broken for anything else reaching a conflict there. **Amended 2026-12-23:** a resolve to either side, of the path or of every merged path, writes nothing at an out-of-view path. It stages there, in the staged tree alone, the side's file with the side's spelling of its name, or the file's deletion with the directories it leaves empty where the side lacks the file. The file keeps the file ID of the current revision's file on the staged node at the path where the side taken holds that file at no other path, as it does in view, which the merge's adoption of the incoming side replaced. A resolve that puts back a directory where the staged tree held a file or nothing stages the files below it that the view leaves out the same way, and the directory and each directory below it that it writes nothing at. It stages no link the view leaves out below the directory. Where the side's file replaces a directory the working tree holds, the view is asked about that directory itself, at the resolve and, where the working tree holds no file there, at the commit, so a rule for the directory alone leaves it on disk as a rule for its parent does. Where the side's file replaces a directory the staged tree holds, it keeps the conflicted path's spelling, as in view.
 
 Expressing the walk scope through `FilterMode` instead of a second filter argument does not work today, because `revision::diff3` already uses the view slot for a path scope derived from the source changes. Splitting realization into a tree pass and a materialization pass would remove the two-filter problem, and is the shape to aim for if this area is revisited.

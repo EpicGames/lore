@@ -143,7 +143,7 @@ async fn deletions(instance: &Instance) -> Vec<String> {
 
 /// Merges `latest`, the branch latest a remote answers, into `local`, the current revision and the
 /// branch's local latest, without committing, as a sync of diverged history does.
-async fn merge_diverged(instance: &Instance, local: Hash, latest: Hash) {
+pub(in crate::revision) async fn merge_diverged(instance: &Instance, local: Hash, latest: Hash) {
     let main = |previous, latest| {
         branch::store_latest(
             instance.repository.clone(),

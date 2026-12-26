@@ -78,6 +78,10 @@ const LINK: &str = "lib";
 const MERGE_RUN: &str = "lore-check-sweep-merge-run-";
 /// The file both branches change in the instance with a conflict.
 const BOTH: &str = "dir0/file0.txt";
+/// The path of the conflict of [`respelled_instance`], below the default branch's spelling of a
+/// directory both branches renamed in letter case alone.
+#[cfg(target_os = "linux")]
+const RESPELLED: &str = "DIR3/file3.txt";
 /// The file of several fragments the branch the sweeps merge rewrites, and its size: past the size
 /// from which a file is stored as a list of fragments, so that writing it checks between them.
 const LISTED: &str = "listed.bin";
@@ -236,6 +240,10 @@ enum SweptCall {
     MergeAbortLink,
     MergeResolve,
     MergeResolveMine,
+    MergeResolveTheirs,
+    /// A resolve of [`RESPELLED`] taking the merged branch's side.
+    #[cfg(target_os = "linux")]
+    MergeResolveTheirsRespelled,
     MergeUnresolve,
     RevertRestart,
     RevertAbort,
@@ -343,6 +351,25 @@ impl SweptCall {
                 )
                 .await
             }
+            SweptCall::MergeResolveTheirs => {
+                lore::branch::merge_resolve_theirs(
+                    globals,
+                    lore::branch::LoreBranchMergeResolveTheirsArgs { paths: both },
+                    callback,
+                )
+                .await
+            }
+            #[cfg(target_os = "linux")]
+            SweptCall::MergeResolveTheirsRespelled => {
+                lore::branch::merge_resolve_theirs(
+                    globals.clone(),
+                    lore::branch::LoreBranchMergeResolveTheirsArgs {
+                        paths: named(&globals, RESPELLED),
+                    },
+                    callback,
+                )
+                .await
+            }
             SweptCall::MergeUnresolve => {
                 lore::branch::merge_unresolve(
                     globals,
@@ -435,6 +462,9 @@ impl SweptCall {
             "MergeAbortLink" => SweptCall::MergeAbortLink,
             "MergeResolve" => SweptCall::MergeResolve,
             "MergeResolveMine" => SweptCall::MergeResolveMine,
+            "MergeResolveTheirs" => SweptCall::MergeResolveTheirs,
+            #[cfg(target_os = "linux")]
+            "MergeResolveTheirsRespelled" => SweptCall::MergeResolveTheirsRespelled,
             "MergeUnresolve" => SweptCall::MergeUnresolve,
             "RevertRestart" => SweptCall::RevertRestart,
             "RevertAbort" => SweptCall::RevertAbort,
@@ -1250,17 +1280,74 @@ const ABORT_CHECKS: Checks = Checks {
     carried: &[],
 };
 
-/// Where a resolve checks: once before it reads the files it resolves.
+/// Where a resolve checks: in its reads, once for each path it names, once for each file it reads,
+/// once for each file as it looks for the current branch's copy, and once for each file it keeps
+/// as it checks that it keeps each file once; and once before its first write.
 const RESOLVE_CHECKS: Checks = Checks {
-    counted: &[("lore-revision/src/branch/merge.rs", 1)],
-    cancelled: &[("lore-revision/src/branch/merge.rs", 1)],
+    counted: &[
+        ("lore-revision/src/branch/merge.rs", 3),
+        ("lore-revision/src/stage.rs", 2),
+    ],
+    cancelled: &[
+        ("lore-revision/src/branch/merge.rs", 3),
+        ("lore-revision/src/stage.rs", 2),
+    ],
     carried: &[],
 };
 
-/// Where a resolve that takes a side checks: once before its first write.
+/// Where a resolve that takes a side checks, in a merge holding no file a side spells otherwise and
+/// none the branches hold under different node IDs: in its reads, once for each path as it finds
+/// what it writes there, once for each path as it checks that writing there loses no local work,
+/// and once for each file it keeps as it checks that it keeps each file once; and once before its
+/// first write.
 const RESOLVE_SIDE_CHECKS: Checks = Checks {
-    counted: &[("lore-revision/src/stage.rs", 1)],
-    cancelled: &[("lore-revision/src/stage.rs", 1)],
+    counted: &[("lore-revision/src/stage.rs", 4)],
+    cancelled: &[("lore-revision/src/stage.rs", 4)],
+    carried: &[],
+};
+
+/// Where a resolve taking the merged branch's side of a file the default branch deleted checks: in
+/// its reads, once for each path as it finds what it writes there, once for each path as it checks
+/// that writing there loses no local work, once for each file it keeps as it checks that it keeps
+/// each file once, which the default branch's side lacks, in the walk of the merge's staged
+/// directories that looks for another node of the file, once for each directory it reads and once
+/// before each read of that directory's children, the last, which finds none, included; after the
+/// walk, once for each file; and once before its first write.
+const RESOLVE_THEIRS_DELETED_CHECKS: Checks = Checks {
+    counted: &[("lore-revision/src/stage.rs", 15)],
+    cancelled: &[("lore-revision/src/stage.rs", 7)],
+    carried: &[],
+};
+
+/// Where a resolve as mine of a file the default branch deleted checks, the merge's node of the
+/// file staged for deletion: in its reads, once for each path as it finds what it writes there,
+/// once for each path as it checks that writing there loses no local work, in the walk of the
+/// merge's staged directories that looks for another node of the file a resolve kept, once for
+/// each directory it reads and once before each read of that directory's children, the last,
+/// which finds none, included; after the walk, once for each file it deletes; and once before its
+/// first write.
+const RESOLVE_MINE_DELETED_CHECKS: Checks = Checks {
+    counted: &[("lore-revision/src/stage.rs", 14)],
+    cancelled: &[("lore-revision/src/stage.rs", 6)],
+    carried: &[],
+};
+
+/// Where a resolve of [`RESPELLED`] taking the merged branch's side checks: in its reads, once for
+/// each path as it finds what it writes there, once for each path as it checks that writing there
+/// loses no local work, and in that check's comparison with the working tree of the file's other
+/// spelling, which it removes; once for each file it restores at another spelling as it checks
+/// that merging the spellings of its directories loses no local work, and once for each file it
+/// keeps as it checks that it keeps each file once; and once before its first write.
+#[cfg(target_os = "linux")]
+const RESOLVE_THEIRS_RESPELLED_CHECKS: Checks = Checks {
+    counted: &[
+        ("lore-revision/src/stage.rs", 5),
+        ("lore-revision/src/state/os_diff.rs", 1),
+    ],
+    cancelled: &[
+        ("lore-revision/src/stage.rs", 5),
+        ("lore-revision/src/state/os_diff.rs", 1),
+    ],
     carried: &[],
 };
 
@@ -1280,6 +1367,69 @@ async fn merged_without_commit(root: &Path) {
     .run(globals_at(root), None)
     .await;
     assert_eq!(status, 0, "the merge");
+}
+
+/// Moves the entry at `from` to `to` in the working tree of the instance at `root`, stages the move
+/// and commits it.
+#[cfg(target_os = "linux")]
+async fn commit_move(root: &Path, from: &str, to: &str) {
+    std::fs::rename(root.join(from), root.join(to)).expect("move an entry");
+    let at = |path: &str| LoreString::from(root.join(path).display().to_string().as_str());
+    let moved = lore::file::stage_move(
+        globals_at(root),
+        lore::file::LoreFileStageMoveArgs {
+            from_path: at(from),
+            to_path: at(to),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(moved, 0, "stage the move");
+    stage_and_commit(root, "move").await;
+}
+
+/// An instance at `root` with a merge of [`FEATURE`] left staged, whose conflict is at [`BOTH`],
+/// which [`FEATURE`] changed and the default branch deleted.
+async fn deleted_here_instance(root: &Path) {
+    crate::call::new_local_repository(root).await;
+    write_base(root);
+    stage_and_commit(root, "base").await;
+    create_branch(globals_at(root), FEATURE, None).await;
+    switch(globals_at(root), FEATURE).await;
+    write(root, BOTH, "feature 0");
+    stage_and_commit(root, "feature").await;
+    switch(
+        globals_at(root),
+        lore_revision::branch::DEFAULT_DEFAULT_NAME,
+    )
+    .await;
+    std::fs::remove_file(root.join(BOTH)).expect("delete a file");
+    stage_and_commit(root, "main").await;
+    merged_without_commit(root).await;
+}
+
+/// An instance at `root` with a merge of [`FEATURE`] left staged, in which both branches renamed
+/// `dir3` in letter case alone, [`FEATURE`] to `Dir3` and the default branch to `DIR3`, and edited
+/// the file below it, so the merge conflicts at the directory and at [`RESPELLED`].
+#[cfg(target_os = "linux")]
+async fn respelled_instance(root: &Path) {
+    crate::call::new_local_repository(root).await;
+    write_base(root);
+    stage_and_commit(root, "base").await;
+    create_branch(globals_at(root), FEATURE, None).await;
+    switch(globals_at(root), FEATURE).await;
+    commit_move(root, "dir3", "Dir3").await;
+    write(root, "Dir3/file3.txt", "feature 3");
+    stage_and_commit(root, "feature").await;
+    switch(
+        globals_at(root),
+        lore_revision::branch::DEFAULT_DEFAULT_NAME,
+    )
+    .await;
+    commit_move(root, "dir3", "DIR3").await;
+    write(root, RESPELLED, "main 3");
+    stage_and_commit(root, "main").await;
+    merged_without_commit(root).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1538,6 +1688,44 @@ async fn the_sweep_stops_a_merge_resolve_taking_a_side_before_it_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_a_merge_resolve_taking_theirs_of_a_file_deleted_here_before_it_writes() {
+    let template = TempDir::new("lore-check-sweep-merge-resolve-theirs-deleted-");
+    deleted_here_instance(template.path()).await;
+    sweep_merge(
+        template.path(),
+        SweptCall::MergeResolveTheirs,
+        RESOLVE_THEIRS_DELETED_CHECKS,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_a_merge_resolve_taking_mine_of_a_file_deleted_here_before_it_writes() {
+    let template = TempDir::new("lore-check-sweep-merge-resolve-mine-deleted-");
+    deleted_here_instance(template.path()).await;
+    sweep_merge(
+        template.path(),
+        SweptCall::MergeResolveMine,
+        RESOLVE_MINE_DELETED_CHECKS,
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_a_merge_resolve_taking_theirs_below_a_respelled_directory_before_it_writes()
+ {
+    let template = TempDir::new("lore-check-sweep-merge-resolve-theirs-respelled-");
+    respelled_instance(template.path()).await;
+    sweep_merge(
+        template.path(),
+        SweptCall::MergeResolveTheirsRespelled,
+        RESOLVE_THEIRS_RESPELLED_CHECKS,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_sweep_stops_a_merge_unresolve_before_it_stores() {
     let template = TempDir::new("lore-check-sweep-merge-unresolve-");
     diverged_instance(template.path(), true).await;
@@ -1582,19 +1770,11 @@ const REVERT_ABORT_CHECKS: Checks = Checks {
     carried: &[],
 };
 
-/// Where a revert's resolve checks: once before it reads the files it resolves.
-const REVERT_RESOLVE_CHECKS: Checks = Checks {
-    counted: &[("lore-revision/src/branch/merge.rs", 1)],
-    cancelled: &[("lore-revision/src/branch/merge.rs", 1)],
-    carried: &[],
-};
+/// Where a revert's resolve checks: as a merge's resolve ([`RESOLVE_CHECKS`]).
+const REVERT_RESOLVE_CHECKS: Checks = RESOLVE_CHECKS;
 
-/// Where a revert's resolve that takes a side checks: once before its first write.
-const REVERT_RESOLVE_SIDE_CHECKS: Checks = Checks {
-    counted: &[("lore-revision/src/stage.rs", 1)],
-    cancelled: &[("lore-revision/src/stage.rs", 1)],
-    carried: &[],
-};
+/// Where a revert's resolve that takes a side checks: as a merge's ([`RESOLVE_SIDE_CHECKS`]).
+const REVERT_RESOLVE_SIDE_CHECKS: Checks = RESOLVE_SIDE_CHECKS;
 
 /// Where a revert's unresolve checks: before the path it marks, and before it stores.
 const REVERT_UNRESOLVE_CHECKS: Checks = Checks {

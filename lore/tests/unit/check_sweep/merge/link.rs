@@ -494,13 +494,9 @@ async fn the_sweep_stops_a_merge_restart_beside_a_merged_link_before_it_applies(
     .await;
 }
 
-/// Where a resolve of the conflict of a merge that merged the link checks: once before it reads
-/// the files it resolves.
-const RESOLVE_MERGED_LINK_CHECKS: Checks = Checks {
-    counted: &[("lore-revision/src/branch/merge.rs", 1)],
-    cancelled: &[("lore-revision/src/branch/merge.rs", 1)],
-    carried: &[],
-};
+/// Where a resolve of the conflict of a merge that merged the link checks: as a resolve beside no
+/// link ([`super::RESOLVE_CHECKS`]).
+const RESOLVE_MERGED_LINK_CHECKS: Checks = super::RESOLVE_CHECKS;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_sweep_stops_a_merge_resolve_beside_a_merged_link_before_it_resolves() {

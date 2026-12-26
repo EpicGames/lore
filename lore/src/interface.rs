@@ -1377,13 +1377,24 @@ pub type LoreBranchMergeResolveArgs = crate::branch::LoreBranchMergeResolveArgs;
 /// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
-/// stops in the reads of the merge and of the links it resolves, and once before it reads the files
-/// it resolves. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-/// they were. The reads in flight finish first, which bounds the time from the cancel to
-/// `LORE_EVENT_COMPLETE`. From there to the end of the call it takes no cancel: it checks and marks
-/// each file resolved, settles the links, stores the staged changes and creates the branches of the
-/// links on the remote, which the paths named and the links bound. Events sent before the cancel
-/// are still delivered. On a virtual instance the call does not take a cancel yet.
+/// stops in the reads of the merge, of the links and of the files it resolves, and once just before
+/// its first write. Those reads check each file for conflict markers, and refuse where the call
+/// keeps a file of the instance's repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`, or where
+/// moving the current branch's file from another path to the path resolved, or removing it there
+/// where only the working tree holds it, loses local work at that other path, with
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a resolved file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the other side, once, until they find each such copy, and to the end where the current revision
+/// lacks one. Where a direct read finds no copy in a side of a file the call keeps, they also walk
+/// the directories holding staged changes, once, for another copy of each such file. Stopped there,
+/// it resolves nothing: the working tree and the staged changes stay as they were. The reads in
+/// flight finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its
+/// first write to the end of the call it takes no cancel: it marks each file resolved, moving the
+/// current branch's file to the path resolved or removing it, settles the links, stores the staged
+/// changes and creates the branches of the links on the remote, which the paths named and the links
+/// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
+/// not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1421,13 +1432,24 @@ pub extern "C" fn lore_branch_merge_resolve(
 /// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
-/// stops in the reads of the merge and of the links it resolves, and once before it reads the files
-/// it resolves. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-/// they were. The reads in flight finish first, which bounds the time from the cancel to
-/// `LORE_EVENT_COMPLETE`. From there to the end of the call it takes no cancel: it checks and marks
-/// each file resolved, settles the links, stores the staged changes and creates the branches of the
-/// links on the remote, which the paths named and the links bound. Events sent before the cancel
-/// are still delivered. On a virtual instance the call does not take a cancel yet.
+/// stops in the reads of the merge, of the links and of the files it resolves, and once just before
+/// its first write. Those reads check each file for conflict markers, and refuse where the call
+/// keeps a file of the instance's repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`, or where
+/// moving the current branch's file from another path to the path resolved, or removing it there
+/// where only the working tree holds it, loses local work at that other path, with
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a resolved file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the other side, once, until they find each such copy, and to the end where the current revision
+/// lacks one. Where a direct read finds no copy in a side of a file the call keeps, they also walk
+/// the directories holding staged changes, once, for another copy of each such file. Stopped there,
+/// it resolves nothing: the working tree and the staged changes stay as they were. The reads in
+/// flight finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its
+/// first write to the end of the call it takes no cancel: it marks each file resolved, moving the
+/// current branch's file to the path resolved or removing it, settles the links, stores the staged
+/// changes and creates the branches of the links on the remote, which the paths named and the links
+/// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
+/// not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1468,12 +1490,24 @@ pub type LoreBranchMergeResolveMineArgs = crate::branch::LoreBranchMergeResolveM
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
 /// stops in the reads of the paths it resolves and of the side it takes, and once just before its
-/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// first write. Those reads find what it writes at and beside each path, and refuse where that
+/// loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
+/// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
+/// place of a directory the view includes, it removes the whole directory, and those reads don't
+/// check the entries below it that the view leaves out: local work there is lost without
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a conflicted file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the side it doesn't take, once, until they find each such copy, and to the end where the current
+/// revision lacks one. Where a direct read finds no copy in a side of a file it keeps or deletes,
+/// those reads also walk the directories holding staged changes, once, for another copy of each
+/// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
 /// they were. The reads in flight finish first, which bounds the time from the cancel to
 /// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-/// the side it takes over each path, settles the links and stores the staged changes, which the
-/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
-/// instance the call does not take a cancel yet.
+/// the side it takes over each path, stages the files and directories, not links, that the view
+/// leaves out below a directory it puts back, settles the links and stores the staged changes,
+/// which the paths named, those directories and the links bound. Events sent before the cancel are
+/// still delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1512,12 +1546,24 @@ pub extern "C" fn lore_branch_merge_resolve_mine(
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
 /// stops in the reads of the paths it resolves and of the side it takes, and once just before its
-/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// first write. Those reads find what it writes at and beside each path, and refuse where that
+/// loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
+/// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
+/// place of a directory the view includes, it removes the whole directory, and those reads don't
+/// check the entries below it that the view leaves out: local work there is lost without
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a conflicted file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the side it doesn't take, once, until they find each such copy, and to the end where the current
+/// revision lacks one. Where a direct read finds no copy in a side of a file it keeps or deletes,
+/// those reads also walk the directories holding staged changes, once, for another copy of each
+/// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
 /// they were. The reads in flight finish first, which bounds the time from the cancel to
 /// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-/// the side it takes over each path, settles the links and stores the staged changes, which the
-/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
-/// instance the call does not take a cancel yet.
+/// the side it takes over each path, stages the files and directories, not links, that the view
+/// leaves out below a directory it puts back, settles the links and stores the staged changes,
+/// which the paths named, those directories and the links bound. Events sent before the cancel are
+/// still delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1558,12 +1604,27 @@ pub type LoreBranchMergeResolveTheirsArgs = crate::branch::LoreBranchMergeResolv
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
 /// stops in the reads of the paths it resolves and of the side it takes, and once just before its
-/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-/// they were. The reads in flight finish first, which bounds the time from the cancel to
-/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-/// the side it takes over each path, settles the links and stores the staged changes, which the
-/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
-/// instance the call does not take a cancel yet.
+/// first write. Those reads find what it writes at and beside each path, and refuse where that
+/// loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
+/// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
+/// place of a directory the view includes, it removes the whole directory, and those reads don't
+/// check the entries below it that the view leaves out: local work there is lost without
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a conflicted file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the side it takes, once, until they find each such copy, and to the end where the current
+/// revision lacks one. For a path the view leaves out, where a direct read doesn't settle whether
+/// the side it takes holds the current revision's file there elsewhere, they also compare that side
+/// with the current revision, once, until they find each such file, and to the end where that side
+/// lacks one. Where a direct read finds no copy in a side of a file it keeps, they also walk the
+/// directories holding staged changes, once, for another copy of each such file. Stopped there, it
+/// resolves nothing: the working tree and the staged changes stay as they were. The reads in flight
+/// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first
+/// write to the end of the call it takes no cancel: it writes the side it takes over each path,
+/// stages the files and directories, not links, that the view leaves out below a directory it puts
+/// back, settles the links and stores the staged changes, which the paths named, those directories
+/// and the links bound. Events sent before the cancel are still delivered. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1602,12 +1663,27 @@ pub extern "C" fn lore_branch_merge_resolve_theirs(
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
 /// stops in the reads of the paths it resolves and of the side it takes, and once just before its
-/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-/// they were. The reads in flight finish first, which bounds the time from the cancel to
-/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-/// the side it takes over each path, settles the links and stores the staged changes, which the
-/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
-/// instance the call does not take a cancel yet.
+/// first write. Those reads find what it writes at and beside each path, and refuse where that
+/// loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
+/// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
+/// place of a directory the view includes, it removes the whole directory, and those reads don't
+/// check the entries below it that the view leaves out: local work there is lost without
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a conflicted file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the side it takes, once, until they find each such copy, and to the end where the current
+/// revision lacks one. For a path the view leaves out, where a direct read doesn't settle whether
+/// the side it takes holds the current revision's file there elsewhere, they also compare that side
+/// with the current revision, once, until they find each such file, and to the end where that side
+/// lacks one. Where a direct read finds no copy in a side of a file it keeps, they also walk the
+/// directories holding staged changes, once, for another copy of each such file. Stopped there, it
+/// resolves nothing: the working tree and the staged changes stay as they were. The reads in flight
+/// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first
+/// write to the end of the call it takes no cancel: it writes the side it takes over each path,
+/// stages the files and directories, not links, that the view leaves out below a directory it puts
+/// back, settles the links and stores the staged changes, which the paths named, those directories
+/// and the links bound. Events sent before the cancel are still delivered. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -8360,13 +8436,24 @@ pub type LoreRevisionRevertResolveArgs = crate::revision::LoreRevisionRevertReso
 /// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
-/// stops in the reads of the merge and of the links it resolves, and once before it reads the files
-/// it resolves. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-/// they were. The reads in flight finish first, which bounds the time from the cancel to
-/// `LORE_EVENT_COMPLETE`. From there to the end of the call it takes no cancel: it checks and marks
-/// each file resolved, settles the links, stores the staged changes and creates the branches of the
-/// links on the remote, which the paths named and the links bound. Events sent before the cancel
-/// are still delivered. On a virtual instance the call does not take a cancel yet.
+/// stops in the reads of the merge, of the links and of the files it resolves, and once just before
+/// its first write. Those reads check each file for conflict markers, and refuse where the call
+/// keeps a file of the instance's repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`, or where
+/// moving the current branch's file from another path to the path resolved, or removing it there
+/// where only the working tree holds it, loses local work at that other path, with
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a resolved file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the other side, once, until they find each such copy, and to the end where the current revision
+/// lacks one. Where a direct read finds no copy in a side of a file the call keeps, they also walk
+/// the directories holding staged changes, once, for another copy of each such file. Stopped there,
+/// it resolves nothing: the working tree and the staged changes stay as they were. The reads in
+/// flight finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its
+/// first write to the end of the call it takes no cancel: it marks each file resolved, moving the
+/// current branch's file to the path resolved or removing it, settles the links, stores the staged
+/// changes and creates the branches of the links on the remote, which the paths named and the links
+/// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
+/// not take a cancel yet.
 ///
 /// # Events
 ///
@@ -8403,13 +8490,24 @@ pub extern "C" fn lore_revision_revert_resolve(
 /// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
-/// stops in the reads of the merge and of the links it resolves, and once before it reads the files
-/// it resolves. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-/// they were. The reads in flight finish first, which bounds the time from the cancel to
-/// `LORE_EVENT_COMPLETE`. From there to the end of the call it takes no cancel: it checks and marks
-/// each file resolved, settles the links, stores the staged changes and creates the branches of the
-/// links on the remote, which the paths named and the links bound. Events sent before the cancel
-/// are still delivered. On a virtual instance the call does not take a cancel yet.
+/// stops in the reads of the merge, of the links and of the files it resolves, and once just before
+/// its first write. Those reads check each file for conflict markers, and refuse where the call
+/// keeps a file of the instance's repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`, or where
+/// moving the current branch's file from another path to the path resolved, or removing it there
+/// where only the working tree holds it, loses local work at that other path, with
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a resolved file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the other side, once, until they find each such copy, and to the end where the current revision
+/// lacks one. Where a direct read finds no copy in a side of a file the call keeps, they also walk
+/// the directories holding staged changes, once, for another copy of each such file. Stopped there,
+/// it resolves nothing: the working tree and the staged changes stay as they were. The reads in
+/// flight finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its
+/// first write to the end of the call it takes no cancel: it marks each file resolved, moving the
+/// current branch's file to the path resolved or removing it, settles the links, stores the staged
+/// changes and creates the branches of the links on the remote, which the paths named and the links
+/// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
+/// not take a cancel yet.
 ///
 /// # Events
 ///
@@ -8449,12 +8547,24 @@ pub type LoreRevisionRevertResolveMineArgs = crate::revision::LoreRevisionRevert
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
 /// stops in the reads of the paths it resolves and of the side it takes, and once just before its
-/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// first write. Those reads find what it writes at and beside each path, and refuse where that
+/// loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
+/// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
+/// place of a directory the view includes, it removes the whole directory, and those reads don't
+/// check the entries below it that the view leaves out: local work there is lost without
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a conflicted file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the side it doesn't take, once, until they find each such copy, and to the end where the current
+/// revision lacks one. Where a direct read finds no copy in a side of a file it keeps or deletes,
+/// those reads also walk the directories holding staged changes, once, for another copy of each
+/// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
 /// they were. The reads in flight finish first, which bounds the time from the cancel to
 /// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-/// the side it takes over each path, settles the links and stores the staged changes, which the
-/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
-/// instance the call does not take a cancel yet.
+/// the side it takes over each path, stages the files and directories, not links, that the view
+/// leaves out below a directory it puts back, settles the links and stores the staged changes,
+/// which the paths named, those directories and the links bound. Events sent before the cancel are
+/// still delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -8492,12 +8602,24 @@ pub extern "C" fn lore_revision_revert_resolve_mine(
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
 /// stops in the reads of the paths it resolves and of the side it takes, and once just before its
-/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// first write. Those reads find what it writes at and beside each path, and refuse where that
+/// loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
+/// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
+/// place of a directory the view includes, it removes the whole directory, and those reads don't
+/// check the entries below it that the view leaves out: local work there is lost without
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a conflicted file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the side it doesn't take, once, until they find each such copy, and to the end where the current
+/// revision lacks one. Where a direct read finds no copy in a side of a file it keeps or deletes,
+/// those reads also walk the directories holding staged changes, once, for another copy of each
+/// such file. Stopped there, it resolves nothing: the working tree and the staged changes stay as
 /// they were. The reads in flight finish first, which bounds the time from the cancel to
 /// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-/// the side it takes over each path, settles the links and stores the staged changes, which the
-/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
-/// instance the call does not take a cancel yet.
+/// the side it takes over each path, stages the files and directories, not links, that the view
+/// leaves out below a directory it puts back, settles the links and stores the staged changes,
+/// which the paths named, those directories and the links bound. Events sent before the cancel are
+/// still delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -8537,12 +8659,27 @@ pub type LoreRevisionRevertResolveTheirsArgs = crate::revision::LoreRevisionReve
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
 /// stops in the reads of the paths it resolves and of the side it takes, and once just before its
-/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-/// they were. The reads in flight finish first, which bounds the time from the cancel to
-/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-/// the side it takes over each path, settles the links and stores the staged changes, which the
-/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
-/// instance the call does not take a cancel yet.
+/// first write. Those reads find what it writes at and beside each path, and refuse where that
+/// loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
+/// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
+/// place of a directory the view includes, it removes the whole directory, and those reads don't
+/// check the entries below it that the view leaves out: local work there is lost without
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a conflicted file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the side it takes, once, until they find each such copy, and to the end where the current
+/// revision lacks one. For a path the view leaves out, where a direct read doesn't settle whether
+/// the side it takes holds the current revision's file there elsewhere, they also compare that side
+/// with the current revision, once, until they find each such file, and to the end where that side
+/// lacks one. Where a direct read finds no copy in a side of a file it keeps, they also walk the
+/// directories holding staged changes, once, for another copy of each such file. Stopped there, it
+/// resolves nothing: the working tree and the staged changes stay as they were. The reads in flight
+/// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first
+/// write to the end of the call it takes no cancel: it writes the side it takes over each path,
+/// stages the files and directories, not links, that the view leaves out below a directory it puts
+/// back, settles the links and stores the staged changes, which the paths named, those directories
+/// and the links bound. Events sent before the cancel are still delivered. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -8580,12 +8717,27 @@ pub extern "C" fn lore_revision_revert_resolve_theirs(
 /// changes the instance, for another call or process to let go of the instance or of one of its
 /// stores, and for the connection to the remote to be established as it opens the instance. It also
 /// stops in the reads of the paths it resolves and of the side it takes, and once just before its
-/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
-/// they were. The reads in flight finish first, which bounds the time from the cancel to
-/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
-/// the side it takes over each path, settles the links and stores the staged changes, which the
-/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
-/// instance the call does not take a cancel yet.
+/// first write. Those reads find what it writes at and beside each path, and refuse where that
+/// loses local work, with `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`, or keeps a file of the instance's
+/// repository twice, with `LORE_ERROR_CODE_NOT_SUPPORTED`. Where the side it takes holds a file in
+/// place of a directory the view includes, it removes the whole directory, and those reads don't
+/// check the entries below it that the view leaves out: local work there is lost without
+/// `LORE_ERROR_CODE_LOCAL_MODIFICATIONS`. Where a direct read doesn't find the current revision's
+/// copy of a conflicted file, as where the branches recorded the file under different internal
+/// identifiers or the current revision lacks it, those reads also compare the current revision with
+/// the side it takes, once, until they find each such copy, and to the end where the current
+/// revision lacks one. For a path the view leaves out, where a direct read doesn't settle whether
+/// the side it takes holds the current revision's file there elsewhere, they also compare that side
+/// with the current revision, once, until they find each such file, and to the end where that side
+/// lacks one. Where a direct read finds no copy in a side of a file it keeps, they also walk the
+/// directories holding staged changes, once, for another copy of each such file. Stopped there, it
+/// resolves nothing: the working tree and the staged changes stay as they were. The reads in flight
+/// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first
+/// write to the end of the call it takes no cancel: it writes the side it takes over each path,
+/// stages the files and directories, not links, that the view leaves out below a directory it puts
+/// back, settles the links and stores the staged changes, which the paths named, those directories
+/// and the links bound. Events sent before the cancel are still delivered. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// # Events
 ///

@@ -124,6 +124,16 @@ pub(super) fn named(instance: &Instance, path: &str) -> LoreArray<LoreString> {
     LoreArray::from_vec(vec![LoreString::from(instance.path.join(path).as_path())])
 }
 
+/// Each of `paths` in the working tree, as a command names them.
+pub(super) fn named_all(instance: &Instance, paths: &[&str]) -> LoreArray<LoreString> {
+    LoreArray::from_vec(
+        paths
+            .iter()
+            .map(|path| LoreString::from(instance.path.join(path).as_path()))
+            .collect(),
+    )
+}
+
 /// Every file under `root` by its path, spelled as the file system holds it, with its content.
 pub(super) fn working_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
@@ -257,28 +267,32 @@ pub(crate) enum Edit {
     Unmergeable(&'static str, u16),
 }
 
-/// Makes `edits` in the working tree, stages each move as one, and commits them, answering the
-/// revision.
+/// Moves the file or directory at `from` to `to` in the working tree and stages the move, as
+/// `lore stage move` does.
+pub(super) async fn stage_move(instance: &Instance, from: &str, to: &str) {
+    let (from, to) = (instance.path.join(from), instance.path.join(to));
+    std::fs::rename(&from, &to).expect("rename");
+    file::stage::stage_move(
+        instance.repository.clone(),
+        &instance.write_token,
+        from.to_string_lossy().into_owned(),
+        to.to_string_lossy().into_owned(),
+        StageOptions {
+            case_change: StageCaseChange::Rename,
+            scan: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Failed to stage the move");
+}
+
+/// Makes `edits` in the working tree, stages each move as one ([`stage_move`]), and commits them,
+/// answering the revision.
 pub(super) async fn commit_edits(instance: &Instance, edits: &[Edit], message: &str) -> Hash {
     for edit in edits {
         match *edit {
-            Edit::Move(from, to) => {
-                let (from, to) = (instance.path.join(from), instance.path.join(to));
-                std::fs::rename(&from, &to).expect("rename");
-                file::stage::stage_move(
-                    instance.repository.clone(),
-                    &instance.write_token,
-                    from.to_string_lossy().into_owned(),
-                    to.to_string_lossy().into_owned(),
-                    StageOptions {
-                        case_change: StageCaseChange::Rename,
-                        scan: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("Failed to stage the move");
-            }
+            Edit::Move(from, to) => stage_move(instance, from, to).await,
             Edit::Write(path, content) => write(instance, path, content),
             Edit::Delete(path) => {
                 let absolute = instance.path.join(path);
@@ -479,7 +493,12 @@ pub(super) async fn names_along(instance: &Instance, revision: Hash, path: &str)
 /// sync to the view does.
 pub(super) fn exclude(instance: &mut Instance, directory: &str) {
     set_view(instance, &format!("/{directory}\n"));
-    std::fs::remove_dir_all(instance.path.join(directory)).expect("Failed to remove the directory");
+    remove_directory(instance, directory);
+}
+
+/// Removes the directory at `path` from the working tree, with everything in it.
+pub(super) fn remove_directory(instance: &Instance, path: &str) {
+    std::fs::remove_dir_all(instance.path.join(path)).expect("Failed to remove the directory");
 }
 
 /// Gives the instance the view filter `view`, its lines, leaving the working tree as it is.

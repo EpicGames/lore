@@ -2217,53 +2217,20 @@ pub async fn stage_move(
         staged: Some((move_flag, true)),
         dirty: Some((dirty_flag, Ext::Keep, true)),
     };
-    let left = state
-        .node_move(repository.clone(), from_node, parent, name, own)
-        .await
-        .forward::<StageError>("Failed to move the node")?;
-    // A target the move replaces is staged as deleted once the node has left it, as its deletion
-    // reaches every node below it: a directory moved over the one above it was below it until
-    // now. A rename of the case alone finds the node itself as its target.
-    if let Some(target) = to_node.filter(|target| *target != from_node) {
-        lore_debug!("Staging existing target node {} as deleted", target);
-        stage::stage_delete(
-            repository.clone(),
-            state.clone(),
-            to_path,
-            target,
-            options.node_flags,
-            stats.clone(),
-            None, // TODO(vri): UCS-18009 - Implement stage move for linked changes
-        )
-        .await?;
-    }
-    state
-        .node_mark_destination(&repository, parent, own)
-        .await
-        .forward::<StageError>("Failed to mark node as staged")?;
+    stage::stage_node_move(
+        (&repository, &state),
+        (from_node, parent, name),
+        own,
+        (&to_path, to_node, options.node_flags),
+        &stats,
+    )
+    .await?;
 
     // If this is a directory move, recursively mark all children as moved
     if is_directory {
         mark_children_moved(&repository, &state, from_node, move_flag, deleted)
             .await
             .forward::<StageError>("Failed to mark node as staged")?;
-    }
-    let left_committed = left != parent
-        && left != ROOT_NODE
-        && state
-            .node(repository.clone(), left)
-            .await
-            .forward::<StageError>("Failed deserializing state node block")?
-            .stages_when_left();
-    if left_committed {
-        state
-            .node_mark_left(
-                &repository,
-                (left, parent),
-                Mark::staged(NodeFlags::Staged, false),
-            )
-            .await
-            .forward::<StageError>("Failed to stage the directory the node left")?;
     }
     let promoted = stage_promoted_moves(&repository, current_revision, &state).await?;
     stats

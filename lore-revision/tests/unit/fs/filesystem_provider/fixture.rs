@@ -14,6 +14,7 @@ use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::filesystem_provider::test_util::CommittedCalls;
 use lore_revision::fs::filesystem_provider::test_util::HoldCalls;
+use lore_revision::fs::filesystem_provider::test_util::PathCall;
 use lore_revision::fs::filesystem_provider::test_util::PathHook;
 use lore_revision::fs::filesystem_provider::test_util::StoredCalls;
 use lore_revision::fs::filesystem_provider::test_util::TestIdentity;
@@ -76,6 +77,9 @@ pub struct TestFilesystemProvider {
     cancelled_file_infos: Vec<String>,
     /// Paths whose content its operations cannot compare with stored content.
     failing_comparisons: Vec<String>,
+    /// Paths its operations cannot describe, shared by its operations
+    /// ([`TestOperation::failing_file_infos`]).
+    failing_file_infos: Arc<Mutex<Vec<String>>>,
 }
 
 impl TestFilesystemProvider {
@@ -104,6 +108,33 @@ impl TestFilesystemProvider {
 
     /// This provider, its operations awaiting `path_hook` once they answer a call for a path.
     pub fn with_path_hook(self, path_hook: PathHook) -> TestFilesystemProvider {
+        Self {
+            path_hook: Some(path_hook),
+            ..self
+        }
+    }
+
+    /// This provider, its operations failing each lookup of `paths`, as a working tree that cannot
+    /// describe them does.
+    pub fn with_failing_file_infos(self, paths: &[&str]) -> TestFilesystemProvider {
+        self.failing_file_infos
+            .lock()
+            .extend(paths.iter().map(|path| path.to_string()));
+        self
+    }
+
+    /// This provider, its operations failing each lookup of `path` after the first that answers, as
+    /// a working tree that cannot describe the path again does. It sets the path hook
+    /// [`Self::with_path_hook`] sets: the later of the two takes the place of the earlier.
+    pub fn describing_once(self, path: &str) -> TestFilesystemProvider {
+        let failing = self.failing_file_infos.clone();
+        let path = path.to_string();
+        let path_hook: PathHook = Arc::new(move |call, looked_up| {
+            if call == PathCall::FileInfo && looked_up.as_str() == path {
+                failing.lock().push(path.clone());
+            }
+            Box::pin(async {})
+        });
         Self {
             path_hook: Some(path_hook),
             ..self
@@ -307,7 +338,7 @@ impl FilesystemProvider for TestFilesystemProvider {
                 finalize_fails: self.finalize_fails,
                 write_fails: self.write_fails,
                 file_info_fails: self.file_info_fails,
-                failing_file_infos: Arc::default(),
+                failing_file_infos: self.failing_file_infos.clone(),
                 failing_comparisons: Arc::new(Mutex::new(self.failing_comparisons.clone())),
                 cancelled_file_infos: Arc::new(Mutex::new(self.cancelled_file_infos.clone())),
                 failing_spellings: Arc::default(),

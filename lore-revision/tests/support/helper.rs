@@ -369,17 +369,27 @@ pub fn test_holding_context(
         inner: lore_revision::fs::os::OsFilesystem::new(path),
         begins: std::sync::atomic::AtomicUsize::new(0),
     });
-    let context = std::sync::Arc::new(
+    (context_over(repository, filesystem.clone()), filesystem)
+}
+
+/// `repository`, with its stores, filter and write token, reading its working tree through
+/// `filesystem`.
+#[allow(dead_code)]
+pub fn context_over(
+    repository: &lore_revision::repository::RepositoryContext,
+    filesystem: std::sync::Arc<dyn lore_revision::fs::filesystem_provider::FilesystemProvider>,
+) -> std::sync::Arc<lore_revision::repository::RepositoryContext> {
+    std::sync::Arc::new(
         lore_revision::repository::RepositoryContext::new(
             default_repository_creation_args(
                 repository.immutable_store(),
                 repository.mutable_store.clone(),
             )
-            .with_path(path)
+            .with_path(repository.require_path().expect("A repository on disk"))
             .with_id(repository.id)
             .with_instance_id(repository.instance_id)
             .with_filter(repository.filter.clone())
-            .with_filesystem_provider(filesystem.clone()),
+            .with_filesystem_provider(filesystem),
         )
         .with_write_token(
             repository
@@ -387,8 +397,7 @@ pub fn test_holding_context(
                 .expect("A repository opened for writing")
                 .share(),
         ),
-    );
-    (context, filesystem)
+    )
 }
 
 /// Stages the whole working tree of `instance` and commits it, answering the state of the

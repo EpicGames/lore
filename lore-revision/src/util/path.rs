@@ -1024,6 +1024,32 @@ impl RelativePath {
         overlaps_impl(self.as_lowercase_str(), other.as_lowercase_str())
     }
 
+    /// Keeps the first of the entries of `entries` whose paths, which `path` reads, are one path
+    /// in any letter case, in their order. Sorts the entries' indices: one allocation for them
+    /// and one for a mark of each entry.
+    pub(crate) fn keep_first_of_each<T>(entries: &mut Vec<T>, path: impl Fn(&T) -> &RelativePath) {
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            path(&entries[a])
+                .as_lowercase_str()
+                .cmp(path(&entries[b]).as_lowercase_str())
+                .then(a.cmp(&b))
+        });
+        let mut kept = vec![true; entries.len()];
+        for pair in order.windows(2) {
+            if path(&entries[pair[0]]).as_lowercase_str()
+                == path(&entries[pair[1]]).as_lowercase_str()
+            {
+                kept[pair[1]] = false;
+            }
+        }
+        let mut index = 0;
+        entries.retain(|_| {
+            index += 1;
+            kept[index - 1]
+        });
+    }
+
     /// Reduces a set of paths to the minimal covering set by removing exact
     /// duplicates and replacing any descendant path with its ancestor — so each
     /// returned path is a superset of the input paths it covers.

@@ -6414,6 +6414,10 @@ async fn stage_merged_file(
 
 /// `node`, the side a merge stages of a file both sides changed at the same path, with the mode
 /// [`change::merged_mode`] gives it and flagged with how the merge left it.
+///
+/// The staged tree is built on the revision that `change_to` leads to. Where `change_to` moved the
+/// file here, that revision holds it at this path already, so the node is not staged as moved, also
+/// where both sides moved the file here.
 pub(crate) fn merged_file_node(
     mut node: Node,
     change_from: &NodeChange,
@@ -6434,8 +6438,6 @@ pub(crate) fn merged_file_node(
         node.flags |= NodeFlags::StagedDelete;
     } else if conflict && !change_to.to.mapping.node.is_valid_node_id() {
         node.flags |= NodeFlags::StagedDelete;
-    } else if change_to.action == change::FileAction::Move {
-        node.flags |= NodeFlags::StagedMove;
     }
 
     node.flags |= NodeFlags::StagedMerge;
