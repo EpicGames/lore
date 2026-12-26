@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-01
+amended: 2026-12-23
 ---
 
 # ADR-00051: The syscall pool takes jobs by priority, and by wait between high and normal
@@ -91,6 +92,11 @@ The starting assignment, to be tuned again as measurements show what holds work 
   index at once, for compaction, garbage collection, verification and the packfile upgrade, and
   such a pass run while cloning queues all its loads ahead of every high- and normal-priority job.
   Capping how many run at once is a follow-up.
+  - Amended 2026-12-23: `deserialize_all_buckets` loads the buckets in at most as many tasks as
+    the runtime has workers and the pool has threads together, each loading its buckets in turn,
+    so at most that many of its loads are queued at once. That is more than the pool's threads,
+    so such a pass can still hold every pool thread; a cap below the pool's size remains the
+    follow-up.
 - Neutral, because a job is stamped with the time of the latest take rather than a clock read, so
   its wait can read longer than it was by the time since that take, plus up to about 10 µs, or, for
   a job submitted while a thread was idle, shorter.

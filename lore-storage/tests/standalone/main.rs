@@ -7,6 +7,7 @@
 //! concern, and its documentation says what process-wide state or behaviour they need the process
 //! for.
 
+mod bucket_load_tasks;
 mod gc_limits;
 mod oodle_migration_bench;
 mod store_gc_trigger;

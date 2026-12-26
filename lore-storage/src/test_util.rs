@@ -86,8 +86,8 @@ tokio::task_local! {
     static TEMPORARY_FILES_MOVED: ();
 }
 
-/// A point where [`pause_at`] holds a store, a store lock acquisition, a read, a list, a flush or a
-/// compaction.
+/// A point where [`pause_at`] holds a store, a store lock acquisition, a read, a list, a flush, a
+/// compaction or a load of every bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PausePoint {
     /// A packfile write has reserved its range and not yet written it.
@@ -133,6 +133,8 @@ pub enum PausePoint {
     /// A verification of the immutable store holds a group's flush lock, has read the group's
     /// bucket count, and has checked none of its buckets.
     Checking,
+    /// A load of every bucket is about to resume a group's packstore.
+    Resuming,
 }
 
 /// A task the store runs of its own accord rather than for a caller, see [`count_store_tasks`].

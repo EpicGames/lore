@@ -57,6 +57,7 @@ use tokio::sync::OwnedRwLockReadGuard;
 use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::sync::RwLock;
 use tokio::sync::Semaphore;
+use tokio::task::JoinError;
 use tokio::task::JoinSet;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
@@ -1913,6 +1914,48 @@ impl ImmutableStoreGroup {
     }
 }
 
+/// Loads each bucket not yet loaded of each of `groups`, given with its index, in turn. A failure
+/// leaves the other buckets loading, and the first failure is returned.
+async fn deserialize_groups(
+    groups: Vec<(usize, Arc<ImmutableStoreGroup>)>,
+    path: Arc<PathBuf>,
+    gc_counters: Arc<crate::maintenance::GcCounters>,
+) -> Result<(), LocalImmutableStoreError> {
+    let mut result = Ok(());
+    for (group_index, group) in &groups {
+        let active_buckets = group.bucket_count.load(atomic::Ordering::Relaxed);
+        for bucket_index in 0..active_buckets {
+            let bucket = group.bucket(bucket_index);
+            if bucket.read().await.deserialized {
+                continue;
+            }
+            let loaded = bucket
+                .write()
+                .await
+                .deserialize(
+                    group,
+                    path.as_path(),
+                    *group_index,
+                    bucket_index,
+                    Some(&gc_counters),
+                )
+                .await;
+            result = result.and(loaded);
+        }
+    }
+    result
+}
+
+/// The result of a task of [`deserialize_groups`], with its join error as an internal error.
+fn range_result(
+    joined: Result<Result<(), LocalImmutableStoreError>, JoinError>,
+) -> Result<(), LocalImmutableStoreError> {
+    joined
+        .internal("Task failed")
+        .map_err(LocalImmutableStoreError::from)
+        .flatten()
+}
+
 impl LocalImmutableStore {
     /// Set the automatic-GC caps (from create options) on this store's load-driven GC
     /// counters. Caps of 0 leave the corresponding trigger disabled — which is how
@@ -2833,6 +2876,15 @@ impl LocalImmutableStore {
         Ok(())
     }
 
+    /// Loads every bucket not yet loaded of every group whose packstore resumes, resuming the
+    /// packstores in turn. The groups are split into contiguous ranges, at most as many as the
+    /// runtime this runs on has workers and the syscall pool has threads together, so that the
+    /// loads can keep both busy. Once the last group of a range has been tried, a task loads the
+    /// buckets of the range's resumed groups in turn. A failure leaves the other groups and
+    /// buckets loading. The first failure collected is returned: a resume's as the resume fails,
+    /// and a task's at the first packstore that resumes after the task has returned, or once every
+    /// packstore has been tried. A load that succeeds is not repeated until a reload discards the
+    /// store's contents.
     pub async fn deserialize_all_buckets(&self) -> Result<(), LocalImmutableStoreError> {
         let _permit = self.deserialize_all.acquire().await;
         if self.deserialized_all.load(atomic::Ordering::Relaxed) {
@@ -2841,56 +2893,48 @@ impl LocalImmutableStore {
         let mut final_result = Ok(());
         let mut tasks = JoinSet::new();
         if let Some(path) = self.path.as_ref() {
+            let group_count = self.group.len();
+            let range_count = lore_base::runtime::runtime()
+                .metrics()
+                .num_workers()
+                .saturating_add(lore_io::pool_stats().max_threads)
+                .min(group_count);
+            let mut range = Vec::new();
+            let mut range_index = 0;
             for (group_index, group) in self.group.iter().enumerate() {
+                #[cfg(feature = "test-util")]
+                crate::test_util::pause_point(crate::test_util::PausePoint::Resuming).await;
                 let resumed = group
                     .packstore
                     .resume()
                     .await
                     .forward("Failed to deserialize storage bucket");
-                let resumed_ok = resumed.is_ok();
-                final_result = final_result.and(resumed);
-                if !resumed_ok {
-                    continue;
+                if resumed.is_err() {
+                    final_result = final_result.and(resumed);
+                } else {
+                    while let Some(joined) = tasks.try_join_next() {
+                        final_result = final_result.and(range_result(joined));
+                    }
+                    range.push((group_index, group.clone()));
                 }
-                while let Some(result) = tasks.try_join_next() {
-                    final_result = final_result.and(
-                        result
-                            .internal("Task failed")
-                            .map_err(LocalImmutableStoreError::from)
-                            .flatten(),
-                    );
-                }
-                let active_buckets = group.bucket_count.load(atomic::Ordering::Relaxed);
-                for bucket_index in 0..active_buckets {
-                    let bucket = group.bucket(bucket_index).clone();
-                    if !bucket.read().await.deserialized {
-                        let path = path.clone();
-                        let group = group.clone();
-                        let gc_counters = self.gc_counters.clone();
-                        lore_base::lore_spawn!(tasks, async move {
-                            let mut bucket = bucket.write().await;
-                            bucket
-                                .deserialize(
-                                    &group,
-                                    path.as_path(),
-                                    group_index,
-                                    bucket_index,
-                                    Some(&gc_counters),
-                                )
-                                .await
-                        });
+                if group_index + 1 == (range_index + 1) * group_count / range_count {
+                    range_index += 1;
+                    if !range.is_empty() {
+                        lore_base::lore_spawn!(
+                            tasks,
+                            deserialize_groups(
+                                std::mem::take(&mut range),
+                                path.clone(),
+                                self.gc_counters.clone(),
+                            )
+                        );
                     }
                 }
             }
         }
 
-        while let Some(result) = tasks.join_next().await {
-            final_result = final_result.and(
-                result
-                    .internal("Task failed")
-                    .map_err(LocalImmutableStoreError::from)
-                    .flatten(),
-            );
+        while let Some(joined) = tasks.join_next().await {
+            final_result = final_result.and(range_result(joined));
         }
 
         if final_result.is_ok() {
