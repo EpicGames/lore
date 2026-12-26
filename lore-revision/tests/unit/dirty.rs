@@ -6860,33 +6860,18 @@ async fn status_leaves_out_a_file_dirty_moved_below_a_directory_added_past_the_v
     .await;
 }
 
-/// The merge table: twelve changes a merge makes at a path, in view and past it, under seven
-/// actions a user can take there before the merge commit, each without an unstage and with a
-/// plain and a forced unstage of the path, of its directory and of the tree. The merge commit
-/// succeeds. Short of what [`table_left_out`] leaves out, it holds at the path what
-/// [`table_expected`] says, and records the change's action there,
-/// and its tree holds no node that keeps a staged or dirty mark, no file with a zero hash and
-/// a nonzero size, no directory whose address is not its children's rehash, and no file at the
-/// path a move took it from, where no unstage reached the move.
+/// Runs the cases of the merge table at `change`, a change a merge makes at a path, run in view
+/// and past it, under seven actions a user can take there before the merge commit, each without an
+/// unstage and with a plain and a forced unstage of the path, of its directory and of the tree.
+/// The merge commit succeeds. Short of what [`table_left_out`] leaves out, it holds at the path
+/// what [`table_expected`] says, and records the change's action there, and its tree holds no node
+/// that keeps a staged or dirty mark, no file with a zero hash and a nonzero size, no directory
+/// whose address is not its children's rehash, and no file at the path a move took it from, where
+/// no unstage reached the move.
 ///
-/// The cases run on a multi-threaded runtime, so that they run in parallel rather than one
-/// core taking them in turn.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_merge_commit_holds_what_the_user_made_of_the_merge() {
-    let changes = [
-        TableChange::None,
-        TableChange::Modify,
-        TableChange::Add,
-        TableChange::Delete,
-        TableChange::Move,
-        TableChange::AddAddTheirs,
-        TableChange::Empty,
-        TableChange::DeleteReadd,
-        TableChange::AddDirectory,
-        TableChange::MoveIntoNewDirectory,
-        TableChange::DeleteDirectory,
-        TableChange::ModifyConflict,
-    ];
+/// The cases run in parallel on the workers of [`runtime`], the test's runtime, up to 32 at once
+/// for each change, rather than one core taking them in turn.
+async fn assert_merge_table(change: TableChange) {
     let actions = [
         TableAction::Nothing,
         TableAction::DirtyMark,
@@ -6907,30 +6892,28 @@ async fn a_merge_commit_holds_what_the_user_made_of_the_merge() {
     ];
     let running = Arc::new(tokio::sync::Semaphore::new(32));
     let mut tasks = Vec::new();
-    for change in changes {
-        for in_view in [false, true] {
-            for action in actions {
-                for (unstage, forced) in unstages {
-                    let left_out = table_left_out(change, in_view, action, unstage, forced);
-                    if matches!(left_out, TableLeftOut::Case(_)) {
-                        continue;
-                    }
-                    let running = running.clone();
-                    #[allow(clippy::disallowed_methods)]
-                    let task =
-                        runtime().spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
-                            let _permit = running.acquire().await.expect("A permit");
-                            let (case, committed, mut faults) =
-                                table_case(change, in_view, action, unstage, forced).await;
-                            let expected =
-                                table_expected(&case, change, in_view, action, unstage, forced);
-                            if committed != expected {
-                                faults.push(format!("holds {committed:?}, not {expected:?}"));
-                            }
-                            faults
-                        }));
-                    tasks.push(((change, in_view, action, unstage, forced), task));
+    for in_view in [false, true] {
+        for action in actions {
+            for (unstage, forced) in unstages {
+                let left_out = table_left_out(change, in_view, action, unstage, forced);
+                if matches!(left_out, TableLeftOut::Case(_)) {
+                    continue;
                 }
+                let running = running.clone();
+                #[allow(clippy::disallowed_methods)]
+                let task =
+                    runtime().spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
+                        let _permit = running.acquire().await.expect("A permit");
+                        let (case, committed, mut faults) =
+                            table_case(change, in_view, action, unstage, forced).await;
+                        let expected =
+                            table_expected(&case, change, in_view, action, unstage, forced);
+                        if committed != expected {
+                            faults.push(format!("holds {committed:?}, not {expected:?}"));
+                        }
+                        faults
+                    }));
+                tasks.push(((change, in_view, action, unstage, forced), task));
             }
         }
     }
@@ -6942,6 +6925,84 @@ async fn a_merge_commit_holds_what_the_user_made_of_the_merge() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The cases of the merge table at a path the merge leaves as it was ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_path_the_merge_leaves() {
+    assert_merge_table(TableChange::None).await;
+}
+
+/// The cases of the merge table at a file the merge modifies ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_merged_modify() {
+    assert_merge_table(TableChange::Modify).await;
+}
+
+/// The cases of the merge table at a file the merge adds ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_merged_add() {
+    assert_merge_table(TableChange::Add).await;
+}
+
+/// The cases of the merge table at a file the merge deletes ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_merged_delete() {
+    assert_merge_table(TableChange::Delete).await;
+}
+
+/// The cases of the merge table at a file the merge moves ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_merged_move() {
+    assert_merge_table(TableChange::Move).await;
+}
+
+/// The cases of the merge table at a file both branches add, resolved to theirs in view
+/// ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_an_add_add_conflict() {
+    assert_merge_table(TableChange::AddAddTheirs).await;
+}
+
+/// The cases of the merge table at a file the merge empties ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_merge_that_empties_a_file() {
+    assert_merge_table(TableChange::Empty).await;
+}
+
+/// The cases of the merge table at a file the feature branch deletes and adds again
+/// ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_merged_delete_and_readd() {
+    assert_merge_table(TableChange::DeleteReadd).await;
+}
+
+/// The cases of the merge table at a file the merge adds in a new directory
+/// ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_merged_new_directory() {
+    assert_merge_table(TableChange::AddDirectory).await;
+}
+
+/// The cases of the merge table at a file the merge moves into a new directory
+/// ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_merged_move_into_a_new_directory() {
+    assert_merge_table(TableChange::MoveIntoNewDirectory).await;
+}
+
+/// The cases of the merge table at a file in a directory the merge deletes
+/// ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_merged_directory_delete() {
+    assert_merge_table(TableChange::DeleteDirectory).await;
+}
+
+/// The cases of the merge table at a file both branches modify, resolved to the user's file in view
+/// ([`assert_merge_table`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_commit_holds_what_the_user_made_of_a_modify_modify_conflict() {
+    assert_merge_table(TableChange::ModifyConflict).await;
 }
 
 /// The copies a conflicted merge leaves beside `path` in the working tree.

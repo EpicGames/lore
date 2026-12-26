@@ -35,6 +35,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -67,9 +68,6 @@ const BASE: [&str; 7] = ["a/f1", "a/f2", "a/s/g1", "b/h1", "c/k1", "r1", "other.
 /// The names an operation gives what it moves or adds: some the base tree holds, in its case and
 /// in another, so a move or an add lands on a name another node leaves or keeps.
 const NAMES: [&str; 8] = ["a", "A", "b", "f1", "F1", "h1", "s", "n"];
-
-/// The sequences each test runs, numbered from its first.
-const SEQUENCES_PER_TEST: u64 = 100;
 
 /// An operation on the working tree and the marks it leaves.
 #[derive(Clone, Debug)]
@@ -1424,12 +1422,16 @@ fn assert_marked(
     }
 }
 
-/// Runs sequences `first` to `first + SEQUENCES_PER_TEST`, each as [`sequence_of`] runs it, on as
-/// many threads as the machine has cores. Each thread runs its sequences one at a time on a
-/// current-thread runtime of its own, so each sequence runs as it would alone.
-fn sequences_from(first: u64) {
-    let next = AtomicU64::new(first);
-    let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+/// Runs the sequences `seeds`, each as [`sequence_of`] runs it, on as many threads as the machine
+/// has cores, up to one per sequence. Each thread runs its sequences one at a time on a
+/// current-thread runtime of its own, so each sequence runs as it would alone. The tests the
+/// harness runs at once each start their own threads, so a run of them takes up to that many
+/// threads per test thread of the harness.
+fn sequences_in(seeds: Range<u64>) {
+    let next = AtomicU64::new(seeds.start);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min((seeds.end - seeds.start) as usize);
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
@@ -1440,7 +1442,7 @@ fn sequences_from(first: u64) {
                     .block_on(async {
                         loop {
                             let seed = next.fetch_add(1, Ordering::Relaxed);
-                            if seed >= first + SEQUENCES_PER_TEST {
+                            if seed >= seeds.end {
                                 break;
                             }
                             sequence_of(seed).await;
@@ -1516,21 +1518,81 @@ async fn generated_sequences_removing_a_directory_a_staged_move_left() {
 }
 
 #[test]
-fn generated_sequences_0() {
-    sequences_from(0);
+fn generated_sequences_from_0() {
+    sequences_in(0..25);
 }
 
 #[test]
-fn generated_sequences_1() {
-    sequences_from(SEQUENCES_PER_TEST);
+fn generated_sequences_from_25() {
+    sequences_in(25..50);
 }
 
 #[test]
-fn generated_sequences_2() {
-    sequences_from(2 * SEQUENCES_PER_TEST);
+fn generated_sequences_from_50() {
+    sequences_in(50..75);
 }
 
 #[test]
-fn generated_sequences_3() {
-    sequences_from(3 * SEQUENCES_PER_TEST);
+fn generated_sequences_from_75() {
+    sequences_in(75..100);
+}
+
+#[test]
+fn generated_sequences_from_100() {
+    sequences_in(100..125);
+}
+
+#[test]
+fn generated_sequences_from_125() {
+    sequences_in(125..150);
+}
+
+#[test]
+fn generated_sequences_from_150() {
+    sequences_in(150..175);
+}
+
+#[test]
+fn generated_sequences_from_175() {
+    sequences_in(175..200);
+}
+
+#[test]
+fn generated_sequences_from_200() {
+    sequences_in(200..225);
+}
+
+#[test]
+fn generated_sequences_from_225() {
+    sequences_in(225..250);
+}
+
+#[test]
+fn generated_sequences_from_250() {
+    sequences_in(250..275);
+}
+
+#[test]
+fn generated_sequences_from_275() {
+    sequences_in(275..300);
+}
+
+#[test]
+fn generated_sequences_from_300() {
+    sequences_in(300..325);
+}
+
+#[test]
+fn generated_sequences_from_325() {
+    sequences_in(325..350);
+}
+
+#[test]
+fn generated_sequences_from_350() {
+    sequences_in(350..375);
+}
+
+#[test]
+fn generated_sequences_from_375() {
+    sequences_in(375..400);
 }

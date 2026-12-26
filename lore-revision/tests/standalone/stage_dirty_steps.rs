@@ -247,11 +247,11 @@ async fn staging_a_directorys_dirty_files_searches_its_chain_for_none_of_them() 
         .await;
 }
 
-/// How many files the committed directory of the shared directories test holds.
+/// How many files the committed directory of the new directories tests holds.
 const ENTRIES: usize = 4096;
 
-/// How many new directories, each holding two new files, the shared directories test makes in
-/// its committed directory.
+/// How many new directories, each holding two new files, the new directories tests make in
+/// their committed directory.
 const FOLDERS: usize = 64;
 
 /// Writes [`FOLDERS`] new directories into `dir` below `instance`, each holding two new files,
@@ -284,16 +284,9 @@ async fn folders_staged(instance: &TestRepository, staged: &State, dir: &str) ->
     true
 }
 
-/// A stage of new directories in a committed directory, each holding two new files, creates the
-/// directories from one listing of the committed directory, where a search or a scan of its chain
-/// for each new directory costs N steps for N entries, and creates each directory once, with its
-/// files, whether the stage names the files or the directory their dirty marks are below.
-///
-/// The bound of 4N steps for each of the finds and the walks of the stage of the marked files holds
-/// a few listings of the directory, and a few steps for each new directory and file.
-#[tokio::test]
-async fn staging_new_directories_of_a_committed_directory_lists_it_once() {
-    lore_base::own_process!();
+/// Runs `body` on a new instance whose first revision holds [`ENTRIES`] files in `dir`, holding
+/// [`COUNTING`] throughout.
+async fn with_committed_entries(dir: &'static str, body: impl AsyncFnOnce(TestRepository)) {
     let _counting = COUNTING.lock().await;
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("the stores");
@@ -305,49 +298,68 @@ async fn staging_new_directories_of_a_committed_directory_lists_it_once() {
                 RepositoryId::from(uuid::Uuid::now_v7()),
             )
             .await;
-            for dir in ["named", "marked"] {
-                std::fs::create_dir_all(instance.path.join(dir)).expect("the directory");
-                for index in 0..ENTRIES {
-                    test_file_write(
-                        &instance.path.join(dir).join(format!("f{index}")),
-                        index.to_string().as_bytes(),
-                    );
-                }
+            std::fs::create_dir_all(instance.path.join(dir)).expect("the directory");
+            for index in 0..ENTRIES {
+                test_file_write(
+                    &instance.path.join(dir).join(format!("f{index}")),
+                    index.to_string().as_bytes(),
+                );
             }
             test_commit_tree(&instance, "First").await;
-
-            let files = write_folders(&instance, "named");
-            let (_, signature) = stage_steps(&instance, LoreArray::from_vec(files)).await;
-            let staged = staged_state(&instance, signature).await;
-            assert!(
-                folders_staged(&instance, &staged, "named").await,
-                "the new directories of the named files are staged once, with their files"
-            );
-
-            write_folders(&instance, "marked");
-            lore_revision::file::dirty::dirty(
-                instance.repository.clone(),
-                named(&instance, "marked"),
-            )
-            .await
-            .expect("the dirty marks");
-            let (steps, signature) = stage_steps(&instance, named(&instance, "marked")).await;
-            let bound = 4 * (ENTRIES + FOLDERS) as u64;
-            assert!(
-                steps.finds < bound,
-                "the marked files took {} find steps",
-                steps.finds
-            );
-            assert!(
-                steps.walks < bound,
-                "the marked files took {} walk steps",
-                steps.walks
-            );
-            let staged = staged_state(&instance, signature).await;
-            assert!(
-                folders_staged(&instance, &staged, "marked").await,
-                "the new directories of the marked files are staged once, with their files"
-            );
+            body(instance).await;
         })
         .await;
+}
+
+/// A stage that names the files of new directories in a committed directory, each directory
+/// holding two new files, creates each directory once, with its files.
+#[tokio::test]
+async fn staging_the_files_of_new_directories_in_a_committed_directory_creates_each_once() {
+    lore_base::own_process!();
+    with_committed_entries("named", async |instance| {
+        let files = write_folders(&instance, "named");
+        let (_, signature) = stage_steps(&instance, LoreArray::from_vec(files)).await;
+        let staged = staged_state(&instance, signature).await;
+        assert!(
+            folders_staged(&instance, &staged, "named").await,
+            "the new directories of the named files are staged once, with their files"
+        );
+    })
+    .await;
+}
+
+/// A stage of the dirty marks of new directories in a committed directory, each holding two new
+/// files, creates the directories from one listing of the committed directory, where a search or
+/// a scan of its chain for each new directory costs N steps for N entries, and creates each
+/// directory once, with its files.
+///
+/// The bound of 4N steps for each of the finds and the walks of the stage holds a few listings of
+/// the directory, and a few steps for each new directory and file.
+#[tokio::test]
+async fn staging_the_dirty_marks_of_new_directories_in_a_committed_directory_lists_it_once() {
+    lore_base::own_process!();
+    with_committed_entries("marked", async |instance| {
+        write_folders(&instance, "marked");
+        lore_revision::file::dirty::dirty(instance.repository.clone(), named(&instance, "marked"))
+            .await
+            .expect("the dirty marks");
+        let (steps, signature) = stage_steps(&instance, named(&instance, "marked")).await;
+        let bound = 4 * (ENTRIES + FOLDERS) as u64;
+        assert!(
+            steps.finds < bound,
+            "the marked files took {} find steps",
+            steps.finds
+        );
+        assert!(
+            steps.walks < bound,
+            "the marked files took {} walk steps",
+            steps.walks
+        );
+        let staged = staged_state(&instance, signature).await;
+        assert!(
+            folders_staged(&instance, &staged, "marked").await,
+            "the new directories of the marked files are staged once, with their files"
+        );
+    })
+    .await;
 }
