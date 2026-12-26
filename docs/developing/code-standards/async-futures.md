@@ -276,6 +276,7 @@ check goes only where the statement holds.
       --cwd <repository> -- <lore arguments>
   ```
 
+- Measure plain builds: run these scripts outside `scripts/lore-crate-flags/cargo.py`, with neither `RUSTC_WRAPPER` nor `RUSTC_WORKSPACE_WRAPPER` naming its compiler wrapper, whose options slow CPU-bound code, and time binaries a plain build built into a target directory of its own ([The fastest `release` builds](testing.md#the-fastest-release-builds)).
 - For a change to a `*_boxed_in_debug` or `*_stacked_in_debug` form or its callers, also check at `release-lto`, which alone compiles the versions without debug assertions, and measure the sizes with that profile's settings:
 
   ```sh

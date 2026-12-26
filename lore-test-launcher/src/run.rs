@@ -131,6 +131,8 @@ struct Config {
     fixed_threads: Option<usize>,
     /// The run's options a command that runs one of its tests again keeps.
     rerun_options: Vec<String>,
+    /// The command that runs the unit suite as this run does ([`target::unit_command`]).
+    unit_command: String,
 }
 
 impl Config {
@@ -147,6 +149,9 @@ impl Config {
             max_threads: lore_thread_limit()?,
             fixed_threads: args::test_threads(libtest_args).map_err(|err| err.to_string())?,
             rerun_options: args::rerun_options(cargo_args, libtest_args),
+            unit_command: target::unit_command(
+                std::env::var_os("LORE_CRATE_FLAGS_ROOT").as_deref(),
+            ),
         })
     }
 }
@@ -944,7 +949,7 @@ impl Launcher {
                 let _ = writeln!(
                     stdout,
                     "          rerun: {}",
-                    rerun_command(binary, &self.config.rerun_options, name)
+                    rerun_command(binary, &self.config, name)
                 );
             }
             let not_kept = finished.outcome.failed_not_kept;
@@ -1262,9 +1267,16 @@ fn describe_status(status: ExitStatus) -> String {
     status.to_string()
 }
 
-/// The command that runs only the test `name` of `binary` again, with the run's `options`
+/// The command that runs only the test `name` of `binary` again, as the run of `config` does
 /// ([`target::rerun_command`]).
-fn rerun_command(binary: &Binary, options: &[String], name: &str) -> String {
+fn rerun_command(binary: &Binary, config: &Config, name: &str) -> String {
     let manifest_dir = binary.record.env_var("CARGO_MANIFEST_DIR").map(Path::new);
-    target::rerun_command(&binary.package, &binary.target, manifest_dir, options, name)
+    target::rerun_command(
+        &config.unit_command,
+        &binary.package,
+        &binary.target,
+        manifest_dir,
+        &config.rerun_options,
+        name,
+    )
 }

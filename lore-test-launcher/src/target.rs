@@ -3,6 +3,7 @@
 //! Names of test binaries: the target name, the key the duration file uses, the output file name
 //! and the command that runs one of their tests again; and how the runner runs a doc test binary.
 
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
@@ -67,13 +68,50 @@ pub fn doc_test_command(exe: &Path, args: &[OsString]) -> Command {
     command
 }
 
-/// The `cargo unit` command that runs only the test `name` of the test binary of `target` in
-/// `package`, whose directory is `manifest_dir`, with the run's `options`
+/// The command that runs the unit suite as the running one does: `cargo unit`, or, where
+/// `crate_flags_root` names the repository's root, as `scripts/lore-crate-flags/cargo.py` sets
+/// `LORE_CRATE_FLAGS_ROOT` for its commands, that script's `unit`, so the command builds as the run
+/// did rather than compiling the workspace's crates again without the compiler wrapper. The
+/// script's path is one word of the command ([`shell_word`]).
+pub fn unit_command(crate_flags_root: Option<&OsStr>) -> String {
+    match crate_flags_root.filter(|root| !root.is_empty()) {
+        Some(root) => {
+            let script = Path::new(root)
+                .join("scripts")
+                .join("lore-crate-flags")
+                .join("cargo.py");
+            format!("python3 {} unit", shell_word(&script.display().to_string()))
+        }
+        None => "cargo unit".to_owned(),
+    }
+}
+
+/// `word` as one word of a command a shell reads: as it is where it holds only characters no
+/// shell gives a meaning, else in single quotes, which take every other character as it is: on
+/// Windows PowerShell's, each single quote in it written `''`, and elsewhere a POSIX shell's,
+/// each written `'\''`.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c) || (cfg!(windows) && c == '\\')
+    };
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_owned()
+    } else if cfg!(windows) {
+        format!("'{}'", word.replace('\'', "''"))
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// The command, starting with `unit_command` ([`unit_command`]), that runs only the test `name` of
+/// the test binary of `target` in `package`, whose directory is `manifest_dir`, with the run's
+/// `options`
 /// ([`crate::args::rerun_options`]): with `--lib` for the library's unit tests, with
 /// `--test <target>` for a test target, one whose root is `tests/<target>.rs` or
 /// `tests/<target>/main.rs` or that the manifest declares as a `[[test]]`, else with neither, so
 /// every test binary of the package runs with the filter, which lists no test in the others.
 pub fn rerun_command(
+    unit_command: &str,
     package: &str,
     target: &str,
     manifest_dir: Option<&Path>,
@@ -87,7 +125,7 @@ pub fn rerun_command(
             || fs::read_to_string(dir.join("Cargo.toml"))
                 .is_ok_and(|manifest| crate::args::declares_test_target(&manifest, target))
     };
-    let mut command = format!("cargo unit -p {package}");
+    let mut command = format!("{unit_command} -p {package}");
     if target == package.replace('-', "_") {
         command.push_str(" --lib");
     } else if manifest_dir.is_some_and(is_test_target) {

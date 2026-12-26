@@ -80,6 +80,9 @@
 //!   below 16 per binary (or the limit itself, where lower), so the binaries running at once can
 //!   together pass it; unset, empty or zero, which Lore reads as no limit, the binaries get none,
 //!   as under `cargo test`.
+//! - `LORE_CRATE_FLAGS_ROOT`: set, as `scripts/lore-crate-flags/cargo.py` sets it, the summary's
+//!   commands that run a failed test again run it through that script
+//!   ([`target::unit_command`]).
 //!
 //! # Files
 //!

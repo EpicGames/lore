@@ -36,11 +36,11 @@ When `context/team-workspace.md` exists, follow it before non-trivial work. It d
 Follow the standards in [Guidance](#guidance) that apply to the code.
 
 1. Run `cargo check` and `cargo +nightly fmt --all` after each meaningful edit.
-2. Read `testing.md` before building or running any test, and build and run tests as it describes.
+2. Read `testing.md` before building or running any test, and build and run tests as it describes. Build `release`, cold and while iterating, through `python3 scripts/lore-crate-flags/cargo.py`, as its *The fastest `release` builds* describes, and build plainly for a measurement of run time, allocations or memory copies.
 3. Write the tests with the code, as `testing.md` describes in *What a change tests*. A fix must start with a test that fails without it.
 4. Put Rust unit tests in the crate's `tests/unit/`, not an inline `#[cfg(test)]` module, and put a test in the crate's `tests/standalone/` binary, starting with `lore_base::own_process!()`, only when it needs its own process. Reach a private item only through the crate's `test-util` feature, usually with `#[lore_macro::test_pub]`, as `testing.md` describes. In a crate that splits `tests/unit/` into several binaries, such as `lore-revision`, a new module goes in its parent's file or in the crate's table in `scripts/unit-test-roots/`, and a fixture that tests of other binaries use goes in a `fixture` child module, as `testing.md` describes.
    The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`, in the crate's `tests/`: run them with `-p lore-client-tests` or `-p lore-server-tests`, since `-p lore-client` and `-p lore-server` run none of them.
-5. Validate the finished work with the full unit test suite, `cargo unit`, run as `testing.md` describes, and `cargo clippy --all-targets -- -D warnings --no-deps`.
+5. Validate the finished work with the full unit test suite, `python3 scripts/lore-crate-flags/cargo.py unit`, run as `testing.md` describes, and `cargo clippy --all-targets -- -D warnings --no-deps`.
 6. After building, run `lore status --scan` over the whole tree. A build rewrites tracked files such as `Cargo.lock`, and CI fails a change that leaves them out.
 7. For a change to async code, read `async-futures.md` §10. You must measure the change against the base as it describes, and report the results in the commit message.
 8. After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, regenerate the feature sections and check them, as `testing.md` describes in *One feature set for every command*: `python3 scripts/workspace-hack/generate.py`, then `python3 scripts/workspace-hack/generate.py --check`.
@@ -61,7 +61,7 @@ You must review every change locally with the `review-change` skill (`.claude/sk
 
 ## Submitting a change
 
-1. Run all the tests: the full unit and smoke test suites, run as `docs/developing/code-standards/testing.md` describes in *Build profile*, and `cargo clippy --all-targets -- -D warnings --no-deps`. `python3 scripts/build-both.py --unit --smoke` builds the unit tests and the smoke binaries at once, the smoke binaries into `target/smoke`, then runs both suites.
+1. Run all the tests: the full unit and smoke test suites, run as `docs/developing/code-standards/testing.md` describes in *Build profile*, and `cargo clippy --all-targets -- -D warnings --no-deps`. `python3 scripts/build-both.py --unit --smoke` builds the unit tests and the smoke binaries at once through the compiler wrapper, the smoke binaries into `target/smoke`, then runs both suites.
 2. Verify the work by hand to prove it works. Run the changed behaviour and check the result. These steps become the CR's test plan.
 3. Commit with a message that carries no authorship or tool attribution, such as a `Written with`, `Generated with` or `Co-Authored-By` line. Record a co-author as revision metadata instead, with `lore revision metadata set co-author "<name> <email>"` before `lore commit`.
 4. Create the CR, with a description that follows `.crowd/change_request_template.md` and carries no such attribution either.

@@ -249,22 +249,24 @@ cargo build -p lore-server
 ### Running Tests
 
 The crate's tests are the package `lore-server-tests`, in `tests/`, so that a test build never
-builds the `loreserver` binary. `cargo test -p lore-server` runs none of them.
+builds the `loreserver` binary. `cargo test -p lore-server` runs none of them. Run these from the
+repository's root: `scripts/lore-crate-flags/cargo.py` builds through the compiler wrapper, as
+[testing.md](../docs/developing/code-standards/testing.md) describes.
 
 ```bash
 # All tests
-cargo test --release -p lore-server-tests
+python3 scripts/lore-crate-flags/cargo.py test --release -p lore-server-tests
 
 # Specific test modules
-cargo test --release -p lore-server-tests --test unit plugins
-cargo test --release -p lore-server-tests --test unit topology
-cargo test --release -p lore-server-tests --test unit hooks
+python3 scripts/lore-crate-flags/cargo.py test --release -p lore-server-tests --test unit plugins
+python3 scripts/lore-crate-flags/cargo.py test --release -p lore-server-tests --test unit topology
+python3 scripts/lore-crate-flags/cargo.py test --release -p lore-server-tests --test unit hooks
 
 # The tests of `grpc`, a test binary of their own
-cargo test --release -p lore-server-tests --test unit_grpc grpc::
+python3 scripts/lore-crate-flags/cargo.py test --release -p lore-server-tests --test unit_grpc grpc::
 
 # The tests with Oodle, the tests of the Oodle ingress among them
-cargo test --release -p lore-server-tests --features oodle
+python3 scripts/lore-crate-flags/cargo.py test --release -p lore-server-tests --features oodle
 ```
 
 ### Code Generation

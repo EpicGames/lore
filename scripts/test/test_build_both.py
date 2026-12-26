@@ -161,8 +161,9 @@ def test_the_job_limit_reads_build_jobs_in_the_cargo_configuration(
 ):
     """Where neither `--jobs` nor `CARGO_BUILD_JOBS` sets the job limit, `build.jobs` does, as
     for a cargo build: one job, with which the builds run one after the other, or a number of
-    processors to leave free. The configuration file is UTF-8, as cargo reads it, whatever the
-    locale's encoding, and one that is not TOML ends the script."""
+    processors to leave free, also from a file the configuration file includes. The configuration
+    file is UTF-8, as cargo reads it, whatever the locale's encoding, and one that is not TOML ends
+    the script."""
     if _set_in_or_above_the_repository("jobs"):
         pytest.skip(
             "a cargo configuration file in or above the repository sets the job limit"
@@ -179,6 +180,9 @@ def test_the_job_limit_reads_build_jobs_in_the_cargo_configuration(
     assert build_both.job_limit(None) == 1
     config.write_text("[build]\njobs = -2\n")
     assert build_both.job_limit(None) == 6
+    (cargo_home / "jobs.toml").write_text("[build]\njobs = 2\n")
+    config.write_text('include = ["jobs.toml"]\n')
+    assert build_both.job_limit(None) == 2
     config.write_text("[build\njobs = 1\n")
     with pytest.raises(SystemExit):
         build_both.job_limit(None)
@@ -1020,6 +1024,107 @@ def test_the_builds_run_without_a_job_server_the_script_inherits(
             given = json.loads((directory / f"{build}-environment").read_text())
             assert set(given) == (set() if jobs == "1" else {"CARGO_MAKEFLAGS"})
             assert inherited not in given.values()
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("jobs", ["1", "4"])
+def test_the_builds_and_the_unit_suite_compile_through_the_compiler_wrapper(
+    scratch_dir, jobs
+):
+    """Both builds and the unit suite name the wrapper as both compiler wrappers, with the
+    repository's root: compiled into the smoke build's own target directory for the smoke build,
+    where `cargo.py` with that `--target-dir` compiles it, so either command reuses the other's
+    build, and into the target directory for the unit tests' build and the unit suite."""
+    directory = scratch_dir("build-both-stand-in", create=True)
+    script = _start_build_both(
+        directory, blocks="none", on_signal="ends", grace=SHORT, jobs=jobs
+    )
+    try:
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 0
+        for step in ("smoke-build", "test-build", "unit-suite"):
+            given = json.loads(
+                (directory / f"{step}-crate-flags-environment").read_text()
+            )
+            wrapper = Path(given["RUSTC_WRAPPER"])
+            assert given["RUSTC_WORKSPACE_WRAPPER"] == str(wrapper)
+            assert wrapper.is_file()
+            wrappers = (
+                directory / "target" / "smoke"
+                if step == "smoke-build"
+                else directory / "target"
+            ) / "lore-crate-flags"
+            assert wrapper.is_relative_to(wrappers)
+            assert given["LORE_CRATE_FLAGS_ROOT"] == str(conftest.REPOSITORY_ROOT)
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the failing compiler is /bin/false, which Windows lacks",
+)
+def test_a_wrapper_that_fails_to_compile_ends_the_script_before_the_builds(
+    scratch_dir, monkeypatch
+):
+    monkeypatch.setenv("RUSTC", "/bin/false")
+    directory = scratch_dir("build-both-stand-in", create=True)
+    script = _start_build_both(
+        directory, blocks="none", on_signal="ends", grace=SHORT, jobs="4"
+    )
+    try:
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 1
+        assert not (directory / "smoke-build-started").exists()
+        assert not (directory / "test-build-started").exists()
+    finally:
+        _end(script)
+
+
+# A compiler that writes its process ID to the file `started` names, whole before the file
+# appears, and then waits to be ended.
+BLOCKING_COMPILER = """#!{python}
+import os
+import time
+from pathlib import Path
+started = Path({started!r})
+partial = started.with_name(started.name + ".partial")
+partial.write_text(str(os.getpid()))
+os.replace(partial, started)
+time.sleep(600)
+"""
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform == "win32", reason=NO_SIGTERM_ON_WINDOWS)
+def test_sigterm_while_the_wrapper_compiles_ends_the_compiler_before_the_builds(
+    scratch_dir, monkeypatch
+):
+    """No wrapper is compiled yet, and SIGTERM comes while the compiler runs. The script ends the
+    compiler, starts neither build and exits."""
+    directory = scratch_dir("build-both-stand-in", create=True)
+    started = directory / "compiler-started"
+    compiler = directory / "rustc"
+    compiler.write_text(
+        BLOCKING_COMPILER.format(python=sys.executable, started=str(started))
+    )
+    compiler.chmod(0o755)
+    monkeypatch.setenv("RUSTC", str(compiler))
+    script = _start_build_both(
+        directory,
+        blocks="none",
+        on_signal="ends",
+        grace=LONGER_THAN_THE_TEST,
+        jobs="4",
+    )
+    try:
+        _wait_for_step(script, started)
+        _send(script, interrupt=False)
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 128 + signal.SIGTERM
+        assert not _running(int(started.read_text()))
+        assert not (directory / "smoke-build-started").exists()
+        assert not (directory / "test-build-started").exists()
     finally:
         _end(script)
 

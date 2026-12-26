@@ -1,0 +1,110 @@
+---
+status: accepted
+date: 2026-12-25
+---
+
+# ADR-00077: Release builds for development compile Lore's crates through a compiler wrapper
+
+## Context and Problem Statement
+
+Agents and developers built and tested on the `release` profile ([testing](../code-standards/testing.md#build-profile)),
+and a cold build of the workspace's crates, the unit suite's above all, took minutes. CI's
+`release` validation builds compiled Lore's crates through a copy of the compiler wrapper
+`scripts/lore-crate-flags/lore-crate-flags.rs`, which gives them unstable options on the stable
+compiler: shared generics and parallel front-end threads, and for their libraries
+`-Clink-dead-code`. Its doc comment lists the options and why. Plain cargo commands used none of
+them.
+
+How do agents and developers get the fastest `release` builds, cold and while iterating, with
+those options?
+
+## Decision Drivers
+
+- Cold builds and rebuilds after an edit are as short as they can be.
+- The options are listed in one place, and the instructions name it rather than repeat them.
+- An sccache a developer uses keeps caching.
+- A plain `cargo build --release` and `cargo unit` build as before.
+- Measurements of run time, allocations and memory copies stay on the code a plain build makes.
+- The shipped profile, `release-lto`, and CI's builds don't change.
+
+## Considered Options
+
+- A script, `scripts/lore-crate-flags/cargo.py`, that runs any cargo command through the wrapper.
+- The options in `.cargo/config.toml`, for every build.
+- `cargo unit`'s launcher running its build through the wrapper itself.
+
+## Decision Outcome
+
+Chosen option: "A script that runs any cargo command through the wrapper", because it is the only
+option that gives every `release` build and test run the options on Linux, macOS and Windows while
+the plain commands, `release-lto` and CI stay as they are.
+
+The script compiles the wrapper with plain `rustc` once per content of its source into the target
+directory, and runs cargo with it as both `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`. Cargo
+hashes the workspace wrapper's path into each workspace member's `-C metadata`, so the members
+built through it keep files of their own beside a plain build's, but for the files in `deps` of a
+cdylib, and of an executable on Windows, and a change to the wrapper's source builds them again.
+The compiler wrapper cargo would otherwise use becomes the wrapper's inner wrapper.
+`scripts/build-both.py` builds, and runs `cargo unit`, through it, and the instructions agents
+follow give the script's commands. Local builds keep the profile's settings: 8 code generation
+units for `lore-revision` and `lore` made incremental rebuilds slower.
+
+The options stay listed in the wrapper's doc comment alone. A change to them is measured again as
+below, and the measurements in [testing](../code-standards/testing.md#the-fastest-release-builds)
+change with it.
+
+### Consequences
+
+- Good, because a cold build of the binaries, and of the unit suite, takes about half the time, and
+  a rebuild after an edit takes about as long, the unit suite's a little less.
+- Good, because local builds compile Lore's crates with CI's options.
+- Bad, because code built through the wrapper runs CPU-bound work slower: `-Clink-dead-code` stops
+  functions that several code generation units use from being inlined across them. The unit suite
+  runs about 1.3 times as long, and a measurement of run time, allocations or memory copies builds
+  plainly, into a target directory of its own.
+- Bad, because the commands need Python, which the smoke suite and `scripts/build-both.py` already
+  need, run from the repository's root.
+- Neutral, because the unstable options rest on `RUSTC_BOOTSTRAP`, which the wrapper sets to each
+  Lore crate's name alone.
+
+## Pros and Cons of the Options
+
+### The options in `.cargo/config.toml`, for every build
+
+- Good, because every command gets them without a script.
+- Bad, because `release-lto` and the shipped binaries would get them too, or need a profile of their
+  own, and `rustflags` would need `RUSTC_BOOTSTRAP` for every crate, the dependencies included.
+
+### `cargo unit`'s launcher running its build through the wrapper itself
+
+- Good, because `cargo unit` would be fast with no change to the command.
+- Bad, because `cargo run` builds the launcher plainly, and its build through the wrapper builds
+  the launcher's binary again, under another `-C metadata`, over the running executable, which
+  Windows refuses.
+- Bad, because `cargo build` and `cargo test` would still need another way.
+
+## More Information
+
+The project measured the decision on x86-64 Linux, on a shared machine with 44 processors, with
+rustc 1.99.1 and `CARGO_BUILD_JOBS=44`, in whole builds with the arms alternating, three runs each, four of the unit suite's run,
+without sccache. A cold build had the dependencies built, touched `lore-error-set-macro` and
+`lore-macro`, which every workspace crate depends on, and removed the incremental caches; an edit
+changed one line in a function body of `lore-revision` or of `lore`. The table gives the medians:
+
+| Build | Plain | Through the wrapper | Wrapper, 8 units |
+| --- | --- | --- | --- |
+| `cargo build --release`, cold | 271 s | 155 s | 122 s |
+| Same, `CARGO_INCREMENTAL=0` | 220 s | 122 s | 120 s |
+| `cargo test --release --no-run`, cold | 356 s | 186 s | 188 s |
+| Same, `CARGO_INCREMENTAL=0` | 349 s | 189 s | 180 s |
+| `cargo build --release` after an edit in `lore-revision` | 25 s | 25 s | 46 s |
+| `cargo build --release` after an edit in `lore` | 8.0 s | 8.4 s | 14 s |
+| `cargo test --release --no-run` after an edit in `lore-revision` | 31 s | 29 s | 52 s |
+| `cargo test --release --no-run` after an edit in `lore` | 11 s | 8.3 s | 18 s |
+| `cargo unit`, the run once built, four runs | 50 s | 67 s | |
+
+"8 units" gives `lore-revision` and `lore` 8 code generation units; in an incremental build it makes rebuilds slower, so local builds keep the profile's settings.
+Earlier measurements, on Linux and Windows, found what `-Clink-dead-code` costs at run time
+in a `release` build: `stage` 33% slower on Linux, and on Windows `stage --scan` 24%,
+`commit` 5% and `status --scan` 6% slower over 10,000 files, and the smoke suite's wall time 0.7%
+longer.

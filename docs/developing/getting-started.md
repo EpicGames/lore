@@ -61,12 +61,12 @@ python3 scripts/build-both.py --unit --smoke
 Each suite also builds and runs on its own. `--lore-client-binary=smoke` and `--lore-server-binary=smoke` name the binaries in `target/smoke/release`. Where `CARGO_TARGET_DIR` names another target directory, they name the binaries in `smoke/release` inside it, so build them with `--target-dir "$CARGO_TARGET_DIR/smoke"`:
 
 ```sh
-cargo unit
-cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
+python3 scripts/lore-crate-flags/cargo.py unit
+python3 scripts/lore-crate-flags/cargo.py build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
 uv run pytest scripts/test/ --lore-client-binary=smoke --lore-server-binary=smoke
 ```
 
-`cargo unit` builds the tests as `cargo test --release` does and runs the test binaries in parallel. `cargo test --release` runs the same tests, one binary after another.
+`cargo unit` builds the tests as `cargo test --release` does and runs the test binaries in parallel. `cargo test --release` runs the same tests, one binary after another. `python3 scripts/lore-crate-flags/cargo.py` runs the cargo command after it with the workspace's crates compiled through a compiler wrapper, the fastest way to build them, as `scripts/build-both.py` builds them; [The fastest `release` builds](code-standards/testing.md#the-fastest-release-builds) in `testing.md` describes it.
 
 The SWFS smoke tests run on Windows and need the EpicVFS driver, which isn't publicly available. Without it, skip them:
 
@@ -76,7 +76,7 @@ uv run pytest scripts/test/ -m "smoke and not swfs" --lore-client-binary=smoke -
 
 Where no test build shares the target directory, as in CI, the binaries of a plain `cargo build --release` serve too: the smoke tests run them from `target/release` by default.
 
-The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`: run them with `cargo test --release -p lore-client-tests` or `-p lore-server-tests`.
+The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`: run them with `python3 scripts/lore-crate-flags/cargo.py test --release -p lore-client-tests` or `-p lore-server-tests`.
 
 [Build profile](code-standards/testing.md#build-profile) in `testing.md` describes the two builds and how to run one test. [`testing.md`](code-standards/testing.md) also describes what a change must test and the other ways to run the tests.
 

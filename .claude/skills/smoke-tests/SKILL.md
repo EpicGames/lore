@@ -62,7 +62,7 @@ Run the Cargo build for the resolved `BUILD_MODE`:
 
 ```bash
 # release
-cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
+python3 scripts/lore-crate-flags/cargo.py build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
 
 # debug
 cargo build --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
@@ -127,4 +127,4 @@ If either build or tests fail:
 - Tests marked `swfs` need the EpicVFS driver (Windows only). If the machine lacks the driver, use `-m "smoke and not swfs"` in place of `-m=smoke`.
 - Read relevant code standards from `docs/developing/code-standards/` when fixing issues
 - **Use a 20-minute timeout** for both build and test commands as they can take a while
-- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver 2>&1 | tee /tmp/smoke-build-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.
+- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `python3 scripts/lore-crate-flags/cargo.py build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver 2>&1 | tee /tmp/smoke-build-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.

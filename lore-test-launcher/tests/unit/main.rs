@@ -12,3 +12,9 @@ mod libtest;
 mod record;
 mod schedule;
 mod target;
+
+/// The tests of the compiler wrapper, which builds alone with plain `rustc` from its one source
+/// file. Its `main` is dead code here.
+#[path = "../../../scripts/lore-crate-flags/lore-crate-flags.rs"]
+#[allow(dead_code)]
+mod lore_crate_flags;

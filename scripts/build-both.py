@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT
 """Build the smoke binaries and the unit tests at once, within one job limit.
 
-The smoke tests run the `lore` and `loreserver` binaries as they ship, with no test hook; the unit
-tests need the crates' test hooks. Cargo locks the `release` directory of a target directory for
+The smoke tests run the `lore` and `loreserver` binaries without test hooks; the unit tests
+need the crates' test hooks. Cargo locks the `release` directory of a target directory for
 the whole of a build, so in one target directory a second release build starts only when the first
 has finished. This script runs the two builds side by side, in two target directories:
 
@@ -14,9 +14,17 @@ has finished. This script runs the two builds side by side, in two target direct
 - the unit tests, `cargo test --release --no-run`, in the target directory itself, from where
   `cargo unit`, which builds what `cargo test --release` builds, runs them.
 
+Both builds, and the `cargo unit` of `--unit`, compile the workspace's crates through the compiler
+wrapper `scripts/lore-crate-flags/lore-crate-flags.rs`, with the environment
+`scripts/lore-crate-flags/cargo.py` gives them, as `python3 scripts/lore-crate-flags/cargo.py`
+runs a cargo command: the smoke build with the wrapper compiled into its own target directory, as
+`cargo.py` compiles it for a command with that `--target-dir`, so that cargo reuses one build
+for the other. Where the wrapper isn't compiled yet, the script compiles it first, as a process it
+started, which a signal stops as it stops a build.
+
 Both cargo processes take their jobs from one job server, which this script creates with the job
 limit: `--jobs`, else `CARGO_BUILD_JOBS`, else `build.jobs` in the cargo configuration files cargo
-reads in the repository's root (not in the files they include), each read as cargo reads it (a
+reads in the repository's root and the files they include, each read as cargo reads it (a
 negative number leaves that many processors free), else the processors available to the process
 (its CPU affinity, and on Linux the CPU quotas of its cgroup and of those above it), at most
 4096. Cargo joins a job server it inherits through `CARGO_MAKEFLAGS` (the GNU make protocol), and
@@ -62,6 +70,7 @@ directory: the first build from empty target directories does more work than one
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -70,10 +79,21 @@ import subprocess
 import sys
 import threading
 import time
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _crate_flags():
+    """`scripts/lore-crate-flags/cargo.py` as a module, which runs nothing on import."""
+    path = ROOT / "scripts" / "lore-crate-flags" / "cargo.py"
+    spec = importlib.util.spec_from_file_location("lore_crate_flags_cargo", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CRATE_FLAGS = _crate_flags()
 EXE = ".exe" if sys.platform == "win32" else ""
 SMOKE_BUILD = [
     "build",
@@ -189,29 +209,11 @@ def available_processors() -> int:
 
 
 def configured_jobs() -> str | None:
-    """`build.jobs` in the cargo configuration files that cargo reads in the repository's root,
-    or None where none sets it. Cargo reads `.cargo/config` (else `.cargo/config.toml`) in the root
-    and in each directory above it, the nearest first, then `config` (else `config.toml`) in
-    `CARGO_HOME`, which, where it is a relative path, is one from the root, where cargo runs. The
-    files these include (`include`) are not read. A file that is not TOML ends the script with an
-    error that names it."""
-    cargo_home = os.environ.get("CARGO_HOME")
-    home = ROOT / cargo_home if cargo_home else Path.home() / ".cargo"
-    directories = [directory / ".cargo" for directory in (ROOT, *ROOT.parents)]
-    for directory in directories + ([] if home in directories else [home]):
-        config = directory / "config"
-        if not config.is_file():
-            config = directory / "config.toml"
-        try:
-            with config.open("rb") as file:
-                jobs = tomllib.load(file).get("build", {}).get("jobs")
-        except OSError:
-            continue
-        except tomllib.TOMLDecodeError as error:
-            raise SystemExit(f"build-both.py: {config} is not TOML: {error}")
-        if jobs is not None:
-            return str(jobs)
-    return None
+    """`build.jobs` in the cargo configuration files that cargo reads in the repository's root
+    and the files they include, or None where none sets it, as `configured` in
+    `scripts/lore-crate-flags/cargo.py` reads it."""
+    setting = CRATE_FLAGS.configured("jobs")
+    return None if setting is None else str(setting[0])
 
 
 def job_limit(value: str | None) -> int:
@@ -509,10 +511,19 @@ def relay(proc: subprocess.Popen, prefix: bytes) -> None:
     RELAYS.append(t)
 
 
-def build_in_turn(builds: dict[str, list[str]], env: dict[str, str]) -> int:
-    """Runs `builds` one after the other, each with one job, and returns the exit status of the
-    first that fails, which ends the run, else 0."""
-    for name, cmd in builds.items():
+def run_compiler(cmd: list[str]) -> None:
+    """Runs the command `cmd` that compiles the compiler wrapper as the script runs a build
+    (`start`, `wait`), so that a signal stops it, and raises `subprocess.CalledProcessError` where
+    it fails."""
+    code = wait(start(cmd))
+    if code:
+        raise subprocess.CalledProcessError(code, cmd)
+
+
+def build_in_turn(builds: dict[str, tuple[list[str], dict[str, str]]]) -> int:
+    """Runs `builds`, each a command and its environment, one after the other, each with one job,
+    and returns the exit status of the first that fails, which ends the run, else 0."""
+    for name, (cmd, env) in builds.items():
         cmd = cmd + ["-j", "1"]
         say(sys.stdout, f"[{name}] {' '.join(cmd)}")
         code = wait(start(cmd, env=env))
@@ -521,8 +532,11 @@ def build_in_turn(builds: dict[str, list[str]], env: dict[str, str]) -> int:
     return 0
 
 
-def build_at_once(builds: dict[str, list[str]], env: dict[str, str], jobs: int) -> int:
-    """Runs `builds` at once, taking their jobs from one job server with `jobs` jobs, relays their
+def build_at_once(
+    builds: dict[str, tuple[list[str], dict[str, str]]], jobs: int
+) -> int:
+    """Runs `builds`, each a command and its environment, at once, taking their jobs from one job
+    server with `jobs` jobs, relays their
     output, and returns the exit status of the first in `builds` that failed, else 0. Each build
     holds one job without a token, so the server starts with one token fewer per build than
     `jobs`, and gets the job of each build that ends while another runs as a token. Once the
@@ -530,14 +544,13 @@ def build_at_once(builds: dict[str, list[str]], env: dict[str, str], jobs: int) 
     process a build started can hold open after the build has ended, and then goes on while the
     relays copy what such a process still writes."""
     server = JobServer(jobs - len(builds))
-    env = env | server.env(jobs)
     procs, started, ended = {}, {}, {}
-    for name, cmd in builds.items():
+    for name, (cmd, env) in builds.items():
         say(sys.stdout, f"[{name}] {' '.join(cmd)}")
         started[name] = time.monotonic()
         procs[name] = start(
             cmd,
-            env=env,
+            env=env | server.env(jobs),
             pass_fds=server.fds,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -565,20 +578,35 @@ def build_at_once(builds: dict[str, list[str]], env: dict[str, str], jobs: int) 
     return next((codes[n] for n in builds if codes[n]), 0)
 
 
-def build_both(jobs: int, smoke_dir: Path, cargo_args: list[str]) -> int:
-    """Runs the smoke build into `smoke_dir` and the unit tests' build within `jobs` jobs: at once
-    from two jobs, else one after the other. Returns the smoke build's exit status where it
-    failed, else the unit tests' build's."""
-    builds = {
-        "smoke": CARGO + SMOKE_BUILD + ["--target-dir", str(smoke_dir)] + cargo_args,
-        "tests": CARGO + TEST_BUILD + cargo_args,
-    }
-    env = {k: v for k, v in os.environ.items() if k not in JOBSERVER_VARIABLES}
+def build_environment(environment: dict[str, str]) -> dict[str, str]:
+    """`environment` for a build: without a job server it inherits, and with cargo's colours
+    where the script writes to a terminal."""
+    env = {k: v for k, v in environment.items() if k not in JOBSERVER_VARIABLES}
     if sys.stdout.isatty() and "CARGO_TERM_COLOR" not in env:
         env["CARGO_TERM_COLOR"] = "always"
+    return env
+
+
+def build_both(
+    jobs: int,
+    smoke_dir: Path,
+    cargo_args: list[str],
+    smoke_environment: dict[str, str],
+    test_environment: dict[str, str],
+) -> int:
+    """Runs the smoke build into `smoke_dir` with `smoke_environment` and the unit tests' build
+    with `test_environment` within `jobs` jobs: at once from two jobs, else one after the other.
+    Returns the smoke build's exit status where it failed, else the unit tests' build's."""
+    builds = {
+        "smoke": (
+            CARGO + SMOKE_BUILD + ["--target-dir", str(smoke_dir)] + cargo_args,
+            build_environment(smoke_environment),
+        ),
+        "tests": (CARGO + TEST_BUILD + cargo_args, build_environment(test_environment)),
+    }
     if jobs < 2:
-        return build_in_turn(builds, env)
-    code = build_at_once(builds, env, jobs)
+        return build_in_turn(builds)
+    code = build_at_once(builds, jobs)
     say(
         sys.stdout,
         f"smoke binaries: {smoke_dir / 'release' / ('lore' + EXE)}, "
@@ -612,7 +640,7 @@ def main() -> int:
     ap.add_argument(
         "--unit",
         action="store_true",
-        help="then run the unit suite (cargo unit)",
+        help="then run the unit suite (cargo unit, through the compiler wrapper)",
     )
     ap.add_argument(
         "--smoke",
@@ -626,13 +654,24 @@ def main() -> int:
         ap.error(
             f"options for the smoke suite without --smoke: {' '.join(a.pytest_args)}"
         )
-    smoke_dir = (target_dir() / "smoke").resolve()
+    target = target_dir()
+    smoke_dir = (target / "smoke").resolve()
+    try:
+        wrapped = CRATE_FLAGS.wrapped_environment(
+            dict(os.environ), target / CRATE_FLAGS.NAME, [], run_compiler
+        )
+        smoke_wrapped = CRATE_FLAGS.wrapped_environment(
+            dict(os.environ), target / "smoke" / CRATE_FLAGS.NAME, [], run_compiler
+        )
+    except subprocess.CalledProcessError as error:
+        tell(f"compiling the compiler wrapper failed: exit {error.returncode}")
+        return status(error.returncode)
     cargo_args = (["-v"] if a.verbose else []) + (["--timings"] if a.timings else [])
-    code = build_both(job_limit(a.jobs), smoke_dir, cargo_args)
+    code = build_both(job_limit(a.jobs), smoke_dir, cargo_args, smoke_wrapped, wrapped)
     if code:
         return code
     if a.unit:
-        code = wait(start(CARGO + ["unit"]))
+        code = wait(start(CARGO + ["unit"], env=wrapped))
     if a.smoke:
         env = {k: v for k, v in os.environ.items() if k not in BINARY_VARIABLES}
         smoke = wait(start(smoke_suite(a.pytest_args), env=env))

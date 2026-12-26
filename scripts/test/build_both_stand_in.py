@@ -13,7 +13,8 @@ runs the script with its options `<options>`, `GRACE_SECONDS` set to `<grace>` a
 - a cargo that runs each command as a process that writes its process ID to `<dir>/<step>-started`
   and ends at once, `metadata` answering with the target directory `<dir>/target` and every other
   step writing the variables of the script's `JOBSERVER_VARIABLES` it was given to
-  `<dir>/<step>-environment`, as JSON, first, and the line `<step> ends` to its output as it
+  `<dir>/<step>-environment`, and those of `CRATE_FLAGS_VARIABLES` to
+  `<dir>/<step>-crate-flags-environment`, as JSON, first, and the line `<step> ends` to its output as it
   ends. The steps are `metadata`, `smoke-build` (`build`), `test-build` (`test --no-run`) and
   `unit-suite` (`unit`), and any other command fails. The steps `<blocks>` names, a list
   `<step>,...`, instead wait to be ended once they have written their files: by the signal, or
@@ -56,6 +57,11 @@ from pathlib import Path
 
 BUILD_BOTH = Path(__file__).resolve().parent.parent / "build-both.py"
 SIGNALS_TO_IGNORE = ("SIGINT", "SIGBREAK", "SIGTERM")
+CRATE_FLAGS_VARIABLES = (
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "LORE_CRATE_FLAGS_ROOT",
+)
 
 
 def build_both_module():
@@ -148,6 +154,7 @@ def cargo(
             [sys.executable, __file__, "hold", str(directory), str(os.getpid())]
         )
     record_environment(directory, name, build_both_module().JOBSERVER_VARIABLES)
+    record_environment(directory, f"{name}-crate-flags", CRATE_FLAGS_VARIABLES)
     code = step(directory, blocks, on_signal, fails, name)
     print(f"{name} ends", flush=True)
     return code

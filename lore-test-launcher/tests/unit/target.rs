@@ -13,6 +13,7 @@ use lore_test_launcher::target::doc_test_command;
 use lore_test_launcher::target::output_file_name;
 use lore_test_launcher::target::rerun_command;
 use lore_test_launcher::target::target_name;
+use lore_test_launcher::target::unit_command;
 
 #[test]
 fn target_name_strips_the_hash_on_unix() {
@@ -78,7 +79,7 @@ fn rerun_command_selects_the_library_or_the_test_target() {
     )
     .unwrap();
     let dir = Some(package.path());
-    let rerun = |target| rerun_command("lore-x", target, dir, &[], "a::b");
+    let rerun = |target| rerun_command("cargo unit", "lore-x", target, dir, &[], "a::b");
     assert_eq!(
         rerun("lore_x"),
         "cargo unit -p lore-x --lib -- a::b --exact"
@@ -97,7 +98,7 @@ fn rerun_command_selects_the_library_or_the_test_target() {
     );
     assert_eq!(rerun("lore_tool"), "cargo unit -p lore-x -- a::b --exact");
     assert_eq!(
-        rerun_command("lore-x", "unit", None, &[], "a::b"),
+        rerun_command("cargo unit", "lore-x", "unit", None, &[], "a::b"),
         "cargo unit -p lore-x -- a::b --exact"
     );
 }
@@ -106,7 +107,78 @@ fn rerun_command_selects_the_library_or_the_test_target() {
 fn rerun_command_keeps_the_runs_options() {
     let options = ["--features", "state-stress", "--", "--ignored"].map(String::from);
     assert_eq!(
-        rerun_command("lore-x", "lore_tool", None, &options, "a::b"),
+        rerun_command("cargo unit", "lore-x", "lore_tool", None, &options, "a::b"),
         "cargo unit -p lore-x --features state-stress -- a::b --exact --ignored"
     );
+}
+
+#[test]
+fn the_unit_command_runs_through_the_compiler_wrapper_s_script_where_the_run_did() {
+    assert_eq!(unit_command(None), "cargo unit");
+    assert_eq!(unit_command(Some(OsStr::new(""))), "cargo unit");
+    let root = Path::new("repository");
+    let script = root
+        .join("scripts")
+        .join("lore-crate-flags")
+        .join("cargo.py");
+    assert_eq!(
+        unit_command(Some(root.as_os_str())),
+        format!("python3 {} unit", script.display())
+    );
+}
+
+#[test]
+fn the_unit_command_quotes_a_script_path_a_shell_would_split() {
+    for root in ["First Last", "R&D", "a;b", "it's", "$HOME", "(x)"] {
+        let root = Path::new(root).join("repository");
+        let script = root
+            .join("scripts")
+            .join("lore-crate-flags")
+            .join("cargo.py")
+            .display()
+            .to_string();
+        let quoted = if cfg!(windows) {
+            format!("'{}'", script.replace('\'', "''"))
+        } else {
+            format!("'{}'", script.replace('\'', r"'\''"))
+        };
+        assert_eq!(
+            unit_command(Some(root.as_os_str())),
+            format!("python3 {quoted} unit")
+        );
+    }
+}
+
+/// The platform's shell reads the quoted script path of the unit command back as the path:
+/// PowerShell on Windows, `sh` elsewhere.
+#[test]
+fn the_platform_s_shell_reads_the_quoted_script_path_as_it_is() {
+    for root in ["First Last", "R&D", "a;b", "it's", "$HOME", "(x)", "`tick`"] {
+        let root = Path::new(root).join("repository");
+        let script = root
+            .join("scripts")
+            .join("lore-crate-flags")
+            .join("cargo.py")
+            .display()
+            .to_string();
+        let command = unit_command(Some(root.as_os_str()));
+        let quoted = command
+            .strip_prefix("python3 ")
+            .and_then(|rest| rest.strip_suffix(" unit"))
+            .expect("the unit command runs the script");
+        let output = if cfg!(windows) {
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("Write-Output {quoted}"))
+                .output()
+        } else {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf '%s\\n' {quoted}"))
+                .output()
+        }
+        .expect("run the shell");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), script);
+    }
 }
