@@ -225,3 +225,30 @@ def test_restore_records_the_deletion_of_a_file_the_latest_added(new_lore_repo):
     assert [(delta["action"], delta["path"]) for delta in deltas] == [
         ("delete", "added.txt")
     ], deltas
+
+
+@pytest.mark.smoke
+def test_restore_credits_a_file_it_adds_back_to_the_restore(new_lore_repo):
+    """Restoring the revision before the latest, the latest having deleted a file, adds the file
+    back: `lore file audit` of it attributes its line to the restoring revision, not to the revision
+    that first added it, and `lore file history` lists the restore's add."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base\n", "gone.txt": "gone\n"})
+    first = repo.revision_info().signature
+    repo.remove_file("gone.txt")
+    repo.stage(scan=True)
+    repo.commit("Delete a file")
+    repo.push()
+
+    repo.sync(first)
+    repo.revision_restore("Restore the base")
+    restored = repo.revision_info().signature
+
+    audit = parse_jsonl(repo.file_audit("gone.txt", json=True), "fileAudit")
+    assert [(entry["revision"], entry["outcome"]) for entry in audit] == [
+        (restored, "attributed")
+    ], audit
+    history = parse_jsonl(repo.file_history("gone.txt", json=True), "fileHistory")
+    assert [(entry["revision"], entry["action"]) for entry in history] == [
+        (restored, "add")
+    ], history

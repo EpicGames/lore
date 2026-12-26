@@ -48,7 +48,7 @@ New children always go to the front of a chain, and so does a node moved into th
 
 ### Names and file metadata
 
-A walk compares name hashes and never needs the names themselves, so each block keeps its nodes' names in a name table of its own, stored as a separate fragment that a walk never loads. A record taken out of its chain, or still in flight, keeps its name until sweeping frees its slot, and a save rewrites a table that names were appended to without the names of free slots. File metadata, the custom metadata and the origin of a copy, move or merge, lives in parallel file metadata blocks, indexed like the node blocks, with locks of their own and no chains.
+A walk compares name hashes and never needs the names themselves, so each block keeps its nodes' names in a name table of its own, stored as a separate fragment that a walk never loads. A record taken out of its chain, or still in flight, keeps its name until sweeping frees its slot, and a save rewrites a table that names were appended to without the names of free slots. File metadata, the custom metadata and the file's history (its last change on each parent's line, the origin of a copy, move or merge among them), lives in parallel file metadata blocks, indexed like the node blocks, with locks of their own and no chains. Giving a node a freed slot clears the custom metadata the slot's previous node left there. The history the previous node left stays until the commit whose staged changes add the new node, which clears it before it records the new node's history, so the new node starts with none, as in a slot no node held.
 
 ### Block data held in memory only
 

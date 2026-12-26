@@ -467,6 +467,34 @@ async fn a_case_only_directory_move_renames_the_node_in_place() {
     .await;
 }
 
+/// A fast-forward merge brings in a file the merged branch added, holding what a file the current
+/// branch deleted held, in that file's slot, as a client merge records it: the file has no history
+/// on the first-parent line, as in a slot no file held, and the merged branch's add on the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_added_in_a_deleted_files_slot_has_the_merged_branchs_history_alone() {
+    run(
+        "a_file_added_in_a_deleted_files_slot_has_the_merged_branchs_history_alone",
+        &["Top.txt", "b.txt"],
+        |instance| async move {
+            let (deleted, _) = identity(&instance, current(&instance).await, "b.txt").await;
+            let (merged, _, source) = assert_merges_as_a_client(
+                &instance,
+                &[Edit::Write("new.txt", "b.txt")],
+                &[Edit::Delete("b.txt")],
+            )
+            .await;
+
+            let (node, _) = identity(&instance, merged, "new.txt").await;
+            assert_eq!(node, deleted, "the file takes the deleted file's slot");
+            assert_eq!(
+                history_of(&instance, merged, "new.txt").await,
+                [Hash::default(), source]
+            );
+        },
+    )
+    .await;
+}
+
 /// A delete is recorded as a client merge records it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_records_what_a_client_merge_records() {

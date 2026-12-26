@@ -21,6 +21,7 @@ use crate::interface::LoreEvent;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::lore::Hash;
+use crate::lore::TypedBytes;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::metadata;
@@ -30,6 +31,7 @@ use crate::metadata::MetadataInherit;
 use crate::metadata::RESTORED_FROM;
 use crate::node::Node;
 use crate::node::NodeBlock;
+use crate::node::NodeDelta;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::revision::sync;
@@ -439,7 +441,7 @@ pub(crate) async fn restore(
     .await
     .forward::<RestoreError>("pruning dirty nodes before rehash")?;
 
-    let (modified_times, _) = commit::rehash_tree_in_operation(
+    let (modified_times, delta) = commit::rehash_tree_in_operation(
         repository.clone(),
         token.share(),
         state_staged.clone(),
@@ -462,15 +464,18 @@ pub(crate) async fn restore(
             .forward::<RestoreError>("serializing metadata")?,
     );
 
-    commit::weave_changes(
-        repository.clone(),
-        new_state.clone(),
-        commit::BasedOn::FirstParent,
-        &[],
-        None,
-    )
-    .await
-    .forward::<RestoreError>("weaving history")?;
+    {
+        let delta = delta.to_aligned::<NodeDelta>();
+        commit::weave_changes(
+            repository.clone(),
+            new_state.clone(),
+            commit::BasedOn::FirstParent,
+            delta.as_type_slice::<NodeDelta>(),
+            None,
+        )
+        .await
+        .forward::<RestoreError>("weaving history")?;
+    }
 
     let signature = new_state
         .serialize_committed(repository.clone(), token)

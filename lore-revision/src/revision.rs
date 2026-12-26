@@ -3961,9 +3961,9 @@ async fn find_last_merged_revision(
 }
 
 /// Whether `action` and `flags` record a file added in its revision without a merge, which leaves
-/// no history of the file before that revision: a node reused for the file still holds the history
-/// of the file that had it before.
-fn added_without_merge(action: u16, flags: u16) -> bool {
+/// no history of the file before that revision: a node reused for the file can hold the history of
+/// the file that had it before, in a revision whose commit kept it.
+pub(crate) fn added_without_merge(action: u16, flags: u16) -> bool {
     action == FileAction::Add as u16 && flags & change::Flags::Merge.bits() == 0
 }
 

@@ -25,6 +25,7 @@ use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeID;
 use crate::repository::RemoteStatus;
 use crate::repository::RepositoryContext;
+use crate::revision;
 use crate::state;
 use crate::state::State;
 use crate::util::path::RelativePath;
@@ -495,8 +496,12 @@ fn initial_lines(
 /// that added the file, or when the budget runs out.
 ///
 /// The walk starts at the revision the file was read at, which need not be a
-/// revision that changed it. Where it is not, the first comparison finds nothing
-/// changed and carries every line onto the revision that did.
+/// revision that changed it. Where the file's history record there names a
+/// predecessor and the revision's delta records the file as added without a merge,
+/// every line is that revision's and the record is not followed
+/// ([`names_a_predecessor_it_lacks`]). Where the revision does not change the file,
+/// the first comparison finds nothing changed and carries every line onto the
+/// revision that did.
 ///
 /// Each step's ranges are sent as soon as the step ends, rather than when the
 /// walk finishes, so the most recently changed lines arrive first. A consumer
@@ -543,24 +548,27 @@ async fn walk_predecessors(
                 revision: state.revision(),
             };
 
-            let previous =
-                match read_previous_version(&repository, &state, node, relative_path, &mut reach)
-                    .await?
-                {
-                    Ok(Some(previous)) => previous,
-                    Ok(None) => {
-                        // No version stands before this one, so every line left is its own.
-                        let ranges =
-                            claim_remaining(&mut unattributed, LineOutcome::Revision(current));
-                        send_ranges(request.query, &ranges);
-                        break;
-                    }
-                    Err(reason) => {
-                        let ranges = stop_walk(&mut unattributed, reason, relative_path);
-                        send_ranges(request.query, &ranges);
-                        break;
-                    }
-                };
+            let read = if visited == 1
+                && names_a_predecessor_it_lacks(&repository, &state, node, reach).await?
+            {
+                Ok(None)
+            } else {
+                read_previous_version(&repository, &state, node, relative_path, &mut reach).await?
+            };
+            let previous = match read {
+                Ok(Some(previous)) => previous,
+                Ok(None) => {
+                    // No version stands before this one, so every line left is its own.
+                    let ranges = claim_remaining(&mut unattributed, LineOutcome::Revision(current));
+                    send_ranges(request.query, &ranges);
+                    break;
+                }
+                Err(reason) => {
+                    let ranges = stop_walk(&mut unattributed, reason, relative_path);
+                    send_ranges(request.query, &ranges);
+                    break;
+                }
+            };
 
             let previous_side = ComparedText::new(previous.content.into_text(), whitespace);
             let origins = compared_line_origins(&previous_side.text, &side.text, side.line_count);
@@ -663,6 +671,65 @@ fn gap<T>(
             None => Err(error),
         },
     }
+}
+
+/// Whether the file at `node` has a history record in `state` that names a
+/// predecessor, while the revision's delta records the file as added without a
+/// merge ([`revision::added_without_merge`]). Such a record names a file deleted
+/// before the add, in a revision whose commit kept the history the added node's
+/// slot held, or the file's own history, where changes staged on a revision that
+/// holds the file are committed by force onto one that lacks it. An add marked as
+/// merged is not covered: after a merge of diverged history, its first-parent
+/// entry can name the file's own history.
+///
+/// The delta is read only where the record names a predecessor. The record's block
+/// is read as [`State::try_block_file_metadata_existing`] reads it, which keeps a
+/// stored block resident for the next read of the record. A record that cannot be
+/// read for a reason the design names ([`gap`]) answers false, and so does a delta
+/// that cannot be read, logged. A cancel, and any other error reading the record,
+/// is returned.
+async fn names_a_predecessor_it_lacks(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    node: NodeID,
+    reach: Reachability,
+) -> Result<bool, AuditError> {
+    let metadata_node = node::node_to_file_metadata(node);
+    let block = state
+        .try_block_file_metadata_existing(
+            repository.clone(),
+            NodeFileMetadataBlock::index(metadata_node),
+        )
+        .await
+        .forward::<AuditError>("reading the file's history record");
+    let names_a_predecessor = gap(block, reach)?.is_ok_and(|block| {
+        block.is_some_and(|block| {
+            !block
+                .read()
+                .node(NodeFileMetadata::index(metadata_node))
+                .revision[0]
+                .is_zero()
+        })
+    });
+    if !names_a_predecessor {
+        return Ok(false);
+    }
+    let change = match state
+        .node_change(repository.clone(), node)
+        .await
+        .forward::<AuditError>("reading the audited revision's delta")
+    {
+        Ok(change) => change,
+        Err(cancelled @ AuditError::Cancelled(_)) => return Err(cancelled),
+        Err(error) => {
+            lore_debug!(
+                "Audit of node {node} at {} follows its history record without the delta: {error}",
+                state.revision()
+            );
+            return Ok(false);
+        }
+    };
+    Ok(change.is_some_and(|delta| revision::added_without_merge(delta.action, delta.flags)))
 }
 
 /// The version of the file standing before the one the walk is comparing, and

@@ -1814,6 +1814,35 @@ pub mod in_memory {
         Link(RepositoryId, Hash),
     }
 
+    /// `node`, a file, holding `content`, which the store of `repository` holds at the node's
+    /// address, so a read finds it.
+    pub async fn storing(repository: &RepositoryContext, node: Node, content: &[u8]) -> Node {
+        let address = Address {
+            hash: lore_storage::hash::hash_slice(content),
+            ..node.address
+        };
+        repository
+            .immutable_store()
+            .put(
+                repository.id,
+                address,
+                lore_storage::Fragment {
+                    flags: lore_storage::fragment_flags::FragmentFlags::PayloadStoredLocal.bits(),
+                    size_payload: content.len() as u32,
+                    size_content: content.len() as u64,
+                },
+                Some(bytes::Bytes::copy_from_slice(content)),
+                false,
+            )
+            .await
+            .expect("storing the file's content must succeed");
+        Node {
+            size: content.len() as u64,
+            address,
+            ..node
+        }
+    }
+
     /// A revision of the repository `link_repository` holding each of `entries` at its path, with
     /// the directories leading to it. The store holds each file's content, so a read finds it, and
     /// the revision's link list holds each link.
@@ -1838,32 +1867,19 @@ pub mod in_memory {
             }
             let node = match entry {
                 Linked::File(content) => {
-                    let address = Address {
-                        hash: lore_storage::hash::hash_slice(content),
-                        context: Context::from(link_repository),
-                    };
-                    linked
-                        .immutable_store()
-                        .put(
-                            linked.id,
-                            address,
-                            lore_storage::Fragment {
-                                flags:
-                                    lore_storage::fragment_flags::FragmentFlags::PayloadStoredLocal
-                                        .bits(),
-                                size_payload: content.len() as u32,
-                                size_content: content.len() as u64,
+                    let named = file(name);
+                    storing(
+                        &linked,
+                        Node {
+                            address: Address {
+                                context: Context::from(link_repository),
+                                ..named.address
                             },
-                            Some(bytes::Bytes::copy_from_slice(content)),
-                            false,
-                        )
-                        .await
-                        .expect("storing the file's content must succeed");
-                    Node {
-                        size: content.len() as u64,
-                        address,
-                        ..file(name)
-                    }
+                            ..named
+                        },
+                        content,
+                    )
+                    .await
                 }
                 Linked::Link(nested, pin) => link_node(name, *nested, *pin),
             };

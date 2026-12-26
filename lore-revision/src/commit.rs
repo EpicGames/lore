@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use zerocopy::FromBytes;
+use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
 use crate::branch;
@@ -8179,20 +8180,24 @@ pub(crate) enum BasedOn {
 /// Records in the file metadata of `state` what its parents changed. A node the first parent's
 /// own delta changed records the first parent as its last change on the first-parent line. A
 /// node the merge changed records the second parent's history of it, and a node the second
-/// parent's own delta changed records the second parent on the second-parent line. Every other
-/// node keeps the history of the tree `state` was built from.
+/// parent's own delta changed records the second parent on the second-parent line. A node
+/// `changes` record as added starts with no history, and every other node keeps the history of
+/// the tree `state` was built from.
 ///
 /// `changes` are the changes staged on the tree of `state`, in its node IDs, which
 /// name the nodes merging changed. They are the delta `state` records where its tree is
 /// [based on](BasedOn) the first parent; a tree based on another revision records its change from
-/// the first parent instead ([`self_parent_delta`]). They are read only for a tree based on
-/// another revision and for a revision with a second parent. `first_parent` is the first parent's
-/// tree where it was read to record the delta ([`StagedChanges`]); the weave reads it otherwise.
+/// the first parent instead ([`self_parent_delta`]). Their adds are read for every revision with a
+/// first parent, the rest of them only for a tree based on another revision and for a revision
+/// with a second parent. `first_parent` is the first parent's tree where it was read to record the
+/// delta ([`StagedChanges`]); the weave reads it otherwise.
 ///
 /// The first parent's delta is recorded by node ID when the tree of `state` is based on the first
 /// parent. Otherwise it is recorded on the [counterpart](state::find_counterpart_node) of each
 /// node, and a node merging changed first takes the first parent's history of its counterpart.
-/// The second parent's history is recorded on the node at the same path.
+/// The second parent's history is recorded on the node at the same path. An added node's history
+/// is cleared ([`clear_added_history`]) after the first parent's delta is recorded by node ID, and
+/// before any history is recorded on a counterpart or from the second parent.
 #[lore_macro::test_pub]
 pub(crate) async fn weave_changes(
     repository: Arc<RepositoryContext>,
@@ -8261,6 +8266,7 @@ pub(crate) async fn weave_changes(
                 );
                 history_count += 1;
             }
+            clear_added_history(&repository, &state, changes).await?;
         }
     }
 
@@ -8441,11 +8447,77 @@ pub(crate) async fn weave_changes(
     Ok(())
 }
 
+/// Clears the history of each node `changes` record as added in `state`, so the node starts with
+/// none, as in a slot no node held: an add takes a slot whose previous node can have left its
+/// history there.
+///
+/// The adds of a run of `changes` in one file metadata block are cleared under one lock on it. A
+/// block that never stored metadata holds nothing to clear and is not read
+/// ([`State::try_block_file_metadata_existing`]).
+async fn clear_added_history(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    changes: &[NodeDelta],
+) -> Result<(), CommitError> {
+    let added = |delta: &NodeDelta| delta.action == FileAction::Add as u16;
+    let block_of =
+        |delta: &NodeDelta| NodeFileMetadataBlock::index(node::node_to_file_metadata(delta.node));
+    let mut rest = changes;
+    loop {
+        let Some(first) = rest.iter().position(added) else {
+            return Ok(());
+        };
+        let block_index = block_of(&rest[first]);
+        let run = &rest[first..];
+        let end = run
+            .iter()
+            .position(|delta| added(delta) && block_of(delta) != block_index)
+            .unwrap_or(run.len());
+        let (adds, after) = run.split_at(end);
+        rest = after;
+        let Some(block) = state
+            .try_block_file_metadata_existing(repository.clone(), block_index)
+            .await
+            .forward::<CommitError>("reading the file metadata of added nodes")?
+        else {
+            continue;
+        };
+        let dirtied = {
+            let mut block_writer = block.write();
+            let mut cleared = false;
+            for delta in adds.iter().filter(|delta| added(delta)) {
+                cleared |= clear_history(block_writer.node(NodeFileMetadata::index(
+                    node::node_to_file_metadata(delta.node),
+                )));
+            }
+            cleared && block_writer.mark_dirty()
+        };
+        if dirtied {
+            state.block_file_metadata_modified(block, block_index);
+        }
+    }
+}
+
+/// Clears the history `record` holds, every field but its custom metadata, answering whether it
+/// held any.
+fn clear_history(record: &mut NodeFileMetadata) -> bool {
+    let cleared = NodeFileMetadata {
+        metadata: record.metadata,
+        ..FromZeros::new_zeroed()
+    };
+    if record.as_bytes() == cleared.as_bytes() {
+        return false;
+    }
+    *record = cleared;
+    true
+}
+
 /// Records the first parent's history on a tree of `state` built from another revision. A node the
 /// merging changed, among `changes`, takes the history the first parent `state_parent` holds for its
 /// [counterpart](state::find_counterpart_node), and a node `delta_slice`, the first parent's own
 /// delta, changed records the first parent on its counterpart. A node either deletes is skipped.
-/// Returns the count of nodes recorded.
+/// Returns the count of nodes recorded. A node `changes` record as added first loses the history
+/// its slot held ([`clear_added_history`]).
 ///
 /// Boxed by the caller: a tree is built from another revision than its first parent only for a
 /// merge reconciling divergent history and a stage a commit moved onto another revision
@@ -8457,6 +8529,7 @@ async fn weave_first_parent_counterparts(
     changes: &[NodeDelta],
     delta_slice: &[NodeDelta],
 ) -> Result<u32, CommitError> {
+    clear_added_history(repository, state, changes).await?;
     let block_count = state
         .tree(repository.clone())
         .await
