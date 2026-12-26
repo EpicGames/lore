@@ -195,7 +195,7 @@ async fn a_tracked_layer_path_the_ignore_file_names_is_looked_up_below_the_sourc
             )
             .await
             .expect("reading the link registry");
-            let walk = CheckedWalk::<MarkEvery>::new(walk);
+            let walk = CheckedWalk::new(walk, FileCheck::MarkEvery);
 
             let root = DirtyNodes {
                 current: ROOT_NODE,
@@ -628,7 +628,7 @@ async fn walk_root(repository: &Arc<RepositoryContext>, state: &Arc<State>) -> A
     )
     .await
     .expect("reading the link registry");
-    let walk = CheckedWalk::<MarkEvery>::new(walk);
+    let walk = CheckedWalk::new(walk, FileCheck::MarkEvery);
     let root = DirtyNodes {
         current: ROOT_NODE,
         staged: ROOT_NODE,
@@ -1055,7 +1055,7 @@ async fn a_directory_held_as_a_link_is_walked(count: usize) {
         )
         .await
         .expect("reading the link registry");
-        let walk = CheckedWalk::<MarkEvery>::new(walk);
+        let walk = CheckedWalk::new(walk, FileCheck::MarkEvery);
         let root = DirtyNodes {
             current: ROOT_NODE,
             staged: ROOT_NODE,

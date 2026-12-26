@@ -210,22 +210,15 @@ impl NamedRecord for Scopes {
     fn changed(id: Context) -> Self::Error {
         exists(id)
     }
+}
 
-    fn expected(
-        _repository: Arc<RepositoryContext>,
-        _id: Context,
-        read: Hash,
-        _read_locally: bool,
-    ) -> impl Future<Output = Hash> + Send {
-        std::future::ready(read)
-    }
-
-    async fn current_metadata(
-        repository: Arc<RepositoryContext>,
-        id: Context,
-    ) -> Result<Metadata, Self::Error> {
-        read(repository, id).await.map(|(_, metadata)| metadata)
-    }
+/// The metadata of scope `id`, which a release reads first to tell whether the scope keeps the
+/// name ([`record::release_unless`]). A scope without metadata fails with [`NotFound`].
+async fn current_metadata(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+) -> Result<Metadata, ScopeError> {
+    read(repository, id).await.map(|(_, metadata)| metadata)
 }
 
 /// The metadata key of the generation of the `claimed` claim.
@@ -628,7 +621,15 @@ async fn release_marked(
 ) -> Result<(), ScopeError> {
     if let Some(marked) = released(metadata) {
         let generation = Scopes::generation(metadata, Claimed::Released);
-        record::release_unless::<Scopes>(repository, id, marked, unmarked, generation).await?;
+        record::release_unless::<Scopes>(
+            repository,
+            id,
+            marked,
+            unmarked,
+            generation,
+            current_metadata,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -678,8 +679,16 @@ pub fn archive(
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveMetadataRead).await;
             if let Some(pending) = restoring(&metadata) {
                 let pending = pending.to_string();
-                record::settle::<Scopes>(repository.clone(), id, read, true, metadata, &pending)
-                    .await?;
+                record::settle::<Scopes>(
+                    repository.clone(),
+                    id,
+                    read,
+                    true,
+                    metadata,
+                    &pending,
+                    current_metadata,
+                )
+                .await?;
                 continue;
             }
             let name = metadata.get_string(NAME).unwrap_or_default().to_string();
@@ -892,6 +901,7 @@ fn archived(
                     true,
                     metadata,
                     &pending,
+                    current_metadata,
                 ))
                 .await?;
                 continue;
@@ -1060,8 +1070,16 @@ fn claim_name(
                     return Err(exists(id));
                 }
                 let pending = pending.to_string();
-                record::settle::<Scopes>(repository.clone(), id, read, true, metadata, &pending)
-                    .await?;
+                record::settle::<Scopes>(
+                    repository.clone(),
+                    id,
+                    read,
+                    true,
+                    metadata,
+                    &pending,
+                    current_metadata,
+                )
+                .await?;
                 yields = true;
                 continue;
             }

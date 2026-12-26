@@ -13,6 +13,7 @@ use smallvec::SmallVec;
 use super::Discard;
 use super::discard::DiscardCounts;
 use super::discard::free_resolved;
+use super::discard_marks;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
 use crate::node::NodeBlock;
@@ -56,7 +57,12 @@ impl State {
         links: &mut Vec<NodeID>,
     ) -> Result<Option<u64>, StateError> {
         if !self
-            .detach_child::<Discard>(repository.clone(), root, Detach::At(parent, name_hash))
+            .detach_child::<Discard>(
+                repository.clone(),
+                root,
+                Detach::At(parent, name_hash),
+                discard_marks(),
+            )
             .await?
         {
             return Ok(None);

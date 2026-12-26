@@ -50,8 +50,15 @@ pub fn get_lore_args_impl(input: &DeriveInput) -> TokenStream {
 
         #validate_text
 
-        impl crate::args::InvokableLoreArgs for #name {
-            fn invoke_local(
+        impl #name {
+            /// The future of this arg type's handler, named by its `#[handler]` attribute.
+            ///
+            /// The handler's own future, not one awaiting it: a future that only forwards to
+            /// another holds its arguments beside the future they moved into. A handler that only
+            /// calls one of the wrappers in `crate::call` returns that wrapper's future for the
+            /// same reason.
+            #[::lore_macro::test_pub]
+            pub(crate) fn invoke_local(
                 self,
                 globals: LoreGlobalArgs,
                 callback: LoreEventCallback,

@@ -521,7 +521,7 @@ async fn mark_level(
         .step_by(chunk)
         .map(|start| (start, (start + chunk).min(total)))
         .collect();
-    fan_out(state, context, level, ranges, found).await;
+    fan_out(state, context, level, ranges, found, mark_group::<Runs>).await;
 }
 
 /// What the groups of a fan-out find ([`fan_out`]): each task finds into a [`Self::Own`] of its
@@ -533,14 +533,6 @@ trait Found {
     /// What a group's task finds into.
     type Own: Default + Send + 'static;
 
-    /// Works `items`, one after another, into `own`.
-    fn work<'a>(
-        own: &'a mut Self::Own,
-        state: &'a Arc<State>,
-        context: &'a Arc<RepositoryContext>,
-        items: &'a [Self::Item],
-    ) -> impl Future<Output = ()> + Send + 'a;
-
     /// Takes in what a group's task found.
     fn merge(&mut self, own: Self::Own);
 
@@ -548,14 +540,56 @@ trait Found {
     fn fail_item(&mut self, item: &Self::Item);
 }
 
-/// Works `items` into `found`, each of `ranges` of them in a task of its own, as [`Found`] says.
-/// A task that dies without reporting fails every entry its range held.
+/// A function that works the items of a group of a fan-out, one after another, into what the
+/// group's task finds ([`fan_out`]). Each such function is a type of its own, so a task holds only
+/// the future of its own work, which this trait names and bounds `Send`.
+trait WorkGroup<'a, F: Found>: Copy + Send + 'static {
+    /// The future of [`Self::work`].
+    type Work: Future<Output = ()> + Send + 'a;
+
+    /// Works `items` into `own`.
+    fn work(
+        self,
+        state: &'a Arc<State>,
+        context: &'a Arc<RepositoryContext>,
+        items: &'a [F::Item],
+        own: &'a mut F::Own,
+    ) -> Self::Work;
+}
+
+impl<'a, F, W, R> WorkGroup<'a, F> for W
+where
+    F: Found,
+    F::Item: 'a,
+    W: Fn(&'a Arc<State>, &'a Arc<RepositoryContext>, &'a [F::Item], &'a mut F::Own) -> R
+        + Copy
+        + Send
+        + 'static,
+    R: Future<Output = ()> + Send + 'a,
+{
+    type Work = R;
+
+    fn work(
+        self,
+        state: &'a Arc<State>,
+        context: &'a Arc<RepositoryContext>,
+        items: &'a [F::Item],
+        own: &'a mut F::Own,
+    ) -> R {
+        self(state, context, items, own)
+    }
+}
+
+/// Works `items` into `found`, each of `ranges` of them in a task of its own, as [`Found`] says:
+/// `work` works the items of a range into a new [`Found::Own`]. A task that dies without reporting
+/// fails every entry its range held.
 async fn fan_out<F: Found>(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     items: Vec<F::Item>,
     ranges: Vec<(usize, usize)>,
     found: &mut F,
+    work: impl for<'a> WorkGroup<'a, F>,
 ) {
     let items = Arc::new(items);
     let mut tasks: JoinSet<(usize, F::Own)> = JoinSet::new();
@@ -567,7 +601,8 @@ async fn fan_out<F: Found>(
             tasks,
             subtask!(async move {
                 let mut own = F::Own::default();
-                F::work(&mut own, &state, &context, &items[start..end]).await;
+                work.work(&state, &context, &items[start..end], &mut own)
+                    .await;
                 (group, own)
             })
         );
@@ -593,15 +628,6 @@ impl Found for LevelFound<Applied> {
     type Item = Tracked;
     type Own = LevelFound<Runs>;
 
-    fn work<'a>(
-        own: &'a mut LevelFound<Runs>,
-        state: &'a Arc<State>,
-        context: &'a Arc<RepositoryContext>,
-        items: &'a [Tracked],
-    ) -> impl Future<Output = ()> + Send + 'a {
-        mark_group(state, context, items, own)
-    }
-
     fn merge(&mut self, mut own: LevelFound<Runs>) {
         self.tally.take_runs(own.tally);
         take_all(&mut self.next, &mut own.next);
@@ -616,15 +642,6 @@ impl Found for LevelFound<Applied> {
 impl Found for Applied {
     type Item = AddedRoot;
     type Own = Runs;
-
-    fn work<'a>(
-        own: &'a mut Runs,
-        state: &'a Arc<State>,
-        context: &'a Arc<RepositoryContext>,
-        items: &'a [AddedRoot],
-    ) -> impl Future<Output = ()> + Send + 'a {
-        detach_group(state, context, items, own)
-    }
 
     fn merge(&mut self, own: Runs) {
         self.take_runs(own);
@@ -803,7 +820,15 @@ async fn detach_added(
         .chunks(per_task)
         .map(|batch| (batch[0].0, batch[batch.len() - 1].1))
         .collect();
-    fan_out(state, context, added, batches, applied).await;
+    fan_out(
+        state,
+        context,
+        added,
+        batches,
+        applied,
+        detach_group::<Runs>,
+    )
+    .await;
 }
 
 /// Detaches `roots` one after another onto the State's pending queue, counting each root's

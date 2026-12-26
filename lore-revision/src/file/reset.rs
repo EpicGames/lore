@@ -29,9 +29,7 @@ use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::DirectoryListing;
 use crate::fs::filesystem_provider::FsError;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::create_empty_directory;
 use crate::fs::filesystem_provider::with_read_operation;
@@ -3123,8 +3121,8 @@ impl DirectorySpellings {
 
 /// [`ListedSpellings::claim`] of the child of a directory whose provider answers per name, where
 /// it holds no entry spelled as the child: each spelling of the name its index holds
-/// ([`InstanceReadOperation::names_folding_to`]) is added to `listed`, of the kind the working tree
-/// holds it as, and the child claims among them. A cold path, boxed by its caller.
+/// ([`InstanceReadOperationImpl::names_folding_to`]) is added to `listed`, of the kind the working
+/// tree holds it as, and the child claims among them. A cold path, boxed by its caller.
 #[allow(clippy::manual_async_fn)]
 fn claim_by_name<'a>(
     listed: &'a mut ListedSpellings,

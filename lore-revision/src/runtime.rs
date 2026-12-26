@@ -28,3 +28,41 @@ pub fn try_execution_context() -> Option<std::sync::Arc<ExecutionContext>> {
         Err(context) => context.downcast_ref::<WorkContext>()?.call().cloned(),
     }
 }
+
+/// `context`, or none where an execution context is current at the call.
+pub(crate) fn unless_current(
+    context: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+    context.filter(|_| LORE_CONTEXT.try_with(|_| ()).is_err())
+}
+
+/// Runs `work` under `context` unless one is current at the call ([`unless_current`]).
+///
+/// Not an `async fn`, which would hold `work` beside the scope that takes it: the future is the
+/// scope or `work` itself.
+#[cfg(target_os = "linux")]
+#[lore_macro::test_pub]
+pub(crate) fn scoped_in<F: std::future::Future>(
+    context: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    work: F,
+) -> impl std::future::Future<Output = F::Output> {
+    scope_or_run(unless_current(context), work)
+}
+
+/// Runs `work` under `context`, or as it is where `context` is none.
+///
+/// Not an `async fn`, which would hold `work` beside the scope that takes it: the future is the
+/// scope or `work` itself.
+pub(crate) fn scope_or_run<F: std::future::Future>(
+    context: Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    work: F,
+) -> impl std::future::Future<Output = F::Output> {
+    match context {
+        Some(context) => futures::future::Either::Left(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            context.clone(),
+            work,
+        )),
+        None => futures::future::Either::Right(work),
+    }
+}

@@ -17,6 +17,7 @@ use lore_revision::fs::prefetch::PrefetchHost;
 use lore_revision::fs::prefetch::PrefetchServed;
 use lore_revision::fs::prefetch::PrefetchTasks;
 use lore_revision::fs::prefetch::RECORDING_CONTENT_FETCHES;
+use lore_revision::fs::prefetch::ReadContext;
 use lore_revision::fs::prefetch::Resolved;
 use lore_revision::fs::prefetch::Unmounted;
 use lore_revision::fs::prefetch::UnmountedPrefetch;
@@ -842,7 +843,7 @@ async fn a_linked_file_is_fetched_by_the_task_that_fetches_the_revisions_own() {
             files: files.clone(),
         };
 
-        let warmed = prefetch::run(&host, plan, watch)
+        let warmed = prefetch::run(&host, plan, watch, UnmountedPrefetch::resolve_recorded)
             .await
             .expect("the warm-up ran to its end");
         let mut reported = Vec::new();
@@ -1190,10 +1191,13 @@ impl PrefetchHost for Interrupted {
         self.served.clone()
     }
 
-    fn prefetch_scoped<F: Future + Send>(&self, work: F) -> impl Future<Output = F::Output> + Send {
-        work
+    fn read_context(&self) -> ReadContext<'_> {
+        ReadContext::WhereNone(None)
     }
+}
 
+impl Interrupted {
+    /// Resolves no path: stops the warm-up's tasks, as an unmount does.
     async fn resolve_recorded(&self, _: &Unmounted, _: &RecordedPath) -> Resolved {
         self.tasks.stop();
         std::future::pending().await
@@ -1213,7 +1217,13 @@ async fn a_warm_up_that_an_unmount_stops_ends_its_prefetch_as_cancelled() {
         let tally = Arc::new(Tally::default());
         let failures = Failures::start(tally.clone());
 
-        let unmounted = command::warm(&host, files_recorded(&["b.txt"]), &failures).await;
+        let unmounted = command::warm(
+            &host,
+            files_recorded(&["b.txt"]),
+            &failures,
+            Interrupted::resolve_recorded,
+        )
+        .await;
         failures.finish().await.expect("every failure was reported");
 
         assert!(unmounted.is_err_and(|error| error.is_cancelled()));
@@ -1240,10 +1250,13 @@ impl PrefetchHost for Unanswered {
         self.served.clone()
     }
 
-    fn prefetch_scoped<F: Future + Send>(&self, work: F) -> impl Future<Output = F::Output> + Send {
-        work
+    fn read_context(&self) -> ReadContext<'_> {
+        ReadContext::WhereNone(None)
     }
+}
 
+impl Unanswered {
+    /// Resolves no path: says the lookup was asked, and never answers.
     async fn resolve_recorded(&self, _: &Unmounted, _: &RecordedPath) -> Resolved {
         self.asked.notify_one();
         std::future::pending().await
@@ -1269,7 +1282,12 @@ async fn a_warm_up_whose_caller_stops_waiting_stops() {
         };
 
         {
-            let mut waiting = Box::pin(prefetch::run(&host, files_recorded(&["b.txt"]), watch));
+            let mut waiting = Box::pin(prefetch::run(
+                &host,
+                files_recorded(&["b.txt"]),
+                watch,
+                Unanswered::resolve_recorded,
+            ));
             tokio::select! {
                 _ = &mut waiting => panic!("a warm-up whose lookup never answers ended"),
                 () = host.asked.notified() => {}
@@ -1295,9 +1313,14 @@ async fn files_that_fail_for_one_cause_are_counted_and_end_the_prefetch_with_it(
         let tally = Arc::new(Tally::default());
         let failures = Failures::start(tally.clone());
 
-        let warmed = command::warm(&host, files_recorded(&["dir/a.txt", "b.txt"]), &failures)
-            .await
-            .expect("the warm-up ran to its end");
+        let warmed = command::warm(
+            &host,
+            files_recorded(&["dir/a.txt", "b.txt"]),
+            &failures,
+            UnmountedPrefetch::resolve_recorded,
+        )
+        .await
+        .expect("the warm-up ran to its end");
         failures.finish().await.expect("every failure was reported");
 
         assert_eq!(warmed.recording.failed, 2);
@@ -1336,7 +1359,7 @@ async fn each_part_of_a_warm_up_that_fails_is_counted() {
             }),
         };
 
-        let warmed = command::warm(&host, plan, &failures)
+        let warmed = command::warm(&host, plan, &failures, UnmountedPrefetch::resolve_recorded)
             .await
             .expect("the warm-up ran to its end");
         failures.finish().await.expect("every failure was reported");
@@ -1522,9 +1545,14 @@ async fn recorded_paths_below_a_link_that_cannot_be_loaded_are_reported_as_the_l
         let host = Arc::new(UnmountedPrefetch(Unmounted::new(repository, state)));
         let failures = Failures::start(tally.clone());
         let recorded = files_recorded(&["vendor/lib/a.txt", "vendor/lib/src/b.txt"]);
-        command::warm(&host, recorded, &failures)
-            .await
-            .expect("the warm-up ran to its end");
+        command::warm(
+            &host,
+            recorded,
+            &failures,
+            UnmountedPrefetch::resolve_recorded,
+        )
+        .await
+        .expect("the warm-up ran to its end");
         failures.finish().await.expect("every failure was reported");
     })
     .await;
@@ -1593,14 +1621,22 @@ async fn a_recording_of_more_files_than_fetch_at_once_fetches_them_a_cap_at_a_ti
         let paths: Vec<&str> = names.iter().map(String::as_str).collect();
 
         let (warmed, held) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            tokio::join!(prefetch::run(&host, files_recorded(&paths), watch), async {
-                until(|| remote.in_flight() >= RECORDING_CONTENT_FETCHES).await;
-                // Long enough for a fetch past the cap to reach the remote, were one started.
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-                let held = remote.in_flight();
-                answered.add_permits(FILES);
-                held
-            })
+            tokio::join!(
+                prefetch::run(
+                    &host,
+                    files_recorded(&paths),
+                    watch,
+                    UnmountedPrefetch::resolve_recorded
+                ),
+                async {
+                    until(|| remote.in_flight() >= RECORDING_CONTENT_FETCHES).await;
+                    // Long enough for a fetch past the cap to reach the remote, were one started.
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    let held = remote.in_flight();
+                    answered.add_permits(FILES);
+                    held
+                }
+            )
         })
         .await
         .expect("the remote comes to hold the cap's worth of gets, and every fetch ends");

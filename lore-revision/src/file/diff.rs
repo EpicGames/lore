@@ -16,7 +16,6 @@ use crate::change::NodeChangeState;
 use crate::diff;
 use crate::errors::*;
 use crate::event;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;

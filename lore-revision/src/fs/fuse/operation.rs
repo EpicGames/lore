@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! `InstanceReadOperation` and `InstanceWriteOperation` for a FUSE-mounted instance. Every query is
+//! The operations that read and write a FUSE-mounted instance. Every query is
 //! answered from the filesystem State, or for a local-content node from its host file under
 //! `write/`, never through the kernel. A diff against the working tree is a diff of that State. A
 //! write runs the provider's own request handlers, as the same request through the kernel would,
@@ -38,8 +38,6 @@ use crate::fs::filesystem_provider::DirectoryListing;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FsError;
-use crate::fs::filesystem_provider::InstanceReadOperation;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::filesystem_provider::StaticDispatchDirectoryListing;
 use crate::fs::fuse::FuseProviderError;
@@ -119,7 +117,7 @@ pub struct FuseOperation {
     /// from the store as it ends ([`Self::serve_unchanged`]).
     serving: std::sync::OnceLock<(Arc<Served>, Arc<RepositoryContext>)>,
     /// The local files comparisons found holding the content compared, each with its address,
-    /// recorded as [`InstanceReadOperation::content_source`] records a file it serves.
+    /// recorded as [`InstanceReadOperationImpl::content_source`] records a file it serves.
     matched: parking_lot::Mutex<Vec<(ServedFile, Address)>>,
     /// The clock of the filesystem holding `write/`, read once, before the operation first
     /// compares a local file, [`UNREAD`] until then ([`Self::compared_floor`]).
@@ -1354,7 +1352,8 @@ impl FuseOperation {
 
     /// The names the directory at `path` holds.
     async fn child_names(&self, path: &RelativePath) -> Result<Vec<String>, Errno> {
-        let mut listing = InstanceReadOperation::read_directory(self, path)
+        let mut listing = self
+            .read_directory(path)
             .await
             .map_err(|_error| Errno::EIO)?;
         let mut names = Vec::new();
@@ -1453,7 +1452,7 @@ impl FuseOperation {
                 lore_error!("{path} has local changes the link placed there replaces");
                 return Err(LocalModifications.into());
             }
-            InstanceWriteOperation::remove_recursive(self, &replaced).await?;
+            self.remove_recursive(&replaced).await?;
         }
         self.place_at(path, hold::Placing::Link(link), ACTION).await
     }
@@ -1550,8 +1549,8 @@ fn io_errno(error: &std::io::Error) -> Errno {
 }
 
 impl FuseOperation {
-    /// What the file at `path` is, as [`InstanceReadOperation::file_info`] reports it; nothing there
-    /// where `as_spelled` asks for `path`'s spelling and the State spells it otherwise.
+    /// What the file at `path` is, as [`InstanceReadOperationImpl::file_info`] reports it; nothing
+    /// there where `as_spelled` asks for `path`'s spelling and the State spells it otherwise.
     async fn info_at(&self, path: &RelativePath, as_spelled: bool) -> Result<FileInfo, FsError> {
         if path.is_empty() {
             return Ok(FileInfo::Directory);
@@ -1585,7 +1584,7 @@ impl FuseOperation {
     }
 }
 
-impl InstanceReadOperation for FuseOperation {
+impl FuseOperation {
     /// Diffs the filesystem State at `diff.filesystem_path` against `diff.from` by address,
     /// descending only where either side is dirty, and marks `diff.from` only as the intent asks.
     /// The State is read under the filter of `diff.from`'s repository, the command's, as an
@@ -1595,7 +1594,7 @@ impl InstanceReadOperation for FuseOperation {
     /// local files its comparisons found holding the mounted revision's content
     /// ([`FuseOperation::serve_unchanged`]). Nothing at or below a link is reported, as no write
     /// changes a link: not a diff of a linked repository, nor one at a path through a link.
-    fn changes_from_filesystem_to_state(
+    pub fn changes_from_filesystem_to_state(
         &self,
         diff: FilesystemDiffContext,
     ) -> ChangeStream<FilesystemDiffStats> {
@@ -1663,7 +1662,9 @@ impl InstanceReadOperation for FuseOperation {
         })
     }
 
-    fn file_info(
+    /// This provider's
+    /// [`file_info`](crate::fs::filesystem_provider::InstanceReadOperationImpl::file_info).
+    pub fn file_info(
         &self,
         path: &RelativePath,
     ) -> impl Future<Output = Result<FileInfo, FsError>> + Send {
@@ -1671,23 +1672,27 @@ impl InstanceReadOperation for FuseOperation {
     }
 
     /// The served State's index answers a path in any case, so the spelling it holds is compared.
-    fn file_info_as_spelled(
+    pub fn file_info_as_spelled(
         &self,
         path: &RelativePath,
     ) -> impl Future<Output = Result<FileInfo, FsError>> + Send {
         self.info_at(path, true)
     }
 
-    async fn untracked_file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
+    /// This provider's
+    /// [`untracked_file_info`](crate::fs::filesystem_provider::InstanceReadOperationImpl::untracked_file_info).
+    pub async fn untracked_file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
         Ok(self.local_info(path).await?.unwrap_or(FileInfo::NotExist))
     }
 
     /// [`CaseLookup::PerName`]: the served State's index answers for a name.
-    fn case_lookup(&self) -> CaseLookup {
+    pub fn case_lookup(&self) -> CaseLookup {
         CaseLookup::PerName
     }
 
-    async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
+    /// This provider's
+    /// [`holds_name_exactly`](crate::fs::filesystem_provider::InstanceReadOperationImpl::holds_name_exactly).
+    pub async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
         if path.is_empty() {
             return Some(true);
         }
@@ -1701,7 +1706,9 @@ impl InstanceReadOperation for FuseOperation {
         Some(child.is_some_and(|child| child.spelled.as_slice() == name.as_bytes()))
     }
 
-    async fn names_folding_to(
+    /// This provider's
+    /// [`names_folding_to`](crate::fs::filesystem_provider::InstanceReadOperationImpl::names_folding_to).
+    pub async fn names_folding_to(
         &self,
         path: &RelativePath,
         name: &str,
@@ -1719,7 +1726,9 @@ impl InstanceReadOperation for FuseOperation {
             .collect())
     }
 
-    async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
+    /// This provider's
+    /// [`read_directory`](crate::fs::filesystem_provider::InstanceReadOperationImpl::read_directory).
+    pub async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
         let served = self.filesystem.served();
         let Some((listing, host)) = self.directory(&served, path, &Listing::is_current).await?
         else {
@@ -1765,7 +1774,10 @@ impl InstanceReadOperation for FuseOperation {
 
     /// Records the file served (`ServedContent`), its inode's incarnation and write generation
     /// read before the file is resolved, so a write that lands after the read moves them.
-    async fn content_source(&self, path: &RelativePath) -> Result<ContentSource<'static>, FsError> {
+    pub async fn content_source(
+        &self,
+        path: &RelativePath,
+    ) -> Result<ContentSource<'static>, FsError> {
         self.filesystem
             .write_step_allowed(WriteStep::ContentServing);
         self.reading
@@ -1795,7 +1807,7 @@ impl InstanceReadOperation for FuseOperation {
     /// before the file was located and `mtime`, the time the caller read for its host file before
     /// asking, where it read one older than the operation's clock ([`Self::compared_floor`]): a
     /// write after the read carries no older time.
-    async fn file_holds_content(
+    pub async fn file_holds_content(
         &self,
         repository: Arc<RepositoryContext>,
         path: &RelativePath,
@@ -1853,7 +1865,7 @@ impl InstanceReadOperation for FuseOperation {
 
     /// Both name the same entry of the served tree, which finds a child by any spelling of its
     /// name: their paths as the State spells them are one.
-    async fn names_one_entry(
+    pub async fn names_one_entry(
         &self,
         from: &RelativePath,
         to: &RelativePath,
@@ -1868,7 +1880,9 @@ impl InstanceReadOperation for FuseOperation {
         ))
     }
 
-    async fn infer_is_diffable(&self, path: &RelativePath) -> Result<bool, FsError> {
+    /// This provider's
+    /// [`infer_is_diffable`](crate::fs::filesystem_provider::InstanceReadOperationImpl::infer_is_diffable).
+    pub async fn infer_is_diffable(&self, path: &RelativePath) -> Result<bool, FsError> {
         // Boxing keeps the 4 KiB buffer in one allocation, not in every caller's future.
         Box::pin(async {
             let entry = match self.file_source(path).await? {
@@ -1903,8 +1917,14 @@ impl InstanceReadOperation for FuseOperation {
     }
 }
 
-impl InstanceWriteOperation for FuseOperation {
-    async fn make_executable(&self, path: &RelativePath, executable: bool) -> Result<(), FsError> {
+impl FuseOperation {
+    /// This provider's
+    /// [`make_executable`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::make_executable).
+    pub async fn make_executable(
+        &self,
+        path: &RelativePath,
+        executable: bool,
+    ) -> Result<(), FsError> {
         const ACTION: &str = "making a file executable";
         self.writable(ACTION)?;
         let mut looked = Looked::new(&self.filesystem);
@@ -1935,7 +1955,9 @@ impl InstanceWriteOperation for FuseOperation {
         written(done, ACTION, path)
     }
 
-    async fn create_dir_all(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`create_dir_all`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::create_dir_all).
+    pub async fn create_dir_all(&self, path: &RelativePath) -> Result<(), FsError> {
         const ACTION: &str = "creating a directory";
         self.writable(ACTION)?;
         let mut looked = Looked::new(&self.filesystem);
@@ -1945,7 +1967,9 @@ impl InstanceWriteOperation for FuseOperation {
         written(made.map(|_| ()), ACTION, path)
     }
 
-    async fn write_file(&self, path: &RelativePath, contents: Bytes) -> Result<(), FsError> {
+    /// This provider's
+    /// [`write_file`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::write_file).
+    pub async fn write_file(&self, path: &RelativePath, contents: Bytes) -> Result<(), FsError> {
         const ACTION: &str = "writing a file";
         self.writable(ACTION)?;
         let mut changed = self.changes();
@@ -1956,7 +1980,9 @@ impl InstanceWriteOperation for FuseOperation {
         written(wrote, ACTION, path)
     }
 
-    async fn rename(&self, from: &RelativePath, to: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`rename`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::rename).
+    pub async fn rename(&self, from: &RelativePath, to: &RelativePath) -> Result<(), FsError> {
         const ACTION: &str = "renaming";
         self.writable(ACTION)?;
         let mut changed = self.changes();
@@ -1965,7 +1991,9 @@ impl InstanceWriteOperation for FuseOperation {
         written(renamed, ACTION, from)
     }
 
-    async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`remove`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::remove).
+    pub async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
         const ACTION: &str = "removing";
         self.writable(ACTION)?;
         let mut changed = self.changes();
@@ -1974,7 +2002,9 @@ impl InstanceWriteOperation for FuseOperation {
         written(removed, ACTION, path)
     }
 
-    async fn remove_empty_directory(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`remove_empty_directory`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::remove_empty_directory).
+    pub async fn remove_empty_directory(&self, path: &RelativePath) -> Result<(), FsError> {
         const ACTION: &str = "removing a directory";
         self.writable(ACTION)?;
         let mut changed = self.changes();
@@ -1989,7 +2019,9 @@ impl InstanceWriteOperation for FuseOperation {
         written(removed, ACTION, path)
     }
 
-    async fn remove_recursive(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`remove_recursive`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::remove_recursive).
+    pub async fn remove_recursive(&self, path: &RelativePath) -> Result<(), FsError> {
         const ACTION: &str = "removing";
         self.writable(ACTION)?;
         let mut changed = self.changes();
@@ -1998,7 +2030,9 @@ impl InstanceWriteOperation for FuseOperation {
         written(removed, ACTION, path)
     }
 
-    async fn write_node(
+    /// This provider's
+    /// [`write_node`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::write_node).
+    pub async fn write_node(
         &self,
         repository: Arc<RepositoryContext>,
         node: &Node,
@@ -2033,11 +2067,13 @@ impl InstanceWriteOperation for FuseOperation {
         changed.send().await;
         match wrote? {
             Some(mtime) => Ok(FileInfo::from_node_and_mtime(node, mtime)),
-            None => InstanceReadOperation::file_info(self, path).await,
+            None => self.file_info(path).await,
         }
     }
 
-    async fn set_file_to_immutable_store_contents(
+    /// This provider's
+    /// [`set_file_to_immutable_store_contents`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::set_file_to_immutable_store_contents).
+    pub async fn set_file_to_immutable_store_contents(
         &self,
         repository: Arc<RepositoryContext>,
         address: Address,
@@ -2061,7 +2097,9 @@ impl InstanceWriteOperation for FuseOperation {
         wrote
     }
 
-    async fn copy_file(
+    /// This provider's
+    /// [`copy_file`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::copy_file).
+    pub async fn copy_file(
         &self,
         source_path: &RelativePath,
         destination_path: &RelativePath,
@@ -2111,7 +2149,9 @@ impl InstanceWriteOperation for FuseOperation {
         copied
     }
 
-    fn stored(&self, path: &RelativePath, address: Address, size: u64, mode: u16, mtime: u64) {
+    /// This provider's
+    /// [`stored`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::stored).
+    pub fn stored(&self, path: &RelativePath, address: Address, size: u64, mode: u16, mtime: u64) {
         self.served.store(
             path,
             StoredContent {
@@ -2123,7 +2163,9 @@ impl InstanceWriteOperation for FuseOperation {
         );
     }
 
-    async fn committed(
+    /// This provider's
+    /// [`committed`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::committed).
+    pub async fn committed(
         &self,
         repository: Arc<RepositoryContext>,
         committed: Arc<State>,

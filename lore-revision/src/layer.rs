@@ -16,8 +16,6 @@ use crate::errors::*;
 use crate::event;
 use crate::find;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
-use crate::fs::filesystem_provider::InstanceReadOperation;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreString;

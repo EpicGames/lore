@@ -74,6 +74,17 @@ repos:
         files: ^(lore/(Cargo\.toml|tests/(unit|support)/)|scripts/unit-test-roots/)
         pass_filenames: false
 
+      # One impl of a crate's own trait that implements a method returning `impl Trait`, an
+      # `async fn` among them, has rustc 1.100 borrow-check every async fn of the crate on one
+      # thread before its parallel borrow check (async-futures.md, section 1). The check reads
+      # source tokens in every cfg branch, and the procedural macros' sources; it compiles nothing.
+      - id: local-trait-futures
+        name: no impl of a local trait implements a method returning impl Trait
+        language: system
+        entry: python3 scripts/check-local-trait-futures.py lore-revision lore
+        files: ^(lore-revision/(src/|Cargo\.toml$)|lore/(src/|Cargo\.toml$)|lore-macro/src/|lore-error-set-macro/src/|scripts/check-local-trait-futures\.py$)
+        pass_filenames: false
+
   - repo: https://github.com/EmbarkStudios/cargo-deny
     rev: 0.19.0
     hooks:

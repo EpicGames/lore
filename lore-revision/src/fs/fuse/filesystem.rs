@@ -20,8 +20,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use dashmap::DashMap;
 use dashmap::DashSet;
-use futures::future::Either;
-use lore_base::runtime::LORE_CONTEXT;
 use lore_base::text::fold_eq;
 use lore_base::types::Address;
 use lore_base::types::Hash;
@@ -1669,10 +1667,15 @@ impl FuseFilesystem {
         self.context.clone()
     }
 
+    /// The execution context captured at construction.
+    pub(crate) fn captured_context(&self) -> Option<&Arc<dyn Any + Send + Sync>> {
+        self.context.as_ref()
+    }
+
     /// Runs `work` under the captured execution context unless one is current at the call
-    /// ([`scoped_in`]).
+    /// ([`scoped_in`](crate::runtime::scoped_in)).
     pub(crate) fn scoped<F: Future>(&self, work: F) -> impl Future<Output = F::Output> {
-        scoped_in(self.context.as_ref(), work)
+        crate::runtime::scoped_in(self.context.as_ref(), work)
     }
 
     /// The view's verdict on `path` below a directory with view state `parent` under
@@ -4496,23 +4499,6 @@ fn identity_refresh(
             true
         }
         InodeKind::Dir { .. } | InodeKind::Symlink => !holds(),
-    }
-}
-
-/// Runs `work` under `context` unless one is current at the call.
-///
-/// Not an `async fn`, which would hold `work` beside the scope that takes it: the future is the
-/// scope or `work` itself.
-#[lore_macro::test_pub]
-pub(crate) fn scoped_in<F: Future>(
-    context: Option<&Arc<dyn Any + Send + Sync>>,
-    work: F,
-) -> impl Future<Output = F::Output> {
-    match context {
-        Some(context) if LORE_CONTEXT.try_with(|_| ()).is_err() => Either::Left(
-            lore_base::task_local::scope(&LORE_CONTEXT, context.clone(), work),
-        ),
-        _ => Either::Right(work),
     }
 }
 

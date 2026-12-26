@@ -34,8 +34,6 @@ use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
-use crate::fs::filesystem_provider::InstanceReadOperation;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use crate::fs::hold;
@@ -355,8 +353,8 @@ pub struct SwfsOperation {
     /// remove, dropped in one thaw entry, or a tree the new revision no longer holds. What SWFS
     /// holds of the user's below them is deleted once the thaw has dropped the rest.
     removed_subtrees: parking_lot::Mutex<Vec<RelativePath>>,
-    /// Paths [`InstanceWriteOperation::remove`] removed as intents, each alone and not with what
-    /// lies below it, as it would have removed them from disk.
+    /// Paths [`InstanceWriteOperationImpl::remove`] removed as intents, each alone and not with
+    /// what lies below it, as it would have removed them from disk.
     removed_singly: DashSet<RelativePathKey>,
     /// The paths a hold noted a change of the revision at ([`Self::hold_state`]). The thaw
     /// describes each as the revision the instance stores holds it, and nothing of one is ever
@@ -754,23 +752,25 @@ struct RecordedContent<'a> {
 }
 
 impl hold::LocalContent for RecordedContent<'_> {
-    async fn holds_content(
-        &self,
-        path: &RelativePath,
+    fn holds_content<'a>(
+        &'a self,
+        path: &'a RelativePath,
         address: Address,
         size: u64,
-        established: &lore_storage::ContentHashes,
-    ) -> Result<bool, FsError> {
-        // A file below a link or layer is compared in the store of the repository serving it.
-        let repository = match self.operation.served_at_begin.resolve(path).await {
-            Ok(Some(Served::Node { repository, .. })) => repository,
-            _ => self.repository.clone(),
-        };
-        let compared = self
-            .operation
-            .file_holds_content(repository, path, 0, address, size, established)
-            .await?;
-        Ok(matches!(compared, NodeComparison::Matches))
+        established: &'a lore_storage::ContentHashes,
+    ) -> crate::BoxFuture<'a, Result<bool, FsError>> {
+        Box::pin(async move {
+            // A file below a link or layer is compared in the store of the repository serving it.
+            let repository = match self.operation.served_at_begin.resolve(path).await {
+                Ok(Some(Served::Node { repository, .. })) => repository,
+                _ => self.repository.clone(),
+            };
+            let compared = self
+                .operation
+                .file_holds_content(repository, path, 0, address, size, established)
+                .await?;
+            Ok(matches!(compared, NodeComparison::Matches))
+        })
     }
 }
 
@@ -1041,10 +1041,10 @@ impl SwfsOperation {
 
     /// Whether the operation reads nothing below `path`: a file, or a directory it has emptied.
     async fn holds_nothing_below(&self, path: &RelativePath) -> Result<bool, FsError> {
-        if !InstanceReadOperation::file_info(self, path).await?.is_dir() {
+        if !self.file_info(path).await?.is_dir() {
             return Ok(true);
         }
-        let mut listing = InstanceReadOperation::read_directory(self, path).await?;
+        let mut listing = self.read_directory(path).await?;
         Ok(listing.next().await.is_none())
     }
 
@@ -1237,7 +1237,7 @@ impl SwfsOperation {
         from: &RelativePath,
     ) -> Result<Vec<(String, Carried)>, FsError> {
         let mut carried = Vec::new();
-        if !InstanceReadOperation::file_info(self, from).await?.is_dir() {
+        if !self.file_info(from).await?.is_dir() {
             return Ok(carried);
         }
         let below = |path: &RelativePath| path.as_str()[from.as_str().len() + 1..].to_owned();
@@ -1478,9 +1478,9 @@ impl SwfsOperation {
         written_to_disk
     }
 
-    /// Removes `path` as [`InstanceWriteOperation::remove`] does. If `held_and_emptied` is set, the
-    /// caller has found that the revision holds `path` with nothing left below it. Otherwise, this
-    /// method checks.
+    /// Removes `path` as [`InstanceWriteOperationImpl::remove`] does. If `held_and_emptied` is set,
+    /// the caller has found that the revision holds `path` with nothing left below it. Otherwise,
+    /// this method checks.
     async fn remove_found(
         &self,
         path: &RelativePath,
@@ -2877,8 +2877,10 @@ impl SwfsOperation {
     }
 }
 
-impl InstanceReadOperation for SwfsOperation {
-    async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
+impl SwfsOperation {
+    /// This provider's
+    /// [`file_info`](crate::fs::filesystem_provider::InstanceReadOperationImpl::file_info).
+    pub async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
         if let Some((_, node)) = self.written_node(path) {
             return Ok(FileInfo::from_node_and_mtime(&node, 0));
         }
@@ -2928,7 +2930,7 @@ impl InstanceReadOperation for SwfsOperation {
     /// Compares whole links to tell whether both paths name the same node in the served State.
     /// The State finds a child by any spelling of its name. A path with no node in the State names
     /// nothing. Before the mount serves a State, every path names nothing.
-    async fn names_one_entry(
+    pub async fn names_one_entry(
         &self,
         from: &RelativePath,
         to: &RelativePath,
@@ -2958,7 +2960,9 @@ impl InstanceReadOperation for SwfsOperation {
         Ok(Some(node_at(to).await? == Some(from)))
     }
 
-    fn changes_from_filesystem_to_state(
+    /// This provider's
+    /// [`changes_from_filesystem_to_state`](crate::fs::filesystem_provider::InstanceReadOperationImpl::changes_from_filesystem_to_state).
+    pub fn changes_from_filesystem_to_state(
         &self,
         diff: FilesystemDiffContext,
     ) -> ChangeStream<FilesystemDiffStats> {
@@ -2975,7 +2979,7 @@ impl InstanceReadOperation for SwfsOperation {
     /// `.lore`, is one SWFS holds of its own. SWFS froze it with its other changes, including
     /// ignored files, so this method answers for it from the snapshot rather than the mount. The
     /// snapshot does not yet contain what this operation wrote.
-    async fn untracked_file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
+    pub async fn untracked_file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
         if self.wrote_to_disk(path) || !self.view.snapshot_captured() {
             return self.on_mount(|| self.os.file_info(path)).await;
         }
@@ -2989,10 +2993,12 @@ impl InstanceReadOperation for SwfsOperation {
             return Ok(FileInfo::Directory);
         }
         // None of SWFS's own: whatever the served tree holds there, if anything.
-        InstanceReadOperation::file_info(self, path).await
+        self.file_info(path).await
     }
 
-    async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
+    /// This provider's
+    /// [`holds_name_exactly`](crate::fs::filesystem_provider::InstanceReadOperationImpl::holds_name_exactly).
+    pub async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
         if self.written_node(path).is_some() || self.creates_directory(path) {
             return Some(true);
         }
@@ -3012,7 +3018,9 @@ impl InstanceReadOperation for SwfsOperation {
         }
     }
 
-    async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
+    /// This provider's
+    /// [`read_directory`](crate::fs::filesystem_provider::InstanceReadOperationImpl::read_directory).
+    pub async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
         // `removed_by_intent`, with the removal reaching the directory kept for its entries.
         let reaches_directory = self.removal_reaches(path);
         if reaches_directory && !self.wrote_to_disk(path) && !self.writes_below(path) {
@@ -3065,7 +3073,9 @@ impl InstanceReadOperation for SwfsOperation {
         Ok(DirectoryListing::from_entries(entries))
     }
 
-    async fn content_source(
+    /// This provider's
+    /// [`content_source`](crate::fs::filesystem_provider::InstanceReadOperationImpl::content_source).
+    pub async fn content_source(
         &self,
         path: &RelativePath,
     ) -> Result<lore_storage::ContentSource<'static>, FsError> {
@@ -3085,7 +3095,9 @@ impl InstanceReadOperation for SwfsOperation {
         }
     }
 
-    async fn file_holds_content(
+    /// This provider's
+    /// [`file_holds_content`](crate::fs::filesystem_provider::InstanceReadOperationImpl::file_holds_content).
+    pub async fn file_holds_content(
         &self,
         repository: Arc<RepositoryContext>,
         path: &RelativePath,
@@ -3141,24 +3153,45 @@ impl InstanceReadOperation for SwfsOperation {
     }
 }
 
-impl InstanceWriteOperation for SwfsOperation {
-    fn stored(&self, path: &RelativePath, _address: Address, _size: u64, _mode: u16, _mtime: u64) {
+impl SwfsOperation {
+    /// This provider's
+    /// [`stored`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::stored).
+    pub fn stored(
+        &self,
+        path: &RelativePath,
+        _address: Address,
+        _size: u64,
+        _mode: u16,
+        _mtime: u64,
+    ) {
         self.committed_path(path);
     }
 
-    async fn make_executable(&self, path: &RelativePath, _executable: bool) -> Result<(), FsError> {
+    /// This provider's
+    /// [`make_executable`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::make_executable).
+    #[allow(clippy::unused_async)]
+    pub async fn make_executable(
+        &self,
+        path: &RelativePath,
+        _executable: bool,
+    ) -> Result<(), FsError> {
         self.record_written(path);
         Ok(())
     }
 
-    async fn create_dir_all(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`create_dir_all`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::create_dir_all).
+    #[allow(clippy::unused_async)]
+    pub async fn create_dir_all(&self, path: &RelativePath) -> Result<(), FsError> {
         self.refuse_a_directory_over_a_file(path)?;
         self.record_written(path);
         self.intend(path, Intent::Directory);
         Ok(())
     }
 
-    async fn write_file(&self, path: &RelativePath, contents: Bytes) -> Result<(), FsError> {
+    /// This provider's
+    /// [`write_file`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::write_file).
+    pub async fn write_file(&self, path: &RelativePath, contents: Bytes) -> Result<(), FsError> {
         // Bytes only this call holds, so they go to the mount, where SWFS keeps them, rather than
         // to the paths thaw describes from the repository's state, which would clear them.
         // Durable, so they reach SWFS within this operation: left in the OS file cache, they reach
@@ -3175,7 +3208,9 @@ impl InstanceWriteOperation for SwfsOperation {
         Ok(())
     }
 
-    async fn remove_recursive(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`remove_recursive`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::remove_recursive).
+    pub async fn remove_recursive(&self, path: &RelativePath) -> Result<(), FsError> {
         let written_to_disk = self.intend_removal(path);
         if written_to_disk.is_empty() {
             return Ok(());
@@ -3183,11 +3218,15 @@ impl InstanceWriteOperation for SwfsOperation {
         Box::pin(self.remove_on_mount(written_to_disk)).await
     }
 
-    fn remove(&self, path: &RelativePath) -> impl Future<Output = Result<(), FsError>> + Send {
+    /// This provider's
+    /// [`remove`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::remove).
+    pub fn remove(&self, path: &RelativePath) -> impl Future<Output = Result<(), FsError>> + Send {
         self.remove_found(path, false)
     }
 
-    async fn remove_empty_directory(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`remove_empty_directory`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::remove_empty_directory).
+    pub async fn remove_empty_directory(&self, path: &RelativePath) -> Result<(), FsError> {
         // The files below a directory the revision holds are removed when the operation finalizes, so
         // the mount still holds them now: the directory goes with them once the operation sees
         // nothing left in it, as `remove` takes one.
@@ -3201,7 +3240,9 @@ impl InstanceWriteOperation for SwfsOperation {
         Ok(())
     }
 
-    async fn rename(&self, from: &RelativePath, to: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`rename`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::rename).
+    pub async fn rename(&self, from: &RelativePath, to: &RelativePath) -> Result<(), FsError> {
         let tracked = self
             .served_at_begin
             .resolve(from)
@@ -3273,7 +3314,9 @@ impl InstanceWriteOperation for SwfsOperation {
         Ok(())
     }
 
-    async fn copy_file(
+    /// This provider's
+    /// [`copy_file`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::copy_file).
+    pub async fn copy_file(
         &self,
         source_path: &RelativePath,
         destination_path: &RelativePath,
@@ -3283,7 +3326,7 @@ impl InstanceWriteOperation for SwfsOperation {
         // a file it wrote from a store, which the mount does not hold until the operation
         // finalizes. Copied through the mount, a file SWFS has not fetched yet is fetched into its
         // cache to be read.
-        let source = InstanceReadOperation::content_source(self, source_path).await?;
+        let source = self.content_source(source_path).await?;
         // The copy is bytes only this call holds, so it goes to the mount, as `write_file` writes,
         // a window at a time, so a file of any size holds no more memory than one window.
         let (content, size) = source.open_once().await?;
@@ -3322,7 +3365,9 @@ impl InstanceWriteOperation for SwfsOperation {
         Ok(())
     }
 
-    async fn write_node(
+    /// This provider's
+    /// [`write_node`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::write_node).
+    pub async fn write_node(
         &self,
         repository: Arc<RepositoryContext>,
         node: &Node,
@@ -3348,7 +3393,9 @@ impl InstanceWriteOperation for SwfsOperation {
         Ok(FileInfo::from_node_and_mtime(node, 0))
     }
 
-    async fn set_file_to_immutable_store_contents(
+    /// This provider's
+    /// [`set_file_to_immutable_store_contents`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::set_file_to_immutable_store_contents).
+    pub async fn set_file_to_immutable_store_contents(
         &self,
         repository: Arc<RepositoryContext>,
         address: Address,

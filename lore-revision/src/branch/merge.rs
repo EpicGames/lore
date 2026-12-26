@@ -35,7 +35,6 @@ use crate::event;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::find;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;

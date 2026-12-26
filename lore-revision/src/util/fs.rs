@@ -17,7 +17,6 @@ use super::path::RelativePathBuf;
 use super::path::path_depth;
 use crate::MAX_CONCURRENT_TREE_TASKS;
 use crate::fs::filesystem_provider::FileInfo;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::lore_debug;
 use crate::lore_trace;

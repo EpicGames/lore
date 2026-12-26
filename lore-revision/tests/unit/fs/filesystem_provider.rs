@@ -21,9 +21,6 @@ use lore_revision::fs::filesystem_provider::FilesystemDiffTree;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::HoldOptions;
-use lore_revision::fs::filesystem_provider::InstanceReadOperation;
-use lore_revision::fs::filesystem_provider::InstanceReadOperationImpl;
-use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 #[cfg(debug_assertions)]
@@ -247,20 +244,6 @@ fn a_write_required_forwarded_into_fs_error_keeps_its_kind() {
         "{forwarded:?}"
     );
 }
-
-/// If [`InstanceReadOperationImpl`] implements [`InstanceWriteOperation`], both `Probe`
-/// implementations apply to it. That gives `Probe<_>` two candidate types for its parameter,
-/// so the build fails with E0283, type annotations needed. Otherwise, only the first
-/// implementation applies, and the parameter is `()`.
-const _: () = {
-    trait Probe<Which> {
-        fn probe() {}
-    }
-    impl<T: ?Sized> Probe<()> for T {}
-    struct Writes;
-    impl<T: ?Sized + InstanceWriteOperation> Probe<Writes> for T {}
-    let _ = <InstanceReadOperationImpl as Probe<_>>::probe;
-};
 
 /// A context that holds no write token is handed a read operation.
 #[tokio::test]

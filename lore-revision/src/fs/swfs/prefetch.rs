@@ -9,6 +9,7 @@ use crate::fs::prefetch;
 use crate::fs::prefetch::PrefetchHost;
 use crate::fs::prefetch::PrefetchServed;
 use crate::fs::prefetch::PrefetchTasks;
+use crate::fs::prefetch::ReadContext;
 use crate::fs::prefetch::Resolved;
 use crate::fs::swfs::api_interface::SwfsInterface;
 use crate::fs::swfs::filesystem::cache_contents;
@@ -72,15 +73,21 @@ impl PrefetchHost for SwfsPrefetch {
         self.served.clone()
     }
 
-    fn prefetch_scoped<F: Future + Send>(&self, work: F) -> impl Future<Output = F::Output> + Send {
-        self.served.mount.resources().run_with_context(work)
+    fn read_context(&self) -> ReadContext<'_> {
+        ReadContext::Replacing(self.served.mount.resources().context())
     }
+}
 
+impl SwfsPrefetch {
     /// Resolves the path as the mount's callbacks do, across links and layers, leaving out what
     /// the view excludes and what the working tree leaves absent. A recorded directory is listed,
     /// as `fill_dir_begin` lists it. A file a link or layer serves is fetched here, through the
     /// repository that serves it, as the task fetches through the parent's alone.
-    async fn resolve_recorded(&self, served: &ServedRevision, recorded: &RecordedPath) -> Resolved {
+    pub async fn resolve_recorded(
+        &self,
+        served: &ServedRevision,
+        recorded: &RecordedPath,
+    ) -> Resolved {
         let resources = served.mount.resources();
         let path = &recorded.path;
         let at_path = match served.tree.resolve(path).await {
@@ -120,7 +127,9 @@ impl SwfsInterface {
     /// serves no revision starts none.
     pub fn start_prefetch(self: &Arc<Self>, plan: PrefetchPlan) {
         match self.prefetch_host() {
-            Some(host) => prefetch::start_in_background(&host, plan),
+            Some(host) => {
+                prefetch::start_in_background(&host, plan, SwfsPrefetch::resolve_recorded);
+            }
             None => lore_debug!("SWFS mount serves no revision to prefetch"),
         }
     }

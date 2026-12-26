@@ -179,6 +179,29 @@ impl Reserve for Interleaved<'_> {
     }
 }
 
+/// A store behind the trait, whose every call is a boxed future.
+impl Reserve for dyn CausalLockStore + '_ {
+    fn reserve_one<'a>(
+        &'a self,
+        transaction: TransactionId,
+        holder: BranchId,
+        owner: &'a Arc<str>,
+        repository: RepositoryId,
+        scope: Context,
+        entry: &'a Reservation,
+    ) -> impl Future<Output = Result<Chain, ReservationFailure>> + Send + 'a {
+        CausalLockStore::reserve_one(self, transaction, holder, owner, repository, scope, entry)
+    }
+
+    fn cancel<'a>(
+        &'a self,
+        transaction: TransactionId,
+        entries: &'a [(Hash, bool)],
+    ) -> impl Future<Output = Result<(), LockError>> + Send + 'a {
+        CausalLockStore::cancel(self, transaction, entries)
+    }
+}
+
 /// A store that delays every other transaction's reservation of `key` until `first`'s
 /// reservation of `key` returns, so those reservations reach the store after `first`'s. A
 /// reservation it delays for [`FIRST_TO_LIMIT`] fails the test.

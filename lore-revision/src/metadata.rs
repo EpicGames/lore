@@ -23,7 +23,6 @@ use lore_storage::ReadOptions;
 use zerocopy::IntoBytes;
 
 use crate::errors::*;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
 use crate::interface::LoreArray;

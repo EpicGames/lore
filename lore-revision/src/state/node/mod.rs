@@ -429,8 +429,8 @@ macro_rules! subtask {
 
 /// The tier a node operation's body runs in (the module docs' Tiers). Each tier has its own entry
 /// points, and a body shared between tiers is generic over the tier, so each compiles its own copy
-/// and none switches tier at runtime. The marks are the tier's own futures, so a body's future
-/// holds only the marks its tier makes.
+/// and none switches tier at runtime. The marks such a body makes are [`TierMarks`] its entry
+/// point passes.
 pub(in crate::state) trait Tier {
     /// Served: every chain change and dirtying requires a parent not flagged `Discarded` that is
     /// dirty and has no clear pending (the served chain rule).
@@ -440,41 +440,254 @@ pub(in crate::state) trait Tier {
     /// the pending queue: its log records the queueing (`Pend`).
     #[cfg(feature = "state-hooks")]
     const PENDS: bool = false;
+}
+
+/// The marks a node operation's body makes in its tier `T`: those of the served tier
+/// ([`served_marks`]), of the unserved tier ([`unserved_marks`]), or none, as the swap and discard
+/// tiers make ([`swap_marks`], [`discard_marks`]). Each tier's marks are functions of their own
+/// type, so a body holds only the futures of the marks its tier makes, and a tier that makes no
+/// mark awaits a future ready at once that holds nothing. The marks name their tier, so a body
+/// takes only the marks of the tier it runs in.
+pub(in crate::state) trait TierMarks<T: Tier>: Copy + Send + Sync {
+    /// The future of [`Self::served`].
+    type Served<'a>: Future<Output = Result<(), StateError>> + Send + 'a;
+
+    /// The future of [`Self::served_resident`].
+    type ServedResident<'a>: Future<Output = Result<bool, StateError>> + Send + 'a;
+
+    /// The future of [`Self::premark`].
+    type Premark<'a>: Future<Output = Result<(), StateError>> + Send + 'a;
 
     /// The served mark of directory `node`, held in `block` below `parent`, before a change
     /// below it that the served chain rule refused; nothing in the tiers without the rule.
-    fn served_mark<'a>(
-        _state: &'a State,
-        _repository: &'a Arc<RepositoryContext>,
-        _node: NodeID,
-        _below: (&Arc<NodeBlock>, NodeID),
-    ) -> impl Future<Output = Result<(), StateError>> + Send + 'a {
-        NoMark
-    }
+    fn served<'a>(
+        self,
+        state: &'a State,
+        repository: &'a Arc<RepositoryContext>,
+        node: NodeID,
+        below: (&'a Arc<NodeBlock>, NodeID),
+    ) -> Self::Served<'a>;
 
-    /// [`Self::served_mark`] reading only blocks in memory, for the resident attach: whether the
+    /// [`Self::served`] reading only blocks in memory, for the resident attach: whether the
     /// mark is made, `false` where it needs a block not in memory, which it does not read; made
     /// at once in the tiers without the rule.
-    fn served_mark_resident<'a>(
-        _state: &'a State,
-        _repository: &'a Arc<RepositoryContext>,
-        _node: NodeID,
-        _below: (&Arc<NodeBlock>, NodeID),
-    ) -> impl Future<Output = Result<bool, StateError>> + Send + 'a {
-        MarkMade
-    }
+    fn served_resident<'a>(
+        self,
+        state: &'a State,
+        repository: &'a Arc<RepositoryContext>,
+        node: NodeID,
+        below: (&'a Arc<NodeBlock>, NodeID),
+    ) -> Self::ServedResident<'a>;
 
     /// The mark of a chain change's parent before the change, ancestors included, as the
     /// unserved tier makes it; nothing in the served, swap and discard tiers: the served tier
     /// marks by the chain rule, the swap tier's changes from the target need only a parent not
     /// flagged `Discarded`, and the discard tier's parent is marked already.
     fn premark<'a>(
-        _state: &'a State,
-        _repository: &'a Arc<RepositoryContext>,
-        _node: NodeID,
-    ) -> impl Future<Output = Result<(), StateError>> + Send + 'a {
-        NoMark
+        self,
+        state: &'a State,
+        repository: &'a Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> Self::Premark<'a>;
+}
+
+/// A function that makes the mark of a directory below which a change is made, as
+/// [`TierMarks::served`] and [`TierMarks::served_resident`] describe, answering `A`.
+pub(in crate::state) trait MarkBelow<'a, A>: Copy + Send + Sync {
+    /// The future of [`Self::mark`].
+    type Mark: Future<Output = Result<A, StateError>> + Send + 'a;
+
+    /// Marks directory `node`, held in `block` below `parent`.
+    fn mark(
+        self,
+        state: &'a State,
+        repository: &'a Arc<RepositoryContext>,
+        node: NodeID,
+        below: (&'a Arc<NodeBlock>, NodeID),
+    ) -> Self::Mark;
+}
+
+impl<'a, A, F, R> MarkBelow<'a, A> for F
+where
+    F: Fn(&'a State, &'a Arc<RepositoryContext>, NodeID, (&'a Arc<NodeBlock>, NodeID)) -> R
+        + Copy
+        + Send
+        + Sync,
+    R: Future<Output = Result<A, StateError>> + Send + 'a,
+{
+    type Mark = R;
+
+    fn mark(
+        self,
+        state: &'a State,
+        repository: &'a Arc<RepositoryContext>,
+        node: NodeID,
+        below: (&'a Arc<NodeBlock>, NodeID),
+    ) -> R {
+        self(state, repository, node, below)
     }
+}
+
+/// A function that makes the mark of a chain change's parent, as [`TierMarks::premark`]
+/// describes.
+pub(in crate::state) trait MarkParent<'a>: Copy + Send + Sync {
+    /// The future of [`Self::mark`].
+    type Mark: Future<Output = Result<(), StateError>> + Send + 'a;
+
+    /// Marks directory `node`.
+    fn mark(
+        self,
+        state: &'a State,
+        repository: &'a Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> Self::Mark;
+}
+
+impl<'a, F, R> MarkParent<'a> for F
+where
+    F: Fn(&'a State, &'a Arc<RepositoryContext>, NodeID) -> R + Copy + Send + Sync,
+    R: Future<Output = Result<(), StateError>> + Send + 'a,
+{
+    type Mark = R;
+
+    fn mark(self, state: &'a State, repository: &'a Arc<RepositoryContext>, node: NodeID) -> R {
+        self(state, repository, node)
+    }
+}
+
+/// The marks of tier `T` as the functions that make them ([`TierMarks`]).
+struct Marks<T, S, R, P> {
+    served: S,
+    served_resident: R,
+    premark: P,
+    tier: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T, S: Copy, R: Copy, P: Copy> Clone for Marks<T, S, R, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, S: Copy, R: Copy, P: Copy> Copy for Marks<T, S, R, P> {}
+
+impl<T, S, R, P> TierMarks<T> for Marks<T, S, R, P>
+where
+    T: Tier,
+    S: for<'a> MarkBelow<'a, ()>,
+    R: for<'a> MarkBelow<'a, bool>,
+    P: for<'a> MarkParent<'a>,
+{
+    type Served<'a> = <S as MarkBelow<'a, ()>>::Mark;
+    type ServedResident<'a> = <R as MarkBelow<'a, bool>>::Mark;
+    type Premark<'a> = <P as MarkParent<'a>>::Mark;
+
+    fn served<'a>(
+        self,
+        state: &'a State,
+        repository: &'a Arc<RepositoryContext>,
+        node: NodeID,
+        below: (&'a Arc<NodeBlock>, NodeID),
+    ) -> Self::Served<'a> {
+        self.served.mark(state, repository, node, below)
+    }
+
+    fn served_resident<'a>(
+        self,
+        state: &'a State,
+        repository: &'a Arc<RepositoryContext>,
+        node: NodeID,
+        below: (&'a Arc<NodeBlock>, NodeID),
+    ) -> Self::ServedResident<'a> {
+        self.served_resident.mark(state, repository, node, below)
+    }
+
+    fn premark<'a>(
+        self,
+        state: &'a State,
+        repository: &'a Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> Self::Premark<'a> {
+        self.premark.mark(state, repository, node)
+    }
+}
+
+/// The served tier's marks: the served mark by the chain rule, and no premark.
+pub(in crate::state) fn served_marks() -> impl TierMarks<Served> {
+    Marks {
+        served: State::served_mark_below::<()>,
+        served_resident: State::served_mark_below::<bool>,
+        premark: no_premark,
+        tier: std::marker::PhantomData,
+    }
+}
+
+/// The unserved tier's marks: the premark of a chain change's parent, and no served mark.
+pub(in crate::state) fn unserved_marks() -> impl TierMarks<Unserved> {
+    Marks {
+        served: no_mark_below,
+        served_resident: mark_below_made,
+        premark: premark_dirty,
+        tier: std::marker::PhantomData,
+    }
+}
+
+/// The swap tier's marks: none.
+pub(in crate::state) fn swap_marks() -> impl TierMarks<Swap> {
+    unmarked()
+}
+
+/// The discard tier's marks: none.
+pub(in crate::state) fn discard_marks() -> impl TierMarks<Discard> {
+    unmarked()
+}
+
+/// The marks of a tier that makes none.
+fn unmarked<T: Tier>() -> impl TierMarks<T> {
+    Marks {
+        served: no_mark_below,
+        served_resident: mark_below_made,
+        premark: no_premark,
+        tier: std::marker::PhantomData,
+    }
+}
+
+/// The served mark of a tier without the served chain rule: none ([`NoMark`]).
+fn no_mark_below(
+    _state: &State,
+    _repository: &Arc<RepositoryContext>,
+    _node: NodeID,
+    _below: (&Arc<NodeBlock>, NodeID),
+) -> NoMark {
+    NoMark
+}
+
+/// The resident served mark of a tier without the served chain rule: made ([`MarkMade`]).
+fn mark_below_made(
+    _state: &State,
+    _repository: &Arc<RepositoryContext>,
+    _node: NodeID,
+    _below: (&Arc<NodeBlock>, NodeID),
+) -> MarkMade {
+    MarkMade
+}
+
+/// The premark of a tier that makes none: none ([`NoMark`]).
+fn no_premark(_state: &State, _repository: &Arc<RepositoryContext>, _node: NodeID) -> NoMark {
+    NoMark
+}
+
+/// The premark of the unserved tier: `node` and its ancestors marked dirty.
+fn premark_dirty<'a>(
+    state: &'a State,
+    repository: &'a Arc<RepositoryContext>,
+    node: NodeID,
+) -> impl Future<Output = Result<(), StateError>> + Send + 'a {
+    state.node_mark(
+        repository,
+        node,
+        Mark::dirty(NodeFlags::Dirty, Ext::Keep, false),
+    )
 }
 
 /// The mark of a tier that makes none there: ready at once and holding nothing, so a body awaiting
@@ -489,7 +702,7 @@ impl Future for NoMark {
     }
 }
 
-/// [`Tier::served_mark_resident`]'s answer in a tier that makes no mark: made, ready at once and
+/// [`TierMarks::served_resident`]'s answer in a tier that makes no mark: made, ready at once and
 /// holding nothing, as [`NoMark`].
 pub(in crate::state) struct MarkMade;
 
@@ -518,40 +731,10 @@ pub(in crate::state) struct Discard;
 
 impl Tier for Unserved {
     const SERVED: bool = false;
-
-    fn premark<'a>(
-        state: &'a State,
-        repository: &'a Arc<RepositoryContext>,
-        node: NodeID,
-    ) -> impl Future<Output = Result<(), StateError>> + Send + 'a {
-        state.node_mark(
-            repository,
-            node,
-            Mark::dirty(NodeFlags::Dirty, Ext::Keep, false),
-        )
-    }
 }
 
 impl Tier for Served {
     const SERVED: bool = true;
-
-    fn served_mark<'a>(
-        state: &'a State,
-        repository: &'a Arc<RepositoryContext>,
-        node: NodeID,
-        below: (&Arc<NodeBlock>, NodeID),
-    ) -> impl Future<Output = Result<(), StateError>> + Send + 'a {
-        state.served_mark_below(repository, node, below)
-    }
-
-    fn served_mark_resident<'a>(
-        state: &'a State,
-        repository: &'a Arc<RepositoryContext>,
-        node: NodeID,
-        below: (&Arc<NodeBlock>, NodeID),
-    ) -> impl Future<Output = Result<bool, StateError>> + Send + 'a {
-        state.served_mark_below(repository, node, below)
-    }
 }
 
 impl Tier for Swap {

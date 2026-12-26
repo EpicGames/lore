@@ -13,7 +13,6 @@ use crate::event;
 use crate::file::existing_node_outside_links;
 use crate::file::node_outside_links;
 use crate::filter::FilterMode;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;

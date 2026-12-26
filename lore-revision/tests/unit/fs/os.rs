@@ -12,8 +12,6 @@ use lore_base::types::FragmentFlags;
 use lore_revision::fs::filesystem_provider::FileInfo;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
-use lore_revision::fs::filesystem_provider::InstanceReadOperation;
-use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::os::*;
 use lore_revision::infer::ConflictMarkers;

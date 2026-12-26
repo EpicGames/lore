@@ -84,7 +84,7 @@ async fn removing_takes_every_copy_and_leaves_the_file() {
 
 /// Read from the working tree rather than from the tree the path is tracked in: a
 /// provider serving tracked content virtually holds no node for a sidecar, so one asked
-/// through [`InstanceReadOperation::file_info`] answers that every copy is absent.
+/// through [`InstanceReadOperationImpl::file_info`] answers that every copy is absent.
 #[tokio::test]
 async fn a_copy_is_looked_for_outside_the_tracked_tree() {
     let provider = Arc::new(TestFilesystemProvider::holding_every_path());

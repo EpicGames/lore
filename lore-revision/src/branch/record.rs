@@ -97,23 +97,6 @@ pub trait NamedRecord {
     /// swap of it expected.
     fn changed(id: Context) -> Self::Error;
 
-    /// The value a swap of the metadata key of `id` from `read`, the hash a read of the metadata
-    /// found, expects the key to hold, where `read_locally` says whether that read was of the
-    /// local store.
-    fn expected(
-        repository: Arc<RepositoryContext>,
-        id: Context,
-        read: Hash,
-        read_locally: bool,
-    ) -> impl Future<Output = Hash> + Send;
-
-    /// The metadata of the record `id` that a release reads first, to tell whether the record
-    /// keeps the name ([`release_unless`]).
-    fn current_metadata(
-        repository: Arc<RepositoryContext>,
-        id: Context,
-    ) -> impl Future<Output = Result<Metadata, Self::Error>> + Send;
-
     /// The value of a mapping that the claim of `generation` by `id` writes.
     fn mapping(id: Context, generation: Self::Generation) -> Hash;
 
@@ -315,17 +298,18 @@ pub async fn release_held<R: NamedRecord>(
 }
 
 /// Releases `name` from the claim of `generation` by `id` ([`release_held`]) unless the record's
-/// metadata, read again first with [`NamedRecord::current_metadata`], `keeps` it, and answers
-/// whether it released it. A mapping that holds another value, or none, is left as it is, and
-/// answers false. A read or release that fails otherwise fails.
+/// metadata, read again first with `current_metadata`, the read of the record's kind, `keeps` it,
+/// and answers whether it released it. A mapping that holds another value, or none, is left as it
+/// is, and answers false. A read or release that fails otherwise fails.
 pub async fn release_unless<R: NamedRecord>(
     repository: Arc<RepositoryContext>,
     id: Context,
     name: &str,
     keeps: fn(&Metadata, &str) -> bool,
     generation: R::Generation,
+    current_metadata: impl AsyncFnOnce(Arc<RepositoryContext>, Context) -> Result<Metadata, R::Error>,
 ) -> Result<bool, R::Error> {
-    if keeps(&R::current_metadata(repository.clone(), id).await?, name) {
+    if keeps(&current_metadata(repository.clone(), id).await?, name) {
         return Ok(false);
     }
     #[cfg(feature = "test-util")]
@@ -336,26 +320,37 @@ pub async fn release_unless<R: NamedRecord>(
 }
 
 /// Releases `name` from the claim of `generation` by `id`, that of a write whose final swap found
-/// the metadata changed, unless the metadata holds it ([`release_unless`], [`holds_name`]),
-/// logging a failure. A settle releases the name itself where the write had claimed it when the
-/// settle read the metadata; this frees one claimed after.
+/// the metadata changed, unless the metadata `current_metadata` reads holds it ([`release_unless`],
+/// [`holds_name`]), logging a failure. A settle releases the name itself where the write had
+/// claimed it when the settle read the metadata; this frees one claimed after.
 pub async fn release_unrecorded_claim<R: NamedRecord>(
     repository: Arc<RepositoryContext>,
     id: Context,
     name: &str,
     generation: R::Generation,
+    current_metadata: impl AsyncFnOnce(Arc<RepositoryContext>, Context) -> Result<Metadata, R::Error>,
 ) {
-    if let Err(err) = release_unless::<R>(repository, id, name, holds_name, generation).await {
+    if let Err(err) = release_unless::<R>(
+        repository,
+        id,
+        name,
+        holds_name,
+        generation,
+        current_metadata,
+    )
+    .await
+    {
         lore_warn!("Failed to release the name {name} of {id}, whose claim didn't finish: {err}");
     }
 }
 
 /// Settles the claim of `pending` that `metadata`, the metadata of `id` a read found as `read`,
-/// records ([`RESTORING`]): it swaps the metadata from the value [`NamedRecord::expected`] answers
+/// records ([`RESTORING`]): it swaps the metadata from the value [`expected`] answers for `read`
 /// to one that names `pending` as [`RELEASED`] in place of the record, with the claim's generation,
 /// and with the time that keeps the record as it was moved on, [`ARCHIVED`] for an archived record
 /// and [`RESTORED`] for a live one, which fails the claim's final swap, then releases `pending`
-/// from the record while the metadata still marks it ([`unmarked`](super::unmarked)). A metadata
+/// from the record while the metadata still marks it ([`unmarked`](super::unmarked)), unless the
+/// metadata `current_metadata` reads again keeps it ([`release_unless`]). A metadata
 /// key that holds another value is left as it is, and answers `None`; a settled claim answers the
 /// hash its swap wrote, and whether its release took `pending` from the record. A write that fails
 /// otherwise fails.
@@ -373,6 +368,7 @@ pub async fn settle<R: NamedRecord>(
     read_locally: bool,
     mut metadata: Metadata,
     pending: &str,
+    current_metadata: impl AsyncFnOnce(Arc<RepositoryContext>, Context) -> Result<Metadata, R::Error>,
 ) -> Result<Option<(Hash, bool)>, R::Error> {
     let generation = R::generation(&metadata, Claimed::Restoring);
     metadata.remove_key(RESTORING);
@@ -387,7 +383,7 @@ pub async fn settle<R: NamedRecord>(
         RESTORED
     };
     stamp_time::<R::Error>(&mut metadata, stamp)?;
-    let expected = R::expected(repository.clone(), id, read, read_locally).await;
+    let expected = expected::<R>(repository.clone(), id, read, read_locally).await;
     let settled = serialize_metadata::<R::Error>(repository.clone(), &metadata).await?;
     drop(metadata);
     if swap_metadata_value::<R>(repository.clone(), id, expected, settled).await? != expected {
@@ -397,9 +393,36 @@ pub async fn settle<R: NamedRecord>(
     lore_info!("Settled a claim of '{pending}' by {id} that didn't finish");
     #[cfg(feature = "test-util")]
     crate::test_util::branch_step(crate::test_util::BranchStep::PendingRestoreSettled).await;
-    let released =
-        release_unless::<R>(repository, id, pending, super::unmarked, generation).await?;
+    let released = release_unless::<R>(
+        repository,
+        id,
+        pending,
+        super::unmarked,
+        generation,
+        current_metadata,
+    )
+    .await?;
     Ok(Some((settled, released)))
+}
+
+/// The value a swap of the metadata key of `id` from `read`, the hash a read of the metadata
+/// found, expects the key to hold, where `read_locally` says whether that read was of the local
+/// store: `read` itself after a local read, and after a read of the remote, `read` where the local
+/// key holds it too and zero otherwise, so the swap fails where the local store holds another
+/// value.
+pub(super) async fn expected<R: NamedRecord>(
+    repository: Arc<RepositoryContext>,
+    id: Context,
+    read: Hash,
+    read_locally: bool,
+) -> Hash {
+    if read_locally {
+        return read;
+    }
+    match metadata_key::<R>(repository, id).await {
+        Ok(Some(local)) if local == read => read,
+        _ => Hash::default(),
+    }
 }
 
 /// Archives `id`, named `name`, whose metadata the metadata key holds as `expected`. It swaps the
@@ -485,22 +508,6 @@ impl NamedRecord for Branches {
         Self::Error::from(crate::errors::BranchAlreadyExists {
             branch: id.to_string(),
         })
-    }
-
-    fn expected(
-        repository: Arc<RepositoryContext>,
-        id: Context,
-        read: Hash,
-        read_locally: bool,
-    ) -> impl Future<Output = Hash> + Send {
-        super::local_metadata_expected(repository, id, read, read_locally)
-    }
-
-    fn current_metadata(
-        repository: Arc<RepositoryContext>,
-        id: Context,
-    ) -> impl Future<Output = Result<Metadata, Self::Error>> + Send {
-        super::metadata_local(repository, id)
     }
 
     fn mapping(id: Context, _generation: ()) -> Hash {

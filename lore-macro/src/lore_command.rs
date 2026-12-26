@@ -28,14 +28,14 @@ pub fn get_lore_command_impl(input: &DeriveInput) -> TokenStream {
         inside_match = quote! {
             #inside_match
             #name::#ident(args) => {
-                let handler = ::core::pin::pin!(crate::args::InvokableLoreArgs::invoke_local(args, globals, callback));
+                let handler = ::core::pin::pin!(args.invoke_local(globals, callback));
                 handler.await
             }
         };
         run_match = quote! {
             #run_match
-            #name::#ident(_) => crate::args::run_handler(self, globals, callback, |command| match command {
-                #name::#ident(args) => args,
+            #name::#ident(_) => crate::args::run_handler(self, move |command| match command {
+                #name::#ident(args) => args.invoke_local(globals, callback),
                 _ => unreachable!(),
             }),
         };

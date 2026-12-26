@@ -726,8 +726,8 @@ pub(crate) fn invoke_locally(
 /// `Fut` is not bound by `Send`. The compiler proves such a bound by walking the handler's whole
 /// future, once in each caller and again for that caller's `impl Future` return type, which more
 /// than doubles the time and memory it takes to type-check this crate.
-/// `InvokableLoreArgs::invoke_local` already requires every handler's future to be `Send`, and
-/// the future returned here is `Send` wherever the handler's is.
+/// The `invoke_local` that `#[derive(LoreArgs)]` writes already requires every handler's future to
+/// be `Send`, and the future returned here is `Send` wherever the handler's is.
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 pub(crate) fn dispatch_call<

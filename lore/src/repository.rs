@@ -450,13 +450,16 @@ fn info_local(
                 let execution = execution_context();
                 let path = Path::new(execution.globals().repository_path());
                 Box::pin(async {
-                    match open_without_waiting(|| {
-                        repository::prepare_open_boxed_in_debug(
-                            path,
-                            repository::RepositoryAccess::ReadOnly,
-                            None,
-                        )
-                    })
+                    match open_without_waiting(
+                        || {
+                            repository::prepare_open_boxed_in_debug(
+                                path,
+                                repository::RepositoryAccess::ReadOnly,
+                                None,
+                            )
+                        },
+                        repository::PreparedOpen::finish_boxed_in_debug,
+                    )
                     .await
                     {
                         Ok(opened) => LoreErrorDetail::from_result(

@@ -14,7 +14,6 @@ use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::args::InvokableLoreArgs;
 use crate::interface::LoreEvent;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;

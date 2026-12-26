@@ -206,7 +206,7 @@ async fn a_failed_path_reaches_the_caller_with_the_fetchs_own_error() {
             failures,
             files: Arc::default(),
         };
-        let warmed = prefetch::run(&host, plan, watch)
+        let warmed = prefetch::run(&host, plan, watch, SwfsPrefetch::resolve_recorded)
             .await
             .expect("the warm-up ran to its end");
         let mut reported = Vec::new();
@@ -337,6 +337,7 @@ async fn a_warm_up_its_caller_waits_for_logs_to_the_caller() {
                 failures: tokio::sync::mpsc::channel(8).0,
                 files: Arc::default(),
             },
+            SwfsPrefetch::resolve_recorded,
         )
         .await;
 

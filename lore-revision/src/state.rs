@@ -159,7 +159,6 @@ use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::realize::stage_destination_ancestors;
@@ -2938,7 +2937,9 @@ impl State {
         }
 
         let (mut block_hash_bytes, listed) = match async move {
-            let hash_node = self.tree_readonly()?.hash_node;
+            let hash_node = self
+                .with_loaded_tree(|tree| tree.hash_node)
+                .ok_or_else(|| StateError::internal("Tree not loaded"))?;
             Ok::<_, StateError>(
                 self.node_block_addresses(repository, hash_node, block_count)
                     .await?
@@ -3873,7 +3874,10 @@ impl State {
             }
         }
 
-        let Tree { block_count, .. } = self.tree(repository.clone()).await?;
+        let block_count = match self.with_loaded_tree(|tree| tree.block_count) {
+            Some(block_count) => block_count,
+            None => self.tree(repository.clone()).await?.block_count,
+        };
         if block_index >= block_count as usize {
             return Err(StateError::internal(format!(
                 "Invalid block index: {block_index}"
@@ -4539,7 +4543,11 @@ impl State {
         id: NodeID,
     ) -> Result<Option<(Node, Arc<NodeBlock>)>, StateError> {
         let block_index = NodeBlock::index(id);
-        if block_index >= self.tree(repository.clone()).await?.block_count as usize {
+        let block_count = match self.with_loaded_tree(|tree| tree.block_count) {
+            Some(block_count) => block_count,
+            None => self.tree(repository.clone()).await?.block_count,
+        };
+        if block_index >= block_count as usize {
             return Ok(None);
         }
         let block = self.block(repository.clone(), block_index).await?;
@@ -6837,14 +6845,10 @@ impl State {
         })
     }
 
+    /// A copy of the revision's tree header, refused where [`Self::tree`] has not loaded it.
     pub fn tree_readonly(&self) -> Result<Tree, StateError> {
-        {
-            let lock = self.runtime_read();
-            if let Some(tree) = lock.tree.as_ref() {
-                return Ok(*tree);
-            }
-        }
-        Err(StateError::internal("Tree not loaded"))
+        self.with_loaded_tree(|tree| *tree)
+            .ok_or_else(|| StateError::internal("Tree not loaded"))
     }
 
     /// The loaded revision's tree header, installed on first use.
@@ -6858,11 +6862,8 @@ impl State {
     /// Only the read is boxed. Inline, it would make every future awaiting the tree as large as
     /// the read, whether or not the tree is loaded.
     pub async fn tree(&self, repository: Arc<RepositoryContext>) -> Result<Tree, StateError> {
-        {
-            let lock = self.runtime_read();
-            if let Some(tree) = lock.tree.as_ref() {
-                return Ok(*tree);
-            }
+        if let Some(tree) = self.with_loaded_tree(|tree| *tree) {
+            return Ok(tree);
         }
 
         let hash_tree = { self.data_read().hash_tree };
@@ -6923,6 +6924,13 @@ impl State {
         };
 
         Ok(tree)
+    }
+
+    /// `read` applied to the revision's tree header under the State's runtime lock, or none where
+    /// the header is not loaded, which [`Self::tree`] loads. A function pointer, so `read` captures
+    /// nothing and cannot reach the State, whose lock it runs under.
+    fn with_loaded_tree<T>(&self, read: fn(&Tree) -> T) -> Option<T> {
+        self.runtime_read().tree.as_ref().map(read)
     }
 
     /// Fetches every node block of the state and every block's name table in bulk requests and
@@ -7940,29 +7948,22 @@ pub(crate) async fn rebase_staged_state_in(
     };
 
     let state_current = State::deserialize(repository.clone(), new_current_signature).await?;
-    let signature = if realized {
-        crate::file::dirty::dirty_drawn_paths_in::<crate::file::dirty::ContentCheck>(
-            operation,
-            repository,
-            state_current.clone(),
-            state_current,
-            (mount, source),
-            &paths,
-            mask,
-        )
-        .await
+    let check = if realized {
+        crate::file::dirty::FileCheck::Content
     } else {
-        crate::file::dirty::dirty_drawn_paths_in::<crate::file::dirty::MarkEvery>(
-            operation,
-            repository,
-            state_current.clone(),
-            state_current,
-            (mount, source),
-            &paths,
-            mask,
-        )
-        .await
-    }
+        crate::file::dirty::FileCheck::MarkEvery
+    };
+    let signature = crate::file::dirty::dirty_drawn_paths_in(
+        check,
+        operation,
+        repository,
+        state_current.clone(),
+        state_current,
+        (mount, source),
+        &paths,
+        mask,
+    )
+    .await
     .forward::<StateError>("Failed to apply dirty paths during staged rebase")?;
 
     Ok((signature != new_current_signature).then_some(signature))
@@ -12004,7 +12005,7 @@ pub enum NodeComparison {
 /// Reads no recorded modification time: a recorded time speaks for the current revision's node,
 /// and this answers about any node. `file_mtime` is the modification time the caller read for the
 /// file, 0 where it read none, which a provider serving a matching file from the store records for
-/// it ([`InstanceReadOperation::file_holds_content`]). Reads the operation's clock floor
+/// it ([`InstanceReadOperationImpl::file_holds_content`]). Reads the operation's clock floor
 /// ([`InstanceReadOperationImpl::clock_floor`]) before reading the file, so a time recorded from what
 /// the read establishes is compared against a clock read before it.
 ///

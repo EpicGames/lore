@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use lore_revision::filter::FilterStates;
-use lore_revision::fs::filesystem_provider::InstanceReadOperation as _;
 use lore_revision::stage::KnownChild;
 use lore_revision::stage::StageOptions;
 use lore_revision::stage::stage_node_from_metadata;

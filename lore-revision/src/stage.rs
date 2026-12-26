@@ -31,9 +31,7 @@ use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::DirectoryEntry;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::hash;
@@ -1377,10 +1375,10 @@ pub(crate) struct SpelledApart {
 }
 
 /// Every spelling of `name` the directory at `directory` holds
-/// ([`InstanceReadOperation::names_folding_to`]), or, where `directories` says so, every one that is a
-/// directory ([`listing_of`]), a file being no spelling of a directory; none where the file system
-/// holds no directory there, so that nothing below it is held under any spelling. A directory that
-/// cannot be read otherwise fails, naming it.
+/// ([`InstanceReadOperationImpl::names_folding_to`]), or, where `directories` says so, every one
+/// that is a directory ([`listing_of`]), a file being no spelling of a directory; none where the
+/// file system holds no directory there, so that nothing below it is held under any spelling. A
+/// directory that cannot be read otherwise fails, naming it.
 async fn spellings_in(
     operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,

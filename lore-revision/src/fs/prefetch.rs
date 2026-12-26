@@ -176,16 +176,62 @@ pub trait PrefetchHost: Send + Sync + 'static {
     /// What the provider serves at the call.
     fn prefetch_served(&self) -> Arc<Self::Served>;
 
-    /// Runs `work` under the execution context the provider's mount reads with.
-    fn prefetch_scoped<F: Future + Send>(&self, work: F) -> impl Future<Output = F::Output> + Send;
+    /// The execution context the provider's mount reads with, which the warm-up's reads run
+    /// under.
+    fn read_context(&self) -> ReadContext<'_>;
+}
 
-    /// Resolves `recorded` as the mount serving `served` would on a lookup, reading what the
-    /// lookup reads.
-    fn resolve_recorded(
-        &self,
-        served: &Self::Served,
-        recorded: &RecordedPath,
-    ) -> impl Future<Output = Resolved> + Send;
+/// The execution context a warm-up runs its reads under ([`PrefetchHost::read_context`]).
+#[derive(Clone, Copy)]
+pub enum ReadContext<'a> {
+    /// This context, in place of the one the warm-up's task has.
+    Replacing(&'a Arc<dyn Any + Send + Sync>),
+    /// This context where the warm-up's task has none, and the task's own otherwise: a task with
+    /// no context and no context here reads under none.
+    WhereNone(Option<&'a Arc<dyn Any + Send + Sync>>),
+}
+
+/// Runs `work` under the execution context `context` names.
+fn scoped<F: Future>(context: ReadContext<'_>, work: F) -> impl Future<Output = F::Output> {
+    crate::runtime::scope_or_run(
+        match context {
+            ReadContext::Replacing(context) => Some(context),
+            ReadContext::WhereNone(context) => crate::runtime::unless_current(context),
+        },
+        work,
+    )
+}
+
+/// A function that resolves a recorded path as the mount of a host `H` serving what it served
+/// when the warm-up started would on a lookup, reading what the lookup reads:
+/// `FuseFilesystem::resolve_recorded`, `SwfsPrefetch::resolve_recorded` or
+/// [`UnmountedPrefetch::resolve_recorded`]. Each such function is a type of its own, so a warm-up
+/// holds only the futures of the resolves its host makes. The resolve's future is named, and
+/// `Send` by this bound, so that the warm-up's future is `Send` from the bound.
+pub trait ResolveRecorded<'a, H: PrefetchHost>: Copy + Send + Sync + 'static {
+    /// The future of [`Self::resolve`].
+    type Resolving: Future<Output = Resolved> + Send + 'a;
+
+    /// Resolves `recorded` on `host`, which serves `served`.
+    fn resolve(
+        self,
+        host: &'a H,
+        served: &'a H::Served,
+        recorded: &'a RecordedPath,
+    ) -> Self::Resolving;
+}
+
+impl<'a, H, F, R> ResolveRecorded<'a, H> for F
+where
+    H: PrefetchHost,
+    F: Fn(&'a H, &'a H::Served, &'a RecordedPath) -> R + Copy + Send + Sync + 'static,
+    R: Future<Output = Resolved> + Send + 'a,
+{
+    type Resolving = R;
+
+    fn resolve(self, host: &'a H, served: &'a H::Served, recorded: &'a RecordedPath) -> R {
+        self(host, served, recorded)
+    }
 }
 
 /// Counts one running warm-up for as long as it lives, however its task ends.
@@ -263,11 +309,15 @@ impl Logs {
 /// Warms what `plan` names in one background task of `host` and returns at once: the recording's
 /// paths first, in recorded order, then the tree. Each part logs one summary line, under the
 /// execution context the host reads under. [`PrefetchTasks::stop`] cancels the task.
-pub fn start_in_background<H: PrefetchHost>(host: &Arc<H>, plan: PrefetchPlan) {
+pub fn start_in_background<H: PrefetchHost>(
+    host: &Arc<H>,
+    plan: PrefetchPlan,
+    resolve: impl for<'a> ResolveRecorded<'a, H>,
+) {
     // Outside the call that starts it: the warm-up belongs to the mount, so it takes neither the
     // call's cancellation nor holds its completion back.
     lore_base::runtime::outside_call(|| {
-        let (running, work) = task(host, plan, None, Logs::default());
+        let (running, work) = task(host, plan, None, Logs::default(), resolve);
         track(host, running, &lore_spawn!(work));
     });
 }
@@ -289,9 +339,10 @@ pub async fn run<H: PrefetchHost>(
     host: &Arc<H>,
     plan: PrefetchPlan,
     watch: Watch,
+    resolve: impl for<'a> ResolveRecorded<'a, H>,
 ) -> Result<Warmed, JoinError> {
     let logs = Logs(Some(lore_context()));
-    let (running, work) = task(host, plan, Some(watch), logs);
+    let (running, work) = task(host, plan, Some(watch), logs, resolve);
     let warming = lore_spawn!(work);
     track(host, running, &warming);
     AbortOnDropHandle::new(warming).await
@@ -305,11 +356,19 @@ fn task<H: PrefetchHost>(
     plan: PrefetchPlan,
     watch: Option<Watch>,
     logs: Logs,
+    resolve: impl for<'a> ResolveRecorded<'a, H>,
 ) -> (u64, impl Future<Output = Warmed> + Send + 'static) {
     let running = Running::start(host.clone());
     let id = running.id;
     let work = async move {
-        let warmed = Box::pin(prefetch(&*running.host, plan, watch.as_ref(), &logs)).await;
+        let warmed = Box::pin(prefetch(
+            &*running.host,
+            plan,
+            watch.as_ref(),
+            &logs,
+            resolve,
+        ))
+        .await;
         drop(running);
         warmed
     };
@@ -331,18 +390,20 @@ async fn prefetch<H: PrefetchHost>(
     plan: PrefetchPlan,
     watch: Option<&Watch>,
     logs: &Logs,
+    resolve: impl for<'a> ResolveRecorded<'a, H>,
 ) -> Warmed {
     let served = host.prefetch_served();
     let mut warmed = Warmed::default();
     if let Some(recording) = &plan.recording {
-        let (blocks, paths) = host
-            .prefetch_scoped(async {
-                tokio::join!(
-                    Box::pin(prefetch_recorded_blocks(&served, recording, logs)),
-                    Box::pin(prefetch_recording(host, &served, recording, watch, logs))
-                )
-            })
-            .await;
+        let (blocks, paths) = scoped(host.read_context(), async {
+            tokio::join!(
+                Box::pin(prefetch_recorded_blocks(&served, recording, logs)),
+                Box::pin(prefetch_recording(
+                    host, &served, recording, watch, logs, resolve
+                ))
+            )
+        })
+        .await;
         warmed.recording = paths;
         match blocks {
             Ok(blocks) => warmed.blocks += blocks,
@@ -350,7 +411,12 @@ async fn prefetch<H: PrefetchHost>(
         }
     }
     if plan.tree != TreePrefetch::Off {
-        match Box::pin(host.prefetch_scoped(prefetch_tree(&served, plan.tree, logs))).await {
+        match Box::pin(scoped(
+            host.read_context(),
+            prefetch_tree(&served, plan.tree, logs),
+        ))
+        .await
+        {
             Ok((blocks, tree)) => {
                 warmed.blocks += blocks;
                 warmed.tree = tree;
@@ -367,10 +433,11 @@ async fn prefetch_recording<H: PrefetchHost>(
     recording: &Recording,
     watch: Option<&Watch>,
     logs: &Logs,
+    resolve: impl for<'a> ResolveRecorded<'a, H>,
 ) -> RecordingWarmed {
     let started = Instant::now();
     let fetched = lore_storage::remote_fetch_bytes();
-    let warmed = warm_recording(host, served, &recording.paths, watch, logs).await;
+    let warmed = warm_recording(host, served, &recording.paths, watch, logs, resolve).await;
     logs.write(|| {
         lore_info!(
             "Prefetch of {} recorded paths from {} for revision {}{}: {} directories and {} files \
@@ -408,6 +475,7 @@ async fn warm_recording<H: PrefetchHost>(
     paths: &[RecordedPath],
     watch: Option<&Watch>,
     logs: &Logs,
+    resolve: impl for<'a> ResolveRecorded<'a, H>,
 ) -> RecordingWarmed {
     let mut warmed = RecordingWarmed::default();
     let mut contents: ContentFetches<usize> = ContentFetches::default();
@@ -426,7 +494,7 @@ async fn warm_recording<H: PrefetchHost>(
                 break;
             };
             resolving.push(futures::FutureExt::map(
-                host.resolve_recorded(served, recorded),
+                resolve.resolve(host, served, recorded),
                 move |outcome| (index, outcome),
             ));
         }
@@ -927,14 +995,16 @@ impl PrefetchHost for UnmountedPrefetch {
         self.0.clone()
     }
 
-    fn prefetch_scoped<F: Future + Send>(&self, work: F) -> impl Future<Output = F::Output> + Send {
-        work
+    fn read_context(&self) -> ReadContext<'_> {
+        ReadContext::WhereNone(None)
     }
+}
 
+impl UnmountedPrefetch {
     /// Resolves the path in the revision's tree, across the links it enters, and loads what a
     /// listing of a recorded directory reads. A file a link serves resolves with the repository
     /// that serves it, for the task to fetch its content through.
-    async fn resolve_recorded(&self, served: &Unmounted, recorded: &RecordedPath) -> Resolved {
+    pub async fn resolve_recorded(&self, served: &Unmounted, recorded: &RecordedPath) -> Resolved {
         let found = match served.recorded_node(recorded).await {
             Ok(Some(found)) => found,
             Ok(None) => return Resolved::Skipped,

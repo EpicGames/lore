@@ -2049,7 +2049,7 @@ fn a_scoped_future_holds_its_work_once() {
         tokio::task::yield_now().await;
         held.len()
     };
-    let scoped = lore_revision::fs::fuse::filesystem::scoped_in(Some(&context), work());
+    let scoped = lore_revision::runtime::scoped_in(Some(&context), work());
 
     assert!(
         size_of_val(&scoped) < 2 * size_of_val(&work()),

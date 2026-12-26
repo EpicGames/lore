@@ -677,11 +677,11 @@ State is rebuilt at every mount.
   directory above a flipped file stays dirty until a commit. A dry run and a plain `lore status`,
   which holds no write token, leave the files local.
 - **Commit.** As it stores each file it read, a commit tells the operation it read its files
-  through the address, size and mode it stored and the time it read (`InstanceWriteOperation::stored`),
+  through the address, size and mode it stored and the time it read (`InstanceWriteOperationImpl::stored`),
   on a dry run too.
   Once the revision is stored, made current and flushed, before its staged anchor is stored, and
   never on a dry run, it hands the stored revision to that operation (`hand_over_committed`,
-  `InstanceWriteOperation::committed`, `commit.rs`). A failed hand-over is logged as
+  `InstanceWriteOperationImpl::committed`, `commit.rs`). A failed hand-over is logged as
   a warning and the commit stands. A commit of a link alone, of a layer alone, or carrying a staged layer is refused
   (`hold::refused`): it would make a revision current that the mount is not handed.
   `content_source` records each file it serves with its node, the directory node and name hash it stood at, and the inode the
@@ -790,16 +790,17 @@ State is rebuilt at every mount.
 - **Stale spellings.** A change invalidates the kernel's other cached spellings of the name from a
   blocking task; the kernel holds the parent locked until the request is answered
   (`invalidate_spellings`, `write.rs`).
-- **`InstanceReadOperation` reads.** Every read method answers from the State and the host files,
+- **`InstanceReadOperationImpl` reads.** Every read method answers from the State and the host files,
   resolving a path through the cached listings (`located`, `fs/fuse/operation.rs`):
   `file_info`, `untracked_file_info`, `read_directory`, `holds_name_exactly` and
   `names_folding_to` from the listing entry, or a local entry's host file;
   `content_source`, `file_holds_content` and `infer_is_diffable` from the host file of a local
   file and the store for a tracked one (`file_source`, `operation.rs`). Stage and commit
   therefore store the content the mount serves. A path holding no file, nothing or a directory,
-  answers `content_source` with `FileNotFound`, which `infer_is_diffable` and the default
-  `infer_is_conflicted` take as neither diffable nor conflicted.
-- **Instance writes.** The write methods of `InstanceWriteOperation`, which reset, merge and
+  answers `content_source` with `FileNotFound`, which `infer_is_conflicted`, derived from
+  `content_source` for every provider, takes as not conflicted; `infer_is_diffable` answers such a
+  path as not diffable from `file_source`.
+- **Instance writes.** The write methods of `InstanceWriteOperationImpl`, which reset, merge and
   conflict materialization call, run the provider's own request handlers by path, as the same requests
   through the kernel would (`operation.rs`, `Looked`, `write_content`): a lookup per name, held
   until the write ends; CREATE, MKDIR, truncate and WRITE for `write_file`, `write_node` and
@@ -1114,7 +1115,7 @@ READ leaves them nothing of the caller's (`fetch_all`, `fragment_cache.rs`).
 | Condition | Result |
 |---|---|
 | Modifying opcode on a provider without `write/` | `EROFS` (`default_errno`, `src/filesystem.rs`; `FuseFilesystem::writable`, `fs/fuse/write.rs`); an `ro` mount stops these first. |
-| `InstanceWriteOperation` write on a FUSE instance without `write/` | `NotSupported` (`writable`, `fs/fuse/operation.rs`) |
+| `InstanceWriteOperationImpl` write on a FUSE instance without `write/` | `NotSupported` (`writable`, `fs/fuse/operation.rs`) |
 | A local file's descriptor that cannot be opened as the inode's own host file in 8 attempts | `EIO` (`descriptor`, `fs/fuse/write.rs`) |
 | xattr, copy_file_range, tmpfile, flush, fsyncdir, lseek, poll, bmap, statx, access, locks; fsync without `write/` | `ENOSYS`, which the kernel remembers per connection; it copies a `copy_file_range(2)` with splice and answers `EOPNOTSUPP` to xattr writes and `O_TMPFILE` |
 | `READLINK` of anything but a local symlink / `IOCTL` | `EINVAL` / `ENOTTY` |

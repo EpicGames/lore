@@ -91,24 +91,26 @@ pub fn find_revision<F>(
     matcher: F,
 ) -> impl Future<Output = Result<Hash, FindError>>
 where
-    F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult,
+    F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult + Send,
 {
     if with_metadata {
-        Either::Left(find_down_to::<WithMetadata, F>(
+        Either::Left(find_down_to::<WithMetadata, F, _>(
             repository,
             branch,
             revision,
             floor,
             search_limit,
+            paged_metadata,
             matcher,
         ))
     } else {
-        Either::Right(find_down_to::<StatesOnly, F>(
+        Either::Right(find_down_to::<StatesOnly, F, _>(
             repository,
             branch,
             revision,
             floor,
             search_limit,
+            no_metadata,
             matcher,
         ))
     }
@@ -136,12 +138,13 @@ fn find_revision_by_number(
     revision_number: u64,
     search_limit: Option<usize>,
 ) -> impl Future<Output = Result<Hash, FindError>> + Send + 'static {
-    find_down_to::<StatesOnly, _>(
+    find_down_to::<StatesOnly, _, _>(
         repository,
         branch,
         revision,
         revision_number,
         search_limit,
+        no_metadata,
         move |state, _metadata| match state.revision_number().cmp(&revision_number) {
             Ordering::Equal => FindMatchResult::Match,
             Ordering::Less => FindMatchResult::Abort,
@@ -164,42 +167,54 @@ fn find_revision_by_number(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 #[inline]
-fn find_down_to<C: PageCache, F>(
+fn find_down_to<C: PageCache, F, M>(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     revision: Hash,
     floor: u64,
     search_limit: Option<usize>,
+    read_metadata: M,
     mut matcher: F,
 ) -> impl Future<Output = Result<Hash, FindError>>
 where
-    F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult,
+    F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult + Send,
+    M: for<'a> ReadWalkMetadata<'a, C>,
 {
     async move {
         let revision = walk_start(&repository, branch, revision).await?;
         lore_debug!("Find start revision {}", revision);
         let mut pager = LinePager::<C>::new(repository, lines_ahead());
-        let found = find_on_line(&mut pager, revision, floor, search_limit, &mut matcher).await;
+        let found = find_on_line(
+            &mut pager,
+            revision,
+            floor,
+            search_limit,
+            read_metadata,
+            &mut matcher,
+        )
+        .await;
         pager.finish().await;
         found
     }
 }
 
 /// The walk of [`find_down_to`] from `revision` back through first parents, each revision read
-/// with `pager`: its state as [`LinePager::read_state`] reads it, and its metadata as `C` reads it,
-/// so the walk reads the remote only for what the local store lacks.
+/// with `pager`: its state as [`LinePager::read_state`] reads it, and its metadata as
+/// `read_metadata` reads it, so the walk reads the remote only for what the local store lacks.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
-fn find_on_line<C: PageCache, F>(
+fn find_on_line<C: PageCache, F, M>(
     pager: &mut LinePager<C>,
     mut revision: Hash,
     floor: u64,
     search_limit: Option<usize>,
+    mut read_metadata: M,
     matcher: &mut F,
-) -> impl Future<Output = Result<Hash, FindError>>
+) -> impl Future<Output = Result<Hash, FindError>> + Send
 where
-    F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult,
+    F: FnMut(Arc<State>, Option<Metadata>) -> FindMatchResult + Send,
+    M: for<'a> ReadWalkMetadata<'a, C>,
 {
     async move {
         let mut search_count = 0;
@@ -223,7 +238,7 @@ where
                 .read_state(revision, bound)
                 .await
                 .forward_any::<FindError>("deserializing state")?;
-            let metadata = C::walk_metadata(pager, &state, bound).await?;
+            let metadata = read_metadata.read(pager, &state, bound).await?;
 
             match matcher(state.clone(), metadata) {
                 FindMatchResult::Continue => {
@@ -345,12 +360,13 @@ pub async fn try_is_on_history(
     }
     let mut passed = false;
     // The branch names where a zero revision starts, so a walk from `revision` never reads it.
-    let found = find_down_to::<StatesOnly, _>(
+    let found = find_down_to::<StatesOnly, _, _>(
         repository,
         BranchId::default(),
         revision,
         ancestor_number,
         search_limit,
+        no_metadata,
         |state, _metadata| {
             if state.revision() == ancestor || state.parent_other() == ancestor {
                 FindMatchResult::Match
@@ -510,12 +526,13 @@ pub async fn revision_by_number(
             }
         }
     }
-    find_down_to::<StatesOnly, _>(
+    find_down_to::<StatesOnly, _, _>(
         repository.clone(),
         branch,
         start,
         revision_number,
         None,
+        no_metadata,
         |state, _metadata| {
             let state_revision_number = state.revision_number();
             match state_revision_number.cmp(&revision_number) {
@@ -749,54 +766,32 @@ impl LineRevision {
     }
 }
 
-/// How a metadata walk reads the state and the metadata of each revision of its line, which each
-/// entry point of the walk supplies.
-trait WalkReads {
-    /// What the state of `revision` records for the walk, `None` where the store lacks it.
-    /// `below` is the revision number of the revision the walk read before it, or `u64::MAX` for
-    /// the first, and the walk reads at most `left` more revisions, `revision` included.
-    ///
-    /// # Errors
-    ///
-    /// `Cancelled`, a failed or corrupt read, and `Internal` for a blob that is not a revision
-    /// state, a blob larger than a state included.
-    fn read_state(
-        &mut self,
-        revision: Hash,
-        below: u64,
-        left: u64,
-    ) -> impl Future<Output = Result<Option<LineRevision>, MetadataWalkError>> + Send + '_;
-
-    /// The metadata of `revision`, whose state names metadata, read after its state.
-    fn read_metadata(
-        &mut self,
-        revision: LineRevision,
-    ) -> impl Future<Output = Result<Metadata, MetadataError>> + Send + '_;
-}
-
-/// The reads of a walk in the local store alone, each with the options `repository` gives its
-/// reads and the remote off: each revision's state, then its metadata.
+/// The reads of a metadata walk in the local store alone, each with the options `repository`
+/// gives its reads and the remote off: each revision's state ([`LocalReads::read_state`]), then
+/// its metadata ([`LocalReads::read_metadata`]).
 struct LocalReads<'a> {
     repository: &'a Arc<RepositoryContext>,
     options: ReadOptions,
 }
 
-impl WalkReads for LocalReads<'_> {
+impl LocalReads<'_> {
+    /// What the state of `revision` records for the walk, as [`ReadLineState`] describes.
     #[inline]
     fn read_state(
         &mut self,
         revision: Hash,
         _below: u64,
         _left: u64,
-    ) -> impl Future<Output = Result<Option<LineRevision>, MetadataWalkError>> + Send + '_ {
+    ) -> impl Future<Output = Result<Option<LineRevision>, MetadataWalkError>> + Send + use<> {
         line_revision(self.repository, revision, self.options)
     }
 
+    /// The metadata of `revision`, as [`ReadLineMetadata`] describes.
     #[inline]
     fn read_metadata(
         &mut self,
         revision: LineRevision,
-    ) -> impl Future<Output = Result<Metadata, MetadataError>> + Send + '_ {
+    ) -> impl Future<Output = Result<Metadata, MetadataError>> + Send + use<> {
         Metadata::deserialize_with(
             self.repository.clone(),
             revision.metadata,
@@ -805,18 +800,21 @@ impl WalkReads for LocalReads<'_> {
     }
 }
 
-/// The reads of a walk through the remote, each read with `pager`, whose pages cache the
-/// metadata of the revisions they list beside their states ([`WithMetadata`]). The pages are read
-/// down to the floor [`walk_floor`] answers for the revisions the walk may still read, `floor`
-/// the floor of the revision the walk read last, or of the start whose state the caller read.
+/// The reads of a metadata walk through the remote, each read with `pager`, whose pages cache the
+/// metadata of the revisions they list beside their states ([`WithMetadata`]): each revision's
+/// state ([`PagedReads::read_state`]), then its metadata ([`PagedReads::read_metadata`]). The pages
+/// are read down to the floor [`walk_floor`] answers for the revisions the walk may still read,
+/// `floor` the floor of the revision the walk read last, or of the start whose state the caller
+/// read.
 struct PagedReads<'p> {
     pager: &'p mut LinePager<WithMetadata>,
     floor: u64,
 }
 
-impl WalkReads for PagedReads<'_> {
-    /// Reads the state as [`LinePager::read_paged`] reads it, after [`LinePager::advance`], with
-    /// pages bounded by `left` once `below` is known.
+impl PagedReads<'_> {
+    /// What the state of `revision` records for the walk, as [`ReadLineState`] describes: read as
+    /// [`LinePager::read_paged`] reads it, after [`LinePager::advance`], with pages bounded by
+    /// `left` once `below` is known.
     ///
     /// Not an `async fn`, which would hold a second copy of its arguments.
     #[allow(clippy::manual_async_fn)]
@@ -840,6 +838,7 @@ impl WalkReads for PagedReads<'_> {
         }
     }
 
+    /// The metadata of `revision`, as [`ReadLineMetadata`] describes.
     #[inline]
     fn read_metadata(
         &mut self,
@@ -851,6 +850,60 @@ impl WalkReads for PagedReads<'_> {
             revision.metadata,
             self.floor,
         )
+    }
+}
+
+/// A function that reads, through the reads of a metadata walk, what the state of a revision
+/// records for the walk: [`LocalReads::read_state`] or [`PagedReads::read_state`]. Each such
+/// function is a type of its own, so a walk holds only the futures of its own reads. The read's
+/// future is named, and `Send` by this bound, so that the walk's future is `Send` from the bound.
+trait ReadLineState<Reads>: Copy {
+    /// The future of [`Self::read`].
+    type Read: Future<Output = Result<Option<LineRevision>, MetadataWalkError>> + Send;
+
+    /// What the state of `revision` records for the walk, `None` where the store lacks it.
+    /// `below` is the revision number of the revision the walk read before it, or `u64::MAX` for
+    /// the first, and the walk reads at most `left` more revisions, `revision` included.
+    ///
+    /// # Errors
+    ///
+    /// `Cancelled`, a failed or corrupt read, and `Internal` for a blob that is not a revision
+    /// state, a blob larger than a state included.
+    fn read(self, reads: Reads, revision: Hash, below: u64, left: u64) -> Self::Read;
+}
+
+impl<Reads, F, Read> ReadLineState<Reads> for F
+where
+    F: Fn(Reads, Hash, u64, u64) -> Read + Copy,
+    Read: Future<Output = Result<Option<LineRevision>, MetadataWalkError>> + Send,
+{
+    type Read = Read;
+
+    fn read(self, reads: Reads, revision: Hash, below: u64, left: u64) -> Read {
+        self(reads, revision, below, left)
+    }
+}
+
+/// A function that reads, through the reads of a metadata walk, the metadata of a revision
+/// whose state names metadata, after its state: [`LocalReads::read_metadata`] or
+/// [`PagedReads::read_metadata`], as [`ReadLineState`] describes.
+trait ReadLineMetadata<Reads>: Copy {
+    /// The future of [`Self::read`].
+    type Read: Future<Output = Result<Metadata, MetadataError>> + Send;
+
+    /// The metadata of `revision`.
+    fn read(self, reads: Reads, revision: LineRevision) -> Self::Read;
+}
+
+impl<Reads, F, Read> ReadLineMetadata<Reads> for F
+where
+    F: Fn(Reads, LineRevision) -> Read + Copy,
+    Read: Future<Output = Result<Metadata, MetadataError>> + Send,
+{
+    type Read = Read;
+
+    fn read(self, reads: Reads, revision: LineRevision) -> Read {
+        self(reads, revision)
     }
 }
 
@@ -911,7 +964,12 @@ pub fn revision_by_metadata_local<'a>(
         repository,
         options: immutable::read_options_from_repository(repository).no_remote(),
     };
-    metadata_walk(reads, None, Cursor::at(start, depth), test)
+    metadata_walk(
+        (reads, LocalReads::read_state, LocalReads::read_metadata),
+        None,
+        Cursor::at(start, depth),
+        test,
+    )
 }
 
 /// Find the newest revision whose metadata passes `test` on the line from `start`, a revision the
@@ -947,8 +1005,8 @@ pub fn revision_by_metadata_paged_from<'a>(
 
 /// Walks the line through the remote of `repository` from `cursor`, `start` the state of its
 /// first revision where the caller read it, as [`metadata_walk`] walks it, each revision read as
-/// [`PagedReads`] reads it. The metadata of such a start is read with pages down to the floor of a
-/// walk whose revision before it is numbered one above it.
+/// [`PagedReads`] reads it. The metadata of such a start is read with pages down to the
+/// floor of a walk whose revision before it is numbered one above it.
 ///
 /// The walk reads from the local store of `repository` what it holds. A [`LinePager`] reads the
 /// states and metadata the store lacks from the remote into it a page at a time, and requests
@@ -973,7 +1031,13 @@ fn paged_walk<'a>(
             pager: &mut pager,
             floor,
         };
-        let walk = metadata_walk(reads, start, cursor, test).await;
+        let walk = metadata_walk(
+            (reads, PagedReads::read_state, PagedReads::read_metadata),
+            start,
+            cursor,
+            test,
+        )
+        .await;
         pager.finish().await;
         walk
     }
@@ -981,9 +1045,10 @@ fn paged_walk<'a>(
 
 /// Walks the line from `cursor` back through first parents, newest first, and answers the first
 /// revision whose metadata passes `test`. `start` is the state of the cursor's revision where the
-/// caller read it, which the walk then reads no state of. For each revision, `reads` reads its
-/// state, then its metadata, where the state names any: a revision whose state names no metadata
-/// passes no test. A state or metadata the store lacks is [`MetadataWalk::Missing`].
+/// caller read it, which the walk then reads no state of. For each revision, `read_state` reads its
+/// state through `reads`, then `read_metadata` its metadata, where the state names any: a revision
+/// whose state names no metadata passes no test. A state or metadata the store lacks is
+/// [`MetadataWalk::Missing`].
 ///
 /// [`find_on_line`] walks a line through a [`LinePager`] too, but reads each state as an
 /// [`Arc<State>`], boxed and allocated per revision, fails as `Internal` on a state the store lacks
@@ -999,12 +1064,17 @@ fn paged_walk<'a>(
 /// blob, and `Internal` for a parent that is not a revision state, a blob larger than a state
 /// included.
 #[allow(clippy::manual_async_fn)]
-fn metadata_walk<'a, R: WalkReads + Send + 'a>(
-    mut reads: R,
+fn metadata_walk<'a, R, S, M>(
+    (mut reads, read_state, read_metadata): (R, S, M),
     mut start: Option<LineRevision>,
     mut cursor: Cursor,
     test: MetadataTest<'a>,
-) -> impl Future<Output = Result<MetadataWalk, MetadataWalkError>> + 'a {
+) -> impl Future<Output = Result<MetadataWalk, MetadataWalkError>> + Send + 'a
+where
+    R: Send + 'a,
+    S: for<'r> ReadLineState<&'r mut R> + Send + 'a,
+    M: for<'r> ReadLineMetadata<&'r mut R> + Send + 'a,
+{
     async move {
         let cancellation = CancellationCheck::current();
         loop {
@@ -1014,8 +1084,8 @@ fn metadata_walk<'a, R: WalkReads + Send + 'a>(
             cancellation.check()?;
             let revision = match start.take() {
                 Some(revision) => revision,
-                None => match reads
-                    .read_state(cursor.revision, cursor.below, cursor.left)
+                None => match read_state
+                    .read(&mut reads, cursor.revision, cursor.below, cursor.left)
                     .await?
                 {
                     Some(revision) => revision,
@@ -1023,7 +1093,7 @@ fn metadata_walk<'a, R: WalkReads + Send + 'a>(
                 },
             };
             if !revision.metadata.is_zero() {
-                match reads.read_metadata(revision).await {
+                match read_metadata.read(&mut reads, revision).await {
                     Ok(metadata) if test(&metadata) => {
                         return Ok(MetadataWalk::Found {
                             revision: revision.revision,
@@ -1226,8 +1296,8 @@ fn page_floor(number: u64) -> u64 {
     number.saturating_sub(1) / PAGE_NUMBERS * PAGE_NUMBERS + 1
 }
 
-/// What the pages a [`LinePager`] reads cache beside the states of the revisions they list, and
-/// what its walk reads of each revision's metadata: [`StatesOnly`] or [`WithMetadata`].
+/// What the pages a [`LinePager`] reads cache beside the states of the revisions they list:
+/// [`StatesOnly`] or [`WithMetadata`].
 #[lore_macro::test_pub]
 pub(crate) trait PageCache: Send + Sync + Sized + 'static {
     /// What a page gathers of the revisions it lists on the line, to cache beside their states.
@@ -1240,23 +1310,36 @@ pub(crate) trait PageCache: Send + Sync + Sized + 'static {
     /// checked to be the revision's own as [`line_state`] checks it, names `metadata`.
     fn list(listed: &mut Self::Listed, metadata: Hash);
 
-    /// Caches what `listed` gathered of a page. A page caches it before its states, so a walk that
-    /// finds a state stored finds it stored too, unless that cache failed.
-    fn cache_listed(
-        repository: Arc<RepositoryContext>,
-        listed: Self::Listed,
-    ) -> impl Future<Output = ()> + Send;
-
-    /// The metadata a walk reads of the revision of `state`, read by `pager` with pages down to
-    /// `floor`.
-    fn walk_metadata<'a>(
-        pager: &'a mut LinePager<Self>,
-        state: &'a State,
-        floor: u64,
-    ) -> impl Future<Output = Result<Option<Metadata>, FindError>> + Send + 'a;
+    /// The addresses of the metadata `listed` gathered, which [`cache_listed`] caches: none where
+    /// pages cache no metadata.
+    fn addresses(listed: Self::Listed) -> Vec<Address>;
 }
 
-/// Pages cache the states of the revisions they list alone, and the walk reads no metadata.
+/// Caches the metadata at `listed`, which a page gathered ([`PageCache::addresses`]). A page
+/// caches it before its states, so a walk that finds a state stored finds it stored too, unless
+/// that cache failed. Nothing is read where `listed` is empty.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn cache_listed(
+    repository: Arc<RepositoryContext>,
+    listed: Vec<Address>,
+) -> impl Future<Output = ()> + Send {
+    async move {
+        let count = listed.len();
+        if count > 0
+            && let Err(err) = immutable::cache(repository, listed, true).await
+        {
+            lore_debug!(
+                "Caching the metadata of {count} revisions of a page failed; each is read on its \
+                 own: {err}"
+            );
+        }
+    }
+}
+
+/// Pages cache the states of the revisions they list alone, and the walk reads no metadata
+/// ([`no_metadata`]).
 #[lore_macro::test_pub]
 pub(crate) struct StatesOnly;
 
@@ -1267,25 +1350,14 @@ impl PageCache for StatesOnly {
 
     fn list(_listed: &mut (), _metadata: Hash) {}
 
-    fn cache_listed(
-        _repository: Arc<RepositoryContext>,
-        _listed: (),
-    ) -> impl Future<Output = ()> + Send {
-        std::future::ready(())
-    }
-
-    fn walk_metadata<'a>(
-        _pager: &'a mut LinePager<Self>,
-        _state: &'a State,
-        _floor: u64,
-    ) -> impl Future<Output = Result<Option<Metadata>, FindError>> + Send + 'a {
-        std::future::ready(Ok(None))
+    fn addresses(_listed: ()) -> Vec<Address> {
+        Vec::new()
     }
 }
 
 /// Pages also cache the metadata of the revisions they list, the metadata each listed state names,
 /// fetched in one cache of the page's metadata addresses, and the walk reads each revision's
-/// metadata.
+/// metadata ([`paged_metadata`]).
 #[lore_macro::test_pub]
 pub(crate) struct WithMetadata;
 
@@ -1300,42 +1372,65 @@ impl PageCache for WithMetadata {
         listed.push(Address::zero_context_hash(metadata));
     }
 
-    #[allow(clippy::manual_async_fn)]
-    fn cache_listed(
-        repository: Arc<RepositoryContext>,
-        listed: Vec<Address>,
-    ) -> impl Future<Output = ()> + Send {
-        async move {
-            let count = listed.len();
-            if count > 0
-                && let Err(err) = immutable::cache(repository, listed, true).await
-            {
-                lore_debug!(
-                    "Caching the metadata of {count} revisions of a page failed; each is read on \
-                     its own: {err}"
-                );
-            }
-        }
+    fn addresses(listed: Vec<Address>) -> Vec<Address> {
+        listed
     }
+}
 
-    #[allow(clippy::manual_async_fn)]
-    fn walk_metadata<'a>(
-        pager: &'a mut LinePager<Self>,
-        state: &'a State,
-        floor: u64,
-    ) -> impl Future<Output = Result<Option<Metadata>, FindError>> + Send + 'a {
-        async move {
-            pager
-                .read_metadata(
-                    state.revision(),
-                    state.revision_number(),
-                    state.metadata_hash(),
-                    floor,
-                )
-                .await
-                .map(Some)
-                .forward_any::<FindError>("deserializing metadata")
-        }
+/// What a walk of [`find_on_line`] reads of each revision's metadata beside its state: a function
+/// of the walk's pager, the revision's state and the floor of the pager's pages, [`no_metadata`]
+/// or [`paged_metadata`]. Each such function is a type of its own, so a walk holds only the future
+/// of the read it makes. The read's future is named, and `Send` by this bound, so that the walk's
+/// future is `Send` from the bound rather than from each function's future.
+pub(crate) trait ReadWalkMetadata<'a, C: 'a>: Send {
+    /// The future of a read.
+    type Read: Future<Output = Result<Option<Metadata>, FindError>> + Send + 'a;
+
+    /// Reads the metadata of the revision of `state` with `pager`, its pages down to `floor`.
+    fn read(&mut self, pager: &'a mut LinePager<C>, state: &'a State, floor: u64) -> Self::Read;
+}
+
+impl<'a, C: 'a, F, R> ReadWalkMetadata<'a, C> for F
+where
+    F: FnMut(&'a mut LinePager<C>, &'a State, u64) -> R + Send,
+    R: Future<Output = Result<Option<Metadata>, FindError>> + Send + 'a,
+{
+    type Read = R;
+
+    fn read(&mut self, pager: &'a mut LinePager<C>, state: &'a State, floor: u64) -> R {
+        self(pager, state, floor)
+    }
+}
+
+/// The metadata a walk whose pages cache none reads: none.
+fn no_metadata(
+    _pager: &mut LinePager<StatesOnly>,
+    _state: &State,
+    _floor: u64,
+) -> std::future::Ready<Result<Option<Metadata>, FindError>> {
+    std::future::ready(Ok(None))
+}
+
+/// The metadata of the revision of `state`, read by `pager` with pages down to `floor`.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn paged_metadata<'a>(
+    pager: &'a mut LinePager<WithMetadata>,
+    state: &'a State,
+    floor: u64,
+) -> impl Future<Output = Result<Option<Metadata>, FindError>> + Send + 'a {
+    async move {
+        pager
+            .read_metadata(
+                state.revision(),
+                state.revision_number(),
+                state.metadata_hash(),
+                floor,
+            )
+            .await
+            .map(Some)
+            .forward_any::<FindError>("deserializing metadata")
     }
 }
 
@@ -1973,7 +2068,7 @@ fn stored_local(
 /// these it reaches: a request for a page, a request that failed, the cache of what `C` caches of a
 /// page, or the write of a state. Once `ahead` is stopped, a request also fails at a wait that
 /// gives way to a cancel of the call, as the transport's wait before it sends the request again. A
-/// page caches what `C` caches before its states, as [`PageCache::cache_listed`] describes.
+/// page caches what `C` caches before its states, as [`cache_listed`] describes.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -2060,7 +2155,7 @@ fn page_by_number<C: PageCache>(
             if ahead.retired(bottom) {
                 return None;
             }
-            C::cache_listed(repository.clone(), gathered).await;
+            cache_listed(repository.clone(), C::addresses(gathered)).await;
             for item in &line[..listed] {
                 if ahead.retired(bottom) {
                     return None;
@@ -2176,7 +2271,7 @@ async fn remote_page<C: PageCache>(
         }
     }
     if floor.is_some() {
-        C::cache_listed(repository.clone(), gathered).await;
+        cache_listed(repository.clone(), C::addresses(gathered)).await;
         cache_page_states(repository, &line[..listed], 0).await;
         return Ok(page);
     }
@@ -2188,7 +2283,7 @@ async fn remote_page<C: PageCache>(
 
     let unverified = response.items.len() - line.len();
 
-    C::cache_listed(repository.clone(), gathered).await;
+    cache_listed(repository.clone(), C::addresses(gathered)).await;
     cache_page_states(repository, &response.items, unverified).await;
 
     Ok(page)

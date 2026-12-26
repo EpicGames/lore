@@ -13,6 +13,7 @@ use smallvec::SmallVec;
 use super::Served;
 use super::ServedNodes;
 use super::Tier;
+use super::TierMarks;
 use super::Unserved;
 use super::attach::Absent;
 use super::attach::AttachOutcome;
@@ -30,6 +31,8 @@ use super::locks::chain_unchanged;
 use super::locks::check_live_directory;
 use super::locks::prepend_locked;
 use super::mark::UnfinishedChange;
+use super::served_marks;
+use super::unserved_marks;
 use crate::errors::InvalidArguments;
 use crate::errors::NodeNotFound;
 use crate::errors::Oversized;
@@ -110,7 +113,15 @@ impl<'s> ServedNodes<'s> {
     ) -> impl Future<Output = Result<AttachOutcome, StateError>> + Send {
         let (replacing, absent) = replacing_or_absent(check);
         self.state
-            .reattach::<Served, false>(repository, node_id, new_parent, new_name, replacing, absent)
+            .reattach::<Served, false>(
+                repository,
+                node_id,
+                new_parent,
+                new_name,
+                replacing,
+                absent,
+                served_marks(),
+            )
             .map(move |moved| moved?.outcome(node_id))
     }
 
@@ -129,8 +140,15 @@ impl<'s> ServedNodes<'s> {
         check: ReattachCheck<'a>,
     ) -> impl Future<Output = Result<Reattached, StateError>> + Send {
         let (replacing, absent) = replacing_or_absent(check);
-        self.state
-            .reattach::<Served, true>(repository, node_id, new_parent, new_name, replacing, absent)
+        self.state.reattach::<Served, true>(
+            repository,
+            node_id,
+            new_parent,
+            new_name,
+            replacing,
+            absent,
+            served_marks(),
+        )
     }
 }
 
@@ -941,8 +959,16 @@ impl State {
         new_parent: NodeID,
         new_name: &'a str,
     ) -> impl Future<Output = Result<AttachOutcome, StateError>> + Send + 'a {
-        self.reattach::<Unserved, false>(repository, node_id, new_parent, new_name, None, None)
-            .map(move |moved| moved?.outcome(node_id))
+        self.reattach::<Unserved, false>(
+            repository,
+            node_id,
+            new_parent,
+            new_name,
+            None,
+            None,
+            unserved_marks(),
+        )
+        .map(move |moved| moved?.outcome(node_id))
     }
 
     /// [`Self::node_reattach`] onto a name `absent`, where given, shows absent from `new_parent`:
@@ -958,8 +984,16 @@ impl State {
         new_name: &'a str,
         absent: Option<&'a Absent>,
     ) -> impl Future<Output = Result<AttachOutcome, StateError>> + Send + 'a {
-        self.reattach::<Unserved, false>(repository, node_id, new_parent, new_name, None, absent)
-            .map(move |moved| moved?.outcome(node_id))
+        self.reattach::<Unserved, false>(
+            repository,
+            node_id,
+            new_parent,
+            new_name,
+            None,
+            absent,
+            unserved_marks(),
+        )
+        .map(move |moved| moved?.outcome(node_id))
     }
 
     /// [`Self::node_reattach`] onto `new_name` where `holder`, a live child of `new_parent`,
@@ -985,6 +1019,7 @@ impl State {
             new_name,
             Some(holder),
             None,
+            unserved_marks(),
         )
         .map(move |moved| moved?.outcome(node_id))
     }
@@ -1004,6 +1039,7 @@ impl State {
     /// committed directory left dirty). Under `state-hooks`, a recorded run moves a served State's
     /// nodes by the served tier's rules, as the model judges them; a test of its own may move a
     /// served State's node through the unserved tier.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::state) async fn reattach<T: Tier, const LOCAL_ONLY: bool>(
         &self,
         repository: Arc<RepositoryContext>,
@@ -1012,6 +1048,7 @@ impl State {
         new_name: &str,
         replacing: Option<NodeID>,
         absent: Option<&Absent>,
+        marks: impl TierMarks<T>,
     ) -> Result<Reattached, StateError> {
         #[cfg(feature = "state-hooks")]
         assert!(
@@ -1138,8 +1175,8 @@ impl State {
             let old_parent_block = self
                 .block(repository.clone(), old_parent_block_index)
                 .await?;
-            T::premark(self, &repository, old_parent).await?;
-            T::premark(self, &repository, new_parent).await?;
+            marks.premark(self, &repository, old_parent).await?;
+            marks.premark(self, &repository, new_parent).await?;
             let (position, old_read) = self
                 .find_predecessor(repository.clone(), old_parent, &old_parent_block, node_id)
                 .await?;
@@ -1155,7 +1192,8 @@ impl State {
             };
             if T::SERVED
                 && !self
-                    .reattach_marks::<T>(
+                    .reattach_marks(
+                        marks,
                         &repository,
                         (node_id, &block),
                         (old_parent, &old_parent_block, old_read),
@@ -1434,19 +1472,21 @@ impl State {
     /// turned out detached: the move starts again from where the node went.
     async fn reattach_marks<T: Tier>(
         &self,
+        marks: impl TierMarks<T>,
         repository: &Arc<RepositoryContext>,
         (node_id, block): (NodeID, &NodeBlock),
         (old_parent, old_parent_block, old_read): (NodeID, &Arc<NodeBlock>, ParentRead),
         (new_parent, new_parent_node, new_parent_block): (NodeID, &Node, &Arc<NodeBlock>),
     ) -> Result<bool, StateError> {
         if !old_read.admits(old_parent, old_parent_block)
-            && let Err(error) = T::served_mark(
-                self,
-                repository,
-                old_parent,
-                (old_parent_block, old_read.parent()),
-            )
-            .await
+            && let Err(error) = marks
+                .served(
+                    self,
+                    repository,
+                    old_parent,
+                    (old_parent_block, old_read.parent()),
+                )
+                .await
         {
             if !error.is_node_not_found() || block.node(Node::index(node_id)).parent == old_parent {
                 return Err(error);
@@ -1456,13 +1496,14 @@ impl State {
         if new_parent != old_parent
             && !admits_served_change(new_parent, new_parent_node, new_parent_block)
         {
-            T::served_mark(
-                self,
-                repository,
-                new_parent,
-                (new_parent_block, new_parent_node.parent),
-            )
-            .await?;
+            marks
+                .served(
+                    self,
+                    repository,
+                    new_parent,
+                    (new_parent_block, new_parent_node.parent),
+                )
+                .await?;
         }
         Ok(true)
     }

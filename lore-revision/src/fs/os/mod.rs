@@ -39,8 +39,6 @@ use super::filesystem_provider::FilesystemDiffContext;
 use super::filesystem_provider::FilesystemProvider;
 use super::filesystem_provider::FsError;
 use super::filesystem_provider::InstanceCloneError;
-use super::filesystem_provider::InstanceReadOperation;
-use super::filesystem_provider::InstanceWriteOperation;
 use super::filesystem_provider::InstanceWriteOperationImpl;
 use super::filesystem_provider::ListedEntry;
 use super::filesystem_provider::StaticDispatchDirectoryListing;
@@ -227,9 +225,9 @@ impl OsOperation {
     }
 
     /// Checks a dry-run rename from `from` to `to`, another spelling of its name, without moving
-    /// anything. It makes the same checks as [`InstanceWriteOperation::rename`]. Both fail if the
-    /// rename would replace a file with different content. For each path the rename would fill, it
-    /// notes the path that still holds the content. Every later read through the operation uses
+    /// anything. It makes the same checks as [`InstanceWriteOperationImpl::rename`]. Both fail if
+    /// the rename would replace a file with different content. For each path the rename would fill,
+    /// it notes the path that still holds the content. Every later read through the operation uses
     /// [`Self::absolute`] to read what the rename would have left. A file the rename would remove
     /// because its content matches `to` stays in place. Reads for that file use `to`.
     ///
@@ -271,11 +269,12 @@ impl OsOperation {
         Ok(())
     }
 
-    /// Renames `from` to `to`, another spelling of its name, as [`InstanceWriteOperation::rename`]
-    /// does for a stage. If the system refuses the rename and the two are directories to merge,
-    /// [`refuse_names_not_text_in_merge`] rejects a non-text name in a directory common to both
-    /// before anything moves. This repeats the start of [`rename_unifying`] to check names after
-    /// the refusal and before the merge. [`InstanceWriteOperation::rename`] checks no names.
+    /// Renames `from` to `to`, another spelling of its name, as
+    /// [`InstanceWriteOperationImpl::rename`] does for a stage. If the system refuses the rename
+    /// and the two are directories to merge, [`refuse_names_not_text_in_merge`] rejects a non-text
+    /// name in a directory common to both before anything moves. This repeats the start of
+    /// [`rename_unifying`] to check names after the refusal and before the merge.
+    /// [`InstanceWriteOperationImpl::rename`] checks no names.
     ///
     /// The check covers only directories common to both sides. A directory on only one side moves
     /// whole. The system accepts a rename onto an empty directory and moves all of `from`. In
@@ -301,9 +300,9 @@ impl OsOperation {
         Ok(())
     }
 
-    /// Renames `from` to `to` like [`InstanceWriteOperation::rename`], but a file moved onto a file
-    /// of different content replaces it ([`HeldFiles::Replaced`]). This applies at `to` itself and
-    /// to children when merging two directories. Like the rename, it rejects conflicts
+    /// Renames `from` to `to` like [`InstanceWriteOperationImpl::rename`], but a file moved onto a
+    /// file of different content replaces it ([`HeldFiles::Replaced`]). This applies at `to` itself
+    /// and to children when merging two directories. Like the rename, it rejects conflicts
     /// between a file and a directory.
     pub(crate) async fn rename_replacing(
         &self,
@@ -315,11 +314,11 @@ impl OsOperation {
         Ok(())
     }
 
-    /// Runs the checks that [`InstanceWriteOperation::rename`] of `from` to `to`, another spelling
-    /// of its name, makes before moving anything. It moves nothing ([`check_merge`]). It returns
-    /// the paths below `to` where the rename would find files with different content. It returns
-    /// [`FsError::LocalModifications`] if the rename would find an entry of a different kind or a
-    /// file whose path is not text.
+    /// Runs the checks that [`InstanceWriteOperationImpl::rename`] of `from` to `to`, another
+    /// spelling of its name, makes before moving anything. It moves nothing ([`check_merge`]). It
+    /// returns the paths below `to` where the rename would find files with different content. It
+    /// returns [`FsError::LocalModifications`] if the rename would find an entry of a different
+    /// kind or a file whose path is not text.
     pub(crate) async fn check_respelling(
         &self,
         from: &RelativePath,
@@ -342,7 +341,7 @@ impl OsOperation {
             .collect()
     }
 
-    /// Deletes a directory and its contents like [`InstanceWriteOperation::remove_recursive`],
+    /// Deletes a directory and its contents like [`InstanceWriteOperationImpl::remove_recursive`],
     /// but keeps each nested repository and the directories leading to it.
     pub(crate) async fn remove_recursive_keeping_repositories(
         &self,
@@ -412,8 +411,10 @@ impl OsDirectoryListing {
 }
 
 /// All operations delegate to the regular OS file system.
-impl InstanceReadOperation for OsOperation {
-    fn changes_from_filesystem_to_state(
+impl OsOperation {
+    /// This provider's
+    /// [`changes_from_filesystem_to_state`](crate::fs::filesystem_provider::InstanceReadOperationImpl::changes_from_filesystem_to_state).
+    pub fn changes_from_filesystem_to_state(
         &self,
         diff: FilesystemDiffContext,
     ) -> ChangeStream<FilesystemDiffStats> {
@@ -425,7 +426,7 @@ impl InstanceReadOperation for OsOperation {
     /// A path mid-deletion stats as `PermissionDenied` on Windows rather than
     /// `NotFound`, and a path below a file as `NotADirectory`, so all of them report a
     /// non-existent path.
-    async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
+    pub async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
         let path = self.absolute(path)?;
         match lore_io::IoDriver::global().stat(path).await {
             Ok(stat) => Ok(FileInfo::from_stat(&stat)),
@@ -450,7 +451,7 @@ impl InstanceReadOperation for OsOperation {
     /// Reads the paths on the blocking pool, [`DIRECTORIES_PER_TASK`] to a task and
     /// [`DIRECTORY_TASKS_AT_ONCE`] tasks side by side, each through one path buffer
     /// ([`directories_held_below`]).
-    async fn directories_held(
+    pub async fn directories_held(
         &self,
         paths: Arc<[RelativePath]>,
         held: &mut Vec<bool>,
@@ -487,7 +488,7 @@ impl InstanceReadOperation for OsOperation {
 
     /// The same lookup as [`file_info`](Self::file_info): the working tree is the only view
     /// this provider has, so a tracked path and an untracked one are read alike.
-    async fn untracked_file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
+    pub async fn untracked_file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
         self.file_info(path).await
     }
 
@@ -495,7 +496,7 @@ impl InstanceReadOperation for OsOperation {
     /// spelling.
     /// [`CaseLookup::OnMiss`] on Linux, whose file systems do not fold case, and
     /// [`CaseLookup::Listing`] elsewhere.
-    fn case_lookup(&self) -> CaseLookup {
+    pub fn case_lookup(&self) -> CaseLookup {
         if cfg!(target_os = "linux") {
             CaseLookup::OnMiss
         } else {
@@ -503,7 +504,9 @@ impl InstanceReadOperation for OsOperation {
         }
     }
 
-    async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
+    /// This provider's
+    /// [`holds_name_exactly`](crate::fs::filesystem_provider::InstanceReadOperationImpl::holds_name_exactly).
+    pub async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
         let Ok(path) = self.absolute(path) else {
             return Some(false);
         };
@@ -515,7 +518,7 @@ impl InstanceReadOperation for OsOperation {
     /// In a dry run that answered for moves without making them, the children those moves would
     /// have left in the directory are listed with its own, read on the cold path
     /// [`Self::unmoved_children`] is boxed as.
-    async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
+    pub async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
         let entries = lore_io::IoDriver::global()
             .read_dir(self.absolute(path)?)
             .await
@@ -530,7 +533,10 @@ impl InstanceReadOperation for OsOperation {
         )))
     }
 
-    async fn content_source(
+    /// This provider's
+    /// [`content_source`](crate::fs::filesystem_provider::InstanceReadOperationImpl::content_source).
+    #[allow(clippy::unused_async)]
+    pub async fn content_source(
         &self,
         path: &RelativePath,
     ) -> Result<lore_storage::ContentSource<'static>, FsError> {
@@ -549,7 +555,7 @@ impl InstanceReadOperation for OsOperation {
     ///
     /// The source is named per call and the hashes come from `established`, so a caller measuring
     /// one path against several addresses reads it no more than the answers require.
-    async fn file_holds_content(
+    pub async fn file_holds_content(
         &self,
         repository: Arc<RepositoryContext>,
         path: &RelativePath,
@@ -574,7 +580,7 @@ impl InstanceReadOperation for OsOperation {
 
     /// Answers from the file system's own identity of the file each path names, following symbolic
     /// links, as [`lore_io::IoDriver::names_one_entry`] does.
-    async fn names_one_entry(
+    pub async fn names_one_entry(
         &self,
         from: &RelativePath,
         to: &RelativePath,
@@ -585,19 +591,29 @@ impl InstanceReadOperation for OsOperation {
     }
 }
 
-impl InstanceWriteOperation for OsOperation {
-    async fn make_executable(&self, path: &RelativePath, executable: bool) -> Result<(), FsError> {
+impl OsOperation {
+    /// This provider's
+    /// [`make_executable`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::make_executable).
+    pub async fn make_executable(
+        &self,
+        path: &RelativePath,
+        executable: bool,
+    ) -> Result<(), FsError> {
         util::fs::set_executable(self.absolute(path)?, None, executable).await?;
         Ok(())
     }
 
-    async fn create_dir_all(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`create_dir_all`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::create_dir_all).
+    pub async fn create_dir_all(&self, path: &RelativePath) -> Result<(), FsError> {
         let path = self.absolute(path)?;
         lore_io::IoDriver::global().create_dir_all(path).await?;
         Ok(())
     }
 
-    async fn write_file(&self, path: &RelativePath, contents: Bytes) -> Result<(), FsError> {
+    /// This provider's
+    /// [`write_file`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::write_file).
+    pub async fn write_file(&self, path: &RelativePath, contents: Bytes) -> Result<(), FsError> {
         let path = self.absolute(path)?;
         lore_io::IoDriver::global()
             .write_file_bytes(path, contents, false)
@@ -608,7 +624,7 @@ impl InstanceWriteOperation for OsOperation {
     /// Only a move to another spelling of the path's own name is checked for a file it would
     /// replace ([`held_duplicate_dropped`]), boxed as the cold path it is: no other rename pays
     /// for it.
-    async fn rename(&self, from: &RelativePath, to: &RelativePath) -> Result<(), FsError> {
+    pub async fn rename(&self, from: &RelativePath, to: &RelativePath) -> Result<(), FsError> {
         let respelled =
             from.as_str() != to.as_str() && from.as_lowercase_str() == to.as_lowercase_str();
         let (from, to) = (self.absolute(from)?, self.absolute(to)?);
@@ -619,13 +635,17 @@ impl InstanceWriteOperation for OsOperation {
         Ok(())
     }
 
-    async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`remove`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::remove).
+    pub async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
         let path = self.absolute(path)?;
         util::fs::unlink(path).await?;
         Ok(())
     }
 
-    async fn remove_recursive(&self, path: &RelativePath) -> Result<(), FsError> {
+    /// This provider's
+    /// [`remove_recursive`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::remove_recursive).
+    pub async fn remove_recursive(&self, path: &RelativePath) -> Result<(), FsError> {
         let path = self.absolute(path)?;
         util::fs::unlink_recursive(path).await?;
         Ok(())
@@ -633,7 +653,7 @@ impl InstanceWriteOperation for OsOperation {
 
     /// Not an `async fn`, which would hold a second copy of its arguments.
     #[allow(clippy::manual_async_fn)]
-    fn remove_empty_directory(
+    pub fn remove_empty_directory(
         &self,
         path: &RelativePath,
     ) -> impl Future<Output = Result<(), FsError>> + Send {
@@ -661,7 +681,7 @@ impl InstanceWriteOperation for OsOperation {
     ///
     /// The directory above the file is created where the write finds it missing, so a file
     /// written into a directory that is there costs no call on that directory.
-    async fn write_node(
+    pub async fn write_node(
         &self,
         repository: Arc<RepositoryContext>,
         node: &Node,
@@ -685,7 +705,9 @@ impl InstanceWriteOperation for OsOperation {
         ))
     }
 
-    async fn set_file_to_immutable_store_contents(
+    /// This provider's
+    /// [`set_file_to_immutable_store_contents`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::set_file_to_immutable_store_contents).
+    pub async fn set_file_to_immutable_store_contents(
         &self,
         repository: Arc<RepositoryContext>,
         address: Address,
@@ -698,7 +720,9 @@ impl InstanceWriteOperation for OsOperation {
         Ok((fragment, metadata.as_ref().map(FileInfo::from_stat)))
     }
 
-    async fn copy_file(
+    /// This provider's
+    /// [`copy_file`](crate::fs::filesystem_provider::InstanceWriteOperationImpl::copy_file).
+    pub async fn copy_file(
         &self,
         source_path: &RelativePath,
         destination_path: &RelativePath,
@@ -940,7 +964,7 @@ async fn copy_and_unlink(from_path: &Path, to_path: &Path) -> std::io::Result<()
     Ok(())
 }
 
-/// The OS implementation of [`InstanceWriteOperation::rename`] tries to rename the entry at
+/// The OS implementation of [`InstanceWriteOperationImpl::rename`] tries to rename the entry at
 /// `from_path` to `to_path`. If the rename fails, it uses [`unify_refused_rename`]. On Windows,
 /// renaming a directory onto a file succeeds: the system replaces the file with the directory.
 ///
@@ -1461,16 +1485,16 @@ fn listing_failure(error: std::io::Error, path: &RelativePath) -> FsError {
     }
 }
 
-/// The paths [`InstanceReadOperation::directories_held`] reads on one blocking task.
+/// The paths [`InstanceReadOperationImpl::directories_held`] reads on one blocking task.
 const DIRECTORIES_PER_TASK: usize = 256;
 
-/// The blocking tasks [`InstanceReadOperation::directories_held`] runs side by side, so a cold cache
-/// waits on several reads at once.
+/// The blocking tasks [`InstanceReadOperationImpl::directories_held`] runs side by side, so a cold
+/// cache waits on several reads at once.
 const DIRECTORY_TASKS_AT_ONCE: usize = 4;
 
-/// Whether `root` holds a directory at each of `paths`, as [`InstanceReadOperation::directories_held`]
-/// answers, read with one path buffer: a path a stat is refused permission for holds one, a path
-/// holding nothing or through a file none.
+/// Whether `root` holds a directory at each of `paths`, as
+/// [`InstanceReadOperationImpl::directories_held`] answers, read with one path buffer: a path a
+/// stat is refused permission for holds one, a path holding nothing or through a file none.
 fn directories_held_below(root: &Path, paths: &[RelativePath]) -> Result<Vec<bool>, FsError> {
     let mut buffer = PathBuf::new();
     let mut held = Vec::with_capacity(paths.len());

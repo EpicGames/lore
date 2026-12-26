@@ -121,9 +121,6 @@ pub(crate) trait PreparedStoreOpen {
     /// The directory that holds the immutable store on disk the open opens, `None` where it opens
     /// none.
     fn immutable_store_directory(&self) -> Option<&Path>;
-
-    /// The rest of the open, from the step where it takes the immutable store's lock.
-    fn finish(self) -> impl Future<Output = Result<Self::Opened, Self::Error>>;
 }
 
 impl PreparedStoreOpen for repository::PreparedOpen<'_> {
@@ -133,13 +130,10 @@ impl PreparedStoreOpen for repository::PreparedOpen<'_> {
     fn immutable_store_directory(&self) -> Option<&Path> {
         repository::PreparedOpen::immutable_store_directory(self)
     }
-
-    fn finish(self) -> impl Future<Output = Result<Self::Opened, Self::Error>> {
-        repository::PreparedOpen::finish_boxed_in_debug(self)
-    }
 }
 
-/// Opens what `prepare` prepares, for a call made with `no_block`. Where the prepared open opens
+/// Opens what `prepare` prepares, for a call made with `no_block`, `finish` doing the rest of the
+/// open from the step where it takes the immutable store's lock. Where the prepared open opens
 /// stores on disk, takes a hold on the lock of its immutable store without waiting, at the step
 /// where the open takes that lock, and finishes the open only where it got the hold or there is
 /// nothing to hold, keeping the hold until the open returns, by when the open's own claims keep the
@@ -149,12 +143,14 @@ impl PreparedStoreOpen for repository::PreparedOpen<'_> {
 ///
 /// Boxed by its callers, as only a call made with `no_block` opens through it: inline, it would add
 /// the hold to the future of every call.
-pub(crate) async fn open_without_waiting<P, Fut>(
+pub(crate) async fn open_without_waiting<P, Fut, Finish>(
     prepare: impl FnOnce() -> Fut,
+    finish: impl FnOnce(P) -> Finish,
 ) -> Result<P::Opened, LoreErrorDetail>
 where
     P: PreparedStoreOpen,
     Fut: Future<Output = Result<P, P::Error>>,
+    Finish: Future<Output = Result<P::Opened, P::Error>>,
 {
     let prepared = prepare()
         .await
@@ -166,7 +162,7 @@ where
     if matches!(hold, ImmutableStoreHold::Busy) {
         return Err(would_block());
     }
-    let opened = prepared.finish().await;
+    let opened = finish(prepared).await;
     drop(hold);
     opened.map_err(|err| LoreErrorDetail::from_error(&err))
 }
@@ -283,13 +279,16 @@ where
 
         let (detail, weak_repository) = 'call: {
             let repository = if opens_without_waiting() {
-                match Box::pin(open_without_waiting(|| {
-                    repository::prepare_open_boxed_in_debug(
-                        &repository_path,
-                        RepositoryAccess::ReadOnly,
-                        None,
-                    )
-                }))
+                match Box::pin(open_without_waiting(
+                    || {
+                        repository::prepare_open_boxed_in_debug(
+                            &repository_path,
+                            RepositoryAccess::ReadOnly,
+                            None,
+                        )
+                    },
+                    repository::PreparedOpen::finish_boxed_in_debug,
+                ))
                 .await
                 {
                     Ok(repository) => repository,
@@ -373,13 +372,16 @@ where
 
         let (detail, weak_repository) = 'call: {
             let repository = if opens_without_waiting() {
-                match Box::pin(open_without_waiting(|| {
-                    repository::prepare_open_boxed_in_debug(
-                        &repository_path,
-                        RepositoryAccess::ReadWrite,
-                        Some(context_token),
-                    )
-                }))
+                match Box::pin(open_without_waiting(
+                    || {
+                        repository::prepare_open_boxed_in_debug(
+                            &repository_path,
+                            RepositoryAccess::ReadWrite,
+                            Some(context_token),
+                        )
+                    },
+                    repository::PreparedOpen::finish_boxed_in_debug,
+                ))
                 .await
                 {
                     Ok(repository) => repository,

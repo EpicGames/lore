@@ -780,8 +780,8 @@ async fn holds_side<H: LocalContent>(
             }
             (node.address, node.size)
         };
-        // Boxed: a cold path, whose comparison would otherwise sit in every check's future.
-        if Box::pin(host.holds_content(path, address, size, &established))
+        if host
+            .holds_content(path, address, size, &established)
             .await
             .forward_any::<StateError>("comparing a local file with a side of a change")?
         {
@@ -843,15 +843,10 @@ async fn removal_loses<H: LocalContent>(
             if !tracked(&held) {
                 return Ok(true);
             }
-            // Boxed: a cold path, whose comparison would otherwise sit in every check's future.
-            if !Box::pin(host.holds_content(
-                &child_path,
-                revision.address,
-                revision.size,
-                &established,
-            ))
-            .await
-            .forward_any::<StateError>("comparing a local file below a removed directory")?
+            if !host
+                .holds_content(&child_path, revision.address, revision.size, &established)
+                .await
+                .forward_any::<StateError>("comparing a local file below a removed directory")?
             {
                 return Ok(true);
             }
@@ -1005,35 +1000,114 @@ fn is_local(node: &Node) -> bool {
 pub trait LocalContent: Sync {
     /// Whether the local file at `path` holds the content `address`, of `size` bytes, addresses.
     /// `established` carries what earlier comparisons of the same file settled.
-    fn holds_content(
-        &self,
-        path: &RelativePath,
+    ///
+    /// Boxed: a comparison is a cold path, whose future would otherwise sit in the future of every
+    /// check.
+    fn holds_content<'a>(
+        &'a self,
+        path: &'a RelativePath,
         address: Address,
         size: u64,
-        established: &lore_storage::ContentHashes,
-    ) -> impl Future<Output = Result<bool, FsError>> + Send;
+        established: &'a lore_storage::ContentHashes,
+    ) -> crate::BoxFuture<'a, Result<bool, FsError>>;
 }
 
-/// What a provider keeps beside the `State` it holds, which [`apply`] changes as it changes the
-/// State. Paths are spelled as the State spells them.
-pub trait HoldHost: LocalContent {
+/// The provider holding a State that [`apply`] changes, and what it keeps beside that State,
+/// which the apply changes as it changes the State. Paths are spelled as the State spells them.
+/// FUSE is the only such provider: SWFS describes a hold's changes to its mount, and applies no
+/// hold to a State. An enum, not a trait each provider implements: on Linux it holds the host's
+/// reference alone, so a future that holds it is no larger than one holding that reference, and
+/// elsewhere no value of it exists.
+#[derive(Clone, Copy)]
+pub enum HoldHost<'a> {
+    /// The files under a FUSE mount's `write/` beside the State it serves.
+    #[cfg(target_os = "linux")]
+    Fuse(&'a crate::fs::fuse::swap::Host<'a>),
+    #[doc(hidden)]
+    #[cfg(not(target_os = "linux"))]
+    Unsupported(std::convert::Infallible, std::marker::PhantomData<&'a ()>),
+}
+
+impl HoldHost<'_> {
     /// Removes what the provider keeps below the directory at `path`, which an apply detached
     /// holding nothing local.
-    fn remove_tree(&self, path: &RelativePath);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn remove_tree(self, path: &RelativePath) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Fuse(host) => host.remove_tree(path),
+            #[cfg(not(target_os = "linux"))]
+            Self::Unsupported(never, _) => match never {},
+        }
+    }
 
     /// Removes the content of the local file at `path`, which a forced hold detached.
-    fn remove_file(&self, path: &RelativePath);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn remove_file(self, path: &RelativePath) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Fuse(host) => host.remove_file(path),
+            #[cfg(not(target_os = "linux"))]
+            Self::Unsupported(never, _) => match never {},
+        }
+    }
+
+    /// Whether the local file at `path` holds the content `address`, of `size` bytes, addresses,
+    /// as [`LocalContent::holds_content`] answers. Boxed as that is, in a box of the host's own
+    /// future type, whose pointer is half the size of a `BoxFuture`'s.
+    #[cfg(target_os = "linux")]
+    fn holds_content<'a>(
+        self,
+        path: &'a RelativePath,
+        address: Address,
+        size: u64,
+        established: &'a lore_storage::ContentHashes,
+    ) -> std::pin::Pin<Box<impl Future<Output = Result<bool, FsError>> + Send + 'a>>
+    where
+        Self: 'a,
+    {
+        let Self::Fuse(host) = self;
+        Box::pin(host.compare_content(path, address, size, established))
+    }
+
+    /// [`LocalContent::holds_content`] on a platform with no host: never called.
+    #[cfg(not(target_os = "linux"))]
+    fn holds_content<'a>(
+        self,
+        _path: &'a RelativePath,
+        _address: Address,
+        _size: u64,
+        _established: &'a lore_storage::ContentHashes,
+    ) -> crate::BoxFuture<'a, Result<bool, FsError>>
+    where
+        Self: 'a,
+    {
+        match self {
+            Self::Unsupported(never, _) => match never {},
+        }
+    }
 
     /// Gives local file `node`, at `path` and held at `place`, its parent and name hash, the
     /// content `wanted` holds, as a forced hold does: the node takes it clean and its local
     /// content goes. Answers whether the node changed; one moved meanwhile is left as it stands.
-    fn overwrite_local(
-        &self,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(clippy::unused_async, unused_variables)
+    )]
+    async fn overwrite_local(
+        self,
         path: &RelativePath,
         node: NodeID,
         place: (NodeID, u64),
         wanted: &Node,
-    ) -> impl Future<Output = Result<bool, FsError>> + Send;
+    ) -> Result<bool, FsError> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Fuse(host) => host.overwrite_local(path, node, place, wanted).await,
+            #[cfg(not(target_os = "linux"))]
+            Self::Unsupported(never, _) => match never {},
+        }
+    }
 }
 
 /// Where in an apply a test's [`SwapHook`] runs.
@@ -1086,8 +1160,8 @@ pub type SwapHook = Arc<dyn Fn(SwapPhase) -> BoxFuture<'static, bool> + Send + S
 /// ([`state::DiffFlags::NotesLinkNodes`]), each placing a link whole, are applied after `changes`
 /// in each pass. `hook`, a test's, runs after each pass and around each copy; `false` fails the
 /// apply there.
-pub async fn apply<H: HoldHost>(
-    (host, paths): (&H, Resolver<'_>),
+pub async fn apply(
+    (host, paths): (HoldHost<'_>, Resolver<'_>),
     (changes, links): (&[NodeChange], &[NodeChange]),
     (options, matching): (HoldOptions, &Matching),
     changed: &mut BTreeMap<String, bool>,
@@ -1109,8 +1183,8 @@ pub async fn apply<H: HoldHost>(
     result
 }
 
-async fn apply_passes<H: HoldHost>(
-    dirs: &mut Directories<'_, H>,
+async fn apply_passes(
+    dirs: &mut Directories<'_>,
     (changes, links): (&[NodeChange], &[NodeChange]),
 ) -> Result<(), StateError> {
     for change in changes.iter().chain(links) {
@@ -1189,8 +1263,8 @@ enum Absent {
 }
 
 /// An apply under way: the held State's paths it resolves, and what it changed so far.
-struct Directories<'a, H> {
-    host: &'a H,
+struct Directories<'a> {
+    host: HoldHost<'a>,
     options: HoldOptions,
     /// The local files a forced hold's overwrite loses nothing of ([`check`]).
     matching: &'a Matching,
@@ -1212,9 +1286,9 @@ struct Directories<'a, H> {
     hook: Option<SwapHook>,
 }
 
-impl<'a, H: HoldHost> Directories<'a, H> {
+impl<'a> Directories<'a> {
     fn new(
-        (host, paths): (&'a H, Resolver<'a>),
+        (host, paths): (HoldHost<'a>, Resolver<'a>),
         (options, matching): (HoldOptions, &'a Matching),
         changed: &'a mut BTreeMap<String, bool>,
         unsettled: &'a BTreeMap<String, bool>,
@@ -1250,15 +1324,10 @@ impl<'a, H: HoldHost> Directories<'a, H> {
         let Some(&(address, size)) = self.matching.get(path.as_str()) else {
             return Ok(false);
         };
-        // Boxed: a cold path, whose comparison would otherwise sit in every apply's future.
-        Box::pin(self.host.holds_content(
-            path,
-            address,
-            size,
-            &lore_storage::ContentHashes::default(),
-        ))
-        .await
-        .forward_any::<StateError>("comparing a local file again before overwriting it")
+        self.host
+            .holds_content(path, address, size, &lore_storage::ContentHashes::default())
+            .await
+            .forward_any::<StateError>("comparing a local file again before overwriting it")
     }
 
     /// Records a change at `path`, `adds_back` where the next apply should add it back.
@@ -1805,8 +1874,8 @@ impl Resolver<'_> {
 /// content, a link stays where `side` holds the same link, and a child of the other kind, or
 /// another link, is replaced; each path so changed is noted in `reconciled`. A child a served
 /// removal takes while its content is replaced is absent, as where nothing stood.
-async fn fill_in<H: HoldHost>(
-    dirs: &mut Directories<'_, H>,
+async fn fill_in(
+    dirs: &mut Directories<'_>,
     dir: NodeID,
     side: &state::NodeMapping,
     path: &RelativePath,
@@ -1964,8 +2033,8 @@ enum Copied {
 /// into directories the build made, so they are added without a name lookup.
 ///
 /// [`SwapNodes::node_attach_tree`]: crate::state::SwapNodes::node_attach_tree
-async fn copy_subtree<H: HoldHost>(
-    dirs: &mut Directories<'_, H>,
+async fn copy_subtree(
+    dirs: &mut Directories<'_>,
     parent: NodeID,
     name: &str,
     node: &Node,
@@ -2000,8 +2069,8 @@ async fn copy_subtree<H: HoldHost>(
 }
 
 /// [`fill_with`] for an apply, which runs its test hook and counts its reads.
-async fn fill<H: HoldHost>(
-    dirs: &mut Directories<'_, H>,
+async fn fill(
+    dirs: &mut Directories<'_>,
     build: &mut TreeBuild<'_>,
     side: &state::NodeMapping,
 ) -> Result<(), StateError> {

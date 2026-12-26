@@ -21,8 +21,6 @@ use crate::change::NodeChangeState;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::HoldOptions;
-use crate::fs::filesystem_provider::InstanceReadOperation as _;
-use crate::fs::filesystem_provider::InstanceWriteOperation as _;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::fuse::filesystem::FuseFilesystem;
 use crate::fs::fuse::inode::InodeKind;
@@ -599,7 +597,7 @@ async fn swap_through(
     // content that changed: applied and planned, not reported.
     let result = fs
         .scoped(Box::pin(hold::apply(
-            (&host, paths),
+            (HoldHost::Fuse(&host), paths),
             (&applied, &links),
             (options, &matching),
             &mut applying.changed,
@@ -922,7 +920,7 @@ async fn send(plan: &mut SwapPlan, pending: Pending<'_>) {
 
 /// The host side of a hold on a mount: the files under `write/` beside the served State, compared
 /// through `operation` under `repository`, the provider's context, and overwritten at `now`.
-struct Host<'a> {
+pub struct Host<'a> {
     fs: &'a FuseFilesystem,
     served: &'a Served,
     operation: &'a InstanceWriteOperationImpl,
@@ -932,16 +930,22 @@ struct Host<'a> {
     now: Option<u64>,
 }
 
-impl HoldHost for Host<'_> {
-    fn remove_tree(&self, path: &RelativePath) {
+impl Host<'_> {
+    /// Removes what the mount keeps under `write/` below the directory at `path`
+    /// ([`HoldHost::remove_tree`]).
+    pub(crate) fn remove_tree(&self, path: &RelativePath) {
         self.fs.remove_host_tree(path);
     }
 
-    fn remove_file(&self, path: &RelativePath) {
+    /// Removes the host file under `write/` of the local file at `path`
+    /// ([`HoldHost::remove_file`]).
+    pub(crate) fn remove_file(&self, path: &RelativePath) {
         self.fs.remove_host_file(path);
     }
 
-    async fn overwrite_local(
+    /// Gives local file `node`, at `path` and held at `place`, its parent and name hash, the
+    /// content `wanted` holds, as a forced hold does ([`HoldHost::overwrite_local`]).
+    pub(crate) async fn overwrite_local(
         &self,
         path: &RelativePath,
         node: NodeID,
@@ -964,7 +968,21 @@ impl HoldHost for Host<'_> {
 }
 
 impl LocalContent for Host<'_> {
-    async fn holds_content(
+    fn holds_content<'a>(
+        &'a self,
+        path: &'a RelativePath,
+        address: Address,
+        size: u64,
+        established: &'a lore_storage::ContentHashes,
+    ) -> crate::BoxFuture<'a, Result<bool, FsError>> {
+        Box::pin(self.compare_content(path, address, size, established))
+    }
+}
+
+impl Host<'_> {
+    /// Whether the file under `write/` at `path` holds the content `address`, of `size` bytes,
+    /// addresses ([`LocalContent::holds_content`]).
+    pub(crate) async fn compare_content(
         &self,
         path: &RelativePath,
         address: Address,

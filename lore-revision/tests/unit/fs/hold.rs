@@ -192,14 +192,16 @@ async fn add_locally(repository: &Arc<RepositoryContext>, held: &State, name: &s
 struct Contents(BTreeMap<String, Address>);
 
 impl LocalContent for Contents {
-    async fn holds_content(
-        &self,
-        path: &RelativePath,
+    fn holds_content<'a>(
+        &'a self,
+        path: &'a RelativePath,
         address: Address,
         _size: u64,
-        _established: &lore_storage::ContentHashes,
-    ) -> Result<bool, FsError> {
-        Ok(self.0.get(path.as_str()) == Some(&address))
+        _established: &'a lore_storage::ContentHashes,
+    ) -> lore_revision::BoxFuture<'a, Result<bool, FsError>> {
+        Box::pin(std::future::ready(Ok(
+            self.0.get(path.as_str()) == Some(&address)
+        )))
     }
 }
 

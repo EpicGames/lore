@@ -12,6 +12,7 @@ use crate::fs::prefetch;
 use crate::fs::prefetch::PrefetchHost;
 use crate::fs::prefetch::PrefetchServed;
 use crate::fs::prefetch::PrefetchTasks;
+use crate::fs::prefetch::ReadContext;
 use crate::fs::prefetch::Resolved;
 use crate::repository::RepositoryContext;
 use crate::repository::prefetch::PrefetchPlan;
@@ -52,13 +53,15 @@ impl PrefetchHost for FuseFilesystem {
         self.served()
     }
 
-    fn prefetch_scoped<F: Future + Send>(&self, work: F) -> impl Future<Output = F::Output> + Send {
-        self.scoped(work)
+    fn read_context(&self) -> ReadContext<'_> {
+        ReadContext::WhereNone(self.captured_context())
     }
+}
 
+impl FuseFilesystem {
     /// Builds the listing of a recorded directory, or of a recorded file's ancestors, as a
-    /// lookup would.
-    async fn resolve_recorded(&self, served: &Served, recorded: &RecordedPath) -> Resolved {
+    /// lookup would, to resolve `recorded` as the mount serving `served` would.
+    pub async fn resolve_recorded(&self, served: &Served, recorded: &RecordedPath) -> Resolved {
         if recorded.directory {
             return match self.listing_at_path(served, &recorded.path).await {
                 Ok(Some(_)) => Resolved::Directory,
@@ -84,7 +87,7 @@ impl FuseFilesystem {
     /// Warms what `plan` names in one background task and returns at once
     /// ([`prefetch::start_in_background`]). [`Self::stop_prefetch`] cancels the task.
     pub fn start_prefetch(self: &Arc<Self>, plan: PrefetchPlan) {
-        prefetch::start_in_background(self, plan);
+        prefetch::start_in_background(self, plan, FuseFilesystem::resolve_recorded);
     }
 
     /// Cancels every warm-up running on this provider, as an unmount does.

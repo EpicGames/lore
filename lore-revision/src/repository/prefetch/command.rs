@@ -34,10 +34,12 @@ use crate::fs::prefetch::ContentFetched;
 use crate::fs::prefetch::ContentFetches;
 use crate::fs::prefetch::PartFailure;
 use crate::fs::prefetch::PrefetchHost;
+use crate::fs::prefetch::ResolveRecorded;
 use crate::fs::prefetch::Unmounted;
 use crate::fs::prefetch::UnmountedPrefetch;
 use crate::fs::prefetch::Warmed;
 use crate::fs::prefetch::Watch;
+use crate::fs::swfs::prefetch::SwfsPrefetch;
 use crate::immutable;
 use crate::immutable::ImmutableError;
 use crate::instance::InstanceId;
@@ -811,10 +813,16 @@ async fn fetch(
         .and_then(|(path, mounts)| mounts.swfs_interface_at(path))
         .and_then(|mount| mount.prefetch_host_serving(state.revision()));
     let warmed = if let Some(host) = mounted {
-        warm(&host, plan, failures).await?
+        warm(&host, plan, failures, SwfsPrefetch::resolve_recorded).await?
     } else {
         let unmounted = Unmounted::new(repository.clone(), state.clone());
-        warm(&Arc::new(UnmountedPrefetch(unmounted)), plan, failures).await?
+        warm(
+            &Arc::new(UnmountedPrefetch(unmounted)),
+            plan,
+            failures,
+            UnmountedPrefetch::resolve_recorded,
+        )
+        .await?
     };
     let mut count = LoreRepositoryPrefetchCountData {
         directories: warmed.recording.directories + warmed.tree.directories,
@@ -858,7 +866,8 @@ async fn reporting_progress<Work: Future>(
     }
 }
 
-/// Runs the warm-up of `plan` on `host` to its end, with what fails sent to `failures`.
+/// Runs the warm-up of `plan` on `host` to its end, each recorded path resolved by `resolve`, with
+/// what fails sent to `failures`.
 ///
 /// # Errors
 ///
@@ -868,8 +877,9 @@ async fn warm<H: PrefetchHost>(
     host: &Arc<H>,
     plan: PrefetchPlan,
     failures: &Failures,
+    resolve: impl for<'a> ResolveRecorded<'a, H>,
 ) -> Result<Warmed, PrefetchError> {
-    let mut warmed = match prefetch::run(host, plan, failures.watch()).await {
+    let mut warmed = match prefetch::run(host, plan, failures.watch(), resolve).await {
         Ok(warmed) => warmed,
         Err(stopped) if stopped.is_cancelled() => {
             return Err(PrefetchError::from(Cancelled)).forward::<PrefetchError>(

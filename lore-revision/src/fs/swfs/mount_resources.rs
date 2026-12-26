@@ -391,6 +391,11 @@ impl MountResources {
         })
     }
 
+    /// The execution context the mount's callbacks run under.
+    pub(crate) fn context(&self) -> &Arc<dyn Any + Send + Sync> {
+        &self.context
+    }
+
     pub async fn run_with_context<F: Future>(&self, f: F) -> F::Output {
         lore_base::task_local::scope(&LORE_CONTEXT, self.context.clone(), f).await
     }

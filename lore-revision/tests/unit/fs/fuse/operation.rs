@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! `FuseOperation`: the `InstanceReadOperation` a FUSE-mounted instance answers from its filesystem
+//! `FuseOperation`: the read operation a FUSE-mounted instance answers from its filesystem
 //! State, never through the kernel, and the diff of that State that `status` and `diff` read.
 // The tests plant a file under `write/` behind the provider's back.
 #![allow(clippy::disallowed_methods)]
@@ -33,8 +33,6 @@ use lore_revision::fs::filesystem_provider::FilesystemDiffContext;
 use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;
-use lore_revision::fs::filesystem_provider::InstanceReadOperation;
-use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StageIntent;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;

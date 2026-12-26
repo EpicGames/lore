@@ -37,7 +37,6 @@ use pin_project::pin_project;
 use tokio::time::Instant;
 use tokio::time::Sleep;
 
-use super::CausalLockStore;
 use super::Chain;
 use super::IN_FLIGHT;
 use super::Lease;
@@ -168,6 +167,8 @@ pub enum GaveUp {
 /// `Unsettled`, and is `InFlight` when queued only where a dropped call left it so. A cancel that
 /// succeeds leaves every hold `Undecided`; one that fails or is dropped, and a dropped call, leave
 /// each hold as it is.
+///
+/// [`CausalLockStore::cancel`]: super::CausalLockStore::cancel
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
     /// The entry has no outcome in the current attempt, and no reservation of its key for the
@@ -318,6 +319,8 @@ impl Transaction {
     /// The keys of `entries`, the entries of its last call of [`reserve_all`], that the
     /// transaction holds, each with whether its reservation found a chain or a pending mark, as
     /// [`CausalLockStore::cancel`] takes them.
+    ///
+    /// [`CausalLockStore::cancel`]: super::CausalLockStore::cancel
     pub fn held<'a>(
         &'a self,
         entries: &'a [Reservation],
@@ -346,6 +349,8 @@ impl Transaction {
 pub trait Reserve: Sync {
     /// Reserves one key, as [`CausalLockStore::reserve_one`] describes. The future calls the store
     /// only once polled: [`reserve_all`] relies on it to start no reservation once it stops.
+    ///
+    /// [`CausalLockStore::reserve_one`]: super::CausalLockStore::reserve_one
     fn reserve_one<'a>(
         &'a self,
         transaction: TransactionId,
@@ -357,34 +362,13 @@ pub trait Reserve: Sync {
     ) -> impl Future<Output = Result<Chain, ReservationFailure>> + Send + 'a;
 
     /// Drops reservations, as [`CausalLockStore::cancel`] describes.
+    ///
+    /// [`CausalLockStore::cancel`]: super::CausalLockStore::cancel
     fn cancel<'a>(
         &'a self,
         transaction: TransactionId,
         entries: &'a [(Hash, bool)],
     ) -> impl Future<Output = Result<(), LockError>> + Send + 'a;
-}
-
-/// A store behind the trait, whose every call is a boxed future.
-impl Reserve for dyn CausalLockStore + '_ {
-    fn reserve_one<'a>(
-        &'a self,
-        transaction: TransactionId,
-        holder: BranchId,
-        owner: &'a Arc<str>,
-        repository: RepositoryId,
-        scope: Context,
-        entry: &'a Reservation,
-    ) -> impl Future<Output = Result<Chain, ReservationFailure>> + Send + 'a {
-        CausalLockStore::reserve_one(self, transaction, holder, owner, repository, scope, entry)
-    }
-
-    fn cancel<'a>(
-        &'a self,
-        transaction: TransactionId,
-        entries: &'a [(Hash, bool)],
-    ) -> impl Future<Output = Result<(), LockError>> + Send + 'a {
-        CausalLockStore::cancel(self, transaction, entries)
-    }
 }
 
 /// What one attempt at a key decides.

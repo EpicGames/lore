@@ -239,7 +239,7 @@ async fn open_local_without_waiting(
         log_command_info(&open, &args);
         let time_start = Instant::now();
 
-        let detail = open_without_waiting(|| prepare_stores(args))
+        let detail = open_without_waiting(|| prepare_stores(args), finish_stores)
             .await
             .err()
             .unwrap_or_default();
@@ -294,10 +294,6 @@ impl PreparedStoreOpen for PreparedStores {
             HandleStores::OfInstance { directory, .. } => Some(directory),
             HandleStores::InMemory { .. } => None,
         }
-    }
-
-    fn finish(self) -> impl Future<Output = Result<(), StorageError>> {
-        finish_stores(self)
     }
 }
 

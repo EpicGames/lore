@@ -12,8 +12,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use lore_base::test_util::TempDir;
 use lore_revision::fs::filesystem_provider::FileInfo;
-use lore_revision::fs::filesystem_provider::InstanceReadOperation;
-use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::swfs::api_interface::SwfsInterface;
 use lore_revision::fs::swfs::filesystem::SwfsOperation;
 use lore_revision::fs::swfs::frozen_files::FrozenSnapshot;

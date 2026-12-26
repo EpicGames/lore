@@ -3119,7 +3119,7 @@ fn restore_existing_branch(
             }
 
             let expected =
-                local_metadata_expected(repository.clone(), branch, read, read_locally).await;
+                record::expected::<Branches>(repository.clone(), branch, read, read_locally).await;
             metadata.remove_key(RELEASED);
             if let CreateScope::Named(named) = scope {
                 record_scope(&mut metadata, named)?;
@@ -3376,8 +3376,14 @@ fn finish_restore(
                     let Some((current, current_metadata)) =
                         restore_record(repository.clone(), branch, name, archived).await?
                     else {
-                        record::release_unrecorded_claim::<Branches>(repository, branch, name, ())
-                            .await;
+                        record::release_unrecorded_claim::<Branches>(
+                            repository,
+                            branch,
+                            name,
+                            (),
+                            metadata_local,
+                        )
+                        .await;
                         return Err(err);
                     };
                     lore_debug!("Branch {branch} changed since its restore recorded itself");
@@ -3425,7 +3431,7 @@ pub(crate) fn released(metadata: &Metadata) -> Option<&str> {
 
 /// Settles the restore recorded in `metadata`, the metadata of `branch` a read found as `read`,
 /// which claims `pending`, as [`record::settle`] does. The swap expects the local metadata key to
-/// hold the value [`local_metadata_expected`] answers, and moves [`ARCHIVED`] on: a restore's
+/// hold the value [`record::expected`] answers, and moves [`ARCHIVED`] on: a restore's
 /// record says the branch is archived.
 ///
 /// Returns the settle's future, without a future of its own.
@@ -3437,7 +3443,15 @@ fn settle_pending_restore<'a>(
     metadata: Metadata,
     pending: &'a str,
 ) -> impl Future<Output = Result<Option<(Hash, bool)>, BranchError>> + 'a {
-    record::settle::<Branches>(repository, branch, read, read_locally, metadata, pending)
+    record::settle::<Branches>(
+        repository,
+        branch,
+        read,
+        read_locally,
+        metadata,
+        pending,
+        metadata_local,
+    )
 }
 
 /// Caches `remote`, the remote's metadata hash of `branch`, in the local metadata key, and answers
@@ -3546,7 +3560,7 @@ fn release_unless(
     name: &str,
     keeps: fn(&Metadata, &str) -> bool,
 ) -> impl Future<Output = Result<bool, BranchError>> {
-    record::release_unless::<Branches>(repository, branch, name, keeps, ())
+    record::release_unless::<Branches>(repository, branch, name, keeps, (), metadata_local)
 }
 
 /// Whether `metadata` records a restore under `name` or names its branch live under it, compared
@@ -3624,25 +3638,6 @@ fn claimed_name(name: &str, expected: Context, held: Context) -> Result<(), Bran
     Err(BranchError::from(BranchAlreadyExists {
         branch: name.to_string(),
     }))
-}
-
-/// The value a swap of the metadata key of `branch` from `read`, the hash a read of the metadata
-/// found, expects the local key to hold: `read` where the read was local, or where a lookup has
-/// since cached the remote's value locally, and zero otherwise, as the local key held none. A key
-/// holding another value then fails the swap.
-async fn local_metadata_expected(
-    repository: Arc<RepositoryContext>,
-    branch: BranchId,
-    read: Hash,
-    read_locally: bool,
-) -> Hash {
-    if read_locally {
-        return read;
-    }
-    match mutable_load(repository, METADATA, branch).await {
-        Ok(local) if local == read => read,
-        _ => Hash::default(),
-    }
 }
 
 /// Writes the record of a new branch: its metadata, which holds `scope` where it is set, the
@@ -5089,7 +5084,7 @@ fn archive_loop(
                 break (Archived::Now, branch_name, local);
             }
             let expected =
-                local_metadata_expected(repository.clone(), branch, read, read_locally).await;
+                record::expected::<Branches>(repository.clone(), branch, read, read_locally).await;
             match archive_record(
                 repository.clone(),
                 branch,
@@ -5339,7 +5334,7 @@ async fn set_protect_local(
             .set_bool(PROTECT, value)
             .forward::<BranchError>("Failed to update branch protect metadata")?;
         let expected =
-            local_metadata_expected(repository.clone(), branch, read, read_locally).await;
+            record::expected::<Branches>(repository.clone(), branch, read, read_locally).await;
         match record::swap_metadata::<Branches>(
             repository.clone(),
             branch,

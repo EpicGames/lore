@@ -95,7 +95,11 @@ impl State {
             }));
         }
         let block_index = NodeBlock::index(node_id);
-        if block_index >= self.tree(repository.clone()).await?.block_count as usize {
+        let block_count = match self.with_loaded_tree(|tree| tree.block_count) {
+            Some(block_count) => block_count,
+            None => self.tree(repository.clone()).await?.block_count,
+        };
+        if block_index >= block_count as usize {
             return Err(NodeNotFound.into());
         }
         let block = self
@@ -303,7 +307,11 @@ impl State {
         repository: &Arc<RepositoryContext>,
         index: usize,
     ) -> Result<Option<Arc<NodeBlock>>, StateError> {
-        if index >= self.tree(repository.clone()).await?.block_count as usize {
+        let block_count = match self.with_loaded_tree(|tree| tree.block_count) {
+            Some(block_count) => block_count,
+            None => self.tree(repository.clone()).await?.block_count,
+        };
+        if index >= block_count as usize {
             return Ok(None);
         }
         let block = self.block(repository.clone(), index).await?;

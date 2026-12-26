@@ -38,8 +38,6 @@ use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::HoldOptions;
-use crate::fs::filesystem_provider::InstanceReadOperation;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::hold;
@@ -609,8 +607,8 @@ pub fn commit_boxed(
 /// removes the copies that merge left beside the file.
 ///
 /// A provider that holds its state is handed each revision the instance's repository commits
-/// ([`InstanceWriteOperation::committed`]), and is refused a commit of a link alone or of a layer,
-/// which would make a revision current that it is not handed.
+/// ([`InstanceWriteOperationImpl::committed`]), and is refused a commit of a link alone or of a
+/// layer, which would make a revision current that it is not handed.
 ///
 /// A commit of this instance cut short before its anchors reached disk is finished first, through
 /// an operation of its own, or the call fails where something was staged after it
@@ -6015,9 +6013,12 @@ async fn settle_below_returned(
 }
 
 /// Whether the working tree holds a directory at each of `paths`, in order, read side by side
-/// ([`InstanceReadOperation::directories_held`]). On a file system that folds no case, a path missed
-/// in its own spelling is held where its parent, in the spelling the working tree holds it in,
-/// lists a directory of its name in another ([`held_in_other_cases`]).
+/// ([`InstanceReadOperationImpl::directories_held`]). On a file system that folds no case, a path
+/// missed in its own spelling is held where its parent, in the spelling the working tree holds it
+/// in, lists a directory of its name in another ([`held_in_other_cases`]).
+///
+/// [`InstanceReadOperationImpl::directories_held`]:
+/// crate::fs::filesystem_provider::InstanceReadOperationImpl::directories_held
 async fn directories_held(
     operation: &InstanceWriteOperationImpl,
     paths: Arc<[RelativePath]>,
@@ -6080,7 +6081,8 @@ async fn held_in_other_cases(
 }
 
 /// Every spelling of `name` the directory at `directory` holds that folds to the same name
-/// ([`InstanceReadOperation::names_folding_to`]); none where the working tree holds no directory there.
+/// ([`InstanceReadOperationImpl::names_folding_to`]); none where the working tree holds no
+/// directory there.
 async fn names_folding(
     operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
@@ -6837,7 +6839,7 @@ pub(crate) fn excludes_held_directory(
 }
 
 /// Commits one file node, recording the modified time it read the file at and telling the operation
-/// what it stored ([`InstanceWriteOperation::stored`]). A file whose content is taken from the
+/// what it stored ([`InstanceWriteOperationImpl::stored`]). A file whose content is taken from the
 /// staged node ([`takes_staged_content`], [`keeps_committed_content`],
 /// [`excludes_held_directory`]) records and tells nothing. A
 /// file the working tree no longer holds at its spelling, a directory standing there or nothing,

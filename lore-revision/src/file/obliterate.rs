@@ -8,7 +8,6 @@ use serde::Serialize;
 
 use crate::errors::*;
 use crate::event;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::lore::Address;
 use crate::node::NodeFlags;

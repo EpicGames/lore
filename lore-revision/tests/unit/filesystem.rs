@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 //! Integration tests for the filesystem provider abstraction.
 //!
-//! These tests verify the `FilesystemProvider`, `InstanceReadOperation` and `InstanceWriteOperation`
-//! traits work correctly with real repository contexts.
+//! These tests verify that the `FilesystemProvider` trait and the operations it begins work
+//! correctly with real repository contexts.
 
 use std::future::Future;
 use std::io::Write;
@@ -15,8 +15,6 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_revision::branch;
-use lore_revision::fs::filesystem_provider::InstanceReadOperation;
-use lore_revision::fs::filesystem_provider::InstanceWriteOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository;

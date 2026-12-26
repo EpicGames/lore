@@ -8,7 +8,6 @@ use super::LinkError;
 use crate::errors::LocalModifications;
 use crate::errors::is_refusal;
 use crate::event;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize::MountedTree;

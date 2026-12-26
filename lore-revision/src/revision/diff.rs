@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 
 use lore_error_set::prelude::*;
 use serde::Serialize;
@@ -135,58 +138,103 @@ fn link_path_in_scope(link_path: &str, paths: Option<&[RelativePath]>) -> bool {
     })
 }
 
-/// What a revision diff sends after the `RevisionDiffFile` event of each change.
+/// What follows the event of each change in a revision diff ([`send_file_changes`]), for changes
+/// borrowed for `'a`.
 #[lore_macro::test_pub]
-pub(crate) trait FollowChange: Sync {
+pub(crate) trait FollowChange<'a>: Sync {
+    /// The future of [`Self::follow`].
+    type Follow: Future<Output = Result<(), DiffError>> + Send + 'a;
+
     /// Sends what follows the event of `change`, a change from `source` to `target`.
     fn follow(
-        &self,
-        repository: &Arc<RepositoryContext>,
-        source: &Arc<State>,
-        target: &Arc<State>,
-        change: &NodeChange,
-    ) -> impl Future<Output = Result<(), DiffError>> + Send;
+        &'a self,
+        repository: &'a Arc<RepositoryContext>,
+        source: &'a Arc<State>,
+        target: &'a Arc<State>,
+        change: &'a NodeChange,
+    ) -> Self::Follow;
 }
 
 /// Sends nothing after a change's event.
 #[lore_macro::test_pub]
 pub(crate) struct NoPatch;
 
-impl FollowChange for NoPatch {
-    async fn follow(
-        &self,
-        _repository: &Arc<RepositoryContext>,
-        _source: &Arc<State>,
-        _target: &Arc<State>,
-        _change: &NodeChange,
-    ) -> Result<(), DiffError> {
-        Ok(())
+/// [`NoPatch`]'s follow-up: ready at once, holding nothing.
+#[lore_macro::test_pub]
+pub(crate) struct NothingFollows;
+
+impl Future for NothingFollows {
+    type Output = Result<(), DiffError>;
+
+    fn poll(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(Ok(()))
     }
 }
 
-/// Sends the `FileDiff` event of a change's file, its unified diff under the options.
-struct UnifiedPatch(DiffOptions);
+impl<'a> FollowChange<'a> for NoPatch {
+    type Follow = NothingFollows;
 
-impl FollowChange for UnifiedPatch {
     fn follow(
-        &self,
-        repository: &Arc<RepositoryContext>,
-        source: &Arc<State>,
-        target: &Arc<State>,
-        change: &NodeChange,
-    ) -> impl Future<Output = Result<(), DiffError>> + Send {
-        futures::FutureExt::map(
-            file::diff::emit_unified_diffs(
-                repository.clone(),
-                source,
-                DiffSide::Revision(target),
-                std::slice::from_ref(change),
-                &[],
-                self.0,
-            ),
-            |diffed| diffed.forward::<DiffError>("diffing the file's content"),
-        )
+        &'a self,
+        _repository: &'a Arc<RepositoryContext>,
+        _source: &'a Arc<State>,
+        _target: &'a Arc<State>,
+        _change: &'a NodeChange,
+    ) -> NothingFollows {
+        NothingFollows
     }
+}
+
+/// Sends the `FileDiff` event of a change's file, its unified diff under the options, through the
+/// function it holds, [`send_unified_patch`]. Generic over the function, whose future is named
+/// this way alone, so the diff holds that future as it is.
+struct UnifiedPatch<F>(DiffOptions, F);
+
+impl<'a, F, R> FollowChange<'a> for UnifiedPatch<F>
+where
+    F: Fn(
+            &'a Arc<RepositoryContext>,
+            &'a Arc<State>,
+            &'a Arc<State>,
+            &'a NodeChange,
+            DiffOptions,
+        ) -> R
+        + Sync,
+    R: Future<Output = Result<(), DiffError>> + Send + 'a,
+{
+    type Follow = R;
+
+    fn follow(
+        &'a self,
+        repository: &'a Arc<RepositoryContext>,
+        source: &'a Arc<State>,
+        target: &'a Arc<State>,
+        change: &'a NodeChange,
+    ) -> R {
+        (self.1)(repository, source, target, change, self.0)
+    }
+}
+
+/// Sends the `FileDiff` event of the file of `change`, a change from `source` to `target`, its
+/// unified diff under `options`.
+fn send_unified_patch<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    source: &'a Arc<State>,
+    target: &'a Arc<State>,
+    change: &'a NodeChange,
+    options: DiffOptions,
+) -> impl Future<Output = Result<(), DiffError>> + Send + 'a {
+    futures::FutureExt::map(
+        file::diff::emit_unified_diffs(
+            repository.clone(),
+            source,
+            DiffSide::Revision(target),
+            std::slice::from_ref(change),
+            &[],
+            options,
+        ),
+        |diffed| diffed.forward::<DiffError>("diffing the file's content"),
+    )
 }
 
 /// Calculate the difference between two revisions, as the set of changes that describe
@@ -201,13 +249,13 @@ pub(crate) fn diff(
     diff_following(repository, source, target, paths, NoPatch)
 }
 
-/// [`diff`], with each change's event followed by what `follow` sends for it.
+/// [`diff`], with each change's event followed by what `follow` sends.
 async fn diff_following(
     repository: Arc<RepositoryContext>,
     source: Hash,
     target: Hash,
     paths: Option<Vec<RelativePath>>,
-    follow: impl FollowChange,
+    follow: impl for<'a> FollowChange<'a>,
 ) -> Result<(), DiffError> {
     let state_source = State::deserialize(repository.clone(), source)
         .await
@@ -259,7 +307,7 @@ async fn diff_following(
 }
 
 /// Sends a `RevisionDiffFile` event for each change, reading from each side's node whether it is
-/// a file, and after each what `follow` sends for the change.
+/// a file, and after each what `follow` sends.
 ///
 /// Reads the changes by reference, so it holds no change across the node reads.
 #[lore_macro::test_pub]
@@ -268,7 +316,7 @@ async fn send_file_changes(
     source: &Arc<State>,
     target: &Arc<State>,
     diff: Vec<NodeChange>,
-    follow: &impl FollowChange,
+    follow: &impl for<'a> FollowChange<'a>,
 ) -> Result<(), DiffError> {
     for change in &diff {
         let mut old_is_file = false;
@@ -328,6 +376,6 @@ pub fn diff_with_patches_boxed(
         source,
         target,
         paths,
-        UnifiedPatch(options),
+        UnifiedPatch(options, send_unified_patch),
     ))
 }

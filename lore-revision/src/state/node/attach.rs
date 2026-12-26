@@ -13,6 +13,7 @@ use super::Served;
 use super::ServedNodes;
 use super::SwapNodes;
 use super::Tier;
+use super::TierMarks;
 use super::Unserved;
 use super::locks::BlockLocks;
 use super::locks::admits_served_change;
@@ -21,6 +22,8 @@ use super::locks::check_live_directory;
 use super::locks::publish_locked;
 use super::mark::UnfinishedChange;
 use super::mark::holds_base_marks;
+use super::served_marks;
+use super::unserved_marks;
 use crate::errors::InvalidArguments;
 use crate::errors::NodeNotFound;
 use crate::errors::SlowDown;
@@ -230,8 +233,15 @@ impl<'s> ServedNodes<'s> {
             AttachCheck::Absent(absent) => (false, Some(absent)),
             AttachCheck::Resident(absent) => (true, absent),
         };
-        self.state
-            .attach_child::<Served>(repository, parent, node, name, resident_only, absent)
+        self.state.attach_child::<Served>(
+            repository,
+            parent,
+            node,
+            name,
+            resident_only,
+            absent,
+            served_marks(),
+        )
     }
 
     /// Logs an attach of `node_id`, a child of directory `parent`, to `parent`'s chain log with
@@ -343,7 +353,9 @@ impl<'s> SwapNodes<'s> {
     ) -> Result<TreeAttach<'s>, StateError> {
         check_clean_copy(root)?;
         let state = self.state;
-        state.tree(repository.clone()).await?;
+        if state.runtime_read().tree.is_none() {
+            state.tree(repository.clone()).await?;
+        }
         let parent_block = state
             .block(repository.clone(), NodeBlock::index(parent))
             .await?;
@@ -844,7 +856,9 @@ impl State {
             // The parent is checked before a slot is allocated: a discarded parent is
             // detached, in flight or free, and the allocator could hand a free one's slot
             // straight back out as the new node's, zeroing the flag that identifies it.
-            self.tree(repository.clone()).await?;
+            if self.runtime_read().tree.is_none() {
+                self.tree(repository.clone()).await?;
+            }
             let parent_block = self
                 .block(repository.clone(), NodeBlock::index(parent))
                 .await?;
@@ -943,9 +957,17 @@ impl State {
         node: Node,
         name: &str,
     ) -> Result<AttachOutcome, StateError> {
-        self.attach_child::<Unserved>(repository, parent, node, name, false, None)
-            .await?
-            .ok_or_else(|| StateError::internal("an attach that may load found nothing to load"))
+        self.attach_child::<Unserved>(
+            repository,
+            parent,
+            node,
+            name,
+            false,
+            None,
+            unserved_marks(),
+        )
+        .await?
+        .ok_or_else(|| StateError::internal("an attach that may load found nothing to load"))
     }
 
     /// [`Self::node_attach`] of a name `absent`, where given, shows absent from `parent`: under
@@ -961,9 +983,17 @@ impl State {
         name: &str,
         absent: Option<&Absent>,
     ) -> Result<AttachOutcome, StateError> {
-        self.attach_child::<Unserved>(repository, parent, node, name, false, absent)
-            .await?
-            .ok_or_else(|| StateError::internal("an attach that may load found nothing to load"))
+        self.attach_child::<Unserved>(
+            repository,
+            parent,
+            node,
+            name,
+            false,
+            absent,
+            unserved_marks(),
+        )
+        .await?
+        .ok_or_else(|| StateError::internal("an attach that may load found nothing to load"))
     }
 
     /// [`Self::node_attach_absent`], reading nothing from the store: `None`, with nothing in the
@@ -983,8 +1013,16 @@ impl State {
         name: &str,
         absent: Option<&Absent>,
     ) -> Result<Option<AttachOutcome>, StateError> {
-        self.attach_child::<Unserved>(repository, parent, node, name, true, absent)
-            .await
+        self.attach_child::<Unserved>(
+            repository,
+            parent,
+            node,
+            name,
+            true,
+            absent,
+            unserved_marks(),
+        )
+        .await
     }
 
     /// [`Self::node_attach_absent`]; with `resident_only`, `None` on the first block it needs that
@@ -998,6 +1036,7 @@ impl State {
     /// `resident_only`, whose lookup walks the whole chain in memory and reads nothing from the
     /// store. Not an `async fn`, which would hold a second copy of its arguments.
     #[allow(clippy::manual_async_fn)]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::state) fn attach_child<'a, T: Tier>(
         &'a self,
         repository: Arc<RepositoryContext>,
@@ -1006,6 +1045,7 @@ impl State {
         name: &'a str,
         resident_only: bool,
         absent: Option<&'a Absent>,
+        marks: impl TierMarks<T> + 'a,
     ) -> impl Future<Output = Result<Option<AttachOutcome>, StateError>> + Send + 'a {
         async move {
             let name_hash = hash::hash_string(name);
@@ -1021,7 +1061,9 @@ impl State {
                     }
                 }
             } else {
-                self.tree(repository.clone()).await?;
+                if self.runtime_read().tree.is_none() {
+                    self.tree(repository.clone()).await?;
+                }
                 self.block(repository.clone(), NodeBlock::index(parent))
                     .await?
             };
@@ -1073,9 +1115,12 @@ impl State {
                 if T::SERVED && !admits_served_change(parent, &parent_node, &parent_block) {
                     let below = (&parent_block, parent_node.parent);
                     let marked = if resident_only {
-                        T::served_mark_resident(self, &repository, parent, below).await
+                        marks
+                            .served_resident(self, &repository, parent, below)
+                            .await
                     } else {
-                        T::served_mark(self, &repository, parent, below)
+                        marks
+                            .served(self, &repository, parent, below)
                             .await
                             .map(|()| true)
                     };

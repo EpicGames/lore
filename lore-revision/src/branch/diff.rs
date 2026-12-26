@@ -23,37 +23,6 @@ use crate::state;
 use crate::state::State;
 use crate::util::path::RelativePath;
 
-/// What a branch diff sends after the event of each change and of each conflict.
-pub(crate) trait FollowDiffItem: Sync {
-    /// Sends what follows the `BranchDiffChange` event of `change`.
-    fn follow_change(
-        &self,
-        change: &NodeChange,
-    ) -> impl Future<Output = Result<(), BranchError>> + Send;
-
-    /// Sends what follows the `BranchDiffConflict` event of `conflict`.
-    fn follow_conflict(
-        &self,
-        conflict: &(NodeChange, NodeChange),
-    ) -> impl Future<Output = Result<(), BranchError>> + Send;
-}
-
-/// Sends nothing after a change's or a conflict's event.
-pub(crate) struct NoPatch;
-
-impl FollowDiffItem for NoPatch {
-    async fn follow_change(&self, _change: &NodeChange) -> Result<(), BranchError> {
-        Ok(())
-    }
-
-    async fn follow_conflict(
-        &self,
-        _conflict: &(NodeChange, NodeChange),
-    ) -> Result<(), BranchError> {
-        Ok(())
-    }
-}
-
 /// The names the labels of a branch diff's conflict patches give its sides: the source state of
 /// the three-way patch is the latest of the diff's target branch.
 const SIDE_NAMES: Diff3SideNames = Diff3SideNames {
@@ -61,14 +30,127 @@ const SIDE_NAMES: Diff3SideNames = Diff3SideNames {
     target: "source",
 };
 
+/// What a branch diff sends after the event of each change and of each conflict: nothing
+/// ([`NoPatch`]), or the three-way patch of the item's file ([`Diff3Patches`]).
+pub(crate) trait FollowDiffItem: Sync {
+    /// The future of [`Self::follow_change`].
+    type FollowChange<'a>: Future<Output = Result<(), BranchError>> + Send
+    where
+        Self: 'a;
+
+    /// The future of [`Self::follow_conflict`].
+    type FollowConflict<'a>: Future<Output = Result<(), BranchError>> + Send
+    where
+        Self: 'a;
+
+    /// Sends what follows the `BranchDiffChange` event of `change`.
+    fn follow_change<'a>(&'a self, change: &'a NodeChange) -> Self::FollowChange<'a>;
+
+    /// Sends what follows the `BranchDiffConflict` event of `conflict`.
+    fn follow_conflict<'a>(
+        &'a self,
+        conflict: &'a (NodeChange, NodeChange),
+    ) -> Self::FollowConflict<'a>;
+}
+
+/// Sends nothing after a change's or a conflict's event.
+pub(crate) struct NoPatch;
+
+/// [`NoPatch`]'s follow-up: ready at once, holding nothing.
+pub(crate) struct NothingFollows;
+
+impl Future for NothingFollows {
+    type Output = Result<(), BranchError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl FollowDiffItem for NoPatch {
+    type FollowChange<'a> = NothingFollows;
+    type FollowConflict<'a> = NothingFollows;
+
+    fn follow_change<'a>(&'a self, _change: &'a NodeChange) -> NothingFollows {
+        NothingFollows
+    }
+
+    fn follow_conflict<'a>(&'a self, _conflict: &'a (NodeChange, NodeChange)) -> NothingFollows {
+        NothingFollows
+    }
+}
+
+/// A function that sends what follows the event of an item of a branch diff, given what follows
+/// it, as [`Diff3Patch::follow_change`] and [`Diff3Patch::follow_conflict`] do. Each such function
+/// is a type of its own, so the diff holds the future of the function it calls as it is. The
+/// future is named, and `Send` by this bound, so that the diff's future is `Send` from the bound.
+pub(crate) trait FollowItem<Follower, Item>: Copy + Send + Sync {
+    /// The future of [`Self::follow`].
+    type Follow: Future<Output = Result<(), BranchError>> + Send;
+
+    /// Sends what follows the event of `item`, with `follower`.
+    fn follow(self, follower: Follower, item: Item) -> Self::Follow;
+}
+
+impl<Follower, Item, F, R> FollowItem<Follower, Item> for F
+where
+    F: Fn(Follower, Item) -> R + Copy + Send + Sync,
+    R: Future<Output = Result<(), BranchError>> + Send,
+{
+    type Follow = R;
+
+    fn follow(self, follower: Follower, item: Item) -> R {
+        self(follower, item)
+    }
+}
+
+/// The three-way patch of each item's file ([`Diff3Patch`]), sent by `change` after a change's
+/// event and by `conflict` after a conflict's: [`Diff3Patch::follow_change`] and
+/// [`Diff3Patch::follow_conflict`]. Generic over the functions, whose futures are named this way
+/// alone.
+pub(crate) struct Diff3Patches<C, K> {
+    patch: Diff3Patch,
+    change: C,
+    conflict: K,
+}
+
+impl<C, K> FollowDiffItem for Diff3Patches<C, K>
+where
+    C: for<'a> FollowItem<&'a Diff3Patch, &'a NodeChange>,
+    K: for<'a> FollowItem<&'a Diff3Patch, &'a (NodeChange, NodeChange)>,
+{
+    type FollowChange<'a>
+        = <C as FollowItem<&'a Diff3Patch, &'a NodeChange>>::Follow
+    where
+        Self: 'a;
+    type FollowConflict<'a>
+        = <K as FollowItem<&'a Diff3Patch, &'a (NodeChange, NodeChange)>>::Follow
+    where
+        Self: 'a;
+
+    fn follow_change<'a>(&'a self, change: &'a NodeChange) -> Self::FollowChange<'a> {
+        self.change.follow(&self.patch, change)
+    }
+
+    fn follow_conflict<'a>(
+        &'a self,
+        conflict: &'a (NodeChange, NodeChange),
+    ) -> Self::FollowConflict<'a> {
+        self.conflict.follow(&self.patch, conflict)
+    }
+}
+
 /// Sends the `FileDiff` event of each change's and each conflict's file, its three-way patch
-/// against the base of the diff.
+/// against the base of the diff ([`Diff3Patches`]).
 ///
 /// The patch reads the target branch's latest as its source and the source branch's latest as
 /// its target, as a three-way file diff from the one to the other does. A change the diff's
 /// auto-resolve resolved a conflict to gets the patch of the merge of the conflict, read with the
 /// source branch's change of it, which `resolved_sources` holds sorted by path.
-struct Diff3Patch {
+pub(crate) struct Diff3Patch {
     repository: Arc<RepositoryContext>,
     state_source: Arc<State>,
     state_target: Arc<State>,
@@ -118,10 +200,9 @@ impl Diff3Patch {
             .ok()
             .map(|index| &self.resolved_sources[index])
     }
-}
 
-impl FollowDiffItem for Diff3Patch {
-    async fn follow_change(&self, change: &NodeChange) -> Result<(), BranchError> {
+    /// Sends the `FileDiff` event of the file of `change`, after its `BranchDiffChange` event.
+    pub(crate) async fn follow_change(&self, change: &NodeChange) -> Result<(), BranchError> {
         let target = DiffSide::Revision(&self.state_target);
         match self.resolved_source(change) {
             Some(source) => {
@@ -152,7 +233,8 @@ impl FollowDiffItem for Diff3Patch {
         .forward::<BranchError>("diffing the changed file's content")
     }
 
-    fn follow_conflict(
+    /// Sends the `FileDiff` event of the file of `conflict`, after its `BranchDiffConflict` event.
+    pub(crate) fn follow_conflict(
         &self,
         conflict: &(NodeChange, NodeChange),
     ) -> impl Future<Output = Result<(), BranchError>> + Send {
@@ -223,7 +305,11 @@ pub fn diff_with_patches(
         auto_resolve,
         Vec::new(),
         async move |diff: &DiffResult, resolved_sources| {
-            Diff3Patch::new(patch_repository, diff, resolved_sources, options).await
+            Ok(Diff3Patches {
+                patch: Diff3Patch::new(patch_repository, diff, resolved_sources, options).await?,
+                change: Diff3Patch::follow_change,
+                conflict: Diff3Patch::follow_conflict,
+            })
         },
     )
 }

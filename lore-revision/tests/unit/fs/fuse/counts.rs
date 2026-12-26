@@ -16,7 +16,6 @@ use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_fuse::codec::dirent::DirentWriter;
 use lore_fuse::filesystem::Filesystem;
-use lore_revision::fs::filesystem_provider::InstanceReadOperation;
 use lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl;
 use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::fuse::attr::AttrContext;

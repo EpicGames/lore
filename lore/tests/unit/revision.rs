@@ -12,11 +12,7 @@ fn a_command_runs_in_its_handlers_future() {
         LoreRevisionCommitArgs::default(),
         None,
     );
-    let command = lore::args::InvokableLoreArgs::invoke_local(
-        LoreRevisionCommitArgs::default(),
-        LoreGlobalArgs::default(),
-        None,
-    );
+    let command = LoreRevisionCommitArgs::default().invoke_local(LoreGlobalArgs::default(), None);
 
     assert_eq!(size_of_val(&command), size_of_val(&handler));
 }

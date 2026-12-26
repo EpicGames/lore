@@ -5,7 +5,7 @@
 //! Reads the live filesystem through [`crate::util::fs`] and the global I/O driver, which is what
 //! backing an operation with the OS means. Only [`crate::fs::os::OsOperation`] reaches
 //! [`diff_os_filesystem`]: another provider implements
-//! [`changes_from_filesystem_to_state`](crate::fs::filesystem_provider::InstanceReadOperation::changes_from_filesystem_to_state)
+//! [`changes_from_filesystem_to_state`](crate::fs::filesystem_provider::InstanceReadOperationImpl::changes_from_filesystem_to_state)
 //! over whatever it is backed by, and routing that here would read the OS behind its own snapshot.
 //!
 //! A child of [`crate::state`], so the state internals a diff walks stay that module's own rather
@@ -3984,8 +3984,8 @@ async fn spelled_as(
 /// An entry of a directory of the working tree, as a listing of it reads it.
 #[lore_macro::test_pub]
 pub(crate) struct ListedEntry {
-    /// The fold of its name, which [`InstanceReadOperation::read_directory`] carries, and which a
-    /// node's children are matched on.
+    /// The fold of its name, which [`InstanceReadOperationImpl::read_directory`] carries, and which
+    /// a node's children are matched on.
     pub(crate) folded: u64,
     pub(crate) name: String,
     /// Whether it is a file, and otherwise a directory.

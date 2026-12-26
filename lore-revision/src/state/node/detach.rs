@@ -10,6 +10,7 @@ use super::ServedNodes;
 use super::Swap;
 use super::SwapNodes;
 use super::Tier;
+use super::TierMarks;
 use super::Unserved;
 use super::locks::BlockLocks;
 use super::locks::ChainAttempts;
@@ -17,6 +18,9 @@ use super::locks::ChainPosition;
 use super::locks::ParentRead;
 use super::locks::Predecessor;
 use super::locks::admits_served_change;
+use super::served_marks;
+use super::swap_marks;
+use super::unserved_marks;
 use crate::errors::InvalidArguments;
 use crate::errors::NodeNotFound;
 use crate::node::Node;
@@ -201,7 +205,8 @@ impl<'s> ServedNodes<'s> {
         node_id: NodeID,
         when: Detach<'a>,
     ) -> impl Future<Output = Result<bool, StateError>> + Send {
-        self.state.detach_child::<Served>(repository, node_id, when)
+        self.state
+            .detach_child::<Served>(repository, node_id, when, served_marks())
     }
 }
 
@@ -216,7 +221,8 @@ impl<'s> SwapNodes<'s> {
         node_id: NodeID,
         when: Detach<'a>,
     ) -> impl Future<Output = Result<bool, StateError>> + Send {
-        self.state.detach_child::<Swap>(repository, node_id, when)
+        self.state
+            .detach_child::<Swap>(repository, node_id, when, swap_marks())
     }
 }
 
@@ -303,6 +309,7 @@ impl State {
         repository: Arc<RepositoryContext>,
         node_id: NodeID,
         when: Detach<'_>,
+        marks: impl TierMarks<T>,
     ) -> Result<bool, StateError> {
         if !node_id.is_valid_node_id() {
             return Err(StateError::from(InvalidArguments {
@@ -350,7 +357,7 @@ impl State {
             };
             let parent_block_index = NodeBlock::index(parent);
             let parent_block = self.block(repository.clone(), parent_block_index).await?;
-            T::premark(self, &repository, parent).await?;
+            marks.premark(self, &repository, parent).await?;
             let (position, read) = self
                 .find_predecessor(repository.clone(), parent, &parent_block, node_id)
                 .await?;
@@ -371,8 +378,9 @@ impl State {
             };
             if T::SERVED
                 && !read.admits(parent, &parent_block)
-                && let Err(error) =
-                    T::served_mark(self, &repository, parent, (&parent_block, read.parent())).await
+                && let Err(error) = marks
+                    .served(self, &repository, parent, (&parent_block, read.parent()))
+                    .await
             {
                 // A node that left the parent meanwhile is detached from where it went.
                 if !error.is_node_not_found() || block.node(Node::index(node_id)).parent == parent {
@@ -539,6 +547,6 @@ impl State {
         node_id: NodeID,
         when: Detach<'a>,
     ) -> impl Future<Output = Result<bool, StateError>> + Send + 'a {
-        self.detach_child::<Unserved>(repository, node_id, when)
+        self.detach_child::<Unserved>(repository, node_id, when, unserved_marks())
     }
 }
