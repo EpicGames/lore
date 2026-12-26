@@ -1177,6 +1177,14 @@ def _interrupt_on_termination(config):
             signal.signal(getattr(signal, name), _interrupt)
 
 
+def _interrupt_on_ctrl_break():
+    """Ends the run as Ctrl+C does on Ctrl+Break, in every process of the run, as
+    Ctrl+C reaches every one. On Windows a run in a process group of its own takes
+    no Ctrl+C, and Ctrl+Break is what interrupts it."""
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _interrupt)
+
+
 def _start_shared_service(config):
     """Starts the service `LORE_TEST_SHARED_SERVICE` asks for, from the build
     under test, names it in `LORE_TEST_SERVICE_SOCKET` for the run, and stops it
@@ -1188,9 +1196,9 @@ def _start_shared_service(config):
     uses that one. The socket name is generated, so that runs proceed side by
     side.
 
-    A run ended by Ctrl+C, SIGTERM or SIGHUP stops the service in its cleanups.
-    One killed outright leaves that to the kernel, which `ends_with_launcher`
-    asks on Linux.
+    A run ended by Ctrl+C, Ctrl+Break, SIGTERM or SIGHUP stops the service in its
+    cleanups. One killed outright leaves that to the kernel, which
+    `ends_with_launcher` asks on Linux.
     """
     if (
         not os.environ.get(LORE_TEST_SHARED_SERVICE_VAR)
@@ -1217,6 +1225,7 @@ def pytest_configure(config):
     hook fires on the controller process."""
     _sandbox_machine_settings(config)
     _interrupt_on_termination(config)
+    _interrupt_on_ctrl_break()
     _start_shared_service(config)
     config.pluginmanager.register(_SessionCleanup(), "lore_session_cleanup")
     _check_xdist_groups(config)

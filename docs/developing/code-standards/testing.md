@@ -655,12 +655,12 @@ LORE_TEST_SHARED_SERVICE=1 uv run pytest scripts/test/ -m smoke -n 4
 ```
 
 The service listens on a socket named for the run, with a global directory of
-its own, so several runs proceed side by side. A run ended by Ctrl+C, SIGTERM or
-SIGHUP stops it as a finished run does. On Linux the kernel stops it when the run
-is killed outright, as it does every service and server a test or an xdist
-worker starts when that process ends. The server the workers share outlives the
-worker that launched it, which can finish first: the run's cleanups stop it, and
-on Linux so does the run's main process ending.
+its own, so several runs proceed side by side. A run ended by Ctrl+C, Ctrl+Break,
+SIGTERM or SIGHUP stops it as a finished run does. On Linux the kernel stops it
+when the run is killed outright, as it does every service and server a test or
+an xdist worker starts when that process ends. The server the workers share
+outlives the worker that launched it, which can finish first: the run's cleanups
+stop it, and on Linux so does the run's main process ending.
 
 `LORE_TEST_SERVICE_SOCKET` names the socket of a service started some other way,
 which the run then uses in place of starting one:

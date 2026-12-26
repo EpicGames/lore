@@ -40,14 +40,19 @@ a test file or node ID in `scripts/test/`, the suite runs those in place of the 
 The exit status is the smoke build's where it failed, else the unit tests' build's, else the unit
 suite's, else the smoke suite's, else 0; a process a signal ended counts as 128 plus the signal.
 
-Ctrl+C, and Ctrl+Break on Windows, reaches the running cargo or pytest from the terminal as it
-reaches the script, and each ends as it sees fit (the smoke suite stops its servers first). The
-script starts nothing more, waits up to 30 seconds for every process it started to end, kills those
-left, and exits with 130. On SIGTERM it terminates every process it started, waits and kills in the
-same way, and exits with 143. Output whose reader has stopped reading doesn't hold up a stop: the
-script writes its messages, and relays the builds' output, from threads that hold no lock its
-exit needs, waits for them only where it also looks for a stop, and signals and kills before it
-says so.
+Ctrl+C, and Ctrl+Break on Windows, stops the running cargo or pytest, and each ends as it sees fit
+(the smoke suite stops its servers first). On Linux and macOS the terminal's SIGINT reaches them as
+it reaches the script. On Windows each process the script starts runs in a process group of its
+own, which a console's Ctrl+C doesn't reach, and the script sends it Ctrl+Break: a console can
+stop delivering an event at a process that has ended but that it still lists, and the processes
+listed after that one then miss it. A Ctrl+Break pressed at the console reaches them as well, so
+they get it twice. If Ctrl+C or Ctrl+Break stops the script while the script starts a process,
+the script kills that process at once, since the interrupt can miss it. The script starts nothing
+more, waits up to 30 seconds for every process it started to end, kills those left, and exits with
+130. On SIGTERM, also one that comes while the script starts a process, it terminates every
+process it started, waits and kills in the same way, and exits with 143. Output whose reader has stopped reading doesn't hold up a stop: the script writes its
+messages, and relays the builds' output, from threads that hold no lock its exit needs, waits for
+them only where it also looks for a stop, and signals and kills before it says so.
 
 A dependency that the two builds compile with the same features and flags is compiled in each
 directory: the first build from empty target directories does more work than one build would, and
@@ -108,10 +113,17 @@ CGROUP_ROOT = Path("/sys/fs/cgroup")
 MAX_JOBS = 4096
 
 # The signals that stop the script: Ctrl+C (and Ctrl+Break on Windows), which a terminal sends to
-# every process in its foreground process group, the processes the script started among them, and
-# SIGTERM, which is sent to the script alone.
+# every process in its foreground process group, on Linux and macOS the processes the script
+# started among them, and SIGTERM, which is sent to the script alone.
 INTERRUPTS = (signal.SIGINT,) + ((signal.SIGBREAK,) if sys.platform == "win32" else ())
 STOP_SIGNALS = INTERRUPTS + (signal.SIGTERM,)
+# How the script starts a process: on Windows in a process group of its own, so that the script
+# can send it Ctrl+Break (`pass_on_interrupt`).
+OWN_PROCESS_GROUP = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if sys.platform == "win32"
+    else {}
+)
 # How long the processes the script started have to end once a signal has stopped the script,
 # before it kills them, and how long it then waits for each to go.
 GRACE_SECONDS = 30.0
@@ -236,7 +248,7 @@ def target_dir() -> Path:
             break
         except subprocess.TimeoutExpired:
             pass
-    # Ctrl+C ends cargo as well.
+    # A console's Ctrl+Break ends cargo as well.
     note_end(proc)
     check_stopped()
     if proc.returncode:
@@ -321,7 +333,7 @@ def check_stopped() -> None:
 
 
 def note_end(proc: subprocess.Popen) -> None:
-    """Stops the script where `proc` has ended of a console's Ctrl+C or Ctrl+Break. A console sends
+    """Stops the script where `proc` has ended of a console's Ctrl+Break. A console sends
     the event to every process attached to it, each on a thread of its own, so the script can see
     `proc` end of it before its own handler has run."""
     global STOPPED_BY
@@ -330,13 +342,37 @@ def note_end(proc: subprocess.Popen) -> None:
 
 
 def start(cmd: list[str], **kwargs) -> subprocess.Popen:
-    """Starts `cmd` once the script's messages are written (`wait_for_messages`), so that they
-    come before what `cmd` writes, unless a signal has stopped the script."""
+    """Starts `cmd` (`OWN_PROCESS_GROUP`) once the script's messages are written
+    (`wait_for_messages`), so that they come before what `cmd` writes, unless a signal has stopped
+    the script. Where an interrupt stops the script while it starts `cmd`, the script kills the
+    process at once, whether the interrupt reached it or not, waits for it (`reap`) and stops: an
+    interrupt can come before the process exists, and so miss it. On Windows it first sends
+    Ctrl+Break to the process's group (`pass_on_interrupt`), which reaches a program the process
+    has already started as its child. Another signal, which reached the script alone, it stops on
+    and leaves the process to `stop_children`, which sends the signal on and gives the process its
+    time to end."""
     wait_for_messages()
     check_stopped()
-    proc = subprocess.Popen(cmd, cwd=ROOT, **kwargs)
+    proc = subprocess.Popen(cmd, cwd=ROOT, **OWN_PROCESS_GROUP, **kwargs)
     CHILDREN.append(proc)
+    try:
+        check_stopped()
+    except Stopped as stopped:
+        if stopped.args[0] in INTERRUPTS:
+            if sys.platform == "win32":
+                pass_on_interrupt(proc)
+            proc.kill()
+            reap(proc)
+        raise
     return proc
+
+
+def reap(proc: subprocess.Popen) -> None:
+    """Waits for `proc`, which the script has killed, for at most `KILL_WAIT_SECONDS`."""
+    try:
+        proc.wait(timeout=KILL_WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def wait(proc: subprocess.Popen) -> int:
@@ -415,17 +451,29 @@ def tell(message: str) -> None:
     say(sys.stderr, f"build-both.py: {message}")
 
 
+def pass_on_interrupt(proc: subprocess.Popen) -> None:
+    """Sends Ctrl+Break to `proc`, a process the script started on Windows in a process group of
+    its own. Where the console can't deliver it, as when the script has no console, the kill that
+    follows ends `proc`."""
+    try:
+        proc.send_signal(signal.CTRL_BREAK_EVENT)
+    except OSError:
+        pass
+
+
 def stop_children(signum: int) -> None:
     """Stops every process the script started that still runs, after `signum` stopped the script.
-    Ctrl+C and Ctrl+Break reached them from the terminal; SIGTERM the script sends on. It waits up
-    to `GRACE_SECONDS` for them to end, kills those left, and waits for those in turn, for a
-    bounded time. It signals and kills before it says so, and waits for its messages and the
-    builds' output for a bounded time, so that output whose reader has stopped reading doesn't hold
-    up the stop."""
+    SIGTERM the script sends on. Ctrl+C reached them from the terminal on Linux and macOS, and on
+    Windows the script sends Ctrl+Break on (`pass_on_interrupt`). It waits up to `GRACE_SECONDS`
+    for them to end, kills those left, and waits for those in turn, for a bounded time. It signals
+    and kills before it says so, and waits for its messages and the builds' output for a bounded
+    time, so that output whose reader has stopped reading doesn't hold up the stop."""
     running = [proc for proc in CHILDREN if proc.poll() is None]
-    if signum not in INTERRUPTS:
-        for proc in running:
+    for proc in running:
+        if signum not in INTERRUPTS:
             proc.send_signal(signum)
+        elif sys.platform == "win32":
+            pass_on_interrupt(proc)
     if running:
         tell(
             f"stopping; waiting up to {GRACE_SECONDS:.0f} s for "
@@ -440,10 +488,7 @@ def stop_children(signum: int) -> None:
     if left:
         tell("killed " + ", ".join(" ".join(proc.args) for proc in left))
     for proc in left:
-        try:
-            proc.wait(timeout=KILL_WAIT_SECONDS)
-        except subprocess.TimeoutExpired:
-            pass
+        reap(proc)
     for thread in RELAYS + ([LAST_MESSAGE] if LAST_MESSAGE is not None else []):
         thread.join(timeout=POLL_SECONDS)
 
