@@ -9,6 +9,7 @@ mod fan_out;
 pub(crate) mod fs;
 mod path;
 mod request_tracker;
+mod symlink;
 mod url;
 
 /// The fixtures of this module that tests of other unit test binaries share, each binary using a

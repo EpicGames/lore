@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! `InstanceReadOperation` and `InstanceWriteOperation` for a FUSE-mounted instance. Every query is
-//! answered from the filesystem State, or for a local-content node from its host file under
-//! `write/`, never through the kernel. A diff against the working tree is a diff of that State. A
-//! write runs the provider's own request handlers, as the same request through the kernel would,
-//! then clears the kernel cache entries for the names and files it changed.
+//! The `InstanceOperation` of a FUSE-mounted instance. Every query is answered from the
+//! filesystem State, a local-content node from its host file under `write/`, never through the
+//! kernel, and a diff against the working tree is a diff of that State. A write runs the
+//! provider's own request handlers, as the same request through the kernel would, then drops
+//! what the kernel cached of the names and files it changed.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,8 +39,7 @@ use crate::fs::filesystem_provider::DirectoryListing;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FsError;
-use crate::fs::filesystem_provider::InstanceReadOperation;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::filesystem_provider::StaticDispatchDirectoryListing;
 use crate::fs::fuse::FuseProviderError;
@@ -84,6 +84,8 @@ use crate::state::State;
 use crate::state::Stop;
 use crate::util::path::RelativePath;
 
+const MAX_HOST_SYMLINK_DEPTH: usize = 40;
+
 /// The most an instance write hands one WRITE handler call.
 const WRITE_CHUNK: usize = 1 << 20;
 
@@ -119,7 +121,7 @@ pub struct FuseOperation {
     /// from the store as it ends ([`Self::serve_unchanged`]).
     serving: std::sync::OnceLock<(Arc<Served>, Arc<RepositoryContext>)>,
     /// The local files comparisons found holding the content compared, each with its address,
-    /// recorded as [`InstanceReadOperation::content_source`] records a file it serves.
+    /// recorded as [`InstanceOperation::content_source`] records a file it serves.
     matched: parking_lot::Mutex<Vec<(ServedFile, Address)>>,
     /// The clock of the filesystem holding `write/`, read once, before the operation first
     /// compares a local file, [`UNREAD`] until then ([`Self::compared_floor`]).
@@ -598,15 +600,18 @@ struct Located {
 }
 
 impl FuseOperation {
-    /// What the file at `path` holds, measured from `node`, the record a diff walk read of it:
-    /// a local-content node's host file under `write/`, read through a symbolic link as a path
-    /// named on its own is, and a tracked node's record. Nothing is resolved through a listing.
+    /// What the file at `path` holds, measured from `node`, the record a diff walk read of it: a
+    /// local file's host file under `write/`, a local symlink's entry, or a tracked node's record.
+    /// Nothing is resolved through a listing.
     pub(crate) async fn measure(
         &self,
         path: &RelativePath,
         node: &Node,
     ) -> Result<FileInfo, FsError> {
         if node.ext_flags().contains(NodeExtFlags::LocalContent) {
+            if node.ext_flags().contains(NodeExtFlags::Symlink) {
+                return self.info_at(path, false).await;
+            }
             let Some(host) = self.filesystem.host_file_path(path) else {
                 return Ok(FileInfo::NotExist);
             };
@@ -644,6 +649,70 @@ fn host_error(path: impl std::fmt::Display, error: &std::io::Error) -> FsError {
     FsError::internal(format!("reading '{path}' from write/: {error}"))
 }
 
+fn local_link_target_path(link: &RelativePath, target: &str) -> Result<RelativePath, FsError> {
+    if Path::new(target).is_absolute() || target.contains('\\') {
+        return Err(FsError::internal(format!(
+            "symbolic link '{link}' has an absolute or invalid target"
+        )));
+    }
+    let parent = link.parent_path();
+    let mut parts = parent
+        .as_str()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for component in target.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(FsError::internal(format!(
+                        "symbolic link '{link}' leaves its repository"
+                    )));
+                }
+            }
+            component if component.eq_ignore_ascii_case(".lore") => {
+                return Err(FsError::internal(format!(
+                    "symbolic link '{link}' targets repository metadata"
+                )));
+            }
+            component => parts.push(component.to_owned()),
+        }
+    }
+    let resolved = parts.join("/");
+    if resolved.is_empty() {
+        return Ok(RelativePath::new());
+    }
+    RelativePath::new_from_initial_path(resolved)
+        .map_err(|error| FsError::internal_with_context(error, "resolving a symbolic link target"))
+}
+
+fn relative_link_target(parent: &RelativePath, target: &RelativePath) -> String {
+    let parent = parent
+        .as_str()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let target = target
+        .as_str()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let common = parent
+        .iter()
+        .zip(&target)
+        .take_while(|(left, right)| left.eq_ignore_ascii_case(right))
+        .count();
+    let mut components = vec![".."; parent.len() - common];
+    components.extend(target[common..].iter().copied());
+    if components.is_empty() {
+        ".".to_owned()
+    } else {
+        components.join("/")
+    }
+}
+
 /// Refuses `action` on a provider without `write/`.
 fn read_only<T>(action: &str) -> Result<T, FsError> {
     Err(NotSupported {
@@ -666,6 +735,15 @@ fn is_dir(entry: &ListingEntry) -> bool {
 fn file_info_of(entry: &ListingEntry, mtime: u64) -> FileInfo {
     if is_dir(entry) {
         FileInfo::Directory
+    } else if entry.flags & entry_flags::SYMLINK != 0 {
+        FileInfo::Symlink {
+            // No target-kind bit is stored: the kind is decided from what the target resolves
+            // to when the link is written.
+            target_is_dir: false,
+            target_exists: true,
+            size: entry.size,
+            mtime,
+        }
     } else {
         FileInfo::File {
             executable: Some(entry.mode & NodeFileMode::Executable == NodeFileMode::Executable),
@@ -1354,7 +1432,7 @@ impl FuseOperation {
 
     /// The names the directory at `path` holds.
     async fn child_names(&self, path: &RelativePath) -> Result<Vec<String>, Errno> {
-        let mut listing = InstanceReadOperation::read_directory(self, path)
+        let mut listing = InstanceOperation::read_directory(self, path)
             .await
             .map_err(|_error| Errno::EIO)?;
         let mut names = Vec::new();
@@ -1453,7 +1531,7 @@ impl FuseOperation {
                 lore_error!("{path} has local changes the link placed there replaces");
                 return Err(LocalModifications.into());
             }
-            InstanceWriteOperation::remove_recursive(self, &replaced).await?;
+            InstanceOperation::remove_recursive(self, &replaced).await?;
         }
         self.place_at(path, hold::Placing::Link(link), ACTION).await
     }
@@ -1550,23 +1628,155 @@ fn io_errno(error: &std::io::Error) -> Errno {
 }
 
 impl FuseOperation {
-    /// What the file at `path` is, as [`InstanceReadOperation::file_info`] reports it; nothing there
+    async fn local_symlink_target(
+        &self,
+        link_path: &RelativePath,
+        found: &SpelledEntry,
+    ) -> Result<(String, bool, bool), FsError> {
+        let host = self
+            .filesystem
+            .host_file_path(&found.spelled)
+            .ok_or_else(|| FileNotFound {
+                resource: link_path.to_string(),
+            })?;
+        let target = lore_io::IoDriver::global()
+            .read_link(host)
+            .await
+            .map_err(|error| host_error(link_path, &error))?;
+        let target = target.to_str().ok_or_else(|| {
+            FsError::internal(format!("symbolic link '{link_path}' has a non-text target"))
+        })?;
+        let target_path = local_link_target_path(&found.spelled, target)?;
+        let served = self.filesystem.served();
+        let target_entry = self
+            .filesystem
+            .spelled_entry_at_path(&served, &target_path)
+            .await
+            .map_err(|errno| errno_error(errno, &target_path))?;
+        let Some(target_entry) = target_entry else {
+            return Ok((target.to_owned(), false, false));
+        };
+        let normalized = relative_link_target(&found.spelled.parent_path(), &target_entry.spelled);
+        let mut chain_entry = target_entry;
+        let mut followed = HashSet::from([found.spelled.as_str().to_lowercase()]);
+        let target_is_dir = loop {
+            if chain_entry.entry.flags & entry_flags::SYMLINK == 0 {
+                break is_dir(&chain_entry.entry);
+            }
+            if chain_entry.entry.flags & entry_flags::LOCAL == 0 {
+                // A versioned symbolic link in the chain: resolve its own text against the
+                // served tree, under its own boundary, rather than reading a stored target kind.
+                let text = crate::immutable::read(
+                    served.repository.clone(),
+                    chain_entry.entry.address,
+                    Some(0..crate::util::symlink::MAX_SYMLINK_TEXT_BYTES + 1),
+                    crate::immutable::read_options_from_repository(&served.repository),
+                )
+                .await
+                .map_err(|error| {
+                    FsError::internal(format!("reading a symbolic link's text: {error}"))
+                })?;
+                let Ok(text) = std::str::from_utf8(&text) else {
+                    return Ok((target.to_owned(), false, false));
+                };
+                break match crate::util::symlink::resolve_in_tree(
+                    &served.state,
+                    served.repository.clone(),
+                    &chain_entry.spelled,
+                    text,
+                )
+                .await
+                {
+                    Ok(crate::util::symlink::LinkResolution::Directory) => true,
+                    Ok(crate::util::symlink::LinkResolution::File) => false,
+                    // A chain through an invalid or broken link is broken.
+                    Ok(_) => return Ok((target.to_owned(), false, false)),
+                    Err(error) => {
+                        return Err(FsError::internal(format!(
+                            "resolving a symbolic link in the tree: {error}"
+                        )));
+                    }
+                };
+            }
+            if followed.len() >= MAX_HOST_SYMLINK_DEPTH
+                || !followed.insert(chain_entry.spelled.as_str().to_lowercase())
+            {
+                return Err(FsError::internal(format!(
+                    "symbolic link '{link_path}' has a cyclic target"
+                )));
+            }
+            let host = self
+                .filesystem
+                .host_file_path(&chain_entry.spelled)
+                .ok_or_else(|| FileNotFound {
+                    resource: chain_entry.spelled.to_string(),
+                })?;
+            let chain_target = lore_io::IoDriver::global()
+                .read_link(host)
+                .await
+                .map_err(|error| host_error(link_path, &error))?;
+            let chain_target = chain_target.to_str().ok_or_else(|| {
+                FsError::internal(format!(
+                    "symbolic link '{}' has a non-text target",
+                    chain_entry.spelled
+                ))
+            })?;
+            let chain_path = local_link_target_path(&chain_entry.spelled, chain_target)?;
+            let Some(next) = self
+                .filesystem
+                .spelled_entry_at_path(&served, &chain_path)
+                .await
+                .map_err(|errno| errno_error(errno, &chain_path))?
+            else {
+                return Ok((target.to_owned(), false, false));
+            };
+            chain_entry = next;
+        };
+        Ok((normalized, target_is_dir, true))
+    }
+
+    /// What the file at `path` is, as [`InstanceOperation::file_info`] reports it; nothing there
     /// where `as_spelled` asks for `path`'s spelling and the State spells it otherwise.
     async fn info_at(&self, path: &RelativePath, as_spelled: bool) -> Result<FileInfo, FsError> {
         if path.is_empty() {
             return Ok(FileInfo::Directory);
         }
-        let Some(located) = self
-            .located(path)
+        let Some(found) = self
+            .entry_at(path)
             .await?
-            .filter(|located| !as_spelled || located.spelled.as_str() == path.as_str())
+            .filter(|found| !as_spelled || found.spelled.as_str() == path.as_str())
         else {
             return Ok(FileInfo::NotExist);
         };
-        let entry = located.entry;
+        let entry = found.entry;
         if is_dir(&entry) {
             return Ok(FileInfo::Directory);
         }
+        if entry.flags & entry_flags::SYMLINK != 0 {
+            if entry.flags & entry_flags::LOCAL != 0 {
+                let (target, target_is_dir, target_exists) =
+                    self.local_symlink_target(path, &found).await?;
+                return Ok(FileInfo::Symlink {
+                    target_is_dir,
+                    target_exists,
+                    size: target.len() as u64,
+                    mtime: 0,
+                });
+            }
+            let served = self.filesystem.served();
+            let mtime = self
+                .filesystem
+                .scoped(self.filesystem.recorded_times().mtime_for(
+                    &served.repository,
+                    path,
+                    self.filesystem.base_time(),
+                ))
+                .await;
+            return Ok(file_info_of(&entry, mtime));
+        }
+        let located = self.located(path).await?.ok_or_else(|| FileNotFound {
+            resource: path.to_string(),
+        })?;
         if let Some(host) = located.host {
             return host_info(&host)
                 .await
@@ -1585,7 +1795,7 @@ impl FuseOperation {
     }
 }
 
-impl InstanceReadOperation for FuseOperation {
+impl InstanceOperation for FuseOperation {
     /// Diffs the filesystem State at `diff.filesystem_path` against `diff.from` by address,
     /// descending only where either side is dirty, and marks `diff.from` only as the intent asks.
     /// The State is read under the filter of `diff.from`'s repository, the command's, as an
@@ -1757,6 +1967,8 @@ impl InstanceReadOperation for FuseOperation {
                 listing,
                 index: 0,
                 host,
+                filesystem: self.filesystem.clone(),
+                path: path.clone(),
                 base_time,
                 mtimes,
             },
@@ -1771,6 +1983,26 @@ impl InstanceReadOperation for FuseOperation {
         self.reading
             .get_or_init(|| self.filesystem.begin_commit_read());
         let held = self.held_inode(path);
+        if let Some(found) = self.entry_at(path).await?
+            && found.entry.flags & entry_flags::SYMLINK != 0
+        {
+            if found.entry.flags & entry_flags::LOCAL != 0 {
+                let (target, _, _) = self.local_symlink_target(path, &found).await?;
+                let found = Located {
+                    entry: found.entry,
+                    node: found.node,
+                    dir: found.dir,
+                    spelled: found.spelled,
+                    host: None,
+                };
+                self.served.record(path, ServedFile::found(found, held));
+                return Ok(ContentSource::memory(Bytes::from(target.into_bytes())));
+            }
+            return Ok(ContentSource::virtual_immutable(
+                found.entry.address,
+                found.entry.size,
+            ));
+        }
         let Some(mut located) = self
             .located(path)
             .await?
@@ -1851,59 +2083,6 @@ impl InstanceReadOperation for FuseOperation {
         Ok(comparison)
     }
 
-    /// Both name the same entry of the served tree, which finds a child by any spelling of its
-    /// name: their paths as the State spells them are one.
-    async fn names_one_entry(
-        &self,
-        from: &RelativePath,
-        to: &RelativePath,
-    ) -> Result<Option<bool>, FsError> {
-        let Some(from) = self.entry_at(from).await?.map(|found| found.spelled) else {
-            return Ok(None);
-        };
-        Ok(Some(
-            self.entry_at(to)
-                .await?
-                .is_some_and(|found| found.spelled == from),
-        ))
-    }
-
-    async fn infer_is_diffable(&self, path: &RelativePath) -> Result<bool, FsError> {
-        // Boxing keeps the 4 KiB buffer in one allocation, not in every caller's future.
-        Box::pin(async {
-            let entry = match self.file_source(path).await? {
-                Some(FileSource::Local(host)) => {
-                    return Ok(
-                        crate::infer::infer_is_diffable(&ContentSource::owned_file(host))
-                            .await
-                            .unwrap_or(false),
-                    );
-                }
-                Some(FileSource::Tracked(entry)) => entry,
-                None => return Ok(false),
-            };
-            let repository = self.filesystem.served().repository.clone();
-            let len =
-                usize::try_from(entry.size).map_or(DIFFABLE_HEAD, |size| size.min(DIFFABLE_HEAD));
-            let mut buffer = [0u8; DIFFABLE_HEAD];
-            let options = crate::immutable::read_options_from_repository(&repository);
-            self.filesystem
-                .scoped(crate::immutable::read_into(
-                    repository,
-                    entry.address,
-                    Some(0..len),
-                    &mut buffer[..len],
-                    options,
-                ))
-                .await
-                .forward_any::<FsError>("reading the start of a mounted file")?;
-            Ok(crate::infer::infer_is_diffable_by_slice(&buffer[..len]))
-        })
-        .await
-    }
-}
-
-impl InstanceWriteOperation for FuseOperation {
     async fn make_executable(&self, path: &RelativePath, executable: bool) -> Result<(), FsError> {
         const ACTION: &str = "making a file executable";
         self.writable(ACTION)?;
@@ -1963,6 +2142,23 @@ impl InstanceWriteOperation for FuseOperation {
         let renamed = Box::pin(self.rename_at(&mut changed.batch, from, to)).await;
         changed.send().await;
         written(renamed, ACTION, from)
+    }
+
+    /// Both name the same entry of the served tree, which finds a child by any spelling of its
+    /// name: their paths as the State spells them are one.
+    async fn names_one_entry(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Option<bool>, FsError> {
+        let Some(from) = self.entry_at(from).await?.map(|found| found.spelled) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.entry_at(to)
+                .await?
+                .is_some_and(|found| found.spelled == from),
+        ))
     }
 
     async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
@@ -2033,7 +2229,7 @@ impl InstanceWriteOperation for FuseOperation {
         changed.send().await;
         match wrote? {
             Some(mtime) => Ok(FileInfo::from_node_and_mtime(node, mtime)),
-            None => InstanceReadOperation::file_info(self, path).await,
+            None => InstanceOperation::file_info(self, path).await,
         }
     }
 
@@ -2156,6 +2352,40 @@ impl InstanceWriteOperation for FuseOperation {
         })
         .await
     }
+
+    async fn infer_is_diffable(&self, path: &RelativePath) -> Result<bool, FsError> {
+        // Boxed so the 4 KiB buffer lives in one allocation, not in every caller's future.
+        Box::pin(async {
+            let entry = match self.file_source(path).await? {
+                Some(FileSource::Local(host)) => {
+                    return Ok(
+                        crate::infer::infer_is_diffable(&ContentSource::owned_file(host))
+                            .await
+                            .unwrap_or(false),
+                    );
+                }
+                Some(FileSource::Tracked(entry)) => entry,
+                None => return Ok(false),
+            };
+            let repository = self.filesystem.served().repository.clone();
+            let len =
+                usize::try_from(entry.size).map_or(DIFFABLE_HEAD, |size| size.min(DIFFABLE_HEAD));
+            let mut buffer = [0u8; DIFFABLE_HEAD];
+            let options = crate::immutable::read_options_from_repository(&repository);
+            self.filesystem
+                .scoped(crate::immutable::read_into(
+                    repository,
+                    entry.address,
+                    Some(0..len),
+                    &mut buffer[..len],
+                    options,
+                ))
+                .await
+                .forward_any::<FsError>("reading the start of a mounted file")?;
+            Ok(crate::infer::infer_is_diffable_by_slice(&buffer[..len]))
+        })
+        .await
+    }
 }
 
 /// A directory's entries as the filesystem State holds them, skipping view-excluded ones; a
@@ -2165,6 +2395,8 @@ pub struct FuseDirectoryListing {
     index: usize,
     /// Where the directory lives on the host, which local entries are read from.
     host: Option<PathBuf>,
+    filesystem: Arc<FuseFilesystem>,
+    path: RelativePath,
     base_time: u64,
     /// Each file's time by listing index; `None` while no path has a recorded time.
     mtimes: Option<Box<[u64]>>,
@@ -2173,7 +2405,6 @@ pub struct FuseDirectoryListing {
 impl FuseDirectoryListing {
     pub(crate) async fn next(&mut self) -> Option<Result<DirectoryEntry, FsError>> {
         loop {
-            // An ordinary clone's listing skips a symlink too (`crate::fs::os::file_list_item`).
             match self.next_with_untracked().await? {
                 Ok(ListedEntry::Tracked(entry)) => return Some(Ok(entry)),
                 Ok(ListedEntry::Untracked(_)) => {}
@@ -2197,7 +2428,37 @@ impl FuseDirectoryListing {
                 continue;
             };
             if entry.flags & entry_flags::SYMLINK != 0 {
-                return Some(Ok(ListedEntry::Untracked(name.to_string())));
+                let info = if entry.flags & entry_flags::LOCAL != 0 {
+                    let path = self.path.join(name);
+                    let operation = FuseOperation::new(self.filesystem.clone());
+                    let found = match operation.entry_at(&path).await {
+                        Ok(Some(found)) => found,
+                        Ok(None) => continue,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let (target, target_is_dir, target_exists) =
+                        match operation.local_symlink_target(&path, &found).await {
+                            Ok(target) => target,
+                            Err(error) => return Some(Err(error)),
+                        };
+                    FileInfo::Symlink {
+                        target_is_dir,
+                        target_exists,
+                        size: target.len() as u64,
+                        mtime: 0,
+                    }
+                } else {
+                    let mtime = self
+                        .mtimes
+                        .as_ref()
+                        .map_or(self.base_time, |mtimes| mtimes[index]);
+                    file_info_of(&entry, mtime)
+                };
+                return Some(Ok(ListedEntry::Tracked(DirectoryEntry {
+                    name: name.to_string(),
+                    info,
+                    name_hash: entry.name_hash,
+                })));
             }
             let info = if entry.flags & entry_flags::LOCAL != 0 && !is_dir(&entry) {
                 let Some(host) = &self.host else {

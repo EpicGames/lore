@@ -99,7 +99,6 @@ use crate::event::revision_tree::LoreRevisionTreeCloseCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeCommitCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeDeleteCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeInfoEventData;
-use crate::event::revision_tree::LoreRevisionTreeLinkEventData;
 use crate::event::revision_tree::LoreRevisionTreeListChildrenBeginEventData;
 use crate::event::revision_tree::LoreRevisionTreeLoadedEventData;
 use crate::event::revision_tree::LoreRevisionTreeMetadataClearCompleteEventData;
@@ -110,6 +109,8 @@ use crate::event::revision_tree::LoreRevisionTreeMoveCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeNodeInfoEventData;
 use crate::event::revision_tree::LoreRevisionTreeNodePathEventData;
 use crate::event::revision_tree::LoreRevisionTreeResolvePathCompleteEventData;
+use crate::event::revision_tree::LoreRevisionTreeSymbolicLinkGetCompleteEventData;
+use crate::event::revision_tree::LoreRevisionTreeSymbolicLinkSetCompleteEventData;
 use crate::file::audit::LoreFileAuditEventData;
 use crate::file::diff::LoreFileDiffEventData;
 use crate::file::dump::LoreFileDumpEventData;
@@ -191,11 +192,6 @@ use crate::repository::clone::LoreRepositoryCloneProgressEventData;
 use crate::repository::create::LoreRepositoryCreateEventData;
 use crate::repository::info::LoreRepositoryDataEventData;
 use crate::repository::list::LoreRepositoryListEntryEventData;
-use crate::repository::prefetch::command::LoreRepositoryPrefetchBeginEventData;
-use crate::repository::prefetch::command::LoreRepositoryPrefetchEndEventData;
-use crate::repository::prefetch::command::LoreRepositoryPrefetchItemFailedEventData;
-use crate::repository::prefetch::command::LoreRepositoryPrefetchManyFailedEventData;
-use crate::repository::prefetch::command::LoreRepositoryPrefetchProgressEventData;
 use crate::repository::status::LoreRepositoryStatusCountEventData;
 use crate::repository::status::LoreRepositoryStatusFileEventData;
 use crate::repository::status::LoreRepositoryStatusRevisionEventData;
@@ -245,7 +241,6 @@ use crate::revision::sync::LoreRevisionSyncProgressEventData;
 use crate::revision::sync::LoreRevisionSyncRevisionEventData;
 use crate::revision::sync::LoreRevisionSyncTargetEventData;
 use crate::scope::remote::LoreScopeEventData;
-use crate::scope::remote::LoreScopeLiveLatestEventData;
 use crate::shared_store::LoreSharedStoreCreateEventData;
 use crate::shared_store::LoreSharedStoreInfoEventData;
 use crate::shared_store::LoreSharedStoreListEventData;
@@ -319,8 +314,9 @@ pub enum LoreLinkStagedState {
     Modified = 3,
 }
 
-/// Data for an event describing a single link in a repository and the branch it
-/// reads.
+/// Data for an event describing a single link in a repository. Carries the
+/// branch identifier rather than its name; a consumer that wants the name
+/// resolves it, so listing links costs no branch metadata reads.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
@@ -345,8 +341,6 @@ pub struct LoreLinkEntryEventData {
     pub revision: Hash,
     /// Link flags.
     pub flags: u32,
-    /// Name of `branch` in the linked repository, empty where it cannot be read.
-    pub branch_name: LoreString,
 }
 
 /// Data for an event describing a single link in detail: everything `LinkEntry`
@@ -357,9 +351,8 @@ pub struct LoreLinkEntryEventData {
 pub struct LoreLinkInfoEventData {
     /// The link as `LinkEntry` reports it.
     pub entry: LoreLinkEntryEventData,
-    /// Hash of the remote latest revision of the branch the link reads, zero when
-    /// the remote was not consulted. Where the linked repository lacks the branch a
-    /// link follows, that is the nearest branch it came from that the repository holds.
+    /// Hash of the remote latest revision of the pinned branch, zero when the
+    /// remote was not consulted.
     pub remote_revision: Hash,
     /// Staged change to the link itself.
     pub staged_state: LoreLinkStagedState,
@@ -428,8 +421,8 @@ impl serde::Serialize for LoreBytes {
 /// A null pointer or zero length means no buffer is supplied, which is what a zero-initialized
 /// value says, as does a length no allocation can have.
 ///
-/// The memory must stay valid, and reach nobody else, until the call it is passed to delivers
-/// `COMPLETE`, for a cancelled call as for any other. The buffers supplied by the
+/// The memory must stay valid, and reach nobody else, until the call it is passed to completes: a
+/// synchronous call returns, and an asynchronous one delivers `END`. The buffers supplied by the
 /// items of one call must not overlap: the items run alongside each other, so two covering the same
 /// byte would write it at once.
 #[repr(C)]
@@ -1416,23 +1409,10 @@ pub enum LoreEvent {
     /// One file's unmergeability, and what decided it: one a show reports, or one a set gave a
     /// decision, with the state the set leaves.
     FileUnmergeable(LoreFileUnmergeableEventData),
-    /// A scope was purged.
-    ScopePurge(LoreScopeEventData),
-    /// The live latest count of a scope, which a scope info reports after the scope.
-    ScopeLiveLatest(LoreScopeLiveLatestEventData),
-    /// A prefetch resolved its revision and starts fetching.
-    RepositoryPrefetchBegin(LoreRepositoryPrefetchBeginEventData),
-    /// The progress of a running prefetch.
-    RepositoryPrefetchProgress(LoreRepositoryPrefetchProgressEventData),
-    /// A prefetch failed to fetch one item.
-    RepositoryPrefetchItemFailed(LoreRepositoryPrefetchItemFailedEventData),
-    /// A prefetch ended, whether or not every item was fetched.
-    RepositoryPrefetchEnd(LoreRepositoryPrefetchEndEventData),
-    /// A prefetch has failed to fetch more items than it reports one by one, and counts the
-    /// rest.
-    RepositoryPrefetchManyFailed(LoreRepositoryPrefetchManyFailedEventData),
-    /// One link of a revision tree.
-    RevisionTreeLink(LoreRevisionTreeLinkEventData),
+    /// A symbolic-link-set entry completed.
+    RevisionTreeSymbolicLinkSetComplete(LoreRevisionTreeSymbolicLinkSetCompleteEventData),
+    /// A symbolic-link-get entry completed.
+    RevisionTreeSymbolicLinkGetComplete(LoreRevisionTreeSymbolicLinkGetCompleteEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: MIT
 //! Core filesystem provider traits for repository operations.
 //!
-//! This module defines the traits that separate operation context creation (freeze for SWFS)
-//! from actual file operations (work against frozen snapshot), and the trait that declares the
-//! file operations that write the working tree.
+//! This module defines the two-trait architecture that separates operation context creation
+//! (freeze for SWFS) from actual file operations (work against frozen snapshot).
 
 use std::collections::HashSet;
 use std::fs::Metadata;
@@ -16,14 +15,12 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use lore_base::error::Cancelled;
 use lore_base::error::FileNotFound;
 use lore_base::error::InvalidArguments;
 use lore_base::error::InvalidPath;
 use lore_base::error::LocalModifications;
 use lore_base::error::NotSupported;
 use lore_base::error::Oversized;
-use lore_base::error::WriteRequired;
 use lore_base::types::Fragment;
 use lore_error_set::ErrorSet;
 use lore_error_set::error_set;
@@ -56,7 +53,6 @@ use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::repository::RepositoryContext;
-use crate::repository::RepositoryWriteToken;
 use crate::state::ChangeStream;
 use crate::state::FilesystemDiffStats;
 use crate::state::LayerMountInfo;
@@ -70,13 +66,11 @@ use crate::util::path::RelativePath;
 
 #[error_set]
 pub enum FsError {
-    Cancelled,
     FileNotFound,
     InvalidArguments,
     InvalidPath,
     LocalModifications,
     NotSupported,
-    WriteRequired,
 }
 
 impl From<std::io::Error> for FsError {
@@ -85,7 +79,7 @@ impl From<std::io::Error> for FsError {
     }
 }
 
-/// What a walk measured at a path, as returned by `InstanceReadOperation::file_info`.
+/// What a walk measured at a path, as returned by `InstanceOperation::file_info`.
 ///
 /// The repository tracks files and directories. Anything else the file system holds — a device, a
 /// socket — answers as holding nothing, and a directory listing skips a link rather than
@@ -107,6 +101,14 @@ pub enum FileInfo {
         /// File size in bytes.
         size: u64,
         /// Modification time as Unix timestamp in milliseconds.
+        mtime: u64,
+    },
+    /// A symbolic link, carrying the kind of target observed when it was staged and the target
+    /// text's byte length.
+    Symlink {
+        target_is_dir: bool,
+        target_exists: bool,
+        size: u64,
         mtime: u64,
     },
 }
@@ -131,6 +133,16 @@ impl FileInfo {
     }
 
     pub fn from_node_and_mtime(node: &Node, mtime: u64) -> Self {
+        if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+            return FileInfo::Symlink {
+                // The node's mode records no target kind: whether the link is written as a
+                // directory or a file link is decided when it is written.
+                target_is_dir: false,
+                target_exists: true,
+                size: node.size,
+                mtime,
+            };
+        }
         FileInfo::File {
             executable: Some(node.mode & NodeFileMode::Executable == NodeFileMode::Executable),
             size: node.size,
@@ -144,7 +156,7 @@ impl FileInfo {
     }
 
     pub fn is_file(&self) -> bool {
-        matches!(self, FileInfo::File { .. })
+        matches!(self, FileInfo::File { .. } | FileInfo::Symlink { .. })
     }
 
     pub fn is_dir(&self) -> bool {
@@ -154,7 +166,7 @@ impl FileInfo {
     /// The size of a file, and zero for anything else, which stores none.
     pub fn size(&self) -> u64 {
         match self {
-            FileInfo::File { size, .. } => *size,
+            FileInfo::File { size, .. } | FileInfo::Symlink { size, .. } => *size,
             _ => 0,
         }
     }
@@ -162,7 +174,7 @@ impl FileInfo {
     /// The modification time of a file, and zero for anything else, which stores none.
     pub fn mtime(&self) -> u64 {
         match self {
-            FileInfo::File { mtime, .. } => *mtime,
+            FileInfo::File { mtime, .. } | FileInfo::Symlink { mtime, .. } => *mtime,
             _ => 0,
         }
     }
@@ -180,7 +192,17 @@ impl FileInfo {
     /// [`crate::util::fs::mode_from_observed`] answers it for what was read off the
     /// metadata this describes.
     pub fn mode(&self, previous: u16) -> u16 {
-        crate::util::fs::mode_from_observed(self.is_file(), self.executable(), previous)
+        let mode = crate::util::fs::mode_from_observed(self.is_file(), self.executable(), previous);
+        match self {
+            // A symbolic link node never carries the executable bit, and no target-kind bit:
+            // the flag alone marks the node, and the mode is never rebuilt from a link's own
+            // permission bits.
+            FileInfo::Symlink { .. } => {
+                (mode & !NodeFileMode::SYMBOLIC_LINK_MASK & !NodeFileMode::Executable.bits())
+                    | NodeFileMode::SYMBOLIC_LINK
+            }
+            _ => mode & !NodeFileMode::SYMBOLIC_LINK_MASK,
+        }
     }
 
     /// Whether this carries a different mode from `previous`, which is a modification of the
@@ -225,7 +247,7 @@ pub enum ListedEntry {
 }
 
 /// Wraps every type a provider lists a directory with, so a listing dispatches statically for
-/// the same reason [`InstanceWriteOperationImpl`] does.
+/// the same reason [`InstanceOperationImpl`] does.
 pub enum StaticDispatchDirectoryListing {
     Os(Box<OsDirectoryListing>),
     /// Entries a provider built from what it holds, rather than read from a directory.
@@ -323,7 +345,7 @@ pub enum CaseLookup {
     /// spelling.
     OnMiss,
     /// The provider answers for each name from an index of its own
-    /// ([`InstanceReadOperation::holds_name_exactly`], then [`InstanceReadOperation::names_folding_to`])
+    /// ([`InstanceOperation::holds_name_exactly`], then [`InstanceOperation::names_folding_to`])
     /// without reading the directory: FUSE.
     PerName,
     /// A path names the entry whatever case it is spelled in, so only a read of the directory tells
@@ -397,7 +419,7 @@ impl ChainRoot {
 pub struct FilesystemDiffContext {
     /// The operation the walk reads the working tree through, carried here because the walk
     /// spawns tasks and so needs one it can own rather than borrow.
-    pub operation: Arc<InstanceReadOperationImpl>,
+    pub operation: Arc<InstanceOperationImpl>,
     pub from: NodeMapping,
     pub current: NodeMapping,
     /// The path as the file system spells it, which parts from the mappings' own spelling only
@@ -462,28 +484,25 @@ pub struct FileModifiedCheck {
 /// For SWFS, this is where the filesystem freeze occurs.
 #[async_trait]
 pub trait FilesystemProvider: Send + Sync + 'static {
-    /// Create a new filesystem operation context that reads and writes the working tree.
+    /// Create a new filesystem operation context.
     ///
     /// A filesystem holds one operation at a time and the next begins once that one is
     /// finalized. The provider covers a whole mounted filesystem, so an operation covers
     /// every repository mounted in it: a link or layer at a subpath is a subtree of the
     /// same filesystem and takes the operation its parent already holds.
     ///
-    /// The provider checks no authority to write: [`begin_write_operation`] asks for the write
-    /// token of the repository whose working tree the operation changes.
-    ///
     /// # Implementation notes
     ///
     /// - **`OsFilesystem`**: Returns a lightweight wrapper with no state.
     /// - **`SWFS`**: Freezes the filesystem, creates a snapshot, returns operations that work
     ///   against the snapshot.
-    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError>;
+    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError>;
 
     /// Whether the provider holds the working tree's current state as a `State` it serves reads
     /// from, rather than as files on a filesystem. Its
-    /// [`InstanceReadOperation::changes_from_filesystem_to_state`] then answers every change the
+    /// [`InstanceOperation::changes_from_filesystem_to_state`] then answers every change the
     /// working tree holds without reading it. Every operation it begins answers the same
-    /// ([`InstanceReadOperationImpl::holds_state`]), so a provider handing out another provider's
+    /// ([`InstanceOperationImpl::holds_state`]), so a provider handing out another provider's
     /// operations answers as that provider does.
     ///
     /// Its diff is exact, so a status on it always scans, and a stage marks what the diff finds
@@ -560,8 +579,6 @@ pub struct CloneRun {
 /// What a filesystem provider's clone of an instance fails with.
 #[error_set]
 pub enum InstanceCloneError {
-    /// The call cloning the instance was cancelled.
-    Cancelled,
     /// A path the clone needs is gone.
     FileNotFound,
     /// A path the clone writes is taken.
@@ -633,113 +650,56 @@ pub(crate) fn lore_directory_within<'a>(
     })
 }
 
-/// Begins a write operation on the working tree of `repository`. `token` is the repository's
-/// write token, which grants authority to change the working tree. The function requires it as
-/// an argument so a caller without one does not compile. If `repository` holds its own token,
-/// builds with debug assertions assert that `token` is the same authority as that token
-/// ([`RepositoryWriteToken::is_same_authority`]). The returned operation does not borrow the
-/// token, so the caller must keep the token for as long as it uses the operation.
-pub fn begin_write_operation<E>(
-    repository: &RepositoryContext,
-    token: &RepositoryWriteToken,
-) -> impl Future<Output = Result<Arc<InstanceWriteOperationImpl>, E>> + use<E>
-where
-    E: ErrorSet,
-{
-    repository.debug_assert_write_token(token);
-    begin_unchecked_operation(repository.file_system())
-}
-
-/// Begins an operation on `filesystem`, checking no authority to write.
-async fn begin_unchecked_operation<E>(
+/// Runs `work` inside one filesystem operation, finalizing it whether or not the work
+/// succeeded so a failure never leaves a filesystem frozen.
+///
+/// The finalize is told what the work wrote, which the operation records as each write is
+/// asked for. The work's error is reported ahead of a finalize failure, being the one that
+/// explains the run.
+pub async fn with_operation<T, E, F>(
     filesystem: Arc<dyn FilesystemProvider>,
-) -> Result<Arc<InstanceWriteOperationImpl>, E>
+    work: F,
+) -> Result<T, E>
 where
     E: ErrorSet,
+    F: AsyncFnOnce(Arc<InstanceOperationImpl>) -> Result<T, E>,
 {
-    filesystem
+    let operation = filesystem
         .begin_operation()
         .await
-        .forward_any::<E>("Failed to start filesystem operation")
-}
-
-/// Runs `work` in the operation `begin` opens and passes it the value `hand` makes from that
-/// operation. [`with_write_operation`] and [`with_read_operation`] share this body.
-/// `with_write_operation` describes it.
-///
-/// Not an `async fn`, which would hold a second copy of its arguments.
-#[allow(clippy::manual_async_fn)]
-fn run_in_operation<Begin, Begun, Hand, Handed, T, E, F>(
-    begin: Begin,
-    hand: Hand,
-    work: F,
-) -> impl Future<Output = Result<T, E>>
-where
-    Begin: FnOnce() -> Begun,
-    Begun: Future<Output = Result<Arc<InstanceWriteOperationImpl>, E>>,
-    Hand: FnOnce(&Arc<InstanceWriteOperationImpl>) -> Handed,
-    E: ErrorSet,
-    F: AsyncFnOnce(Handed) -> Result<T, E>,
-{
-    async move {
-        let operation = begin().await?;
-        let result = work(hand(&operation)).await;
-        if result.is_err() {
-            operation.fail();
-        }
-        let finalized = operation
-            .finalize()
-            .await
-            .forward_any::<E>("Failed to finish filesystem operation");
-        let value = result?;
-        finalized?;
-        Ok(value)
+        .forward_any::<E>("Failed to start filesystem operation")?;
+    let result = work(operation.clone()).await;
+    if result.is_err() {
+        operation.fail();
     }
+    let finalized = operation
+        .finalize()
+        .await
+        .forward_any::<E>("Failed to finish filesystem operation");
+    let value = result?;
+    finalized?;
+    Ok(value)
 }
 
-/// Runs `work` in one write operation on the working tree of `repository`. The `token`
-/// authorizes the operation as it does for [`begin_write_operation`]. The function finalizes
-/// the operation whether or not the work succeeds, so a failure never leaves a filesystem
-/// frozen. The future borrows the token for its entire lifetime, which extends past the finalize.
-/// This prevents the caller from dropping the token while the operation runs. The future stores
-/// nothing for the token.
+/// [`with_operation`] for work that reads the filesystem only under some conditions.
 ///
-/// The finalize is told what the work wrote, which the operation records as each write is asked
-/// for, and whether the work failed ([`InstanceReadOperationImpl::fail`]). The work's error is
-/// reported ahead of a finalize failure, being the one that explains the run.
-pub fn with_write_operation<'r, 't, T, E, F>(
-    repository: &'r RepositoryContext,
-    token: &'t RepositoryWriteToken,
-    work: F,
-) -> impl Future<Output = Result<T, E>> + use<'r, 't, T, E, F>
-where
-    E: ErrorSet,
-    F: AsyncFnOnce(Arc<InstanceWriteOperationImpl>) -> Result<T, E>,
-{
-    repository.debug_assert_write_token(token);
-    run_in_operation(
-        move || begin_unchecked_operation::<E>(repository.file_system()),
-        Arc::clone,
-        work,
-    )
-}
-
-/// Runs `work` inside one read operation, finalizing it as [`with_write_operation`] does.
-///
-/// The read operation is that of an operation [`FilesystemProvider::begin_operation`] begins.
-pub fn with_read_operation<T, E, F>(
+/// Opening an operation freezes a virtual filesystem and snapshots it, so work that reads the
+/// working tree only when asked to takes one only then, and the same one for the whole of it.
+/// `work` is handed nothing where none was opened, which is the instruction not to read.
+pub async fn with_operation_if<T, E, F>(
     filesystem: Arc<dyn FilesystemProvider>,
+    needed: bool,
     work: F,
-) -> impl Future<Output = Result<T, E>>
+) -> Result<T, E>
 where
     E: ErrorSet,
-    F: AsyncFnOnce(Arc<InstanceReadOperationImpl>) -> Result<T, E>,
+    F: AsyncFnOnce(Option<Arc<InstanceOperationImpl>>) -> Result<T, E>,
 {
-    run_in_operation(
-        move || begin_unchecked_operation::<E>(filesystem),
-        |operation| operation.read_operation().clone(),
-        work,
-    )
+    if !needed {
+        return work(None).await;
+    }
+
+    with_operation(filesystem, async |operation| work(Some(operation)).await).await
 }
 
 /// Creates `path` and any missing ancestor.
@@ -747,7 +707,7 @@ where
 /// A directory already standing there is the state asked for. Anything else standing there is
 /// reported, the caller holding a directory and nothing to put in that thing's place.
 pub async fn create_empty_directory<E>(
-    operation: &InstanceWriteOperationImpl,
+    operation: &InstanceOperationImpl,
     path: &RelativePath,
 ) -> Result<(), E>
 where
@@ -764,7 +724,7 @@ where
 /// Sets the executable bit at `path` to what `node` holds, where `file_info` reports a bit to
 /// compare against. A platform that reports none leaves the file alone.
 pub async fn match_node_executable<E>(
-    operation: &InstanceWriteOperationImpl,
+    operation: &InstanceOperationImpl,
     path: &RelativePath,
     node: &Node,
     file_info: &FileInfo,
@@ -791,7 +751,7 @@ where
 /// The write reports the file where it captured one on its open handle, and the file is looked
 /// up where it did not.
 pub async fn set_file_to_node<E>(
-    operation: &InstanceWriteOperationImpl,
+    operation: &InstanceOperationImpl,
     repository: Arc<RepositoryContext>,
     node: &Node,
     path: &RelativePath,
@@ -814,14 +774,14 @@ where
     Ok((fragment, file_info))
 }
 
-/// This trait defines instance operations that read the working tree within a context.
-/// [`InstanceWriteOperation`] defines the operations that change the working tree.
+/// Instance operation trait - performs file operations within a context.
 ///
-/// SWFS operations read a consistent snapshot. OS-backed operations read the filesystem directly.
+/// Operations are performed against a consistent snapshot (for SWFS) or directly
+/// against the filesystem (for OS-backed).
 ///
-/// This trait is not dyn-safe. Its async methods leave their futures unboxed to allow
-/// static dispatch through `impl InstanceReadOperation`.
-pub trait InstanceReadOperation: Send + Sync {
+/// This type is not dyn-safe, async methods don't have their future boxed to allow static dispatch
+/// though an `impl InstanceOperation`
+pub trait InstanceOperation: Send + Sync {
     /// Diff the filesystem under `diff.filesystem_path` against the trees it names, answering
     /// with the changes as the walk finds them.
     ///
@@ -1002,6 +962,59 @@ pub trait InstanceReadOperation: Send + Sync {
         established: &lore_storage::ContentHashes,
     ) -> impl Future<Output = Result<NodeComparison, FsError>> + Send;
 
+    /// Make a file executable (Unix) or set executable bit equivalent.
+    ///
+    /// On Windows, this is a no-op.
+    fn make_executable(
+        &self,
+        path: &RelativePath,
+        executable: bool,
+    ) -> impl Future<Output = Result<(), FsError>> + Send;
+
+    /// Create a directory if it doesn't exist (mkdir -p behavior).
+    fn create_dir_all(
+        &self,
+        path: &RelativePath,
+    ) -> impl Future<Output = Result<(), FsError>> + Send;
+
+    /// Writes `contents` to `path` in the file system the operation was opened on, replacing what
+    /// is there. Empty contents leave an empty file.
+    ///
+    /// Raw bytes the caller holds, written as they are: the merged text a text conflict resolves
+    /// to, and the empty base a merge leaves beside a file where the revision holds none. The
+    /// path may well be one the revision tracks; the bytes are not, coming from the caller rather
+    /// than from a node.
+    ///
+    /// Content a node addresses is written by [`write_node`](Self::write_node) or
+    /// [`set_file_to_immutable_store_contents`](Self::set_file_to_immutable_store_contents),
+    /// which take it from the immutable store rather than from the caller.
+    fn write_file(
+        &self,
+        path: &RelativePath,
+        contents: Bytes,
+    ) -> impl Future<Output = Result<(), FsError>> + Send;
+
+    /// Moves what the file system holds at `from` to `to`, unifying the two where `to` is
+    /// occupied rather than refusing: a file takes the place of the file there, and a directory
+    /// hands each of its children over before it goes, a child directory under these same rules.
+    /// A child file replaces no file the destination holds: one holding the same content is
+    /// removed, and one holding other content fails the move. A file moved to another spelling
+    /// of its own name, where the working tree holds a file under each, is settled the same way.
+    ///
+    /// A `from` and `to` of different kinds, one a file and one a directory, is refused, there
+    /// being no move that leaves one of them.
+    ///
+    /// A case change is a move like any other, `from` and `to` differing only in spelling. It is
+    /// what the unification is for: a file system holding both spellings side by side leaves two
+    /// entries to merge rather than one to rename. Where `to` names the entry `from` does, as it
+    /// does on a file system that folds case, a refused rename is answered as refused and
+    /// nothing is unified.
+    fn rename(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> impl Future<Output = Result<(), FsError>> + Send;
+
     /// Whether `to` names the entry of the working tree `from` does, as another spelling of its
     /// name does on a file system that folds case: `None` where `from` names nothing, and `false`
     /// where `to` names nothing or another entry.
@@ -1015,6 +1028,64 @@ pub trait InstanceReadOperation: Send + Sync {
         from: &RelativePath,
         to: &RelativePath,
     ) -> impl Future<Output = Result<Option<bool>, FsError>> + Send;
+
+    /// Delete a file or empty directory.
+    fn remove(&self, path: &RelativePath) -> impl Future<Output = Result<(), FsError>> + Send;
+
+    /// Delete the directory at `path`, which fails where `path` holds entries or is no directory,
+    /// with [`FileNotFound`] where nothing stands at `path`.
+    fn remove_empty_directory(
+        &self,
+        path: &RelativePath,
+    ) -> impl Future<Output = Result<(), FsError>> + Send;
+
+    /// Delete a directory and all contents.
+    fn remove_recursive(
+        &self,
+        path: &RelativePath,
+    ) -> impl Future<Output = Result<(), FsError>> + Send;
+
+    /// Write `node`'s content to `path`, creating the directory above it where it is missing,
+    /// applying the node's mode, and reporting what the file looks like once written.
+    ///
+    /// One call rather than four because the steps are never useful apart, and each one asked
+    /// separately resolves the same name against the root again.
+    ///
+    /// A path that cannot be read back once written is an error: what the file looks like is
+    /// the point of the call, and a caller records a modified time from it.
+    fn write_node(
+        &self,
+        repository: Arc<RepositoryContext>,
+        node: &Node,
+        path: &RelativePath,
+    ) -> impl Future<Output = Result<FileInfo, FsError>> + Send;
+
+    /// Sets the file at `path` to the content `address` names, reporting the fragment it came
+    /// from and what the file looks like where the write reported it.
+    ///
+    /// The zero hash addresses no stored content and leaves an empty file, the store holding
+    /// nothing to read it from. A caller materializing a tree asks here for every node and does
+    /// not sort the empty ones out itself.
+    ///
+    /// Named by address rather than by node, so a caller holding an address alone -- one writing
+    /// out content no revision describes -- reaches the same write.
+    ///
+    /// The file information is `None` where the write did not report it, which a caller needing
+    /// it answers with [`file_info`](Self::file_info).
+    fn set_file_to_immutable_store_contents(
+        &self,
+        repository: Arc<RepositoryContext>,
+        address: Address,
+        path: &RelativePath,
+    ) -> impl Future<Output = Result<(Fragment, Option<FileInfo>), FsError>> + Send;
+
+    /// Copy the contents of `source_path` to `destination_path`, with the destination being a
+    /// scratch file that is not expected to be part of the repository even if it's in its path.
+    fn copy_file(
+        &self,
+        source_path: &RelativePath,
+        destination_path: &RelativePath,
+    ) -> impl Future<Output = Result<(), FsError>> + Send;
 
     /// Whether the content at `path` can be diffed, or must only be compared opaquely.
     ///
@@ -1067,163 +1138,44 @@ pub trait InstanceReadOperation: Send + Sync {
                 }))
         }
     }
-}
 
-/// These operation methods change what the working tree presents or tell the provider what a
-/// commit stored from the working tree ([`stored`](Self::stored), [`committed`](Self::committed)).
-/// [`InstanceReadOperationImpl`] does not implement this trait.
-///
-/// Not dyn-safe, as [`InstanceReadOperation`] is not.
-pub trait InstanceWriteOperation: Send + Sync {
-    /// Make a file executable (Unix) or set executable bit equivalent.
-    ///
-    /// On Windows, this is a no-op.
-    fn make_executable(
-        &self,
-        path: &RelativePath,
-        executable: bool,
-    ) -> impl Future<Output = Result<(), FsError>> + Send;
-
-    /// Create a directory if it doesn't exist (mkdir -p behavior).
-    fn create_dir_all(
-        &self,
-        path: &RelativePath,
-    ) -> impl Future<Output = Result<(), FsError>> + Send;
-
-    /// Writes `contents` to `path` in the file system the operation was opened on, replacing
-    /// what is there. Empty contents leave an empty file.
-    ///
-    /// Raw bytes the caller holds, written as they are: the merged text a text conflict
-    /// resolves to, and the empty base a merge leaves beside a file where the revision holds
-    /// none. The path may well be one the revision tracks; the bytes are not, coming from the
-    /// caller rather than from a node.
-    ///
-    /// Content a node addresses is written by [`write_node`](Self::write_node) or
-    /// [`set_file_to_immutable_store_contents`](Self::set_file_to_immutable_store_contents),
-    /// which take it from the immutable store rather than from the caller.
-    fn write_file(
-        &self,
-        path: &RelativePath,
-        contents: Bytes,
-    ) -> impl Future<Output = Result<(), FsError>> + Send;
-
-    /// Moves what the file system holds at `from` to `to`, unifying the two where `to` is
-    /// occupied rather than refusing: a file takes the place of the file there, and a directory
-    /// hands each of its children over before it goes, a child directory under these same
-    /// rules. A child file replaces no file the destination holds: one holding the same content
-    /// is removed, and one holding other content fails the move. A file moved to another
-    /// spelling of its own name, where the working tree holds a file under each, is settled the
-    /// same way.
-    ///
-    /// A `from` and `to` of different kinds, one a file and one a directory, is refused, there
-    /// being no move that leaves one of them.
-    ///
-    /// A case change is a move like any other, `from` and `to` differing only in spelling. It
-    /// is what the unification is for: a file system holding both spellings side by side leaves
-    /// two entries to merge rather than one to rename. Where `to` names the entry `from` does,
-    /// as it does on a file system that folds case, a refused rename is answered as refused and
-    /// nothing is unified.
-    fn rename(
-        &self,
-        from: &RelativePath,
-        to: &RelativePath,
-    ) -> impl Future<Output = Result<(), FsError>> + Send;
-
-    /// Delete a file or empty directory.
-    fn remove(&self, path: &RelativePath) -> impl Future<Output = Result<(), FsError>> + Send;
-
-    /// Delete the directory at `path`, which fails where `path` holds entries or is no
-    /// directory, with [`FileNotFound`] where nothing stands at `path`.
-    fn remove_empty_directory(
-        &self,
-        path: &RelativePath,
-    ) -> impl Future<Output = Result<(), FsError>> + Send;
-
-    /// Delete a directory and all contents.
-    fn remove_recursive(
-        &self,
-        path: &RelativePath,
-    ) -> impl Future<Output = Result<(), FsError>> + Send;
-
-    /// Write `node`'s content to `path`, creating the directory above it where it is missing,
-    /// applying the node's mode, and reporting what the file looks like once written.
-    ///
-    /// One call rather than four because the steps are never useful apart, and each one asked
-    /// separately resolves the same name against the root again.
-    ///
-    /// A path that cannot be read back once written is an error: what the file looks like is
-    /// the point of the call, and a caller records a modified time from it.
-    fn write_node(
-        &self,
-        repository: Arc<RepositoryContext>,
-        node: &Node,
-        path: &RelativePath,
-    ) -> impl Future<Output = Result<FileInfo, FsError>> + Send;
-
-    /// Sets the file at `path` to the content `address` names, reporting the fragment it came
-    /// from and what the file looks like where the write reported it.
-    ///
-    /// The zero hash addresses no stored content and leaves an empty file, the store holding
-    /// nothing to read it from. A caller materializing a tree asks here for every node and does
-    /// not sort the empty ones out itself.
-    ///
-    /// Named by address rather than by node, so a caller holding an address alone -- one
-    /// writing out content no revision describes -- reaches the same write.
-    ///
-    /// The file information is `None` where the write did not report it, which a caller needing
-    /// it answers with [`file_info`](InstanceReadOperation::file_info).
-    fn set_file_to_immutable_store_contents(
-        &self,
-        repository: Arc<RepositoryContext>,
-        address: Address,
-        path: &RelativePath,
-    ) -> impl Future<Output = Result<(Fragment, Option<FileInfo>), FsError>> + Send;
-
-    /// Copy the contents of `source_path` to `destination_path`, with the destination being a
-    /// scratch file that is not expected to be part of the repository even if it's in its path.
-    fn copy_file(
-        &self,
-        source_path: &RelativePath,
-        destination_path: &RelativePath,
-    ) -> impl Future<Output = Result<(), FsError>> + Send;
-
-    /// Receives a report from a commit of the instance's repository: the commit read `path` through
-    /// this operation and stored its content as `address`, `size` bytes long, with `mode`.
-    /// The commit records `mtime` for the path, the time the file showed before the commit read it.
-    /// The commit reports each file it reads from the working tree before it passes the revision
-    /// containing those files to [`committed`](Self::committed). It does not report view-excluded
-    /// files, whose content it takes from the staged node. Dry runs and failed commits report the
-    /// content they stored but pass no revision. [`InstanceWriteOperationImpl`] forwards the report
-    /// only where the provider holds its state in a `State` ([`FilesystemProvider::holds_state`]).
+    /// Takes that a commit of the instance's repository stored the content read at `path` through
+    /// this operation as `address`, `size` bytes long, with `mode`, from a file that showed
+    /// `mtime` before the commit read it, the time it records for the path. The commit tells it of each
+    /// file it reads from the working tree, before it hands over the revision holding them
+    /// ([`committed`](Self::committed)), and of no view-excluded file, whose content it takes
+    /// from the staged node. A dry run, and a commit that fails, tells of the content it stored
+    /// and hands nothing over. [`InstanceOperationImpl`] passes it on only where the provider
+    /// holds its state in a `State` ([`FilesystemProvider::holds_state`]).
     ///
     /// # Implementation notes
     ///
-    /// - **`OsFilesystem`**: does nothing (the default).
-    /// - **SWFS**: records the path. Once the commit is known to have succeeded, the thaw names
-    ///   the path so SWFS drops the change it holds there.
-    /// - **FUSE**: keeps the report with the record it made while serving the file.
-    ///   `committed` uses that record to serve the file without resolving its path again.
+    /// - **`OsFilesystem`**: nothing, the default.
+    /// - **SWFS**: notes the path, which the thaw names once the commit is known to have
+    ///   succeeded, so SWFS drops the change it holds there.
+    /// - **FUSE**: keeps it with what it recorded of the file as it served it, which `committed`
+    ///   serves the file from without resolving its path again.
     fn stored(&self, _path: &RelativePath, _address: Address, _size: u64, _mode: u16, _mtime: u64) {
     }
 
-    /// Takes `committed` as the working tree's revision. A commit of the instance's repository
-    /// stored this revision from the files it read through this operation, made it current and
-    /// flushed it. [`InstanceWriteOperationImpl`] passes it on only outside a dry run and only where the
-    /// provider holds its state in a `State` ([`FilesystemProvider::holds_state`]), and counts that
-    /// as a change. A failure is logged as a warning, and the commit stands. A commit of a link
-    /// alone or of a layer is refused on such a provider: either would make a revision current
-    /// without passing it to the provider.
+    /// Takes `committed`, the revision a commit of the instance's repository stored, made current
+    /// and flushed, as the revision the working tree stands at, from the files read through this
+    /// operation. [`InstanceOperationImpl`] passes it on only where the provider holds its state in
+    /// a `State` ([`FilesystemProvider::holds_state`]), outside a dry run, and counts it as a change.
+    /// A failure is logged as a warning and the commit stands. Such a provider is refused a commit
+    /// of a link alone or of a layer, which would make a revision current that it is not handed.
     ///
-    /// `committed` is the State the commit stored, not a copy. Avoid keeping it after the call. The
-    /// commit may modify it and reuse it as the staged anchor for local changes it did not commit.
+    /// `committed` is the State the commit stored, not a copy. Holding on to it past the call is
+    /// not recommended: the commit may go on to modify it, reusing it as the staged anchor of the
+    /// local changes it left uncommitted.
     ///
     /// # Implementation notes
     ///
-    /// - **`OsFilesystem`**: does nothing (the default).
-    /// - **SWFS**: does nothing (the default). When the operation thaws, the mount serves the
-    ///   revision the instance stores.
-    /// - **FUSE**: serves from `committed`, rather than from `write/`, each file the commit read
-    ///   that nothing has written to since; such a file leaves `write/`.
+    /// - **`OsFilesystem`**: nothing, the default.
+    /// - **SWFS**: nothing, the default. The mount serves the revision the instance stores when
+    ///   the operation thaws.
+    /// - **FUSE**: each file the commit read and nothing wrote since is served from `committed`
+    ///   rather than from `write/`, which it leaves.
     fn committed(
         &self,
         _repository: Arc<RepositoryContext>,
@@ -1233,9 +1185,9 @@ pub trait InstanceWriteOperation: Send + Sync {
     }
 }
 
-/// An operation for one provider, with one variant per provider. A `match` on it calls the
-/// provider's operation with static dispatch, though the compiler does not know which provider is
-/// in use.
+/// Implements `InstanceOperation` by wrapping all other types implementing it and forwarding method
+/// calls. This type can then be called into to statically dispatch `InstanceOperation` functions
+/// while still not knowing which type is in use at compile time.
 pub enum StaticDispatchInstanceOperation {
     Os(OsOperation),
     Swfs(Box<SwfsOperation>),
@@ -1246,7 +1198,7 @@ pub enum StaticDispatchInstanceOperation {
 }
 
 /// What holding a target revision does to the local changes at the paths it changes
-/// ([`InstanceWriteOperationImpl::hold_state`]). Without `overwrite_local`, `keep_local` or
+/// ([`InstanceOperationImpl::hold_state`]). Without `overwrite_local`, `keep_local` or
 /// `reset_local`, a local change at such a path refuses the hold, as it refuses a sync.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HoldOptions {
@@ -1275,15 +1227,7 @@ impl HoldOptions {
     }
 }
 
-/// An operation that reads the working tree without changing what it presents. It holds the
-/// provider's operation and what the command that began it keeps for it. It implements
-/// [`InstanceReadOperation`] but not [`InstanceWriteOperation`]. It has no inherent method that changes
-/// what the working tree presents, so a call that writes through it does not compile.
-///
-/// At finalization, a provider may still act on what a command read through the operation.
-/// SWFS names to its thaw the files the command found unchanged, and describes again each link
-/// or layer mount whose state has changed since the mount last described it.
-pub struct InstanceReadOperationImpl {
+pub struct InstanceOperationImpl {
     dispatch: StaticDispatchInstanceOperation,
     /// What the provider that began the operation answers for [`FilesystemProvider::holds_state`].
     holds_state: bool,
@@ -1307,23 +1251,17 @@ pub struct InstanceReadOperationImpl {
     directory_reads: std::sync::atomic::AtomicUsize,
 }
 
-/// An operation that reads and writes the working tree. It dereferences to the
-/// [`InstanceReadOperationImpl`] it holds, so what takes a read operation by reference takes this one
-/// too. [`Self::read_operation`] returns that read operation to own.
-pub struct InstanceWriteOperationImpl {
-    read: Arc<InstanceReadOperationImpl>,
-}
-
-impl std::ops::Deref for InstanceWriteOperationImpl {
-    type Target = InstanceReadOperationImpl;
-
-    fn deref(&self) -> &InstanceReadOperationImpl {
-        &self.read
+impl InstanceOperationImpl {
+    /// Sets the state symbolic link nodes are resolved against when they are written, where the
+    /// operation writes to a real filesystem. Providers that answer for the tree itself resolve
+    /// against the tree they serve, and ignore this.
+    pub fn set_symlink_state(&self, state: Arc<State>) {
+        if let StaticDispatchInstanceOperation::Os(this) = &self.dispatch {
+            this.set_symlink_state(state);
+        }
     }
-}
 
-impl InstanceReadOperationImpl {
-    fn new(dispatch: StaticDispatchInstanceOperation, holds_state: bool) -> Self {
+    pub fn new(dispatch: StaticDispatchInstanceOperation, holds_state: bool) -> Self {
         let lists_through_operation = matches!(dispatch, StaticDispatchInstanceOperation::Swfs(_));
         Self {
             lists_through_operation: AtomicBool::new(lists_through_operation),
@@ -1338,6 +1276,31 @@ impl InstanceReadOperationImpl {
             failed: AtomicBool::new(false),
             modified_times: Arc::default(),
             clock_floor: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    pub(crate) async fn preflight_symlinks(
+        &self,
+        file_links: bool,
+        directory_links: bool,
+    ) -> Result<(), FsError> {
+        if !file_links && !directory_links {
+            return Ok(());
+        }
+        match &self.dispatch {
+            StaticDispatchInstanceOperation::Os(operation) => {
+                operation
+                    .preflight_symlinks(file_links, directory_links)
+                    .await
+            }
+            StaticDispatchInstanceOperation::Swfs(_) => Err(NotSupported {
+                operation: "checking symbolic-link support in SWFS".to_string(),
+            }
+            .into()),
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(_) => Ok(()),
+            #[cfg(feature = "test-util")]
+            StaticDispatchInstanceOperation::Test(_) => Ok(()),
         }
     }
 
@@ -1422,185 +1385,6 @@ impl InstanceReadOperationImpl {
         self.changed.store(true, Ordering::Release);
     }
 
-    /// Notes that the work this operation was opened for failed, ahead of its finalize.
-    pub fn fail(&self) {
-        self.failed.store(true, Ordering::Release);
-    }
-
-    /// Finishes the operation, reporting to the provider behind it whether the work wrote.
-    ///
-    /// # Implementation notes
-    ///
-    /// - **`OsOperation`**: Nothing to finish, the writes having gone to the filesystem the
-    ///   reads come from.
-    /// - **`SWFS`**: Thaws the filesystem, clearing the write cache where writes were made.
-    /// - **`FuseOperation`**: Serves from the store the local files a marking diff under the
-    ///   command's write token found unchanged, then writes back the time of the files the
-    ///   operation served from the store again.
-    pub async fn finalize(&self) -> Result<(), FsError> {
-        if !self.claim_finalize() {
-            return Err(FsError::internal("Operation already finalized"));
-        }
-        let changes_made = self.changed.load(Ordering::Acquire);
-        let succeeded = !self.failed.load(Ordering::Acquire);
-        match &self.dispatch {
-            #[cfg(feature = "test-util")]
-            StaticDispatchInstanceOperation::Test(this) => this.finalize(changes_made, succeeded),
-            StaticDispatchInstanceOperation::Os(_this) => Ok(()),
-            StaticDispatchInstanceOperation::Swfs(this) => {
-                this.finalize(changes_made, succeeded).await
-            }
-            #[cfg(target_os = "linux")]
-            StaticDispatchInstanceOperation::Fuse(this) => {
-                this.finalize().await;
-                Ok(())
-            }
-        }
-    }
-
-    /// Whether the provider that began this operation holds its state in a `State`
-    /// ([`FilesystemProvider::holds_state`]).
-    pub fn holds_state(&self) -> bool {
-        self.holds_state
-    }
-
-    /// Whether the provider lists the directories of the revision it serves itself, as SWFS does,
-    /// so that a directory stands there whatever the operation creates or removes on disk.
-    pub fn lists_revision_directories(&self) -> bool {
-        matches!(self.dispatch, StaticDispatchInstanceOperation::Swfs(_))
-    }
-
-    /// Whether the operation is handed the revisions of `repository` to hold
-    /// ([`InstanceWriteOperationImpl::hold_state`]): every repository realized through an operation of
-    /// a provider that holds its state, except, on SWFS, a layer's, which the mount serves from
-    /// the layer's own repository and which is realized through the operation's writes
-    /// (`SwfsOperation::holds_revisions_of`).
-    pub fn holds_revisions_of(&self, repository: &RepositoryContext) -> bool {
-        self.holds_state
-            && match &self.dispatch {
-                StaticDispatchInstanceOperation::Swfs(this) => this.holds_revisions_of(repository),
-                _ => true,
-            }
-    }
-
-    /// Whether the operation is a dry run's, which writes nothing.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn dry_run(&self) -> bool {
-        self.dry_run
-    }
-
-    /// The time recorded for `path`, where the provider compares a local file of its State by it
-    /// before reading it, as an instance on disk compares each file: 0 for none, and `None`
-    /// where the provider reads the file instead.
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn recorded_local_time(
-        &self,
-        repository: &RepositoryContext,
-        path: &RelativePath,
-    ) -> Option<u64> {
-        match &self.dispatch {
-            StaticDispatchInstanceOperation::Fuse(this) => {
-                this.recorded_time(repository, path).await
-            }
-            _ => None,
-        }
-    }
-
-    /// Records `mtime` for `path`, a local file a diff found holding the content of `revision`,
-    /// the diff's current revision, after [`Self::recorded_local_time`] answered `expected` for
-    /// it.
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn record_local_time(
-        &self,
-        repository: &RepositoryContext,
-        path: &RelativePath,
-        times: (u64, u64),
-        revision: crate::lore::Hash,
-    ) {
-        if let StaticDispatchInstanceOperation::Fuse(this) = &self.dispatch {
-            this.record_compared_time(repository, path, times, revision)
-                .await;
-        }
-    }
-
-    /// What the file at `path` holds, measured from `node`, the record a diff walk read of it,
-    /// where the operation answers from a `State`: the FUSE provider reads a local-content node's
-    /// host file and a tracked node's record, never resolving the path. Other operations read the
-    /// path.
-    #[cfg(target_os = "linux")]
-    pub async fn measure(&self, path: &RelativePath, node: &Node) -> Result<FileInfo, FsError> {
-        match &self.dispatch {
-            #[cfg(target_os = "linux")]
-            StaticDispatchInstanceOperation::Fuse(this) => this.measure(path, node).await,
-            _ => self.file_info(path).await,
-        }
-    }
-
-    /// Whether `path` names a symbolic link [`InstanceReadOperation::file_info`] answers as holding
-    /// nothing: a virtual clone versions none. Other operations' `file_info` follows a link, and
-    /// answer false.
-    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
-    pub async fn unversioned_symlink_at(&self, path: &RelativePath) -> Result<bool, FsError> {
-        match &self.dispatch {
-            #[cfg(target_os = "linux")]
-            StaticDispatchInstanceOperation::Fuse(this) => this.symlink_at(path).await,
-            _ => {
-                let _ = path;
-                Ok(false)
-            }
-        }
-    }
-
-    /// Whether a write at `path` meets such a symbolic link, at the path or above it: the user's,
-    /// which a command must not write over or through.
-    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
-    pub async fn unversioned_symlink_at_or_above(
-        &self,
-        path: &RelativePath,
-    ) -> Result<bool, FsError> {
-        match &self.dispatch {
-            #[cfg(target_os = "linux")]
-            StaticDispatchInstanceOperation::Fuse(this) => this.symlink_at_or_above(path).await,
-            _ => {
-                let _ = path;
-                Ok(false)
-            }
-        }
-    }
-
-    /// Checks, over the OS file system, what a rename of `from` to `to`, another spelling of its
-    /// name, checks before it moves anything, and moves nothing
-    /// ([`OsOperation::check_respelling`](super::os::OsOperation::check_respelling)): answers the
-    /// paths below `to` of the files of other content the rename would meet, and
-    /// [`LocalModifications`] where it would meet an entry of another kind. Another provider checks
-    /// nothing.
-    pub async fn check_respelling(
-        &self,
-        from: &RelativePath,
-        to: &RelativePath,
-    ) -> Result<Vec<RelativePath>, FsError> {
-        match &self.dispatch {
-            StaticDispatchInstanceOperation::Os(this) => this.check_respelling(from, to).await,
-            _ => Ok(Vec::new()),
-        }
-    }
-}
-
-impl InstanceWriteOperationImpl {
-    /// The write operation over `dispatch`, a provider's operation. `holds_state` is what that
-    /// provider answers for [`FilesystemProvider::holds_state`].
-    pub fn new(dispatch: StaticDispatchInstanceOperation, holds_state: bool) -> Self {
-        Self {
-            read: Arc::new(InstanceReadOperationImpl::new(dispatch, holds_state)),
-        }
-    }
-
-    /// The read operation this one holds, for a caller that must own the operation it reads
-    /// through, as a task it spawns must.
-    pub fn read_operation(&self) -> &Arc<InstanceReadOperationImpl> {
-        &self.read
-    }
-
     /// Notes that a commit deleted the file at `path`, so the provider names it as removed once the
     /// commit went through, where SWFS lists it or a directory above it as deleted: SWFS holds
     /// the user's deletion until a thaw names the path. Counted as a change, outside a dry run.
@@ -1638,6 +1422,67 @@ impl InstanceWriteOperationImpl {
             this.mount_changed(path);
             self.record_change();
         }
+    }
+
+    /// Notes that the work this operation was opened for failed, ahead of its finalize.
+    pub fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    /// Finishes the operation, reporting to the provider behind it whether the work wrote.
+    ///
+    /// # Implementation notes
+    ///
+    /// - **`OsOperation`**: Nothing to finish, the writes having gone to the filesystem the
+    ///   reads come from.
+    /// - **`SWFS`**: Thaws the filesystem, clearing the write cache where writes were made.
+    /// - **`FuseOperation`**: Serves from the store the local files a marking diff under the
+    ///   command's write token found unchanged, then writes back the time of the files the
+    ///   operation served from the store again.
+    pub async fn finalize(&self) -> Result<(), FsError> {
+        if !self.claim_finalize() {
+            return Err(FsError::internal("Operation already finalized"));
+        }
+        let changes_made = self.changed.load(Ordering::Acquire);
+        match &self.dispatch {
+            #[cfg(feature = "test-util")]
+            StaticDispatchInstanceOperation::Test(this) => this.finalize(changes_made),
+            StaticDispatchInstanceOperation::Os(_this) => Ok(()),
+            StaticDispatchInstanceOperation::Swfs(this) => {
+                this.finalize(changes_made, !self.failed.load(Ordering::Acquire))
+                    .await
+            }
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(this) => {
+                this.finalize().await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the provider that began this operation holds its state in a `State`
+    /// ([`FilesystemProvider::holds_state`]).
+    pub fn holds_state(&self) -> bool {
+        self.holds_state
+    }
+
+    /// Whether the provider lists the directories of the revision it serves itself, as SWFS does,
+    /// so that a directory stands there whatever the operation creates or removes on disk.
+    pub fn lists_revision_directories(&self) -> bool {
+        matches!(self.dispatch, StaticDispatchInstanceOperation::Swfs(_))
+    }
+
+    /// Whether the operation is handed the revisions of `repository` to hold
+    /// ([`Self::hold_state`]): every repository realized through an operation of a provider that
+    /// holds its state, except, on SWFS, a layer's, which the mount serves from the layer's own
+    /// repository and which is realized through the operation's writes
+    /// (`SwfsOperation::holds_revisions_of`).
+    pub fn holds_revisions_of(&self, repository: &RepositoryContext) -> bool {
+        self.holds_state
+            && match &self.dispatch {
+                StaticDispatchInstanceOperation::Swfs(this) => this.holds_revisions_of(repository),
+                _ => true,
+            }
     }
 
     /// Serves `link`, a link node of the instance's own tree, at `path`, in place of what stands
@@ -1782,6 +1627,46 @@ impl InstanceWriteOperationImpl {
         }
     }
 
+    /// Whether the operation is a dry run's, which writes nothing.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    /// The time recorded for `path`, where the provider compares a local file of its State by it
+    /// before reading it, as an instance on disk compares each file: 0 for none, and `None`
+    /// where the provider reads the file instead.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn recorded_local_time(
+        &self,
+        repository: &RepositoryContext,
+        path: &RelativePath,
+    ) -> Option<u64> {
+        match &self.dispatch {
+            StaticDispatchInstanceOperation::Fuse(this) => {
+                this.recorded_time(repository, path).await
+            }
+            _ => None,
+        }
+    }
+
+    /// Records `mtime` for `path`, a local file a diff found holding the content of `revision`,
+    /// the diff's current revision, after [`Self::recorded_local_time`] answered `expected` for
+    /// it.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn record_local_time(
+        &self,
+        repository: &RepositoryContext,
+        path: &RelativePath,
+        times: (u64, u64),
+        revision: crate::lore::Hash,
+    ) {
+        if let StaticDispatchInstanceOperation::Fuse(this) = &self.dispatch {
+            this.record_compared_time(repository, path, times, revision)
+                .await;
+        }
+    }
+
     /// Ends what [`Self::owe_settle`] owes: the revision never became current.
     #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_self))]
     pub(crate) fn release_settle_owed(&self) {
@@ -1791,8 +1676,53 @@ impl InstanceWriteOperationImpl {
         }
     }
 
-    /// Deletes a directory and its contents as [`InstanceWriteOperation::remove_recursive`] does,
-    /// but keeps each nested repository in it, with the directories leading to one. An SWFS mount
+    /// What the file at `path` holds, measured from `node`, the record a diff walk read of it,
+    /// where the operation answers from a `State`: the FUSE provider reads a local-content node's
+    /// host file and a tracked node's record, never resolving the path. Other operations read the
+    /// path.
+    #[cfg(target_os = "linux")]
+    pub async fn measure(&self, path: &RelativePath, node: &Node) -> Result<FileInfo, FsError> {
+        match &self.dispatch {
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(this) => this.measure(path, node).await,
+            _ => self.file_info(path).await,
+        }
+    }
+
+    /// Whether `path` names a symbolic link [`InstanceOperation::file_info`] answers as holding
+    /// nothing: a virtual clone versions none. Other operations' `file_info` follows a link, and
+    /// answer false.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
+    pub async fn unversioned_symlink_at(&self, path: &RelativePath) -> Result<bool, FsError> {
+        match &self.dispatch {
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(this) => this.symlink_at(path).await,
+            _ => {
+                let _ = path;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Whether a write at `path` meets such a symbolic link, at the path or above it: the user's,
+    /// which a command must not write over or through.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
+    pub async fn unversioned_symlink_at_or_above(
+        &self,
+        path: &RelativePath,
+    ) -> Result<bool, FsError> {
+        match &self.dispatch {
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(this) => this.symlink_at_or_above(path).await,
+            _ => {
+                let _ = path;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Deletes a directory and its contents as [`InstanceOperation::remove_recursive`] does, but
+    /// keeps each nested repository in it, with the directories leading to one. An SWFS mount
     /// deletes nothing on disk, so there the two are the same, and a virtual clone deletes as
     /// `remove_recursive` does: its provider tracks no nested repository. Nor does a test
     /// provider, which records the path as `remove_recursive` does.
@@ -1816,7 +1746,7 @@ impl InstanceWriteOperationImpl {
         }
     }
 
-    /// Renames `from` to `to`, another spelling of its name, as [`InstanceWriteOperation::rename`]
+    /// Renames `from` to `to`, another spelling of its name, as [`InstanceOperation::rename`]
     /// does. Over the OS file system a merge of two directories fails before anything moves where
     /// a directory both hold holds a name that is not text
     /// ([`OsOperation::respell`](super::os::OsOperation::respell)). A dry run moves nothing: over
@@ -1843,9 +1773,9 @@ impl InstanceWriteOperationImpl {
         Box::pin(this.respell(from, to)).await
     }
 
-    /// Renames `from` to `to`, another spelling of its name, as [`InstanceWriteOperation::rename`]
-    /// does, but over the OS file system a file moved onto a file of other content replaces it, at
-    /// `to` and among the children a merge of two directories meets
+    /// Renames `from` to `to`, another spelling of its name, as [`InstanceOperation::rename`] does,
+    /// but over the OS file system a file moved onto a file of other content replaces it, at `to`
+    /// and among the children a merge of two directories meets
     /// ([`OsOperation::rename_replacing`](super::os::OsOperation::rename_replacing)). Another
     /// provider renames as for a rename. A dry run moves nothing.
     pub async fn rename_replacing(
@@ -1863,10 +1793,27 @@ impl InstanceWriteOperationImpl {
         this.rename_replacing(from, to).await
     }
 
-    /// Renames `from` to `to` as [`InstanceWriteOperation::rename`] does. Where the rename is
-    /// refused, the working tree holds `from` and the directory `to` lands in is missing, creates
-    /// it and the missing directories above it and renames again, removing those it created where
-    /// that rename fails too ([`Self::rename_into_created_parent`]).
+    /// Checks, over the OS file system, what a rename of `from` to `to`, another spelling of its
+    /// name, checks before it moves anything, and moves nothing
+    /// ([`OsOperation::check_respelling`](super::os::OsOperation::check_respelling)): answers the
+    /// paths below `to` of the files of other content the rename would meet, and
+    /// [`LocalModifications`] where it would meet an entry of another kind. Another provider checks
+    /// nothing.
+    pub async fn check_respelling(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Vec<RelativePath>, FsError> {
+        match &self.dispatch {
+            StaticDispatchInstanceOperation::Os(this) => this.check_respelling(from, to).await,
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Renames `from` to `to` as [`InstanceOperation::rename`] does. Where the rename is refused,
+    /// the working tree holds `from` and the directory `to` lands in is missing, creates it and the
+    /// missing directories above it and renames again, removing those it created where that rename
+    /// fails too ([`Self::rename_into_created_parent`]).
     pub async fn rename_creating_parent(
         &self,
         from: &RelativePath,
@@ -2007,7 +1954,7 @@ impl InstanceWriteOperationImpl {
     }
 }
 
-impl InstanceReadOperation for InstanceReadOperationImpl {
+impl InstanceOperation for InstanceOperationImpl {
     fn changes_from_filesystem_to_state(
         &self,
         diff: FilesystemDiffContext,
@@ -2203,45 +2150,6 @@ impl InstanceReadOperation for InstanceReadOperationImpl {
         }
     }
 
-    async fn names_one_entry(
-        &self,
-        from: &RelativePath,
-        to: &RelativePath,
-    ) -> Result<Option<bool>, FsError> {
-        match &self.dispatch {
-            #[cfg(feature = "test-util")]
-            StaticDispatchInstanceOperation::Test(this) => this.names_one_entry(from, to).await,
-            StaticDispatchInstanceOperation::Os(this) => this.names_one_entry(from, to).await,
-            StaticDispatchInstanceOperation::Swfs(this) => this.names_one_entry(from, to).await,
-            #[cfg(target_os = "linux")]
-            StaticDispatchInstanceOperation::Fuse(this) => this.names_one_entry(from, to).await,
-        }
-    }
-
-    async fn infer_is_diffable(&self, path: &RelativePath) -> Result<bool, FsError> {
-        match &self.dispatch {
-            #[cfg(feature = "test-util")]
-            StaticDispatchInstanceOperation::Test(this) => this.infer_is_diffable(path).await,
-            StaticDispatchInstanceOperation::Os(this) => this.infer_is_diffable(path).await,
-            StaticDispatchInstanceOperation::Swfs(this) => this.infer_is_diffable(path).await,
-            #[cfg(target_os = "linux")]
-            StaticDispatchInstanceOperation::Fuse(this) => this.infer_is_diffable(path).await,
-        }
-    }
-
-    async fn infer_is_conflicted(&self, path: &RelativePath) -> Result<ConflictMarkers, FsError> {
-        match &self.dispatch {
-            #[cfg(feature = "test-util")]
-            StaticDispatchInstanceOperation::Test(this) => this.infer_is_conflicted(path).await,
-            StaticDispatchInstanceOperation::Os(this) => this.infer_is_conflicted(path).await,
-            StaticDispatchInstanceOperation::Swfs(this) => this.infer_is_conflicted(path).await,
-            #[cfg(target_os = "linux")]
-            StaticDispatchInstanceOperation::Fuse(this) => this.infer_is_conflicted(path).await,
-        }
-    }
-}
-
-impl InstanceWriteOperation for InstanceWriteOperationImpl {
     async fn make_executable(&self, path: &RelativePath, executable: bool) -> Result<(), FsError> {
         if self.dry_run {
             return Ok(());
@@ -2305,6 +2213,21 @@ impl InstanceWriteOperation for InstanceWriteOperationImpl {
             StaticDispatchInstanceOperation::Swfs(this) => this.rename(from, to).await,
             #[cfg(target_os = "linux")]
             StaticDispatchInstanceOperation::Fuse(this) => this.rename(from, to).await,
+        }
+    }
+
+    async fn names_one_entry(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Option<bool>, FsError> {
+        match &self.dispatch {
+            #[cfg(feature = "test-util")]
+            StaticDispatchInstanceOperation::Test(this) => this.names_one_entry(from, to).await,
+            StaticDispatchInstanceOperation::Os(this) => this.names_one_entry(from, to).await,
+            StaticDispatchInstanceOperation::Swfs(this) => this.names_one_entry(from, to).await,
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(this) => this.names_one_entry(from, to).await,
         }
     }
 
@@ -2435,6 +2358,28 @@ impl InstanceWriteOperation for InstanceWriteOperationImpl {
         }
     }
 
+    async fn infer_is_diffable(&self, path: &RelativePath) -> Result<bool, FsError> {
+        match &self.dispatch {
+            #[cfg(feature = "test-util")]
+            StaticDispatchInstanceOperation::Test(this) => this.infer_is_diffable(path).await,
+            StaticDispatchInstanceOperation::Os(this) => this.infer_is_diffable(path).await,
+            StaticDispatchInstanceOperation::Swfs(this) => this.infer_is_diffable(path).await,
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(this) => this.infer_is_diffable(path).await,
+        }
+    }
+
+    async fn infer_is_conflicted(&self, path: &RelativePath) -> Result<ConflictMarkers, FsError> {
+        match &self.dispatch {
+            #[cfg(feature = "test-util")]
+            StaticDispatchInstanceOperation::Test(this) => this.infer_is_conflicted(path).await,
+            StaticDispatchInstanceOperation::Os(this) => this.infer_is_conflicted(path).await,
+            StaticDispatchInstanceOperation::Swfs(this) => this.infer_is_conflicted(path).await,
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(this) => this.infer_is_conflicted(path).await,
+        }
+    }
+
     fn stored(&self, path: &RelativePath, address: Address, size: u64, mode: u16, mtime: u64) {
         if !self.holds_state {
             return;
@@ -2500,7 +2445,6 @@ pub mod test_util {
     use std::sync::atomic::Ordering;
 
     use bytes::Bytes;
-    use lore_base::error::Cancelled;
     use lore_base::error::FileNotFound;
     use lore_base::error::LocalModifications;
     use lore_base::types::Fragment;
@@ -2513,8 +2457,7 @@ pub mod test_util {
     use crate::fs::filesystem_provider::FilesystemDiffContext;
     use crate::fs::filesystem_provider::FsError;
     use crate::fs::filesystem_provider::HoldOptions;
-    use crate::fs::filesystem_provider::InstanceReadOperation;
-    use crate::fs::filesystem_provider::InstanceWriteOperation;
+    use crate::fs::filesystem_provider::InstanceOperation;
     use crate::lore::Address;
     use crate::lore::Hash;
     use crate::node::Node;
@@ -2551,10 +2494,6 @@ pub mod test_util {
         Listing,
         /// The create of the directory at the path and its ancestors.
         DirectoryCreate,
-        /// The write of a node's content to the path.
-        Write,
-        /// The removal of the single entry at the path.
-        Remove,
     }
 
     /// What a [`TestOperation`] awaits once it has answered a call for a path and before it hands
@@ -2572,9 +2511,7 @@ pub mod test_util {
     pub struct TestOperation {
         pub file_info_count: Arc<AtomicUsize>,
         /// Awaited once each file information, content source, spellings of a name, listing of a
-        /// directory, directory create, node write and single removal is answered, where given. A
-        /// file information, content source or spellings of a name the provider was told to fail
-        /// returns at once.
+        /// directory and directory create is answered, where given.
         pub path_hook: Option<PathHook>,
         /// Whether `holds_name_exactly` and `names_folding_to` read the directory the provider
         /// reads from, where it reads from one, rather than answering as `holds_paths` says.
@@ -2582,8 +2519,6 @@ pub mod test_util {
         pub holds_name_count: Arc<AtomicUsize>,
         pub names_folding_count: Arc<AtomicUsize>,
         pub finalize_events: Arc<Mutex<Vec<bool>>>,
-        /// How many finalizes were told the work failed.
-        pub failed_finalizes: Arc<AtomicUsize>,
         pub finalize_fails: bool,
         pub write_fails: bool,
         /// Whether the provider cannot describe any path, as one that cannot stat the working
@@ -2591,10 +2526,6 @@ pub mod test_util {
         pub file_info_fails: bool,
         /// Paths the provider cannot describe.
         pub failing_file_infos: Arc<Mutex<Vec<String>>>,
-        /// Paths whose content the provider cannot compare with stored content.
-        pub failing_comparisons: Arc<Mutex<Vec<String>>>,
-        /// Paths whose file information answers `Cancelled`.
-        pub cancelled_file_infos: Arc<Mutex<Vec<String>>>,
         /// Directories the provider cannot read for the spellings of a name.
         pub failing_spellings: Arc<Mutex<Vec<String>>>,
         pub holds_paths: bool,
@@ -2604,7 +2535,7 @@ pub mod test_util {
         pub content_source_missing: bool,
         pub hold_calls: HoldCalls,
         /// How many times the held ignore file was read into the store
-        /// ([`InstanceWriteOperationImpl::warm_held_ignore_file`]).
+        /// ([`InstanceOperationImpl::warm_held_ignore_file`]).
         pub warm_count: Arc<AtomicUsize>,
         pub stored_calls: StoredCalls,
         pub committed_calls: CommittedCalls,
@@ -2654,12 +2585,8 @@ pub mod test_util {
     }
 
     impl TestOperation {
-        /// Records the finalize, the writes it was told the operation made, and whether it was told
-        /// the work failed.
-        pub(super) fn finalize(&self, changes_made: bool, succeeded: bool) -> Result<(), FsError> {
-            if !succeeded {
-                self.failed_finalizes.fetch_add(1, Ordering::Relaxed);
-            }
+        /// Records the finalize and the writes it was told the operation made.
+        pub(super) fn finalize(&self, changes_made: bool) -> Result<(), FsError> {
             self.finalize_events.lock().push(changes_made);
             if self.finalize_fails {
                 return Err(FsError::internal("Finalize failed"));
@@ -2696,7 +2623,7 @@ pub mod test_util {
         }
     }
 
-    impl InstanceReadOperation for TestOperation {
+    impl InstanceOperation for TestOperation {
         /// Reports a working tree holding exactly what the state does, which is what a walk over a
         /// tree with nothing to reconcile answers, except where the provider was told the path's
         /// scan fails or finds a node stale.
@@ -2730,7 +2657,7 @@ pub mod test_util {
 
         /// Counts the lookup, and reports what the directory it reads from holds where given and
         /// otherwise what the provider was told to hold, except where it was told it cannot
-        /// describe the path or that describing it answers `Cancelled`.
+        /// describe the path.
         async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
             self.file_info_count.fetch_add(1, Ordering::AcqRel);
             if self.file_info_fails
@@ -2741,14 +2668,6 @@ pub mod test_util {
                     .any(|failing| failing == path.as_str())
             {
                 return Err(FsError::internal("File information failed"));
-            }
-            if self
-                .cancelled_file_infos
-                .lock()
-                .iter()
-                .any(|cancelled| cancelled == path.as_str())
-            {
-                return Err(Cancelled.into());
             }
             let info = match &self.reads {
                 Some(reads) => reads.file_info(path).await,
@@ -2851,8 +2770,8 @@ pub mod test_util {
             source
         }
 
-        /// Fails where the provider was told it cannot compare the path, and otherwise compares the
-        /// file under the directory the provider reads from, and panics where it reads from none.
+        /// Compares the file under the directory the provider reads from, and panics where it
+        /// reads from none.
         async fn file_holds_content(
             &self,
             repository: Arc<RepositoryContext>,
@@ -2862,14 +2781,6 @@ pub mod test_util {
             previous_size: u64,
             established: &lore_storage::ContentHashes,
         ) -> Result<NodeComparison, FsError> {
-            if self
-                .failing_comparisons
-                .lock()
-                .iter()
-                .any(|failing| failing == path.as_str())
-            {
-                return Err(FsError::internal("Comparison failed"));
-            }
             match &self.reads {
                 Some(reads) => {
                     reads
@@ -2887,22 +2798,6 @@ pub mod test_util {
             }
         }
 
-        /// Uses [`TestIdentity`] to answer from the paths alone.
-        async fn names_one_entry(
-            &self,
-            from: &RelativePath,
-            to: &RelativePath,
-        ) -> Result<Option<bool>, FsError> {
-            match self.identity {
-                TestIdentity::Exact => Ok(Some(from.as_str() == to.as_str())),
-                TestIdentity::Folded => Ok(Some(from.as_lowercase_str() == to.as_lowercase_str())),
-                TestIdentity::NamesNothing => Ok(None),
-                TestIdentity::Fails => Err(FsError::internal("The entries cannot be told apart")),
-            }
-        }
-    }
-
-    impl InstanceWriteOperation for TestOperation {
         async fn make_executable(
             &self,
             _path: &RelativePath,
@@ -2949,17 +2844,27 @@ pub mod test_util {
             }
         }
 
+        /// Answers for the paths alone, as [`TestIdentity`] says.
+        async fn names_one_entry(
+            &self,
+            from: &RelativePath,
+            to: &RelativePath,
+        ) -> Result<Option<bool>, FsError> {
+            match self.identity {
+                TestIdentity::Exact => Ok(Some(from.as_str() == to.as_str())),
+                TestIdentity::Folded => Ok(Some(from.as_lowercase_str() == to.as_lowercase_str())),
+                TestIdentity::NamesNothing => Ok(None),
+                TestIdentity::Fails => Err(FsError::internal("The entries cannot be told apart")),
+            }
+        }
+
         /// Removes under the directory the provider reads from, and panics where it reads from
-        /// none. Awaits `path_hook` once the removal has answered, where given.
+        /// none.
         async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
-            let removed = match &self.reads {
+            match &self.reads {
                 Some(reads) => reads.remove(path).await,
                 None => panic!("Test operation unimplemented except finalize"),
-            };
-            if let Some(hook) = &self.path_hook {
-                hook(PathCall::Remove, path).await;
             }
-            removed
         }
 
         /// Records the path and removes under the directory the provider reads from, and panics
@@ -2979,21 +2884,16 @@ pub mod test_util {
         }
 
         /// Writes under the directory the provider reads from, and panics where it reads from none.
-        /// Awaits `path_hook` once the write has answered, where given.
         async fn write_node(
             &self,
             repository: Arc<RepositoryContext>,
             node: &Node,
             path: &RelativePath,
         ) -> Result<FileInfo, FsError> {
-            let written = match &self.reads {
+            match &self.reads {
                 Some(reads) => reads.write_node(repository, node, path).await,
                 None => panic!("Test operation unimplemented except finalize"),
-            };
-            if let Some(hook) = &self.path_hook {
-                hook(PathCall::Write, path).await;
             }
-            written
         }
 
         async fn set_file_to_immutable_store_contents(

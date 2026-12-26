@@ -3236,6 +3236,17 @@ pub(crate) fn realize_changes<'a>(
                 "A subtree change to realize without the subtrees expanding it, or with a staged state",
             ));
         }
+        if !dry_run {
+            // The node's mode carries a single symbolic link flag, with no target-kind bit, so
+            // one probe of each form covers every link about to be written.
+            let any_links = changes
+                .iter()
+                .any(|change| change.to.mode & NodeFileMode::SYMBOLIC_LINK != 0);
+            operation
+                .preflight_symlinks(any_links, any_links)
+                .await
+                .forward_any::<SyncError>("checking symbolic-link support before realization")?;
+        }
         let ticker = progress_ticker(stats.clone());
         let is_merge = merge_current.is_some();
 
@@ -3267,6 +3278,9 @@ pub(crate) fn realize_changes<'a>(
 
         if let Some(state_stage) = state_stage.as_ref() {
             stage_destination_ancestors(&repository, state_stage, &changes, is_merge).await?;
+            // Symbolic link nodes written below are resolved against the destination tree, so a
+            // broken one gets a sentinel instead of a link.
+            operation.set_symlink_state(state_stage.clone());
         }
 
         // Channel pipeline for add/modify changes
@@ -4513,7 +4527,10 @@ impl StayingDirectories {
 fn keeps_write(filter: &Filter, write: &NodeChange) -> bool {
     let path = write.path();
     match write.to.flags.node_type() {
-        LoreNodeType::File => !filter.excludes(path, false, FilterMode::View),
+        // A versioned symbolic link is a file node, kept and placed like one.
+        LoreNodeType::File | LoreNodeType::SymbolicLink => {
+            !filter.excludes(path, false, FilterMode::View)
+        }
         LoreNodeType::Link => !filter.excludes_tree(path, true, FilterMode::View),
         LoreNodeType::Directory => false,
     }
