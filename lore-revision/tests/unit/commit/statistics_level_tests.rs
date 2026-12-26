@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::commit::*;
@@ -44,36 +46,77 @@ async fn a_count_is_kept_only_where_something_reports_it() {
     }
 }
 
+/// The fewest progress snapshots that read a counted file
+/// [`a_progress_snapshot_never_reads_a_count_ahead_of_its_total`] takes.
+const SNAPSHOTS_MINIMUM: u64 = 100_000;
+
+/// The fewest files, each with a directory, that
+/// [`a_progress_snapshot_never_reads_a_count_ahead_of_its_total`] counts after its first snapshot
+/// that reads a counted file.
+const FILES_COUNTED_MINIMUM: u64 = 10_000;
+
+/// How long [`a_progress_snapshot_never_reads_a_count_ahead_of_its_total`] waits for its
+/// minimums before it fails.
+const MINIMUMS_DEADLINE: Duration = Duration::from_secs(60);
+
 /// A progress snapshot taken while directories and files are counted never reads a count ahead
-/// of its total.
+/// of its total. The snapshots go on until [`SNAPSHOTS_MINIMUM`] of them have read a counted file
+/// and [`FILES_COUNTED_MINIMUM`] files have been counted since the first of those, and the test
+/// fails if that takes longer than [`MINIMUMS_DEADLINE`].
 #[test]
 fn a_progress_snapshot_never_reads_a_count_ahead_of_its_total() {
     let stats = CommitStats::new();
-    let counted = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let counter = std::thread::spawn({
-        let (stats, counted) = (stats.clone(), counted.clone());
+        let (stats, stop) = (stats.clone(), stop.clone());
         move || {
-            for _ in 0..10_000_000 {
+            while !stop.load(Ordering::Relaxed) {
                 stats.count_directory();
                 stats.count_file();
             }
-            counted.store(true, Ordering::SeqCst);
         }
     });
-    while !counted.load(Ordering::SeqCst) {
+    let deadline = Instant::now() + MINIMUMS_DEADLINE;
+    let mut snapshots_of_files = 0;
+    let mut first_file_count = None;
+    let snapshot = loop {
         let snapshot = LoreRevisionCommitCountData::new(stats.clone());
-        assert!(
-            snapshot.directory_count <= snapshot.directory_total,
-            "{} directories counted of {}",
-            snapshot.directory_count,
-            snapshot.directory_total
-        );
-        assert!(
-            snapshot.file_count <= snapshot.file_total,
-            "{} files counted of {}",
-            snapshot.file_count,
-            snapshot.file_total
-        );
-    }
+        if snapshot.directory_count > snapshot.directory_total
+            || snapshot.file_count > snapshot.file_total
+        {
+            break snapshot;
+        }
+        if snapshot.file_count > 0 {
+            snapshots_of_files += 1;
+            let first = *first_file_count.get_or_insert(snapshot.file_count);
+            if snapshots_of_files >= SNAPSHOTS_MINIMUM
+                && snapshot.file_count - first >= FILES_COUNTED_MINIMUM
+            {
+                break snapshot;
+            }
+        }
+        if Instant::now() >= deadline {
+            break snapshot;
+        }
+    };
+    stop.store(true, Ordering::Relaxed);
     counter.join().expect("the counter thread");
+    assert!(
+        snapshot.directory_count <= snapshot.directory_total,
+        "{} directories counted of {}",
+        snapshot.directory_count,
+        snapshot.directory_total
+    );
+    assert!(
+        snapshot.file_count <= snapshot.file_total,
+        "{} files counted of {}",
+        snapshot.file_count,
+        snapshot.file_total
+    );
+    let files_counted = snapshot.file_count - first_file_count.unwrap_or(snapshot.file_count);
+    assert!(
+        snapshots_of_files >= SNAPSHOTS_MINIMUM && files_counted >= FILES_COUNTED_MINIMUM,
+        "{snapshots_of_files} snapshots read a counted file and {files_counted} files were \
+         counted after the first of them in {MINIMUMS_DEADLINE:?}"
+    );
 }
