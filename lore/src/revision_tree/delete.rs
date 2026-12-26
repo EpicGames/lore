@@ -1189,11 +1189,11 @@ async fn delete_batch(
         let applying = no_cancel();
         let applied = apply(&state, &context, found, level).await;
         let drained = if state.holds_promoted_moves() {
-            Box::pin(lore_revision::file::stage::stage_promoted_moves_of_call(
+            lore_revision::file::stage::stage_promoted_moves_of_call_boxed(
                 &context,
                 &state,
                 Some(&permit),
-            ))
+            )
             .await
             .map(drop)
         } else {

@@ -917,6 +917,19 @@ pub fn prefetch_changed_node_blocks(
     )
 }
 
+/// [`prefetch_changed_node_blocks`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn prefetch_changed_node_blocks_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    local: Arc<dyn ImmutableStore>,
+    state: Hash,
+    against: Vec<Hash>,
+    max_blocks: usize,
+    tracker: Arc<PrefetchTracker>,
+) -> impl Future<Output = ()> + Send + 'static {
+    prefetch_changed_node_blocks(repository, local, state, against, max_blocks, tracker)
+}
+
 /// [`prefetch_changed_node_blocks`], comparing the blocks with `local` `chunk` at a time.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.

@@ -10468,6 +10468,28 @@ pub async fn commit_in_memory_revision(
     Ok(signature)
 }
 
+/// [`commit_in_memory_revision`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn commit_in_memory_revision_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    state_staged: Arc<State>,
+    metadata: Metadata,
+    parent_self: Hash,
+    parent_other: Hash,
+    branch: BranchId,
+) -> impl Future<Output = Result<Hash, InMemoryCommitFailure>> + Send + '_ {
+    commit_in_memory_revision(
+        repository,
+        token,
+        state_staged,
+        metadata,
+        parent_self,
+        parent_other,
+        branch,
+    )
+}
+
 /// Why an in-memory commit failed, and whether it had begun freezing the tree.
 ///
 /// A failure before the freeze wrote nothing to the state, so it is still exactly
@@ -10678,6 +10700,17 @@ pub async fn merge_tree_changes(
     record_first_parent_delta(repository, state, delta)
         .await
         .map(drop)
+}
+
+/// [`merge_tree_changes`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn merge_tree_changes_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    source: &'a Arc<State>,
+    changes: &'a mut [change::NodeChange],
+) -> impl Future<Output = Result<(), CommitError>> + Send + 'a {
+    merge_tree_changes(repository, state, source, changes)
 }
 
 /// Freezes the staged tree of `state` against its first parent as [`freeze_tree`] does, sending no

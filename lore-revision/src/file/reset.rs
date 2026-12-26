@@ -1032,6 +1032,18 @@ pub async fn reset(
     result.map(drop)
 }
 
+/// [`reset`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn reset_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+    revision: LoreString,
+    options: ResetOptions,
+) -> impl Future<Output = Result<(), ResetError>> + Send + '_ {
+    reset(repository, token, paths, revision, options)
+}
+
 /// Settles the links `tracker` holds the walks changed into `state_staged`, staged on
 /// `state_current` ([`link::drain_link_tracker_unstaging`]).
 async fn settle_tracked_links(
@@ -1315,6 +1327,19 @@ pub async fn reset_to_last_merged(
     .send();
 
     result.map(drop)
+}
+
+/// [`reset_to_last_merged`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn reset_to_last_merged_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+    branch: LoreString,
+    merge_side: ResetMergeSide,
+    options: ResetOptions,
+) -> impl Future<Output = Result<(), ResetError>> + Send + '_ {
+    reset_to_last_merged(repository, token, paths, branch, merge_side, options)
 }
 
 /// Resets the staged link nodes under `paths`, paths of the working tree, by delegating them to

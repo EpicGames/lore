@@ -16,7 +16,7 @@ use lore_proto::lore::thin_client::v1::revision_diff_response::Payload;
 use lore_revision::branch;
 use lore_revision::branch::BranchError;
 use lore_revision::change::NodeChange;
-use lore_revision::diff::diff_revision_paths;
+use lore_revision::diff::diff_revision_paths_stacked_in_debug;
 use lore_revision::link;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
@@ -395,9 +395,13 @@ async fn run_two_way(
     let repo_clone = repository.clone();
     let from_sig_clone = from_sig;
     let to_sig_clone = to_sig;
-    let producer = lore_spawn!(async move {
-        diff_revision_paths(repo_clone, from_state, to_state, None, producer_tx).await
-    });
+    let producer = lore_spawn!(diff_revision_paths_stacked_in_debug(
+        repo_clone,
+        from_state,
+        to_state,
+        None,
+        producer_tx
+    ));
     while let Some(item) = producer_rx.recv().await {
         let change = item
             .filter_slow_down()?
@@ -478,7 +482,7 @@ async fn run_three_way(
     // sets present (see `docs/specs/streaming-revision-diff.md`
     // "Limitations"). We can't change that here, but we can keep the
     // *handler* a pure passthrough.
-    let (base, merges) = branch::resolve_diff3_base_and_merges(
+    let (base, merges) = branch::resolve_diff3_base_and_merges_stacked_in_debug(
         repository.clone(),
         from_branch,
         from_sig,
@@ -524,25 +528,22 @@ async fn run_three_way(
     // through the request's cancellation rather than aborted, so no store read is cut off part way.
     let (producer_tx, producer_rx) = mpsc::channel::<Result<DiffItem, BranchError>>(256);
     let repo_clone = repository.clone();
-    let producer = lore_spawn!(async move {
-        Box::pin(branch::diff3_with_base(
-            repo_clone,
-            base,
-            merges,
-            from_sig,
-            to_sig,
-            None,
-            false,
-            autoresolve,
-            Some(config.source_cap),
-            config.history_walk_concurrency,
-            // The display diff reports every changed path individually.
-            None,
-            LinkSettlement::Display,
-            producer_tx,
-        ))
-        .await
-    });
+    let producer = lore_spawn!(branch::diff3_with_base_stacked_in_debug(
+        repo_clone,
+        base,
+        merges,
+        from_sig,
+        to_sig,
+        None,
+        false,
+        autoresolve,
+        Some(config.source_cap),
+        config.history_walk_concurrency,
+        // The display diff reports every changed path individually.
+        None,
+        LinkSettlement::Display,
+        producer_tx,
+    ));
 
     let forwarded = async {
         let (base_id, (touched_links, branch_changes)) = tokio::try_join!(

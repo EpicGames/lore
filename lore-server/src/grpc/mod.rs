@@ -392,7 +392,7 @@ pub(crate) fn create_branch_detached(
         }
         let scope = new_branch_scope(&repository, scope, &stack).await?;
         let repository_id = repository.id;
-        let created = lore_revision::branch::create_at(
+        let created = lore_revision::branch::create_at_stacked_in_debug(
             repository,
             &get_write_token(),
             branch,

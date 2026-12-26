@@ -1353,6 +1353,17 @@ pub async fn stage(
     Ok(staged_revision)
 }
 
+/// [`stage`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn stage_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+    options: StageOptions,
+) -> impl Future<Output = Result<Hash, StageError>> + Send + '_ {
+    stage(repository, token, paths, options)
+}
+
 /// Whether `state` is left with nothing to keep a staged state for: no staged or dirty node, no
 /// link change still to be staged on its link node, and no merge, cherry-pick or revert, which is
 /// staged whatever its nodes hold.
@@ -1738,6 +1749,16 @@ pub async fn stage_promoted_moves_of_call(
     stage_promoted_moves(repository, state.built_on(), state).await
 }
 
+/// Boxed version of [`stage_promoted_moves_of_call`] for cross-crate use, in every build: a call
+/// takes it only where a climb promoted a move, a cold path.
+pub fn stage_promoted_moves_of_call_boxed<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    state: &'a State,
+    permit: Option<&'a crate::state::MovesPermit<'_>>,
+) -> crate::BoxFuture<'a, Result<u64, StageError>> {
+    Box::pin(stage_promoted_moves_of_call(repository, state, permit))
+}
+
 /// [`stage_promoted_moves_of_call`] where a staged climb in `state` promoted a move: boxed behind
 /// [`State::holds_promoted_moves`], as only a climb through a directory marked dirty as moved
 /// queues one.
@@ -1975,6 +1996,16 @@ pub async fn stage_merge(
     .send();
 
     Ok(signature)
+}
+
+/// [`stage_merge`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn stage_merge_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> impl Future<Output = Result<Hash, StageError>> + Send + '_ {
+    stage_merge(repository, token, paths)
 }
 
 /// Refuses a move of a file onto `to_path` where it is named as a merge copy of a file whose staged
@@ -2282,6 +2313,18 @@ pub async fn stage_move(
     .send();
 
     Ok(signature)
+}
+
+/// [`stage_move`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn stage_move_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    from_path: String,
+    to_path: String,
+    options: StageOptions,
+) -> impl Future<Output = Result<Hash, StageError>> + Send + '_ {
+    stage_move(repository, token, from_path, to_path, options)
 }
 
 /// Routing decision for a single stage path against the configured layer set.

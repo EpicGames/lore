@@ -216,6 +216,26 @@ pub fn diff_with_patches(
     )
 }
 
+/// Boxed version of [`diff_with_patches`] for cross-crate use, in every build: a branch diff takes
+/// it only where patches are asked for, a cold path.
+pub fn diff_with_patches_boxed(
+    repository: Arc<RepositoryContext>,
+    source: String,
+    target: String,
+    path: String,
+    auto_resolve: bool,
+    options: DiffOptions,
+) -> crate::BoxFuture<'static, Result<(), BranchError>> {
+    Box::pin(diff_with_patches(
+        repository,
+        source,
+        target,
+        path,
+        auto_resolve,
+        options,
+    ))
+}
+
 /// [`diff`], where `prepare` makes what follows each item's event from the diff's result and from
 /// `resolved_sources`, to which the source branch's change of each conflict the auto-resolve
 /// resolves is added.

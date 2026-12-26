@@ -19,7 +19,6 @@
 //! failing, which is reported so the caller does not escalate to a full
 //! parent-chain walk against a store that cannot serve it.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -30,8 +29,7 @@ use lore_base::types::Hash;
 use lore_base::types::typed_bytes::TypedBytes;
 use lore_error_set::prelude::*;
 use lore_revision::branch;
-use lore_revision::find::FindMatchResult;
-use lore_revision::find::find_revision;
+use lore_revision::find::find_revision_by_number_stacked_in_debug;
 use lore_revision::immutable;
 use lore_revision::lore::BranchId;
 use lore_revision::repository;
@@ -622,7 +620,7 @@ pub async fn resolve_revision_number(
 
     revision::resolve_boxed(
         repository.clone(),
-        format!("{branch}@{revision_number}"),
+        &format!("{branch}@{revision_number}"),
         ResolveSearchLocation::Local,
     )
     .await
@@ -689,18 +687,12 @@ pub(crate) async fn resolve_via_step_key(
     // an anchor that does not describe the branch any more. Give up and let
     // the caller walk history rather than following it.
     let search_limit = (history_step_size as usize).saturating_add(1);
-    let signature = find_revision(
+    let signature = find_revision_by_number_stacked_in_debug(
         repository.clone(),
         branch,
         anchor,
         revision_number,
-        false,
         Some(search_limit),
-        |state, _metadata| match state.revision_number().cmp(&revision_number) {
-            Ordering::Equal => FindMatchResult::Match,
-            Ordering::Less => FindMatchResult::Abort,
-            Ordering::Greater => FindMatchResult::Continue,
-        },
     )
     .await;
     let Some(signature) = acceleration_miss(

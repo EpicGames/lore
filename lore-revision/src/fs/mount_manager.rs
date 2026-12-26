@@ -391,6 +391,14 @@ impl MountManager {
         Ok(())
     }
 
+    /// Boxed version of [`Self::mount_registered_instances`] for cross-crate use, in every build:
+    /// the service runs it once, as it starts.
+    pub fn mount_registered_instances_boxed(
+        &self,
+    ) -> crate::BoxFuture<'_, Result<(), MountManagerError>> {
+        Box::pin(self.mount_registered_instances())
+    }
+
     /// The SWFS mounts.
     pub fn swfs(&self) -> &SwfsMountManager {
         &self.swfs

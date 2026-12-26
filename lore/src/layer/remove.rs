@@ -42,5 +42,5 @@ pub async fn remove(
         id
     };
 
-    layer::remove(repository, token, mount_path, source_repository_id, purge).await
+    layer::remove_boxed_in_debug(repository, token, mount_path, source_repository_id, purge).await
 }

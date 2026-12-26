@@ -75,6 +75,16 @@ pub async fn first_refused_introduced_name(
     }
 }
 
+/// [`first_refused_introduced_name`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn first_refused_introduced_name_stacked_in_debug<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    state: &'a Arc<State>,
+    parent: &'a Arc<State>,
+) -> impl Future<Output = Result<Option<RefusedName>, StateError>> + Send + 'a {
+    first_refused_introduced_name(repository, state, parent)
+}
+
 /// The first node of `state`'s block `index` whose name the store rules refuse and `parent`'s
 /// block at `index` does not hold in the same slot ([`parent_block`]); a name lying outside its
 /// name table is held by no parent. `parent`'s block is read once, for the first refused name.

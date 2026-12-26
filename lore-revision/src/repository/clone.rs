@@ -1453,6 +1453,28 @@ pub async fn clone(
     result
 }
 
+/// [`clone`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn clone_boxed_in_debug<'a>(
+    repository_url: &'a str,
+    identity: &'a str,
+    path: &'a Path,
+    revision: Option<String>,
+    view: Option<&'a Path>,
+    layer: Option<CloneLayer>,
+    options: CloneOptions,
+) -> impl Future<Output = Result<(), CloneError>> + Send + 'a {
+    clone(
+        repository_url,
+        identity,
+        path,
+        revision,
+        view,
+        layer,
+        options,
+    )
+}
+
 /// Sets on `repository`, the context a clone materializes its files through, what the clone's
 /// `options` ask of it: no upload, every file written at its own path with no temporary file, and
 /// direct file write where `options.direct_file_write` asks, whatever the new instance's

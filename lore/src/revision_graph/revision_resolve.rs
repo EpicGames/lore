@@ -223,11 +223,7 @@ pub(crate) fn resolve_cached_start<'a>(
                 };
                 let listed = find::listed_revision(&page.items, number)
                     .forward_any::<RevisionGraphError>("reading the listed revision")?;
-                Box::pin(find::cache_revision_list_states(
-                    cached.clone(),
-                    &page.items,
-                ))
-                .await;
+                find::cache_revision_list_states_boxed(cached.clone(), &page.items).await;
                 Ok(listed.ok_or(LocationMiss::RevisionNotFound))
             }
         }

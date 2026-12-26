@@ -147,7 +147,7 @@ async fn branch_diff_handler(
 
     let repository_id = repository.id;
     let link_repository = repository.clone();
-    let result = branch::diff3_collect_with_graft(
+    let result = branch::diff3_collect_with_graft_stacked_in_debug(
         repository,
         branch_source,
         revision_source.unwrap_or(source.latest),

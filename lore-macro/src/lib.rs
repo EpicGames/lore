@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod erased_in_debug;
 mod lore_args;
 mod lore_command;
 mod lore_instrument;
@@ -82,4 +83,38 @@ pub fn lore_instrument(args: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn test_pub(args: TokenStream, item: TokenStream) -> TokenStream {
     test_pub::test_pub_impl(args, item)
+}
+
+/// Writes a function that returns another function's future once, for both kinds of build: where
+/// debug assertions are on, it returns the future boxed, and where they are off, the function is
+/// as written and returns the future as it is.
+///
+/// The function's name ends with `_boxed_in_debug`, it has no ABI, no type or const parameter
+/// and no `impl Trait` argument, it returns `impl Future<Output = T>` with the bounds the box
+/// keeps, a lifetime among them, such as `Send + 'a`, and its body is the one expression that
+/// builds the future. See `docs/developing/code-standards/async-futures.md` §1.
+#[proc_macro_attribute]
+pub fn boxed_in_debug(args: TokenStream, item: TokenStream) -> TokenStream {
+    erased_in_debug::boxed_in_debug(args.into(), item.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Writes a function that returns another function's future once, for both kinds of build: where
+/// debug assertions are on, it is `#[inline(never)]` and returns the future in a
+/// `lore_base::stack_future::StackFuture` whose buffer is the size of the future it holds, and
+/// where they are off, the function is as written, without its ABI, and returns the future as it
+/// is.
+///
+/// The function's name ends with `_stacked_in_debug`, it has no type or const parameter and no
+/// `impl Trait` argument, it returns `impl Future<Output = T>`, bound by `Send` and by the lifetime
+/// the `StackFuture` keeps, such as `'a` or `'static`, and by nothing else, and its body is the one
+/// expression that builds the future. The buffer is the returned size of the function the body
+/// calls by its path, or of the function `returned_size_of = <path>` names. An `extern "C"` ABI is
+/// kept where debug assertions are on. See `docs/developing/code-standards/async-futures.md` §1.
+#[proc_macro_attribute]
+pub fn stacked_in_debug(args: TokenStream, item: TokenStream) -> TokenStream {
+    erased_in_debug::stacked_in_debug(args.into(), item.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }

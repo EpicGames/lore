@@ -32,7 +32,7 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
 use lore_revision::repository::prefetch::PrefetchCounts;
 use lore_revision::repository::prefetch::PrefetchTracker;
-use lore_revision::repository::prefetch::prefetch_changed_node_blocks;
+use lore_revision::repository::prefetch::prefetch_changed_node_blocks_stacked_in_debug;
 use lore_revision::state;
 use lore_revision::state::State;
 use lore_revision::state::allow_all_repositories;
@@ -1515,15 +1515,16 @@ async fn refuse_introduced_names(
     state: &Arc<State>,
     parent: &Arc<State>,
 ) -> Result<(), Status> {
-    let refused = introduced_names::first_refused_introduced_name(repository, state, parent)
-        .await
-        .filter_cancelled()?
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to check the node names of the incoming revision: {err}"
-            ))
-        })?;
+    let refused =
+        introduced_names::first_refused_introduced_name_stacked_in_debug(repository, state, parent)
+            .await
+            .filter_cancelled()?
+            .filter_slow_down()?
+            .warn_map_err(|err| {
+                Status::internal(format!(
+                    "Failed to check the node names of the incoming revision: {err}"
+                ))
+            })?;
     match refused {
         None => Ok(()),
         Some(refused) => Err(Status::invalid_argument(format!(
@@ -1567,7 +1568,7 @@ async fn store_new_head(
         incoming.set_revision_number(revision_number);
         let write_token = get_write_token();
         new_head = incoming
-            .serialize(repository.clone(), &write_token)
+            .serialize_stacked_in_debug(repository.clone(), &write_token)
             .await
             .filter_slow_down()?
             .warn_map_err(|err| Status::internal(format!("Failed to serialize state: {err}")))?;
@@ -1694,7 +1695,7 @@ async fn try_fast_forward_merge(
             "Computing diff3 for fast-forward merge"
         );
         let diffed = {
-            let diff = pin!(lore_revision::revision::diff3_collect(
+            let diff = pin!(lore_revision::revision::diff3_collect_stacked_in_debug(
                 repository.clone(),
                 original_base,
                 incoming_revision,
@@ -1703,7 +1704,7 @@ async fn try_fast_forward_merge(
                 true,
             ));
             let prefetch = pin!(local_tier.map(|local| {
-                prefetch_changed_node_blocks(
+                prefetch_changed_node_blocks_stacked_in_debug(
                     repository.clone(),
                     local.clone(),
                     original_base,
@@ -1767,7 +1768,7 @@ async fn try_fast_forward_merge(
                 ))
             })?;
 
-        lore_revision::commit::merge_tree_changes(
+        lore_revision::commit::merge_tree_changes_stacked_in_debug(
             repository.clone(),
             state_current.clone(),
             &incoming_state,
@@ -1833,7 +1834,7 @@ async fn try_fast_forward_merge(
         // Serialize the new merge state
         let write_token = get_write_token();
         let new_revision = state_current
-            .serialize(repository.clone(), &write_token)
+            .serialize_stacked_in_debug(repository.clone(), &write_token)
             .await
             .filter_slow_down()?
             .warn_map_err(|err| {
@@ -1909,7 +1910,7 @@ async fn repins_a_link(
     {
         return Ok(false);
     }
-    link::links_repinned(repository.clone(), base, incoming)
+    link::links_repinned_stacked_in_debug(repository.clone(), base, incoming)
         .await
         .filter_slow_down()?
         .filter_cancelled()?
@@ -1989,7 +1990,7 @@ async fn collect_new_addresses(
                          collected: Arc<Mutex<Vec<Address>>>,
                          store_requests: Arc<StoreRequestTracker>| {
         let parent = parent_state.revision();
-        let mut fragments = state::collect_new_fragments(
+        let mut fragments = state::collect_new_fragments_stacked_in_debug(
             repository,
             parent_state,
             to_state,
@@ -2109,7 +2110,7 @@ async fn verify_fragments(
             report.store_requests.clone(),
         ));
         let prefetch = pin!(local_tier.map(|local| {
-            prefetch_changed_node_blocks(
+            prefetch_changed_node_blocks_stacked_in_debug(
                 repository.clone(),
                 local.clone(),
                 pushed,

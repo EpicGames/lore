@@ -60,7 +60,7 @@ async fn resolve_number_from_page(number: u64, first: u64) -> (Hash, Hash, usize
             setup_test_execution(),
             resolve_boxed(
                 repository,
-                format!("{branch}@{number}"),
+                &format!("{branch}@{number}"),
                 ResolveSearchLocation::Remote,
             ),
         )
@@ -139,7 +139,7 @@ async fn a_page_item_without_its_own_state_resolves_through_the_search() {
                 setup_test_execution(),
                 resolve_boxed(
                     repository,
-                    format!("{branch}@2"),
+                    &format!("{branch}@2"),
                     ResolveSearchLocation::Remote,
                 ),
             )
@@ -182,7 +182,7 @@ async fn a_number_the_line_skips_resolves_no_revision() {
                 setup_test_execution(),
                 resolve_boxed(
                     repository.clone(),
-                    format!("{branch}@{number}"),
+                    &format!("{branch}@{number}"),
                     ResolveSearchLocation::Remote,
                 ),
             )
@@ -228,7 +228,7 @@ async fn a_lookup_without_a_write_token_caches_the_page_states_locally() {
             setup_test_execution(),
             resolve_boxed(
                 repository.clone(),
-                format!("{branch}@2"),
+                &format!("{branch}@2"),
                 ResolveSearchLocation::Remote,
             ),
         )
@@ -284,11 +284,8 @@ async fn a_lookup_whose_walk_fails_falls_back_to_the_local_latest() {
     let branch = BranchId::from([7; 16]);
     let (repository, _remote, local_latest) = latests_the_walk_cannot_compare(branch).await;
 
-    let lookup = resolve_boxed(
-        repository,
-        format!("{branch}@latest"),
-        ResolveSearchLocation::RemoteOrLocal,
-    );
+    let signature = format!("{branch}@latest");
+    let lookup = resolve_boxed(repository, &signature, ResolveSearchLocation::RemoteOrLocal);
     let resolved = tokio::time::timeout(
         Duration::from_secs(1),
         LORE_CONTEXT.scope(setup_test_execution(), lookup),
@@ -317,11 +314,8 @@ async fn a_cancelled_lookup_of_a_moved_latest_fails_as_cancelled() {
     let cancellation = Cancellation::new();
     cancellation.cancel();
 
-    let lookup = resolve_boxed(
-        repository,
-        format!("{branch}@latest"),
-        ResolveSearchLocation::RemoteOrLocal,
-    );
+    let signature = format!("{branch}@latest");
+    let lookup = resolve_boxed(repository, &signature, ResolveSearchLocation::RemoteOrLocal);
     let err = LORE_CONTEXT
         .scope(cancelled_by(cancellation), lookup)
         .await
@@ -339,11 +333,8 @@ async fn a_search_by_number_cancelled_on_the_remote_latest_does_not_search_the_l
     let branch = BranchId::from([7; 16]);
     let (repository, _remote, _local_latest) = latests_the_walk_cannot_compare(branch).await;
 
-    let lookup = resolve_boxed(
-        repository,
-        format!("{branch}@2"),
-        ResolveSearchLocation::RemoteOrLocal,
-    );
+    let signature = format!("{branch}@2");
+    let lookup = resolve_boxed(repository, &signature, ResolveSearchLocation::RemoteOrLocal);
     let (resolved, sites) = cancelled_at_its_first_wait_in(cancelled_by, lookup).await;
 
     let err = resolved.expect_err("the lookup is cancelled");

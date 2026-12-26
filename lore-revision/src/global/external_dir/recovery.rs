@@ -516,6 +516,12 @@ pub async fn recover_at_start(global: &Path, poll: Duration) -> AtStart {
     at
 }
 
+/// Boxed version of [`recover_at_start`] for cross-crate use, in every build: the service takes it
+/// only where a move of the external root is recorded, a recovery path.
+pub fn recover_at_start_boxed(global: &Path, poll: Duration) -> crate::BoxFuture<'_, AtStart> {
+    Box::pin(recover_at_start(global, poll))
+}
+
 /// What an attempt of recovery in the service logs: a warning or an informational message.
 #[derive(Debug, PartialEq, Eq)]
 struct Report {

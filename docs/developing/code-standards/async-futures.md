@@ -27,6 +27,7 @@ A future awaited inline is part of its parent's state, so a byte a callee holds 
 - Box only a cold path: a cache miss, an error or recovery path, a rarely taken branch. State in the function's doc comment that the path is cold.
 - Remove a box whose future fits in its parent's largest state. The box costs an allocation and saves nothing.
 - Use `async fn`, or `fn` returning `impl Future`, in a trait that is never used as `dyn`. `#[async_trait]` boxes every call.
+- Await another crate's high-level operation, one expected to take 10 ms or more, through a plain, non-generic form in the crate that defines it, so its future is compiled once, there, in a build with debug assertions ([ADR-00072](../decisions/00072-a-crate-awaits-another-crates-operation-through-a-boxed-or-stacked-form.md)). Write the form once, as a function whose body builds the operation's future and that returns `impl Future<Output = T>`, with `#[lore_macro::boxed_in_debug]` or `#[lore_macro::stacked_in_debug]`. Where debug assertions are off, as in `release-lto`, the function is as written and its callers compile the future again, as they would awaiting the operation itself. Where the call runs once per client command or C API call, the form is `*_boxed_in_debug`, which with debug assertions returns the future boxed. Where the caller boxes the future as a cold path, the form is `*_boxed`, which boxes it in every build, as do the `*_boxed` forms written before the switch. Where it runs per item or per request, the form is `*_stacked_in_debug`, which with debug assertions is an `#[inline(never)]` function that returns `lore_base::stack_future::StackFuture`, built with `StackFuture::new`, whose buffer is `returned_size` of the function whose future it stores, that future's exact size on every build. Make it `extern "C"` where that removes a copy at its callers in the `release` disassembly; the version without debug assertions has no ABI. A caller that awaits a `*_stacked_in_debug` form in its own state copies the future there once, in a build with debug assertions.
 - Build large shared data in its allocation with `Arc::new_uninit` and a write per field, as `State::new_shared` does. `Arc::new(value)` can build `value` on the stack and copy it.
 
 ```rust
@@ -272,6 +273,16 @@ check goes only where the statement holds.
   python3 scripts/allocations/compare.py target/type-sizes/base-lore target/type-sizes/change-lore \
       --cwd <repository> -- <lore arguments>
   ```
+
+- For a change to a `*_boxed_in_debug` or `*_stacked_in_debug` form or its callers, also check at `release-lto`, which alone compiles the versions without debug assertions, and measure the sizes with that profile's settings:
+
+  ```sh
+  cargo check --profile release-lto --workspace --all-targets
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=false \
+      CARGO_PROFILE_RELEASE_PANIC=abort python3 scripts/type-sizes.py build <label>
+  ```
+
+  The instruction gate builds with debug assertions, so it counts the erased versions.
 
 - Add a size test only where the smaller layout depends on a structure a later edit could undo unnoticed: a hand-written future, a `let`-`else` in place of a `while let`, a future pinned by its caller, a boxed cold path.
 - Make a size test relative: construct the future without polling and compare `size_of_val` with the futures and types it must not hold. Do not use a fixed byte budget. Layouts differ per platform.

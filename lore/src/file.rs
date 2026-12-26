@@ -743,7 +743,7 @@ fn stage_local(
                 scan: args.scan != 0,
             };
 
-            file::stage::stage(repository, &token, args.paths, options).await
+            file::stage::stage_boxed_in_debug(repository, &token, args.paths, options).await
         },
     ))
 }
@@ -800,7 +800,7 @@ fn stage_merge_local(
         args,
         stage_merge,
         move |repository, token, args| async move {
-            file::stage::stage_merge(repository, &token, args.paths).await
+            file::stage::stage_merge_boxed_in_debug(repository, &token, args.paths).await
         },
     ))
 }
@@ -869,7 +869,7 @@ fn stage_move_local(
                 scan: true,
             };
 
-            file::stage::stage_move(repository, &token, from, to, options).await
+            file::stage::stage_move_boxed_in_debug(repository, &token, from, to, options).await
         },
     ))
 }
@@ -1056,7 +1056,7 @@ fn unstage_local(
         unstage,
         move |repository, token, args| async move {
             let options = UnstageOptions::default();
-            file::unstage::unstage(repository, &token, args.paths, options).await
+            file::unstage::unstage_boxed_in_debug(repository, &token, args.paths, options).await
         },
     ))
 }
@@ -1128,7 +1128,14 @@ fn reset_local(
                 single_node: false,
             };
 
-            file::reset::reset(repository, &token, args.paths, args.revision, options).await
+            file::reset::reset_boxed_in_debug(
+                repository,
+                &token,
+                args.paths,
+                args.revision,
+                options,
+            )
+            .await
         },
     ))
 }
@@ -1200,7 +1207,7 @@ fn reset_to_last_merged_local(
                 single_node: false,
             };
 
-            file::reset::reset_to_last_merged(
+            file::reset::reset_to_last_merged_boxed_in_debug(
                 repository,
                 &token,
                 args.paths,

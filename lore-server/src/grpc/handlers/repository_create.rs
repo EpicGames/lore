@@ -240,7 +240,7 @@ async fn repository_create(
 
     // Create the default branch
     let write_token = get_write_token();
-    match branch::create(
+    match branch::create_at_stacked_in_debug(
         repository.clone(),
         &write_token,
         default_branch_id,
@@ -249,6 +249,7 @@ async fn repository_create(
         creator,
         created,
         stack,
+        branch::CreateScope::Inherited,
         false,
         false,
     )

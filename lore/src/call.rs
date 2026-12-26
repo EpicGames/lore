@@ -135,7 +135,7 @@ impl PreparedStoreOpen for repository::PreparedOpen<'_> {
     }
 
     fn finish(self) -> impl Future<Output = Result<Self::Opened, Self::Error>> {
-        repository::PreparedOpen::finish(self)
+        repository::PreparedOpen::finish_boxed_in_debug(self)
     }
 }
 
@@ -282,7 +282,11 @@ where
         let (detail, weak_repository) = 'call: {
             let repository = if opens_without_waiting() {
                 match Box::pin(open_without_waiting(|| {
-                    repository::prepare_open(&repository_path, RepositoryAccess::ReadOnly, None)
+                    repository::prepare_open_boxed_in_debug(
+                        &repository_path,
+                        RepositoryAccess::ReadOnly,
+                        None,
+                    )
                 }))
                 .await
                 {
@@ -290,7 +294,7 @@ where
                     Err(detail) => break 'call (detail, None),
                 }
             } else {
-                match repository::load_and_connect_with_token(
+                match repository::load_and_connect_with_token_boxed_in_debug(
                     &repository_path,
                     RepositoryAccess::ReadOnly,
                     None,
@@ -369,7 +373,7 @@ where
             let (detail, weak_repository) = 'call: {
                 let repository = if opens_without_waiting() {
                     match Box::pin(open_without_waiting(|| {
-                        repository::prepare_open(
+                        repository::prepare_open_boxed_in_debug(
                             &repository_path,
                             RepositoryAccess::ReadWrite,
                             Some(context_token),
@@ -386,7 +390,7 @@ where
                         }
                     }
                 } else {
-                    match repository::load_and_connect_with_token(
+                    match repository::load_and_connect_with_token_boxed_in_debug(
                         &repository_path,
                         RepositoryAccess::ReadWrite,
                         Some(context_token),
@@ -457,12 +461,12 @@ where
 
             let detail = 'call: {
                 if let Err(err) =
-                    Box::pin(repository::recover_missing_instance_file(&repository_path)).await
+                    repository::recover_missing_instance_file_boxed(&repository_path).await
                 {
                     break 'call LoreErrorDetail::from_error(&err);
                 }
                 let planned = {
-                    let unlocked = match repository::load_and_connect_with_token(
+                    let unlocked = match repository::load_and_connect_with_token_boxed_in_debug(
                         &repository_path,
                         RepositoryAccess::NoStore,
                         None,
@@ -494,7 +498,7 @@ where
                     };
                 let (detail, weak_repository) = 'locked: {
                     let context_token = token.share();
-                    let repository = match repository::load_and_connect_exclusive(
+                    let repository = match repository::load_and_connect_exclusive_boxed_in_debug(
                         &repository_path,
                         context_token,
                     )
@@ -552,7 +556,7 @@ where
             let time_start = Instant::now();
 
             let (detail, weak_repository) = 'call: {
-                let repository = match repository::load_and_connect_with_token(
+                let repository = match repository::load_and_connect_with_token_boxed_in_debug(
                     &repository_path,
                     RepositoryAccess::NoStore,
                     None,

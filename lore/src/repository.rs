@@ -367,7 +367,7 @@ async fn clone_impl(
         None
     };
 
-    lore_revision::repository::clone::clone(
+    lore_revision::repository::clone::clone_boxed_in_debug(
         remote_url,
         execution_context().globals().identity().unwrap_or_default(),
         clone_path.as_path(),
@@ -452,7 +452,11 @@ fn info_local(
                 let path = Path::new(execution.globals().repository_path());
                 Box::pin(async {
                     match open_without_waiting(|| {
-                        repository::prepare_open(path, repository::RepositoryAccess::ReadOnly, None)
+                        repository::prepare_open_boxed_in_debug(
+                            path,
+                            repository::RepositoryAccess::ReadOnly,
+                            None,
+                        )
                     })
                     .await
                     {
@@ -686,7 +690,7 @@ async fn create_impl(args: &LoreRepositoryCreateArgs) -> Result<(), CreateError>
         vfs_options,
     };
 
-    lore_revision::repository::create::create_boxed(repository_url, repository_path, options).await
+    lore_revision::repository::create::create_boxed(repository_url, &repository_path, options).await
 }
 
 /// Optional creator and creation-time metadata to record on a new repository.
@@ -757,7 +761,7 @@ async fn create_with_metadata_impl(
 
     lore_revision::repository::create::create_with_metadata_boxed(
         repository_url,
-        repository_path,
+        Path::new(repository_path),
         options,
         metadata,
     )

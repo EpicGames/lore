@@ -114,6 +114,42 @@ where
     }
 }
 
+/// [`find_revision`] of the revision numbered `revision_number`, without metadata, for cross-crate
+/// use on a per-request path: walks down from `revision` until a state carries that number, and
+/// stops at the first state numbered below it.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn find_revision_by_number_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+    revision: Hash,
+    revision_number: u64,
+    search_limit: Option<usize>,
+) -> impl Future<Output = Result<Hash, FindError>> + Send + 'static {
+    find_revision_by_number(repository, branch, revision, revision_number, search_limit)
+}
+
+/// The future [`find_revision_by_number_stacked_in_debug`] builds.
+fn find_revision_by_number(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+    revision: Hash,
+    revision_number: u64,
+    search_limit: Option<usize>,
+) -> impl Future<Output = Result<Hash, FindError>> + Send + 'static {
+    find_down_to::<StatesOnly, _>(
+        repository,
+        branch,
+        revision,
+        revision_number,
+        search_limit,
+        move |state, _metadata| match state.revision_number().cmp(&revision_number) {
+            Ordering::Equal => FindMatchResult::Match,
+            Ordering::Less => FindMatchResult::Abort,
+            Ordering::Greater => FindMatchResult::Continue,
+        },
+    )
+}
+
 /// [`find_revision`], whose pager reads pages down to the line's first revision numbered at or
 /// below the floor [`walk_floor`] answers: the higher of `floor` (where the matcher stops the walk
 /// at the line's first revision numbered `floor` or lower) and the number of the last revision
@@ -127,6 +163,7 @@ where
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
+#[inline]
 fn find_down_to<C: PageCache, F>(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -2168,6 +2205,15 @@ pub fn cache_revision_list_states(
     items: &[lore_transport::RevisionItem],
 ) -> impl Future<Output = ()> + '_ {
     cache_page_states(repository, items, items.len())
+}
+
+/// Boxed version of [`cache_revision_list_states`] for cross-crate use, in every build: a resolve
+/// takes it only where it lists the revisions to find a revision number, a cold path.
+pub fn cache_revision_list_states_boxed(
+    repository: Arc<RepositoryContext>,
+    items: &[lore_transport::RevisionItem],
+) -> crate::BoxFuture<'_, ()> {
+    Box::pin(cache_revision_list_states(repository, items))
 }
 
 /// Write the states a remote page's `items` carry to the local immutable store, so the revisions

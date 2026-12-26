@@ -272,7 +272,7 @@ fn diff_local(
                 auto_resolve,
             ))
         } else {
-            Either::Right(Box::pin(lore_revision::branch::diff::diff_with_patches(
+            Either::Right(lore_revision::branch::diff::diff_with_patches_boxed(
                 repository,
                 source,
                 target,
@@ -283,7 +283,7 @@ fn diff_local(
                     args.ignore_whitespace_eol,
                     args.ignore_whitespace_inline,
                 ),
-            )))
+            ))
         }
     })
 }
@@ -465,7 +465,8 @@ fn merge_start_local(
                     .await
                     .forward::<MergeError>("resolving branch")?;
 
-                branch::merge::merge_start(repository, &token, branch.id, options).await
+                branch::merge::merge_start_boxed_in_debug(repository, &token, branch.id, options)
+                    .await
             }
         },
     ))
@@ -545,7 +546,13 @@ fn merge_abort_local(
             };
             let ignore_links = args.ignore_links != 0;
             async move {
-                branch::merge::branch_merge_abort(repository, &token, link, ignore_links).await
+                branch::merge::branch_merge_abort_boxed_in_debug(
+                    repository,
+                    &token,
+                    link,
+                    ignore_links,
+                )
+                .await
             }
         },
     ))
@@ -597,7 +604,7 @@ fn merge_conflicts_list_local(
         callback,
         args,
         merge_conflicts_list,
-        move |repository, _args| async move { branch::merge::merge_conflicts_list(repository).await },
+        move |repository, _args| branch::merge::merge_conflicts_list_boxed_in_debug(repository),
     )
 }
 
@@ -651,7 +658,8 @@ fn merge_unresolve_local(
         args,
         merge_unresolve,
         move |repository, token, args| async move {
-            branch::merge::branch_merge_unresolve(repository, &token, args.paths).await
+            branch::merge::branch_merge_unresolve_boxed_in_debug(repository, &token, args.paths)
+                .await
         },
     ))
 }
@@ -769,7 +777,8 @@ fn merge_into_local(
                     .await
                     .forward::<MergeError>("resolving branch")?;
 
-                branch::merge::merge_into(repository, &token, branch.id, options).await
+                branch::merge::merge_into_boxed_in_debug(repository, &token, branch.id, options)
+                    .await
             }
         },
     )
@@ -826,7 +835,7 @@ fn merge_restart_local(
         args,
         merge_restart,
         move |repository, token, args| async move {
-            branch::merge::merge_restart(repository, &token, args.paths).await
+            branch::merge::merge_restart_boxed_in_debug(repository, &token, args.paths).await
         },
     ))
 }
@@ -881,7 +890,7 @@ fn merge_resolve_local(
         args,
         merge_resolve,
         move |repository, token, args| async move {
-            branch::merge::branch_merge_resolve(repository, &token, args.paths).await
+            branch::merge::branch_merge_resolve_boxed_in_debug(repository, &token, args.paths).await
         },
     ))
 }
@@ -936,7 +945,7 @@ fn merge_resolve_mine_local(
         args,
         merge_resolve_mine,
         move |repository, token, args| async move {
-            branch::merge::merge_resolve_mine(repository, &token, args.paths).await
+            branch::merge::merge_resolve_mine_boxed_in_debug(repository, &token, args.paths).await
         },
     ))
 }
@@ -991,7 +1000,7 @@ fn merge_resolve_theirs_local(
         args,
         merge_resolve_theirs,
         move |repository, token, args| async move {
-            branch::merge::merge_resolve_theirs(repository, &token, args.paths).await
+            branch::merge::merge_resolve_theirs_boxed_in_debug(repository, &token, args.paths).await
         },
     ))
 }
@@ -1157,7 +1166,7 @@ fn switch_local(
                 bare: args.bare != 0,
             };
 
-            repository::branch_switch(repository, &token, branch, options).await
+            repository::branch_switch_boxed_in_debug(repository, &token, branch, options).await
         },
     ))
 }
@@ -1567,7 +1576,7 @@ async fn reset_impl(
     token: &RepositoryWriteToken,
     args: LoreBranchResetArgs,
 ) -> Result<(), ResetError> {
-    branch::reset::reset(
+    branch::reset::reset_boxed_in_debug(
         repository,
         token,
         args.branch.to_string(),

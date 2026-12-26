@@ -7,7 +7,7 @@ use lore_proto::Path;
 use lore_proto::RevisionTreeRequest;
 use lore_proto::RevisionTreeResponse;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::revision::tree;
+use lore_revision::revision::tree_stacked_in_debug;
 use lore_revision::util::path::RelativePath;
 use lore_telemetry::tracing::fields::REPOSITORY_ID;
 use lore_telemetry::tracing::fields::REVISION;
@@ -63,7 +63,7 @@ pub async fn handler(
 
     LORE_CONTEXT
         .scope(execution, async move {
-            tree(repository.clone(), revision, path, max_depth, false)
+            tree_stacked_in_debug(repository.clone(), revision, path, max_depth, false)
                 .await
                 .filter_slow_down()?
                 .filter_cancelled()?

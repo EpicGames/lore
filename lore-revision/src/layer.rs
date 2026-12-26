@@ -533,6 +533,26 @@ pub async fn add(
     Ok(())
 }
 
+/// [`add`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn add_boxed_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    mount_path: RelativePath,
+    source_repository: RepositoryId,
+    source_path: RelativePath,
+    metadata: Option<&'a str>,
+) -> impl Future<Output = Result<(), LayerError>> + Send + 'a {
+    add(
+        repository,
+        token,
+        mount_path,
+        source_repository,
+        source_path,
+        metadata,
+    )
+}
+
 /// Find the index of a configured layer matching `mount_path`. When
 /// `source_repository` is zero, ambiguity (multiple layers sharing the mount
 /// path) is reported as `InvalidArguments`; otherwise an exact match on both
@@ -718,6 +738,18 @@ pub async fn remove(
     .send();
 
     Ok(())
+}
+
+/// [`remove`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn remove_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    mount_path: RelativePath,
+    source_repository: RepositoryId,
+    purge: bool,
+) -> impl Future<Output = Result<(), LayerError>> + Send + '_ {
+    remove(repository, token, mount_path, source_repository, purge)
 }
 
 #[allow(clippy::too_many_arguments)]

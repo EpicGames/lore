@@ -174,7 +174,7 @@ async fn resolve_start(
                 let signature = format!("{}@{}", branch, identifier.number);
                 let hash = revision::resolve_boxed(
                     repository.clone(),
-                    signature,
+                    &signature,
                     ResolveSearchLocation::Local,
                 )
                 .await

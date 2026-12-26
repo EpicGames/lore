@@ -2611,6 +2611,16 @@ impl State {
         self.serialize_keeping(repository, token, drop::<SerializedBlocks>)
     }
 
+    /// [`Self::serialize`] for cross-crate use on a per-request path.
+    #[lore_macro::stacked_in_debug(returned_size_of = State::serialize)]
+    pub extern "C" fn serialize_stacked_in_debug<'a>(
+        self: &'a Arc<Self>,
+        repository: Arc<RepositoryContext>,
+        token: &'a RepositoryWriteToken,
+    ) -> impl Future<Output = Result<Hash, StateError>> + Send + 'a {
+        self.serialize(repository, token)
+    }
+
     /// [`Self::serialize`] to the local store alone, for a state no revision refers to, which
     /// leaves what it wrote unsaved ([`Self::keep_unsaved`]): the next save writes it again with
     /// its own options.
@@ -2643,6 +2653,7 @@ impl State {
     ///
     /// The rows of each linked repository an edit changed must agree on branch and flags
     /// ([`LinkPinAgreement::Rows`]), or the save fails with [`LinkPinsDiverge`].
+    #[inline]
     pub fn serialize_keeping<'a>(
         self: &'a Arc<Self>,
         repository: Arc<RepositoryContext>,
@@ -2661,6 +2672,7 @@ impl State {
     /// Writes the state as [`Self::serialize`] does, each fragment with the options `write_options`
     /// gives, the rows of each linked repository an edit changed agreeing as `agreement` requires,
     /// and hands `settle` the blocks it wrote once the state's record is written.
+    #[inline]
     async fn serialize_agreeing(
         self: &Arc<Self>,
         repository: Arc<RepositoryContext>,
@@ -13214,6 +13226,24 @@ pub fn collect_new_fragments(
         Collection::All
     };
     collect_fragments(repository, state_from, state_to, collection, tracker)
+}
+
+/// [`collect_new_fragments`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub fn collect_new_fragments_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    state_from: Arc<State>,
+    state_to: Arc<State>,
+    ignore_durably_stored: bool,
+    tracker: Arc<StoreRequestTracker>,
+) -> impl Future<Output = Result<Vec<Address>, StateError>> + Send + 'static {
+    collect_new_fragments(
+        repository,
+        state_from,
+        state_to,
+        ignore_durably_stored,
+        tracker,
+    )
 }
 
 /// The addresses of the fragments `state_to` holds that `state_from` does not, that

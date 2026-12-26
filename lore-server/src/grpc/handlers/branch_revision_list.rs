@@ -6,7 +6,7 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
 use lore_proto::BranchRevisionListRequest;
 use lore_proto::BranchRevisionListResponse;
-use lore_revision::branch::list_revisions;
+use lore_revision::branch::list_revisions_stacked_in_debug;
 use lore_revision::lore::BranchId;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
@@ -62,35 +62,41 @@ pub async fn handler(
     ));
     LORE_CONTEXT
         .scope(execution, async move {
-            list_revisions(repository, branch, Some(limit as usize), source, target)
-                .await
-                .filter_slow_down()?
-                .map(|result| {
-                    debug!("Found {} revisions", result.revisions.len());
-                    Response::new(BranchRevisionListResponse {
-                        revisions: result
-                            .revisions
-                            .iter()
-                            .map(lore_proto::Revision::from)
-                            .collect(),
-                        has_more: result.has_more,
-                    })
+            list_revisions_stacked_in_debug(
+                repository,
+                branch,
+                Some(limit as usize),
+                source,
+                target,
+            )
+            .await
+            .filter_slow_down()?
+            .map(|result| {
+                debug!("Found {} revisions", result.revisions.len());
+                Response::new(BranchRevisionListResponse {
+                    revisions: result
+                        .revisions
+                        .iter()
+                        .map(lore_proto::Revision::from)
+                        .collect(),
+                    has_more: result.has_more,
                 })
-                .map_err(|e| {
-                    if e.is_branch_not_found() {
-                        debug!("Failed to retrieve list of revisions for branch: {branch:?}");
-                        Status::not_found("Branch does not exist")
-                    } else if e.is_invalid_arguments() {
-                        debug!("Branch is required when source is not provided");
-                        Status::invalid_argument(e.to_string())
-                    } else {
-                        warn!(
-                            {BRANCH_ID} = ?branch, error = ?e,
-                            "Error retrieving the list of revisions"
-                        );
-                        Status::internal("Failed to retrieve the branch revision list")
-                    }
-                })
+            })
+            .map_err(|e| {
+                if e.is_branch_not_found() {
+                    debug!("Failed to retrieve list of revisions for branch: {branch:?}");
+                    Status::not_found("Branch does not exist")
+                } else if e.is_invalid_arguments() {
+                    debug!("Branch is required when source is not provided");
+                    Status::invalid_argument(e.to_string())
+                } else {
+                    warn!(
+                        {BRANCH_ID} = ?branch, error = ?e,
+                        "Error retrieving the list of revisions"
+                    );
+                    Status::internal("Failed to retrieve the branch revision list")
+                }
+            })
         })
         .await
 }

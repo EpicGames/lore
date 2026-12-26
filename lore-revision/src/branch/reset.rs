@@ -219,6 +219,17 @@ pub async fn reset(
     Ok(())
 }
 
+/// [`reset`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn reset_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    branch: String,
+    revision: String,
+) -> impl Future<Output = Result<(), ResetError>> + Send + '_ {
+    reset(repository, token, branch, revision)
+}
+
 /// Stores `revision` as the local latest of `branch`, divergent, since it may not be on the
 /// remote branch's history, and clears the stored last synchronized revision. A reset moves the
 /// latest to an arbitrary revision, so the swap is from whatever the latest holds as it is read.

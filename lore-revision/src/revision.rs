@@ -3229,6 +3229,19 @@ pub async fn diff3_collect(
     ))
 }
 
+/// [`diff3_collect`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub fn diff3_collect_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    base: Hash,
+    source: Hash,
+    target: Hash,
+    path: Option<RelativePath>,
+    include_same: bool,
+) -> impl Future<Output = Result<DiffResult, StateError>> + Send + 'static {
+    diff3_collect(repository, base, source, target, path, include_same)
+}
+
 /// Keeps none of the changes it is extended with: what a collected 3-way diff keeps of the source
 /// side of each conflict its auto-resolve resolved, for a caller that reads none of them.
 pub(crate) struct Dropped;
@@ -3987,6 +4000,18 @@ pub async fn tree(
     gather_tree_paths(state, repository, path, max_depth, include_last_revision).await
 }
 
+/// [`tree`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn tree_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    revision: Hash,
+    path: RelativePath,
+    max_depth: usize,
+    include_last_revision: bool,
+) -> impl Future<Output = Result<TreeWalk, StateError>> + Send + 'static {
+    tree(repository, revision, path, max_depth, include_last_revision)
+}
+
 /// What a revision specifier names on a branch.
 /// cbindgen:prefix-with-name
 /// cbindgen:rename-all=ScreamingSnakeCase
@@ -4438,10 +4463,9 @@ pub(crate) async fn resolve(
 /// Boxed version of [`resolve`] for cross-crate use.
 pub fn resolve_boxed(
     repository: Arc<RepositoryContext>,
-    signature: impl AsRef<str> + Send,
+    signature: &str,
     search_location: ResolveSearchLocation,
-) -> crate::BoxFuture<'static, Result<Hash, StateError>> {
-    let signature = signature.as_ref().to_owned();
+) -> crate::BoxFuture<'_, Result<Hash, StateError>> {
     Box::pin(resolve(repository, signature, search_location))
 }
 

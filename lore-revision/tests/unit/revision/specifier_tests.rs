@@ -60,7 +60,7 @@ async fn resolve_unknown_revision_number_on_unknown_uuid_returns_revision_not_fo
         .scope(execution, async move {
             let repository = make_repo_context().await;
             let signature = format!("{}@5", uuid::Uuid::now_v7());
-            let err = revision::resolve_boxed(repository, signature, ResolveSearchLocation::Local)
+            let err = revision::resolve_boxed(repository, &signature, ResolveSearchLocation::Local)
                 .await
                 .expect_err("resolve should fail for unknown revision number");
             assert!(
@@ -124,7 +124,7 @@ async fn resolve_partial_hash_signature_on_a_branch_is_not_supported() {
         .scope(execution, async move {
             let repository = make_repo_context().await;
             let signature = format!("{}@abc123", uuid::Uuid::now_v7());
-            let err = revision::resolve_boxed(repository, signature, ResolveSearchLocation::Local)
+            let err = revision::resolve_boxed(repository, &signature, ResolveSearchLocation::Local)
                 .await
                 .expect_err("resolve should refuse a partial hash signature");
             assert!(err.is_not_supported(), "expected NotSupported, got {err:?}");
@@ -160,7 +160,7 @@ async fn resolve_revision_number_zero_returns_revision_not_found() {
         .scope(execution, async move {
             let repository = make_repo_context().await;
             let signature = format!("{}@0", uuid::Uuid::now_v7());
-            let err = revision::resolve_boxed(repository, signature, ResolveSearchLocation::Local)
+            let err = revision::resolve_boxed(repository, &signature, ResolveSearchLocation::Local)
                 .await
                 .expect_err("resolve should fail for revision number zero");
             assert!(
@@ -183,7 +183,7 @@ async fn resolve_latest_local_only_returns_revision_not_found_without_remote() {
         .scope(execution, async move {
             let repository = make_repo_context().await;
             let signature = format!("{}@LATEST", uuid::Uuid::now_v7());
-            let err = revision::resolve_boxed(repository, signature, ResolveSearchLocation::Local)
+            let err = revision::resolve_boxed(repository, &signature, ResolveSearchLocation::Local)
                 .await
                 .expect_err("resolve should fail for unknown branch latest");
             assert!(
@@ -238,7 +238,7 @@ async fn a_cancelled_resolve_by_number_returns_cancelled() {
                     cancelled,
                     revision::resolve_boxed(
                         repository,
-                        format!("{branch}@1"),
+                        &format!("{branch}@1"),
                         ResolveSearchLocation::Local,
                     ),
                 )
@@ -465,7 +465,7 @@ async fn a_resolve_by_number_the_remote_refuses_to_list_reports_the_refusal() {
 
                 let resolved = revision::resolve_boxed(
                     served.client(&stores, remote.clone()),
-                    format!("{branch}@150"),
+                    &format!("{branch}@150"),
                     ResolveSearchLocation::Remote,
                 )
                 .await;

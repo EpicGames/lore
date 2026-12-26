@@ -3614,6 +3614,16 @@ pub async fn links_repinned(
     }))
 }
 
+/// [`links_repinned`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn links_repinned_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    state_from: &'a Arc<State>,
+    state_to: &'a Arc<State>,
+) -> impl Future<Output = Result<bool, LinkError>> + Send + 'a {
+    links_repinned(repository, state_from, state_to)
+}
+
 /// Whether `to` holds the link `from` holds, at its path and of its repository, at another pin,
 /// branch or flags. The mount is not compared: its node ids differ between pins.
 pub fn link_repinned(from: &LinkAtPath, to: &LinkAtPath) -> bool {

@@ -17,6 +17,7 @@ mod node_block_heap;
 mod own_process;
 mod retry;
 mod runtime;
+mod stack_future;
 mod test_util;
 mod text;
 /// Shared with the runtime tests in `tests/standalone/`.

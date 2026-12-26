@@ -315,6 +315,10 @@ debug = "line-tables-only"
 split-debuginfo = "off"
 lto = "fat"
 codegen-units = 4
+# Overrides `release`. It also selects how a crate awaits another crate's high-level operations:
+# with debug assertions off, each `*_boxed_in_debug` and `*_stacked_in_debug` form returns the
+# operation's own future, which its callers compile again, rather than a boxed or stacked one.
+# See ADR-00072.
 debug-assertions = false
 # Overrides `release`: integer overflow wraps in the shipped binaries.
 overflow-checks = false

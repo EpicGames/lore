@@ -131,11 +131,11 @@ fn directory_name(path: &Path) -> Option<String> {
 }
 
 /// Boxed version of [`create_with_metadata`] for cross-crate use, without metadata.
-pub fn create_boxed(
-    repository_url: &str,
-    path: impl AsRef<Path> + Send,
+pub fn create_boxed<'a>(
+    repository_url: &'a str,
+    path: &'a Path,
     options: CreateOptions,
-) -> crate::BoxFuture<'_, Result<(), CreateError>> {
+) -> crate::BoxFuture<'a, Result<(), CreateError>> {
     create_with_metadata_boxed(repository_url, path, options, None)
 }
 
@@ -414,13 +414,12 @@ fn dry_run_created(id: RepositoryId, name: String, path: &Path) {
 }
 
 /// Boxed version of [`create_with_metadata`] for cross-crate use.
-pub fn create_with_metadata_boxed(
-    repository_url: &str,
-    path: impl AsRef<Path> + Send,
+pub fn create_with_metadata_boxed<'a>(
+    repository_url: &'a str,
+    path: &'a Path,
     options: CreateOptions,
     metadata: Option<CreateMetadata>,
-) -> crate::BoxFuture<'_, Result<(), CreateError>> {
-    let path = path.as_ref().to_path_buf();
+) -> crate::BoxFuture<'a, Result<(), CreateError>> {
     Box::pin(create_with_metadata(
         repository_url,
         path,

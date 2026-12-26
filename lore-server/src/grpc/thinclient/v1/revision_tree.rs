@@ -19,7 +19,7 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
 use lore_revision::node::NodeFlags;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::revision::tree;
+use lore_revision::revision::tree_stacked_in_debug;
 use lore_revision::state::AttributedRevision;
 use lore_revision::state::AttributionFailures;
 use lore_revision::state::RepositorySpan;
@@ -163,7 +163,7 @@ fn stream_tree(
             payload: Some(Payload::Header(header)),
         }));
 
-        let walk = match tree(
+        let walk = match tree_stacked_in_debug(
             repository.clone(),
             signature,
             path,

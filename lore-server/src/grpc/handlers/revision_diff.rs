@@ -72,7 +72,7 @@ pub async fn handler(
                     .await?;
 
             let result = collect_stream_with_summary(|tx| {
-                diff::diff_revision_paths(
+                diff::diff_revision_paths_stacked_in_debug(
                     repository.clone(),
                     state_source.clone(),
                     state_target.clone(),

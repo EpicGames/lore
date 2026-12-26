@@ -28,7 +28,7 @@ use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
 use lore_revision::commit::CommitError;
 use lore_revision::commit::LoreRevisionCommitRevisionEventData;
-use lore_revision::commit::commit_in_memory_revision;
+use lore_revision::commit::commit_in_memory_revision_boxed_in_debug;
 use lore_revision::commit::resolve_commit_branch;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
@@ -316,7 +316,7 @@ async fn commit_revision(
     };
 
     let token = StoreInternal::in_memory_write_token();
-    match commit_in_memory_revision(
+    match commit_in_memory_revision_boxed_in_debug(
         repository_context.clone(),
         &token,
         state.clone(),

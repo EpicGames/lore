@@ -215,6 +215,17 @@ pub async fn unstage(
     unstage_paths(repository, token, relative_paths, options).await
 }
 
+/// [`unstage`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn unstage_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+    options: UnstageOptions,
+) -> impl Future<Output = Result<(), UnstageError>> + Send + '_ {
+    unstage(repository, token, paths, options)
+}
+
 /// [`unstage`] of `relative_paths`, paths of the working tree.
 pub(crate) async fn unstage_paths(
     repository: Arc<RepositoryContext>,

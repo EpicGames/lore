@@ -548,6 +548,28 @@ pub async fn add(
     Ok(())
 }
 
+/// [`add`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn add_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    link_path: RelativePath,
+    link_identifier: String,
+    source_path: RelativePath,
+    pin: Option<String>,
+    disable_branching: bool,
+) -> impl Future<Output = Result<(), LinkError>> + Send + '_ {
+    add(
+        repository,
+        token,
+        link_path,
+        link_identifier,
+        source_path,
+        pin,
+        disable_branching,
+    )
+}
+
 /// The repository `link_identifier` names: a URL, or a bare name or ID.
 ///
 /// Only a scheme tells a URL from a bare name or ID, since `is_valid_name` permits scoped names

@@ -1215,6 +1215,17 @@ pub async fn merge_start(
     }
 }
 
+/// [`merge_start`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn merge_start_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    branch: BranchId,
+    options: MergeStartOptions,
+) -> impl Future<Output = Result<Hash, MergeError>> + Send + '_ {
+    merge_start(repository, token, branch, options)
+}
+
 /// Merge a specific linked repository, with the links nested in it (`MergeScope::Link`).
 ///
 /// The merge's pin is staged in the state of the repository holding the link, and each repository
@@ -8155,6 +8166,17 @@ pub async fn branch_merge_abort(
     merge_abort(repository, token, MergeType::BranchMerge).await
 }
 
+/// [`branch_merge_abort`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn branch_merge_abort_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    link: Option<String>,
+    ignore_links: bool,
+) -> impl Future<Output = Result<(), MergeError>> + Send + '_ {
+    branch_merge_abort(repository, token, link, ignore_links)
+}
+
 /// Abort a single linked repository merge by restoring the link pin to its pre-merge state.
 ///
 /// The merges of the links nested in it that its merge holds are aborted first, the links nested
@@ -9002,6 +9024,16 @@ pub async fn merge_restart(
     .await
 }
 
+/// [`merge_restart`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn merge_restart_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> impl Future<Output = Result<(), MergeError>> + Send + '_ {
+    merge_restart(repository, token, paths)
+}
+
 /// Applies `diff` again to `paths`, the paths of the merge in progress `state_staged` records that
 /// the caller restarts, except the subtrees `diff` grafts, which the merge staged whole.
 ///
@@ -9112,6 +9144,16 @@ pub async fn branch_merge_unresolve(
     paths: LoreArray<LoreString>,
 ) -> Result<(), MergeError> {
     merge_unresolve(repository, token, paths, MergeType::BranchMerge).await
+}
+
+/// [`branch_merge_unresolve`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn branch_merge_unresolve_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> impl Future<Output = Result<(), MergeError>> + Send + '_ {
+    branch_merge_unresolve(repository, token, paths)
 }
 
 /// Marks `paths` unresolved in the merge in progress that `merge_type` names.
@@ -9290,6 +9332,16 @@ pub async fn branch_merge_resolve(
     paths: LoreArray<LoreString>,
 ) -> Result<(), MergeError> {
     merge_resolve(repository, token, paths, MergeType::BranchMerge).await
+}
+
+/// [`branch_merge_resolve`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn branch_merge_resolve_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> impl Future<Output = Result<(), MergeError>> + Send + '_ {
+    branch_merge_resolve(repository, token, paths)
 }
 
 /// Marks the conflict of the file at `relative_path`, which `node_link` finds in the State of
@@ -10148,6 +10200,14 @@ pub async fn merge_conflicts_list(repository: Arc<RepositoryContext>) -> Result<
     Ok(())
 }
 
+/// [`merge_conflicts_list`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn merge_conflicts_list_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<(), MergeError>> + Send + 'static {
+    merge_conflicts_list(repository)
+}
+
 /// The divergent link rows `paths` name in `state_staged`'s link merge state, and in those of the
 /// links it merged, at every depth, with the paths that name something else, for the caller to
 /// resolve as files. A folder names every row mounted under it, as it does every conflicted file
@@ -10687,6 +10747,16 @@ pub async fn merge_resolve_mine(
     .await
 }
 
+/// [`merge_resolve_mine`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn merge_resolve_mine_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> impl Future<Output = Result<(), StageError>> + Send + '_ {
+    merge_resolve_mine(repository, token, paths)
+}
+
 pub async fn merge_resolve_theirs(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -10700,6 +10770,16 @@ pub async fn merge_resolve_theirs(
         LoreLinkPinResolution::Theirs,
     )
     .await
+}
+
+/// [`merge_resolve_theirs`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn merge_resolve_theirs_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> impl Future<Output = Result<(), StageError>> + Send + '_ {
+    merge_resolve_theirs(repository, token, paths)
 }
 
 #[derive(Clone, Debug)]
@@ -12024,4 +12104,15 @@ pub async fn merge_into(
     .send();
 
     Ok(())
+}
+
+/// [`merge_into`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn merge_into_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    branch: BranchId,
+    options: MergeIntoOptions,
+) -> impl Future<Output = Result<(), MergeError>> + Send + '_ {
+    merge_into(repository, token, branch, options)
 }

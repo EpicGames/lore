@@ -37,7 +37,7 @@ pub async fn add(
         source_repository_id = response.id;
     }
 
-    layer::add(
+    layer::add_boxed_in_debug(
         repository,
         token,
         mount_path,

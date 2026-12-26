@@ -3701,6 +3701,16 @@ pub fn load_and_connect_with_token(
     open_repository(path, access, write_token, LockSharing::Shared)
 }
 
+/// [`load_and_connect_with_token`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn load_and_connect_with_token_boxed_in_debug(
+    path: &Path,
+    access: RepositoryAccess,
+    write_token: Option<RepositoryWriteToken>,
+) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + Send + '_ {
+    load_and_connect_with_token(path, access, write_token)
+}
+
 /// Opens the instance at `path` for writing where its Lore directory holds no instance file, which
 /// recovers its instance ID from the store, or gives it a new one, as a write command's open does,
 /// so that it can then be opened without its stores. Does nothing where the file is there, and in a
@@ -3739,6 +3749,14 @@ pub async fn recover_missing_instance_file(path: &Path) -> Result<(), Repository
     Ok(())
 }
 
+/// Boxed version of [`recover_missing_instance_file`] for cross-crate use, in every build: it opens
+/// the instance only where its instance file is missing, a recovery path.
+pub fn recover_missing_instance_file_boxed(
+    path: &Path,
+) -> crate::BoxFuture<'_, Result<(), RepositoryError>> {
+    Box::pin(recover_missing_instance_file(path))
+}
+
 /// [`load_and_connect_with_token`] for a write command that holds the instance's repository lock
 /// alone, keeping out the other commands of its process as well as those of other processes: it
 /// waits for the commands of its process that hold the lock, and while it waits, or holds the lock,
@@ -3755,6 +3773,15 @@ pub fn load_and_connect_exclusive(
     )
 }
 
+/// [`load_and_connect_exclusive`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn load_and_connect_exclusive_boxed_in_debug(
+    path: &Path,
+    write_token: RepositoryWriteToken,
+) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + Send + '_ {
+    load_and_connect_exclusive(path, write_token)
+}
+
 /// The first step of [`load_and_connect_with_token`]: the open of the instance at `path` up to its
 /// stores, which takes no lock. [`PreparedOpen::finish`] is the rest.
 pub fn prepare_open(
@@ -3763,6 +3790,16 @@ pub fn prepare_open(
     write_token: Option<RepositoryWriteToken>,
 ) -> impl Future<Output = Result<PreparedOpen<'_>, RepositoryError>> + '_ {
     prepare_open_holding(path, access, write_token, LockSharing::Shared)
+}
+
+/// [`prepare_open`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn prepare_open_boxed_in_debug(
+    path: &Path,
+    access: RepositoryAccess,
+    write_token: Option<RepositoryWriteToken>,
+) -> impl Future<Output = Result<PreparedOpen<'_>, RepositoryError>> + Send + '_ {
+    prepare_open(path, access, write_token)
 }
 
 /// An open of an instance prepared up to its stores, as [`prepare_open`] gives it: it has read the
@@ -3813,6 +3850,14 @@ impl<'a> PreparedOpen<'a> {
     pub fn finish(
         self,
     ) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + 'a {
+        finish_open(self)
+    }
+
+    /// [`Self::finish`] for cross-crate use.
+    #[lore_macro::boxed_in_debug]
+    pub fn finish_boxed_in_debug(
+        self,
+    ) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + Send + 'a {
         finish_open(self)
     }
 }
@@ -5228,6 +5273,17 @@ pub async fn branch_switch(
     .send();
 
     Ok(branch_latest_local)
+}
+
+/// [`branch_switch`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn branch_switch_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    branch: String,
+    options: BranchSwitchOptions,
+) -> impl Future<Output = Result<Hash, RepositoryError>> + Send + '_ {
+    branch_switch(repository, token, branch, options)
 }
 
 /// The revision a switch to `branch_id` lands on, as `(latest local, latest remote, location,

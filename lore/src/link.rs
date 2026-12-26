@@ -99,7 +99,7 @@ async fn add_impl(
     )
     .forward::<LinkError>("resolving link source path")?;
 
-    lore_revision::link::add::add(
+    lore_revision::link::add::add_boxed_in_debug(
         repository,
         token,
         link_path,
