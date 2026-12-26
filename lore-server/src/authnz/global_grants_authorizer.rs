@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashSet;
 
-use async_trait::async_trait;
 use lore_base::types::RepositoryId;
 use tonic::Status;
 
@@ -82,7 +81,7 @@ impl GlobalGrantsAuthorizer {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl RepositoryAuthorizer for GlobalGrantsAuthorizer {
     async fn check_repository_access(
         &self,

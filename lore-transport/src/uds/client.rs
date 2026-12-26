@@ -45,7 +45,6 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use crossbeam_epoch as epoch;
 use crossbeam_epoch::Atomic;
@@ -1064,7 +1063,7 @@ impl IssueSession for UdsStorageClient {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Storage for UdsStorageClient {
     async fn session_start(
         &self,

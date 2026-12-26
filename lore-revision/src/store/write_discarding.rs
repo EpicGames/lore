@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lore_storage::CorrelationHold;
 use lore_storage::FlushOptions;
 use lore_storage::local::store_lock::StoreGuard;
@@ -26,7 +25,7 @@ impl WriteDiscardingMutableStore {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl store::MutableStore for WriteDiscardingMutableStore {
     async fn hold_for_command(self: Arc<Self>) -> Result<Option<StoreGuard>, StoreError> {
         self.base.clone().hold_for_command().await

@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use lore_base::error::InvalidPath;
@@ -83,7 +82,7 @@ impl OsFilesystem {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl FilesystemProvider for OsFilesystem {
     async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         Ok(Arc::new(InstanceWriteOperationImpl::new(

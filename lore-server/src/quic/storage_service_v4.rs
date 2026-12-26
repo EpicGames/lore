@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_storage::CorrelationHold;
@@ -210,7 +209,7 @@ impl StorageServiceV4 {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl QuicService for StorageServiceV4 {
     type ParsedRequestType = ParsedStorageRequestV4;
     type RequestParseErrorType = MessageParseError;

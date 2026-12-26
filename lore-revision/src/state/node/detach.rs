@@ -200,10 +200,7 @@ impl<'s> ServedNodes<'s> {
         repository: Arc<RepositoryContext>,
         node_id: NodeID,
         when: Detach<'a>,
-    ) -> impl Future<Output = Result<bool, StateError>> + Send + 'a
-    where
-        's: 'a,
-    {
+    ) -> impl Future<Output = Result<bool, StateError>> + Send {
         self.state.detach_child::<Served>(repository, node_id, when)
     }
 }
@@ -218,10 +215,7 @@ impl<'s> SwapNodes<'s> {
         repository: Arc<RepositoryContext>,
         node_id: NodeID,
         when: Detach<'a>,
-    ) -> impl Future<Output = Result<bool, StateError>> + Send + 'a
-    where
-        's: 'a,
-    {
+    ) -> impl Future<Output = Result<bool, StateError>> + Send {
         self.state.detach_child::<Swap>(repository, node_id, when)
     }
 }

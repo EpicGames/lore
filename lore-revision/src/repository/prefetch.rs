@@ -668,14 +668,25 @@ impl InFlight {
                 if stop() {
                     break;
                 }
-                let spawned = &mut self.blocks;
-                lore_spawn!(
-                    spawned,
-                    warm_block(fetch.clone(), block, metadata, stop.clone())
-                );
+                self.spawn_warm_block(fetch, block, metadata, stop);
             }
             Ok(())
         }
+    }
+
+    /// Spawns [`warm_block`] for `block` and `metadata` into the fetches in flight.
+    fn spawn_warm_block(
+        &mut self,
+        fetch: &WarmFetch,
+        block: Address,
+        metadata: Option<Address>,
+        stop: &StopWhen,
+    ) {
+        let spawned = &mut self.blocks;
+        lore_spawn!(
+            spawned,
+            warm_block(fetch.clone(), block, metadata, stop.clone())
+        );
     }
 
     /// Ends the fetches in flight, so that no fetch task outlives the warm-up: waits for every one

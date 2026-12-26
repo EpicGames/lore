@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use async_trait::async_trait;
-
 use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
@@ -14,7 +12,7 @@ impl InvalidFilesystemProvider {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl FilesystemProvider for InvalidFilesystemProvider {
     async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         Err(FsError::internal(

@@ -136,7 +136,7 @@ fn unmapped_error_code(err: &MessageHandleError) -> Code {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl StorageService for LoreStorageService {
     type GetStream = GetResponseStream;
 

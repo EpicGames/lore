@@ -74,7 +74,7 @@ impl LoreForwardedRevisionV1Service {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl ForwardedRevisionService for LoreForwardedRevisionV1Service {
     async fn branch_create(
         &self,

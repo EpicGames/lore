@@ -771,7 +771,7 @@ impl JwkServiceImpl {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl JWKService for JwkServiceImpl {
     async fn get_key(
         &self,

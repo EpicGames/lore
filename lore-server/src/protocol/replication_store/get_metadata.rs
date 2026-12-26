@@ -114,7 +114,7 @@ pub struct GetMetadataHandler {
     message_context: &'static str,
 }
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl RequestHandler for GetMetadataHandler {
     fn span(&self) -> Span {
         info_span!("get_metadata",

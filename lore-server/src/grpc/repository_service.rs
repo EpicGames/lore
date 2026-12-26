@@ -60,7 +60,7 @@ impl LoreRepositoryService {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl RepositoryService for LoreRepositoryService {
     async fn repository_create(
         &self,

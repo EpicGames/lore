@@ -45,7 +45,7 @@ impl GrpcForwardedRevisionServiceClient {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl ForwardedRevisionServiceClient for GrpcForwardedRevisionServiceClient {
     async fn branch_create(
         &mut self,

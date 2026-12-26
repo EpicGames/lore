@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use async_trait::async_trait;
 use lore_base::lore_debug;
 use lore_base::types::RepositoryId;
 use lore_proto::lore::user::v1::User;
@@ -57,7 +56,7 @@ async fn find(
     Ok(client.user_find(request).await?.into_inner().user)
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl UserService for UserServiceV1 {
     async fn get_user_info(
         &self,

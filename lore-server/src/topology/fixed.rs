@@ -31,7 +31,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lore_revision::cluster::peer::PeerInfo;
 use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::RefreshLoopError;
@@ -104,7 +103,7 @@ impl FixedTopology {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Topology for FixedTopology {
     fn supports_refresh_loop(&self) -> bool {
         false

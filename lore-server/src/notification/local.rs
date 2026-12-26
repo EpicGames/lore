@@ -3,7 +3,6 @@
 use std::time::SystemTime;
 
 use anyhow::Result;
-use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
 use dashmap::Entry;
@@ -114,7 +113,7 @@ fn scope_verb(verb: ScopeVerb) -> notification::ScopeVerb {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl lore_revision::notification::NotificationSender for NotificationSender {
     async fn branch_created(&self, repository: RepositoryId, branch: BranchId) {
         self.send_event(

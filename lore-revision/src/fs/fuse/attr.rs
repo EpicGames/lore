@@ -175,7 +175,7 @@ impl RecordedTimes {
         repository: &'a RepositoryContext,
         paths: impl Iterator<Item = &'p RelativePath>,
         mtime: u64,
-    ) -> impl Future<Output = Result<(), FsError>> + Send + 'a {
+    ) -> impl Future<Output = Result<(), FsError>> + 'a {
         let mut paths = paths.peekable();
         let batch = paths.peek().is_some().then(|| {
             let mut batch = RecordBatch::with_capacity(paths.size_hint().0);
@@ -187,6 +187,19 @@ impl RecordedTimes {
             }
             batch
         });
+        self.store_batch(repository, batch, mtime)
+    }
+
+    /// Records `batch`, where there is one, as [`Self::store`] does.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn store_batch<'a>(
+        &'a self,
+        repository: &'a RepositoryContext,
+        batch: Option<RecordBatch>,
+        mtime: u64,
+    ) -> impl Future<Output = Result<(), FsError>> + Send + 'a {
         async move {
             match batch {
                 Some(batch) => store_in_records(repository, &self.records, batch, mtime).await,

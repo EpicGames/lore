@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::error::MountsBusy;
 use lore_base::error::NotSupported;
@@ -470,7 +469,7 @@ impl FuseFilesystemProvider {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl FilesystemProvider for FuseFilesystemProvider {
     async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
         Ok(Arc::new(InstanceWriteOperationImpl::new(

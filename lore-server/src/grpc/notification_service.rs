@@ -4,7 +4,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use lore_base::types::Context;
 use lore_proto::lore::notification::PublishRequest;
 use lore_revision::lore::RepositoryId;
@@ -58,7 +57,7 @@ impl NotificationService {
 type SubscribeResponseStream =
     Pin<Box<dyn Stream<Item = Result<lore_proto::lore::notification::Event, Status>> + Send>>;
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl lore_notification::NotificationService for NotificationService {
     type SubscribeStream = SubscribeResponseStream;
 

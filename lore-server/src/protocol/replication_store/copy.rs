@@ -114,7 +114,7 @@ pub struct ImmutableCopyHandler {
     pub request: ImmutableCopy,
 }
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl RequestHandler for ImmutableCopyHandler {
     fn span(&self) -> Span {
         info_span!("copy",

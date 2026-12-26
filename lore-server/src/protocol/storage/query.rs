@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::types::Address;
 use lore_base::types::TypedBytes;
@@ -86,7 +85,7 @@ pub async fn handle_query(
     }))
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Message for Query {
     #[tracing::instrument(name = "Query::handle", skip_all)]
     async fn handle(

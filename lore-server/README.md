@@ -187,7 +187,6 @@ Set `enabled = true` in a settings file: an environment variable can't enable a 
 Create a new file in `src/hooks/` (for example, `my_hook.rs`):
 
 ```rust
-use async_trait::async_trait;
 use crate::hooks::{
     Hook, HookContext, HookError, HookFactory, HookPoint, HookRegistrationContext, HookRegistry,
 };
@@ -197,7 +196,7 @@ pub struct MyHook {
     config: MyHookConfig,
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Hook for MyHook {
     fn name(&self) -> &'static str {
         "my_hook"

@@ -22,7 +22,6 @@ mod local_cache_gate;
 pub mod replica_factory;
 mod topology_refresh;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 pub use local_cache_gate::FreeSpace;
@@ -1630,7 +1629,7 @@ impl CompositeStore {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl ImmutableStore for CompositeStore {
     /// Claims the local store, which is the only one of these with files to claim.
     ///

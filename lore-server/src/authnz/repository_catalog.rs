@@ -145,7 +145,7 @@ impl BaselineRepositoryCatalog {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl RepositoryCatalog for BaselineRepositoryCatalog {
     async fn list_repositories(
         &self,
@@ -253,7 +253,7 @@ impl AuthClientRepositoryCatalog {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl RepositoryCatalog for AuthClientRepositoryCatalog {
     async fn list_repositories(
         &self,
@@ -342,7 +342,7 @@ impl RepositoryRegistryCatalog {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl RepositoryCatalog for RepositoryRegistryCatalog {
     async fn list_repositories(
         &self,

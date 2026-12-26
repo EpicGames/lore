@@ -74,7 +74,7 @@ impl LoreEnvironmentService {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl EnvironmentService for LoreEnvironmentService {
     #[instrument(name = "EnvironmentService::Get", skip_all)]
     async fn get(

@@ -758,7 +758,7 @@ impl LoreLockService {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl LockService for LoreLockService {
     #[tracing::instrument(name = "LoreLockService::lock", skip_all)]
     async fn lock(&self, request: Request<LockRequest>) -> Result<Response<LockResponse>, Status> {

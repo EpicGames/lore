@@ -363,7 +363,7 @@ impl AllowAllRepositoryAuthorizer {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl RepositoryAuthorizer for AllowAllRepositoryAuthorizer {
     async fn check_repository_access(
         &self,
@@ -565,7 +565,7 @@ fn evaluate_check_user_permission(
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl RepositoryAuthorizer for AuthClientAuthorizer {
     async fn check_repository_access(
         &self,

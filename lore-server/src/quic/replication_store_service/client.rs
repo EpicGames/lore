@@ -106,7 +106,7 @@ impl ReplicationStoreAuth {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl AuthAdapter for ReplicationStoreAuth {
     type ErrorType = ReplicationStoreClientError;
 
@@ -349,7 +349,7 @@ impl ReplicationStoreClient {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl StoreClient for ReplicationStoreClient {
     async fn connection_stats(&self) -> Option<ConnectionStats> {
         Some(self.quic.connection_stats().await)

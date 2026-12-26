@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_revision::lore::RepositoryId;
 use lore_telemetry::tracing::fields::USER_ID;
@@ -72,7 +71,7 @@ impl Connect {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Message for Connect {
     #[tracing::instrument(name = "Connect::handle_auth", skip_all)]
     async fn handle_auth(

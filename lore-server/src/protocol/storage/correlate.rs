@@ -3,7 +3,6 @@
 use std::ops::Deref;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_storage::ImmutableStore;
 use tracing::debug;
@@ -50,7 +49,7 @@ impl Correlate {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Message for Correlate {
     #[tracing::instrument(name = "Correlate::handle", skip_all)]
     async fn handle(

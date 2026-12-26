@@ -92,7 +92,7 @@ impl LoreThinClientV1Service {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl ThinClientService for LoreThinClientV1Service {
     type ContentDiffStream = ContentDiffStream;
 

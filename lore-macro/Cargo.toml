@@ -11,7 +11,7 @@ test = false
 
 [dependencies]
 proc-macro2 = { workspace = true }
-syn = { workspace = true, features = ["full"] }
+syn = { workspace = true, features = ["full", "visit", "visit-mut"] }
 quote = { workspace = true }
 
 [lints]

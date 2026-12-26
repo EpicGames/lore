@@ -1806,7 +1806,7 @@ impl Connection {
 #[derive(Default)]
 struct LoreProtocol {}
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl Protocol for LoreProtocol {
     async fn storage(
         &self,
@@ -1836,7 +1836,7 @@ impl Protocol for LoreProtocol {
 #[derive(Default)]
 struct GRPCProtocol {}
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl Protocol for GRPCProtocol {
     async fn storage(
         &self,
@@ -1867,7 +1867,7 @@ impl Protocol for GRPCProtocol {
 #[derive(Default)]
 struct UdsProtocol {}
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl Protocol for UdsProtocol {
     async fn storage(
         &self,

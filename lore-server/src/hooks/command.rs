@@ -28,7 +28,6 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use futures::future::BoxFuture;
 use lore_revision::util::to_hex_str;
 use lore_telemetry::InstrumentProvider;
@@ -419,7 +418,7 @@ impl CommandHook {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Hook for CommandHook {
     fn name(&self) -> &'static str {
         NAME

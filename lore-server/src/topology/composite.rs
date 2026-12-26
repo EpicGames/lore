@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lore_base::lore_spawn;
 use lore_revision::cluster::peer::PeerInfo;
 use lore_revision::cluster::topology::RefreshLoopError;
@@ -81,7 +80,7 @@ impl CompositeTopology {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Topology for CompositeTopology {
     fn supports_refresh_loop(&self) -> bool {
         true

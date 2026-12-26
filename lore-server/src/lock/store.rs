@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use async_trait::async_trait;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use lore_base::error::InvalidArguments;
@@ -28,7 +27,7 @@ pub struct LocalLockStore {
     storage: DashMap<LockKey, LockData>,
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl LockStore for LocalLockStore {
     async fn lock_resources(
         &self,

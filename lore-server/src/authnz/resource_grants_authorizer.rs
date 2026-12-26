@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use async_trait::async_trait;
 use lore_base::types::RepositoryId;
 use tonic::Status;
 
@@ -141,7 +140,7 @@ impl ResourceGrantsAuthorizer {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl RepositoryAuthorizer for ResourceGrantsAuthorizer {
     async fn check_repository_access(
         &self,

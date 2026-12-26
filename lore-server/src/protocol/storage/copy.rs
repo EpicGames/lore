@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
@@ -126,7 +125,7 @@ pub async fn handle_copy(
         .await
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Message for Copy {
     #[tracing::instrument(name = "Copy::handle", skip_all)]
     async fn handle(

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lore_base::types::Partition;
 
 use super::super::QuicClientError;
@@ -44,7 +43,7 @@ impl StorageClientAuth {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl AuthAdapter for StorageClientAuth {
     type ErrorType = ProtocolError;
 

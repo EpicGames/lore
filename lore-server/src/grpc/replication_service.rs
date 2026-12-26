@@ -66,7 +66,7 @@ impl LoreReplicationService {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl ReplicationService for LoreReplicationService {
     type PutStream = PutResponseStream;
 

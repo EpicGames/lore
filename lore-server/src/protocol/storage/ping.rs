@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_storage::ImmutableStore;
 use tracing::warn;
@@ -36,7 +35,7 @@ impl Ping {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Message for Ping {
     #[tracing::instrument(name = "Ping::handle", skip_all)]
     async fn handle(

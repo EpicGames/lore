@@ -45,7 +45,7 @@ impl RebacClientHelper {
     }
 }
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl RebacApiClient for RebacClientHelper {
     async fn create_resource(
         &mut self,

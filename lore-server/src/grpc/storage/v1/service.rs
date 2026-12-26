@@ -25,7 +25,7 @@ use super::query;
 use super::verify;
 use crate::grpc::storage_service::LoreStorageService;
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl StorageServiceV1 for LoreStorageService {
     type GetStream = GetResponseStream;
 

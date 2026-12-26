@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use futures::StreamExt;
@@ -965,7 +964,7 @@ impl LocalCausalLockStore {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl CausalLockStore for LocalCausalLockStore {
     async fn reserve_one(
         &self,

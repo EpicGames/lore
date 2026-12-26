@@ -6,6 +6,7 @@
 //! second time in test mode. A test that needs a process of its own goes in the
 //! `tests/standalone/` binary instead.
 
+mod async_trait_impl;
 mod auth;
 mod connection;
 mod grpc;

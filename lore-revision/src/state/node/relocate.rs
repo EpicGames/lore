@@ -107,10 +107,7 @@ impl<'s> ServedNodes<'s> {
         new_parent: NodeID,
         new_name: &'a str,
         check: ReattachCheck<'a>,
-    ) -> impl Future<Output = Result<AttachOutcome, StateError>> + Send + 'a
-    where
-        's: 'a,
-    {
+    ) -> impl Future<Output = Result<AttachOutcome, StateError>> + Send {
         let (replacing, absent) = replacing_or_absent(check);
         self.state
             .reattach::<Served, false>(repository, node_id, new_parent, new_name, replacing, absent)
@@ -130,10 +127,7 @@ impl<'s> ServedNodes<'s> {
         new_parent: NodeID,
         new_name: &'a str,
         check: ReattachCheck<'a>,
-    ) -> impl Future<Output = Result<Reattached, StateError>> + Send + 'a
-    where
-        's: 'a,
-    {
+    ) -> impl Future<Output = Result<Reattached, StateError>> + Send {
         let (replacing, absent) = replacing_or_absent(check);
         self.state
             .reattach::<Served, true>(repository, node_id, new_parent, new_name, replacing, absent)

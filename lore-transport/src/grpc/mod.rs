@@ -37,9 +37,9 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
+use futures::future::BoxFuture;
 use http::header::AUTHORIZATION;
 use lore_base::cancellation::unless_cancelled;
 use lore_base::error::AddressNotFound;
@@ -1285,6 +1285,25 @@ pub async fn revision(
     revision_client(connection, auth_endpoint, identity, repository, credentials).await
 }
 
+/// [`revision`]'s future, boxed.
+pub(crate) fn revision_boxed<'a>(
+    connection: Weak<Connection>,
+    remote_url: &'a str,
+    auth_endpoint: &'a AuthEndpoint,
+    identity: &'a str,
+    repository: RepositoryId,
+    credentials: &'a Arc<SuppliedCredentials>,
+) -> BoxFuture<'a, Result<Arc<dyn Revision>, ProtocolError>> {
+    Box::pin(revision(
+        connection,
+        remote_url,
+        auth_endpoint,
+        identity,
+        repository,
+        credentials,
+    ))
+}
+
 pub async fn repository(
     connection: Weak<Connection>,
     remote_url: &str,
@@ -1326,6 +1345,14 @@ pub async fn environment(
 ) -> Result<Arc<dyn Environment>, ProtocolError> {
     let connection = connect(connection, remote_url, true).await?;
     environment_client(connection)
+}
+
+/// [`environment`]'s future, boxed.
+pub(crate) fn environment_boxed(
+    connection: Weak<Connection>,
+    remote_url: &str,
+) -> BoxFuture<'_, Result<Arc<dyn Environment>, ProtocolError>> {
+    Box::pin(environment(connection, remote_url))
 }
 
 struct RequestScopedCounter {
@@ -1379,7 +1406,7 @@ impl GRPCAdmin {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Admin for GRPCAdmin {
     async fn obliterate(&self, address: Address) -> Result<(), ProtocolError> {
         with_reconnect(
@@ -1536,7 +1563,7 @@ impl GRPCStorage {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Storage for GRPCStorage {
     async fn session_start(
         &self,
@@ -1749,7 +1776,7 @@ impl GRPCRevision {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Revision for GRPCRevision {
     async fn branch_create(
         &self,
@@ -1972,7 +1999,7 @@ impl GRPCRepository {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Repository for GRPCRepository {
     #[allow(clippy::too_many_arguments)]
     async fn create(
@@ -2249,7 +2276,7 @@ impl GRPCLock {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Lock for GRPCLock {
     async fn lock(
         &self,
@@ -2320,7 +2347,7 @@ impl GRPCEnvironment {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Environment for GRPCEnvironment {
     async fn get(&self) -> Result<EnvironmentConfig, ProtocolError> {
         with_reconnect(

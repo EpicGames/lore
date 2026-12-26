@@ -6,7 +6,6 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
@@ -189,7 +188,7 @@ impl Verify {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Message for Verify {
     /// With the local store alone known, nothing beyond it is healed; the services call
     /// [`Verify::handle_with`] with the store beyond it.

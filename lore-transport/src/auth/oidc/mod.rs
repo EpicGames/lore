@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use lore_base::error::Disconnected;
 use lore_base::lore_spawn_net;
 use lore_base::lore_warn;
@@ -303,7 +302,7 @@ impl From<discovery::DiscoveryError> for ProtocolError {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Authentication for OidcAuthentication {
     async fn start_auth_session(
         &self,

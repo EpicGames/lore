@@ -126,7 +126,7 @@ pub async fn unlock_handler(
     .await
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl ForwardedLockService for LoreForwardedLockService {
     async fn query(
         &self,

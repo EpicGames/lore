@@ -7,7 +7,6 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use lore_base::error::NotSupported;
 use lore_base::types::RepositoryId;
 use lore_proto::auth::ExchangeExternalTokenForUserTokenRequest;
@@ -242,7 +241,7 @@ pub(super) fn authorized<T>(message: T, bearer: &MetadataValue<Ascii>) -> tonic:
 #[derive(Default)]
 pub struct UcsAuthentication;
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Authentication for UcsAuthentication {
     async fn start_auth_session(
         &self,
@@ -432,7 +431,7 @@ impl Authentication for UcsAuthentication {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl UserService for UcsAuthentication {
     async fn get_user_info(
         &self,

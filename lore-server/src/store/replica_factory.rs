@@ -7,7 +7,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use http::Uri;
 use lore_base::lore_spawn_net;
 use lore_proto::rpc::replication_service_client::ReplicationServiceClient;
@@ -300,7 +299,7 @@ impl ReplicationStoreTargetFactory {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl ReplicaFactory for ReplicationStoreTargetFactory {
     async fn make_replica_target(
         &self,

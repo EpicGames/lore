@@ -114,7 +114,7 @@ impl LoreAdminService {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl AdminService for LoreAdminService {
     #[instrument(name = "AdminService::ServerInfo", skip_all)]
     async fn server_info(

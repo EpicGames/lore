@@ -96,7 +96,7 @@ impl NoAuthentication {
     }
 }
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl Authentication for NoAuthentication {
     async fn start_auth_session(
         &self,

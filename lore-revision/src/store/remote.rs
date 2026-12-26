@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
 use lore_base::types::HealResult;
@@ -268,7 +267,7 @@ fn missing_on_remote(address: Address, err: ProtocolError, context: &str) -> Sto
     StoreError::AddressNotFound(AddressNotFound::from(address).chain_err_from(err, context))
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl store::ImmutableStore for RemoteImmutableStore {
     /// Nothing on disk to claim.
     async fn hold_for_command(
@@ -564,7 +563,7 @@ impl RemoteMutableStore {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl store::MutableStore for RemoteMutableStore {
     /// Nothing on disk to claim.
     async fn hold_for_command(

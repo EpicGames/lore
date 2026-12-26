@@ -8,7 +8,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use bytes::BytesMut;
 use dashmap::DashMap;
@@ -208,7 +207,7 @@ impl SwfsFilesystem {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl FilesystemProvider for SwfsFilesystem {
     /// The mount serves the revision the instance stores, so an operation is handed a revision
     /// to hold, not each of its files ([`SwfsOperation::hold_state`]).

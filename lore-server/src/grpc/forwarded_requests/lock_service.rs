@@ -49,7 +49,7 @@ impl GrpcForwardedLockServiceClient {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl ForwardedLockServiceClient for GrpcForwardedLockServiceClient {
     async fn query(
         &mut self,

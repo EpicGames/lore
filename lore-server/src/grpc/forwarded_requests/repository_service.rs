@@ -34,7 +34,7 @@ impl GrpcForwardedRepositoryServiceClient {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl ForwardedRepositoryServiceClient for GrpcForwardedRepositoryServiceClient {
     async fn repository_create(
         &mut self,

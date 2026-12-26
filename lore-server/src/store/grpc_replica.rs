@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
 use lore_base::error::SlowDown;
@@ -82,7 +81,7 @@ trait StreamImplementation {
 
 struct PutStreamImplementation;
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl StreamImplementation for PutStreamImplementation {
     type InputType = PutRequestPayload;
     type ResponseType = PutResponse;
@@ -541,7 +540,7 @@ impl GrpcReplica {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl ImmutableStore for GrpcReplica {
     /// Nothing on disk to claim.
     async fn hold_for_command(

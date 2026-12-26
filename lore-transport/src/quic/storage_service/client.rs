@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use async_trait::async_trait;
 use bytes::BufMut;
 use bytes::Bytes;
 use bytes::BytesMut;
@@ -411,7 +410,7 @@ impl ServiceClient for StorageClient {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Storage for StorageClient {
     async fn session_start(
         &self,

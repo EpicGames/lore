@@ -13,7 +13,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use lore_revision::cluster::peer::PeerInfo;
 use lore_revision::cluster::topology::RefreshLoopError;
 use lore_revision::cluster::topology::Topology;
@@ -90,7 +89,7 @@ fn rotated_peer(peer: &PeerInfo) -> PeerInfo {
     new_peer
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Topology for RotatingIdFixedTopology {
     fn supports_refresh_loop(&self) -> bool {
         true

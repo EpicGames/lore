@@ -168,7 +168,7 @@ impl LoreRevisionV1Service {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl RevisionService for LoreRevisionV1Service {
     async fn branch_create(
         &self,

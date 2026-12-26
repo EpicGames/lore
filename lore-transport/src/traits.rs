@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -36,17 +38,28 @@ pub trait Protocol: Send + Sync {
     ) -> Result<Arc<dyn Storage>, ProtocolError>;
 
     /// Connect to remote revision service, over gRPC as every protocol reaches it.
-    #[allow(clippy::too_many_arguments)]
-    async fn revision(
-        &self,
+    ///
+    /// In the form `#[async_trait]` gives it, returning the box `grpc::revision_boxed` makes, in a
+    /// function with no where-clauses, where its future is proved `Send`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn revision<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
+        &'life0 self,
         connection: Weak<Connection>,
-        remote_url: &str,
-        auth_endpoint: &AuthEndpoint,
-        identity: &str,
+        remote_url: &'life1 str,
+        auth_endpoint: &'life2 AuthEndpoint,
+        identity: &'life3 str,
         repository: RepositoryId,
-        credentials: &Arc<SuppliedCredentials>,
-    ) -> Result<Arc<dyn Revision>, ProtocolError> {
-        crate::grpc::revision(
+        credentials: &'life4 Arc<SuppliedCredentials>,
+    ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn Revision>, ProtocolError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        'life4: 'async_trait,
+        Self: 'async_trait,
+    {
+        crate::grpc::revision_boxed(
             connection,
             remote_url,
             auth_endpoint,
@@ -54,7 +67,6 @@ pub trait Protocol: Send + Sync {
             repository,
             credentials,
         )
-        .await
     }
 
     /// Connect to remote repository service, over gRPC as every protocol reaches it.
@@ -114,12 +126,23 @@ pub trait Protocol: Send + Sync {
     }
 
     /// Connect to remote environment service, over gRPC as every protocol reaches it.
-    async fn environment(
-        &self,
+    ///
+    /// In the form `#[async_trait]` gives it, returning the box `grpc::environment_boxed` makes, in
+    /// a function with no where-clauses, where its future is proved `Send`.
+    #[allow(clippy::type_complexity)]
+    fn environment<'life0, 'life1, 'async_trait>(
+        &'life0 self,
         connection: Weak<Connection>,
-        remote_url: &str,
-    ) -> Result<Arc<dyn Environment>, ProtocolError> {
-        crate::grpc::environment(connection, remote_url).await
+        remote_url: &'life1 str,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<Arc<dyn Environment>, ProtocolError>> + Send + 'async_trait>,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        crate::grpc::environment_boxed(connection, remote_url)
     }
 }
 

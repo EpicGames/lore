@@ -68,7 +68,7 @@ impl LoreForwardedRepositoryV1Service {
     }
 }
 
-#[tonic::async_trait]
+#[lore_macro::async_trait_impl]
 impl ForwardedRepositoryService for LoreForwardedRepositoryV1Service {
     async fn repository_create(
         &self,

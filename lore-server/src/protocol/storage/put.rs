@@ -5,7 +5,6 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
@@ -323,7 +322,7 @@ pub async fn handle_put(
         .await
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Message for Put {
     #[tracing::instrument(name = "Put::handle", skip_all)]
     async fn handle(

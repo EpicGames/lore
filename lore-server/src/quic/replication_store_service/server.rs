@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use enum_dispatch::enum_dispatch;
 use lore_storage::ImmutableStore;
@@ -72,7 +71,7 @@ pub struct ClientIdentifyHandler {
     pub message: ClientIdentify,
 }
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl RequestHandler for ClientIdentifyHandler {
     fn span(&self) -> Span {
         tracing::Span::none()
@@ -131,7 +130,7 @@ impl ReplicationStoreService {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl QuicService for ReplicationStoreService {
     type ParsedRequestType = ParsedReplicationStoreRequest;
     // MessageParseError is a convenient type that encapsulates most of the kind of errors

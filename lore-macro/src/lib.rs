@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod async_trait_impl;
 mod erased_in_debug;
 mod lore_args;
 mod lore_command;
@@ -66,6 +67,40 @@ pub fn wire_schema(input: TokenStream) -> TokenStream {
     let ast = parse_macro_input!(input as DeriveInput);
 
     wire_schema::get_wire_schema_impl(&ast)
+}
+
+/// Implements a trait declared with `#[async_trait]`, in place of `#[async_trait]` on the impl.
+///
+/// Each `async fn` gives the trait method the signature `#[async_trait]` gives it, and that method
+/// returns the box of an inherent `fn` with one lifetime and no where-clauses, which holds the body
+/// as `#[async_trait]` writes it: `Box::pin(async move { .. })`, each argument not passed by
+/// reference moved into a local, and a `self` taken by value captured whether the body uses it or
+/// not. The future is proved `Send` there. With `#[async_trait]` the proof is made under the trait
+/// method's where-clauses, which keep the compiler from reusing what it proved for other functions,
+/// so each method proves its whole future again. A call allocates one box, and its future holds at
+/// most what it holds with `#[async_trait]`. The method's `cfg` and lint levels (`allow`, `warn`,
+/// `deny`, `forbid`, and a `cfg_attr` of them) go on both functions, `instrument`, which must name
+/// its span, and `expect` on the inherent one, and the others on the trait method, where
+/// `#[async_trait]` leaves them. The impl's `cfg` and lint levels go on the inherent impl too.
+///
+/// The impl is for a type of the crate it's in, which an inherent impl needs, takes no generic
+/// parameters, elides no lifetime in its header and takes no where-clauses. A method isn't `unsafe`, takes no generic parameters and no `impl Trait`
+/// argument, returns no `impl Trait`, returns no type that elides a lifetime when an argument besides the receiver elides
+/// one, its arguments' lifetimes are elided, each argument has no attribute and an identifier or
+/// `_` as its pattern, and a `cfg_attr` on a method applies only lint levels. Every elided lifetime
+/// of a method becomes the inherent function's one lifetime, so an argument whose type holds an
+/// elided lifetime under an invariant one, such as `&mut Vec<&str>`, doesn't compile. Of two impls
+/// on one type whose trait paths, as written, differ only in their generic arguments, one keeps
+/// `#[async_trait]`, as the inherent functions' names would collide. A `Self::Name` in a method
+/// becomes `<Self as Trait>::Name` for the impl's trait, but not inside the arguments of a macro
+/// call, which the macro can't read. So a method names an associated type that a supertrait
+/// declares as `<Self as Supertrait>::Name`, and one in a macro call's arguments as
+/// `<Self as Trait>::Name`, or the impl keeps `#[async_trait]`.
+#[proc_macro_attribute]
+pub fn async_trait_impl(args: TokenStream, item: TokenStream) -> TokenStream {
+    async_trait_impl::async_trait_impl(args.into(), item.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 #[proc_macro_attribute]

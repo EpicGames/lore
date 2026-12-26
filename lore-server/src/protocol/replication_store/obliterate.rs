@@ -111,7 +111,7 @@ pub struct ObliterateHandler {
     pub request: Obliterate,
 }
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl RequestHandler for ObliterateHandler {
     fn span(&self) -> Span {
         info_span!("obliterate",

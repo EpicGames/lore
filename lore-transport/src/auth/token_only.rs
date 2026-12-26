@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use async_trait::async_trait;
 use lore_base::types::RepositoryId;
 use lore_credential::JWTUserInfo;
 use lore_credential::insecure_decode_token;
@@ -32,7 +31,7 @@ fn bearer_display_name(bearer: &JWTUserInfo) -> String {
         .unwrap_or_else(|| bearer.user_id.clone())
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl UserService for TokenOnlyUserService {
     async fn get_user_info(
         &self,

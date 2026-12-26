@@ -2659,7 +2659,7 @@ impl State {
         repository: Arc<RepositoryContext>,
         token: &'a RepositoryWriteToken,
         keep: impl FnOnce(SerializedBlocks) + Send + 'a,
-    ) -> impl Future<Output = Result<Hash, StateError>> + Send + 'a {
+    ) -> impl Future<Output = Result<Hash, StateError>> + 'a {
         self.serialize_agreeing(
             repository,
             token,
@@ -7103,7 +7103,7 @@ impl State {
         repository: Arc<RepositoryContext>,
         token: &'a RepositoryWriteToken,
         keep: impl FnOnce(SerializedBlocks) + Send + 'a,
-    ) -> impl Future<Output = Result<Hash, StateError>> + Send + 'a {
+    ) -> impl Future<Output = Result<Hash, StateError>> + 'a {
         self.reset_merge_conflict_flags();
         self.clear_link_merge_state();
 

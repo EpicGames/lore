@@ -84,7 +84,7 @@ impl QuicClientFactory {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl ClientFactory for QuicClientFactory {
     type Output = ReplicationStoreClient;
 
