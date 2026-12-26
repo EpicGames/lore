@@ -227,25 +227,40 @@ pub mod test_util {
     }
 
     /// Whether the system backs with transparent huge pages only the memory advised for them (mode
-    /// "madvise") in this process, the mode in which rpmalloc's small page spans use them exactly
+    /// "madvise") in this process, the mode in which rpmalloc's small page spans use them only
     /// when `enable_thp` is set. Reads the modes rpmalloc reads at its initialization, and answers
     /// `false` where it can't read them.
     pub fn transparent_huge_pages_madvise_mode() -> bool {
-        const THP: &str = "/sys/kernel/mm/transparent_hugepage";
-        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
         if unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) } > 0 {
             return false;
         }
-        let huge_page_kib = read(&format!("{THP}/hpage_pmd_size"))
-            .trim()
-            .parse::<usize>()
-            .unwrap_or(2 * 1024 * 1024)
-            / 1024;
-        let size_mode = read(&format!("{THP}/hugepages-{huge_page_kib}kB/enabled"));
+        let huge_page_kib = transparent_huge_page_kib();
+        let size_mode = read_thp(&format!("hugepages-{huge_page_kib}kB/enabled"));
         if !size_mode.is_empty() && !size_mode.contains("[inherit]") {
             return size_mode.contains("[madvise]");
         }
-        read(&format!("{THP}/enabled")).contains("[madvise]")
+        read_thp("enabled").contains("[madvise]")
+    }
+
+    /// Whether a transparent huge page is smaller than rpmalloc's 256 MiB span, which rpmalloc's
+    /// small page spans need to use them, and the 512 MiB huge pages of 64 KiB base pages are not.
+    /// Reads the size rpmalloc reads at its initialization, taken as 2 MiB where it can't be read.
+    pub fn transparent_huge_page_fits_rpmalloc_span() -> bool {
+        const SPAN_KIB: usize = 256 * 1024;
+        transparent_huge_page_kib() < SPAN_KIB
+    }
+
+    fn transparent_huge_page_kib() -> usize {
+        read_thp("hpage_pmd_size")
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(2 * 1024 * 1024)
+            / 1024
+    }
+
+    fn read_thp(name: &str) -> String {
+        std::fs::read_to_string(format!("/sys/kernel/mm/transparent_hugepage/{name}"))
+            .unwrap_or_default()
     }
 }
 
