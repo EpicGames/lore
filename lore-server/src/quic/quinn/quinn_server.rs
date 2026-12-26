@@ -313,18 +313,17 @@ fn run_loop(endpoints: &[quinn::Endpoint], settings: QuinnConfig) -> anyhow::Res
         // the `TaskMonitor` so we need to use a scoped import.
         use tracing::instrument::Instrument;
         let monitor = monitor.clone();
-        lore_spawn_core!(
-            LORE_CONTEXT.scope(
-                execution_context(),
-                async move {
-                    for task_metrics in monitor.intervals() {
-                        otel_bridge.record(task_metrics);
-                        tokio::time::sleep(metrics_interval).await;
-                    }
+        lore_spawn_core!(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution_context(),
+            async move {
+                for task_metrics in monitor.intervals() {
+                    otel_bridge.record(task_metrics);
+                    tokio::time::sleep(metrics_interval).await;
                 }
-                .in_current_span(),
-            )
-        );
+            }
+            .in_current_span(),
+        ));
     }
 
     info!(
@@ -361,40 +360,38 @@ fn spawn_listener(
     // the `TaskMonitor` so we need to use a scoped import.
     use tracing::instrument::Instrument;
 
-    lore_spawn_net!(
-        LORE_CONTEXT.scope(
-            execution_context(),
-            async move {
-                debug!(socket, listener, "Waiting to accept connections");
-                while let Some(connection) = endpoint.accept().await {
-                    debug!(socket, listener, "Received a connection: {connection:?}");
+    lore_spawn_net!(lore_base::task_local::scope(
+        &LORE_CONTEXT,
+        execution_context(),
+        async move {
+            debug!(socket, listener, "Waiting to accept connections");
+            while let Some(connection) = endpoint.accept().await {
+                debug!(socket, listener, "Received a connection: {connection:?}");
 
-                    let monitor = monitor.clone();
-                    let stream_handler_factory = stream_handler_factory.clone();
+                let monitor = monitor.clone();
+                let stream_handler_factory = stream_handler_factory.clone();
 
-                    lore_spawn_net!(
-                        LORE_CONTEXT.scope(
-                            execution_context(),
-                            async move {
-                                if let Err(error) = handle_conn(
-                                    connection,
-                                    monitor,
-                                    metrics_interval,
-                                    stream_handler_factory,
-                                )
-                                .await
-                                {
-                                    warn!("Error handling connection: {error}");
-                                }
-                            }
-                            .in_current_span(),
+                lore_spawn_net!(lore_base::task_local::scope(
+                    &LORE_CONTEXT,
+                    execution_context(),
+                    async move {
+                        if let Err(error) = handle_conn(
+                            connection,
+                            monitor,
+                            metrics_interval,
+                            stream_handler_factory,
                         )
-                    );
-                }
+                        .await
+                        {
+                            warn!("Error handling connection: {error}");
+                        }
+                    }
+                    .in_current_span(),
+                ));
             }
-            .in_current_span(),
-        )
-    );
+        }
+        .in_current_span(),
+    ));
 }
 
 fn get_protocol(connection: &quinn::Connection) -> Result<String, anyhow::Error> {
@@ -516,7 +513,11 @@ async fn handle_conn(
 
         // Transport read only: `handle_stream` lifts the request off the wire and
         // hands processing to core from inside the stream handler.
-        lore_spawn_net!(monitor.instrument(LORE_CONTEXT.scope(execution.clone(), handle_future)));
+        lore_spawn_net!(monitor.instrument(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution.clone(),
+            handle_future
+        )));
     }
 }
 

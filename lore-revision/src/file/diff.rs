@@ -247,6 +247,26 @@ pub async fn diff(
     }
 }
 
+/// [`diff`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn diff_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    source_revision: Option<String>,
+    target_revision: Option<String>,
+    paths: Vec<RelativePath>,
+    diff3: bool,
+    options: DiffOptions,
+) -> impl Future<Output = Result<(), DiffError>> + Send + 'static {
+    diff(
+        repository,
+        source_revision,
+        target_revision,
+        paths,
+        diff3,
+        options,
+    )
+}
+
 /// Refuses a diff against the working tree from a context holding no path to one.
 ///
 /// The target side of such a diff is read from the tree. A context without a path -- a server or

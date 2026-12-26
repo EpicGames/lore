@@ -45,51 +45,48 @@ pub async fn handler(
         repository_id,
         no_link_traversal(),
     ));
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let state = State::deserialize(repository.clone(), revision_id)
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let state = State::deserialize(repository.clone(), revision_id)
+            .await
+            .filter_slow_down()?
+            .map_err(|_err| Status::invalid_argument("Invalid revision state"))?;
+
+        let metadata = Metadata::deserialize(repository.clone(), state.metadata_hash())
+            .await
+            .filter_slow_down()?
+            .map_err(|_err| Status::invalid_argument("Invalid revision metadata"))?;
+
+        let parent_self_revision_number = if !state.parent_self().is_zero() {
+            let parent_state = State::deserialize(repository.clone(), state.parent_self())
                 .await
                 .filter_slow_down()?
-                .map_err(|_err| Status::invalid_argument("Invalid revision state"))?;
+                .map_err(|_err| Status::invalid_argument("Invalid parent revision state"))?;
+            Some(parent_state.revision_number())
+        } else {
+            None
+        };
 
-            let metadata = Metadata::deserialize(repository.clone(), state.metadata_hash())
+        let parent_other_revision_number = if !state.parent_other().is_zero() {
+            let parent_state = State::deserialize(repository.clone(), state.parent_other())
                 .await
                 .filter_slow_down()?
-                .map_err(|_err| Status::invalid_argument("Invalid revision metadata"))?;
+                .map_err(|_err| Status::invalid_argument("Invalid parent other revision state"))?;
+            Some(parent_state.revision_number())
+        } else {
+            None
+        };
 
-            let parent_self_revision_number = if !state.parent_self().is_zero() {
-                let parent_state = State::deserialize(repository.clone(), state.parent_self())
-                    .await
-                    .filter_slow_down()?
-                    .map_err(|_err| Status::invalid_argument("Invalid parent revision state"))?;
-                Some(parent_state.revision_number())
-            } else {
-                None
-            };
-
-            let parent_other_revision_number = if !state.parent_other().is_zero() {
-                let parent_state = State::deserialize(repository.clone(), state.parent_other())
-                    .await
-                    .filter_slow_down()?
-                    .map_err(|_err| {
-                        Status::invalid_argument("Invalid parent other revision state")
-                    })?;
-                Some(parent_state.revision_number())
-            } else {
-                None
-            };
-
-            Ok(Response::new(RevisionDescribeResponse {
-                revision: Some(lore_proto::Revision::from(&RevisionListItem {
-                    revision: revision_id,
-                    revision_number: state.revision_number(),
-                    parent_self: state.parent_self(),
-                    parent_other: state.parent_other(),
-                    parent_self_revision_number,
-                    parent_other_revision_number,
-                    metadata,
-                })),
-            }))
-        })
-        .await
+        Ok(Response::new(RevisionDescribeResponse {
+            revision: Some(lore_proto::Revision::from(&RevisionListItem {
+                revision: revision_id,
+                revision_number: state.revision_number(),
+                parent_self: state.parent_self(),
+                parent_other: state.parent_other(),
+                parent_self_revision_number,
+                parent_other_revision_number,
+                metadata,
+            })),
+        }))
+    })
+    .await
 }

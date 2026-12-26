@@ -134,52 +134,51 @@ pub async fn repository_get_implementation(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let token = get_verified_token(&extensions);
-            let (id, metadata, metadata_hash) = match query {
-                Query::Id(id) => {
-                    let id: RepositoryId = Context::from(id).into();
-                    debug!(%id, "Get repository by id");
-                    let (metadata, metadata_hash) = repository_load_id(
-                        repository.clone(),
-                        id,
-                        Some(authorizer.as_ref()),
-                        token.as_ref(),
-                    )
-                    .await
-                    .filter_slow_down()?
-                    .map_err(|err| {
-                        lookup_error_status(&err, || {
-                            Status::not_found(format!("Repository {id} not found"))
-                        })
-                    })?;
-                    (id, metadata, metadata_hash)
-                }
-                Query::Name(name) => {
-                    debug!(name, "Get repository by name");
-                    let (id, metadata, metadata_hash) = repository_load_name(
-                        repository.clone(),
-                        name.as_str(),
-                        Some(authorizer.as_ref()),
-                        token.as_ref(),
-                    )
-                    .await
-                    .filter_slow_down()?
-                    .map_err(|err| {
-                        lookup_error_status(&err, || {
-                            Status::not_found(format!("Repository {name} not found"))
-                        })
-                    })?;
-                    (id, metadata, metadata_hash)
-                }
-            };
-            debug!(%id, "Repository get response");
-            Ok(Response::new(RepositoryGetResponse {
-                repository: Some(build_repository(id, &metadata, metadata_hash)),
-            }))
-        })
-        .await
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let token = get_verified_token(&extensions);
+        let (id, metadata, metadata_hash) = match query {
+            Query::Id(id) => {
+                let id: RepositoryId = Context::from(id).into();
+                debug!(%id, "Get repository by id");
+                let (metadata, metadata_hash) = repository_load_id(
+                    repository.clone(),
+                    id,
+                    Some(authorizer.as_ref()),
+                    token.as_ref(),
+                )
+                .await
+                .filter_slow_down()?
+                .map_err(|err| {
+                    lookup_error_status(&err, || {
+                        Status::not_found(format!("Repository {id} not found"))
+                    })
+                })?;
+                (id, metadata, metadata_hash)
+            }
+            Query::Name(name) => {
+                debug!(name, "Get repository by name");
+                let (id, metadata, metadata_hash) = repository_load_name(
+                    repository.clone(),
+                    name.as_str(),
+                    Some(authorizer.as_ref()),
+                    token.as_ref(),
+                )
+                .await
+                .filter_slow_down()?
+                .map_err(|err| {
+                    lookup_error_status(&err, || {
+                        Status::not_found(format!("Repository {name} not found"))
+                    })
+                })?;
+                (id, metadata, metadata_hash)
+            }
+        };
+        debug!(%id, "Repository get response");
+        Ok(Response::new(RepositoryGetResponse {
+            repository: Some(build_repository(id, &metadata, metadata_hash)),
+        }))
+    })
+    .await
 }
 
 /// Resolve a repository by id, returning its metadata blob plus the

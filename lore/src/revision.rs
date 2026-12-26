@@ -515,7 +515,7 @@ fn metadata_list_local(
             } else {
                 None
             };
-            metadata::list::list_revision(repository, revision)
+            metadata::list::list_revision_stacked_in_debug(repository, revision)
         },
     )
 }

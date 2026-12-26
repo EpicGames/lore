@@ -470,16 +470,12 @@ impl QuicService for StorageServiceV4 {
                         .await
                     }
                     crate::quic::storage_service::ParsedStorageRequest::Query(query) => {
-                        LORE_CONTEXT
-                            .scope(
-                                setup_execution(module_path!(), correlation_id, user_id),
-                                handle_query(
-                                    &query.address,
-                                    repository,
-                                    self.immutable_store.clone(),
-                                ),
-                            )
-                            .await
+                        lore_base::task_local::scope(
+                            &LORE_CONTEXT,
+                            setup_execution(module_path!(), correlation_id, user_id),
+                            handle_query(&query.address, repository, self.immutable_store.clone()),
+                        )
+                        .await
                     }
                     crate::quic::storage_service::ParsedStorageRequest::Verify(verify) => {
                         handle_verify(

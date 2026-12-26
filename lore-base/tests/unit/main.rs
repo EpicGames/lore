@@ -18,6 +18,7 @@ mod own_process;
 mod retry;
 mod runtime;
 mod stack_future;
+mod task_local;
 mod test_util;
 mod text;
 /// Shared with the runtime tests in `tests/standalone/`.

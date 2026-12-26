@@ -6271,6 +6271,14 @@ pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryErro
     .forward_any::<RepositoryError>("collecting garbage in the repository's store")
 }
 
+/// [`gc`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn gc_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<(), RepositoryError>> + Send + 'static {
+    gc(repository)
+}
+
 /// The repository named `name`, or whose id `name` is, on the remote at `remote_url`, as
 /// `identity`. The waits for the connect and for the remote's repository service give way to a
 /// cancel of the call, with `Cancelled`; the connect runs on as the library's work, and a later call

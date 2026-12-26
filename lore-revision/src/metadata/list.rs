@@ -42,6 +42,15 @@ pub async fn list_revision(
     Ok(())
 }
 
+/// [`list_revision`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn list_revision_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    revision: Option<String>,
+) -> impl Future<Output = Result<(), MetadataErrors>> + Send + 'static {
+    list_revision(repository, revision)
+}
+
 pub async fn list_file(
     repository: Arc<RepositoryContext>,
     revision: Option<String>,
@@ -76,4 +85,14 @@ pub async fn list_file(
     }
 
     Ok(())
+}
+
+/// [`list_file`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn list_file_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    revision: Option<String>,
+    path: String,
+) -> impl Future<Output = Result<(), MetadataErrors>> + Send + 'static {
+    list_file(repository, revision, path)
 }

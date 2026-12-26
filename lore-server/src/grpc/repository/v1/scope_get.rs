@@ -60,24 +60,23 @@ pub async fn handler(
     let (repository, execution) =
         scope_context(&caller, immutable_store, mutable_store, module_path!());
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let scope = match query {
-                Query::Id(id) => {
-                    let id = requested_scope_id(&id)?;
-                    scope::get(repository.clone(), id)
-                        .await
-                        .map_err(scope_status)?
-                        .ok_or_else(|| Status::not_found(format!("Scope {id} not found")))?
-                }
-                Query::Name(name) => scope::get_by_name(repository.clone(), &name)
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let scope = match query {
+            Query::Id(id) => {
+                let id = requested_scope_id(&id)?;
+                scope::get(repository.clone(), id)
                     .await
                     .map_err(scope_status)?
-                    .ok_or_else(|| Status::not_found(format!("Scope {name} not found")))?,
-            };
-            respond(scope, causal_lock_store, repository.id).await
-        })
-        .await
+                    .ok_or_else(|| Status::not_found(format!("Scope {id} not found")))?
+            }
+            Query::Name(name) => scope::get_by_name(repository.clone(), &name)
+                .await
+                .map_err(scope_status)?
+                .ok_or_else(|| Status::not_found(format!("Scope {name} not found")))?,
+        };
+        respond(scope, causal_lock_store, repository.id).await
+    })
+    .await
 }
 
 /// The response to a get of `scope` of `repository`, with the live latest count

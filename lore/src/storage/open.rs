@@ -235,20 +235,19 @@ async fn open_local_without_waiting(
     callback: LoreEventCallback,
 ) -> i32 {
     let execution = setup_execution(globals, callback);
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&open, &args);
-            let time_start = Instant::now();
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        log_command_info(&open, &args);
+        let time_start = Instant::now();
 
-            let detail = open_without_waiting(|| prepare_stores(args))
-                .await
-                .err()
-                .unwrap_or_default();
+        let detail = open_without_waiting(|| prepare_stores(args))
+            .await
+            .err()
+            .unwrap_or_default();
 
-            log_command_done(&open, time_start);
-            execution_context().dispatcher.complete(detail).await
-        })
-        .await
+        log_command_done(&open, time_start);
+        execution_context().dispatcher.complete(detail).await
+    })
+    .await
 }
 
 /// Opens the stores `args` names and registers a handle on them, delivering it in

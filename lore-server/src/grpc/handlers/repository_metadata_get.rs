@@ -47,28 +47,27 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            authorizer
-                .check_repository_access(
-                    get_verified_token(&extensions).as_ref(),
-                    repository_id.into(),
-                    Action::Read,
-                )
-                .await
-                .map_err(flatten_denial)?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        authorizer
+            .check_repository_access(
+                get_verified_token(&extensions).as_ref(),
+                repository_id.into(),
+                Action::Read,
+            )
+            .await
+            .map_err(flatten_denial)?;
 
-            let metadata_hash = repository::metadata_hash(repository)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn!(%err, "Failed to load repository metadata hash");
-                    Status::not_found(err.to_string())
-                })?;
+        let metadata_hash = repository::metadata_hash(repository)
+            .await
+            .filter_slow_down()?
+            .map_err(|err| {
+                warn!(%err, "Failed to load repository metadata hash");
+                Status::not_found(err.to_string())
+            })?;
 
-            Ok(Response::new(RepositoryMetadataGetResponse {
-                metadata_hash: metadata_hash.into(),
-            }))
-        })
-        .await
+        Ok(Response::new(RepositoryMetadataGetResponse {
+            metadata_hash: metadata_hash.into(),
+        }))
+    })
+    .await
 }

@@ -20,7 +20,7 @@ use lore_revision::global::external_dir::check::measure_root;
 use lore_revision::global::external_dir::check::refuse_linked_root;
 use lore_revision::global::external_dir::check::require_copy_space;
 use lore_revision::global::external_dir::moving::Moved;
-use lore_revision::global::external_dir::moving::move_root;
+use lore_revision::global::external_dir::moving::move_root_stacked_in_debug;
 use lore_revision::global::external_dir::record::MoveKind;
 use lore_revision::global::external_dir::record::MoveRecord;
 use lore_revision::global::external_dir::recovery::require_owned;
@@ -32,8 +32,8 @@ use lore_revision::global::external_dir::resolve::resolve_in;
 use lore_revision::global::external_dir::resolve::root_available;
 use lore_revision::global::external_dir::resolve::root_path;
 use lore_revision::global::external_dir::setting::Setting;
-use lore_revision::global::external_dir::takeover::abandon;
-use lore_revision::global::external_dir::takeover::adopt;
+use lore_revision::global::external_dir::takeover::abandon_stacked_in_debug;
+use lore_revision::global::external_dir::takeover::adopt_stacked_in_debug;
 use lore_revision::global::get_global_data_dir;
 use lore_revision::instance::InstanceId;
 use lore_revision::lore_info;
@@ -98,7 +98,7 @@ pub(crate) async fn set_external_directory(
     dry_run: bool,
     force: bool,
     working_directory: Option<PathBuf>,
-    termination: impl Future<Output = ()>,
+    termination: impl Future<Output = ()> + Send,
 ) -> Result<(), SetExternalDirectoryError> {
     if service_runs_in_this_process() {
         return Err(service_of_this_program().into());
@@ -165,7 +165,7 @@ pub(crate) async fn set_external_directory(
     let stopped = stop_for_move(&global, &target, found, force, WAIT_BOUND, &mut termination)
         .await
         .forward::<SetExternalDirectoryError>("stopping the Lore service for the move")?;
-    let on_held = |store: &Path| {
+    let mut on_held = |store: &Path| {
         lore_info!(
             "Waiting for the shared store {} to be free, which a program holds open",
             store.display()
@@ -177,19 +177,35 @@ pub(crate) async fn set_external_directory(
             std::pin::pin!(termination_or_cancel(&mut termination, &mut cancel).fuse());
         match form {
             Form::Move => {
-                move_root(
+                move_root_stacked_in_debug(
                     &global,
                     &target,
                     stopped.access(),
-                    &mut stopping,
-                    on_held,
+                    stopping.as_mut(),
+                    &mut on_held,
                     on_copying,
                 )
                 .await
             }
-            Form::Adopt => adopt(&global, &target, stopped.access(), &mut stopping, on_held).await,
+            Form::Adopt => {
+                adopt_stacked_in_debug(
+                    &global,
+                    &target,
+                    stopped.access(),
+                    stopping.as_mut(),
+                    &mut on_held,
+                )
+                .await
+            }
             Form::Abandon => {
-                abandon(&global, &target, stopped.access(), &mut stopping, on_held).await
+                abandon_stacked_in_debug(
+                    &global,
+                    &target,
+                    stopped.access(),
+                    stopping.as_mut(),
+                    &mut on_held,
+                )
+                .await
             }
         }
     };

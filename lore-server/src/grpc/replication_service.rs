@@ -93,35 +93,38 @@ impl ReplicationService for LoreReplicationService {
             Arc::new(self.latency_histogram_ms(METRICS_STREAMING_MESSAGE_HANDLER_LATENCY));
 
         // Spawn task to read from client
-        lore_spawn!(
-            LORE_CONTEXT.scope(
-                execution,
-                async move {
-                    let task_limiter = Arc::new(Semaphore::new(message_limit));
-                    // Ends once nobody reads the answers. An item already started finishes, so no
-                    // store operation is cut off part way.
-                    let mut stream = pin!(until_request_cancelled(stream));
-                    while let Some(req) = stream.next().await {
-                        if let Err(e) = req {
-                            debug!(error = ?e, "Error reading message from stream");
+        lore_spawn!(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution,
+            async move {
+                let task_limiter = Arc::new(Semaphore::new(message_limit));
+                // Ends once nobody reads the answers. An item already started finishes, so no
+                // store operation is cut off part way.
+                let mut stream = pin!(until_request_cancelled(stream));
+                while let Some(req) = stream.next().await {
+                    if let Err(e) = req {
+                        debug!(error = ?e, "Error reading message from stream");
+                        break;
+                    }
+
+                    let immutable_store = immutable_store.clone();
+
+                    let tx = tx.clone();
+
+                    let histogram = histogram.clone();
+                    let start = Instant::now();
+
+                    let permit = match Arc::clone(&task_limiter).acquire_owned().await {
+                        Ok(p) => p,
+                        Err(error) => {
+                            debug!(?error, "Error getting permit");
                             break;
                         }
-
-                        let immutable_store = immutable_store.clone();
-
-                        let tx = tx.clone();
-
-                        let histogram = histogram.clone();
-                        let start = Instant::now();
-
-                        let permit = match Arc::clone(&task_limiter).acquire_owned().await {
-                            Ok(p) => p,
-                            Err(error) => {
-                                debug!(?error, "Error getting permit");
-                                break;
-                            }
-                        };
-                        lore_spawn!(LORE_CONTEXT.scope(execution_context(), async move {
+                    };
+                    lore_spawn!(lore_base::task_local::scope(
+                        &LORE_CONTEXT,
+                        execution_context(),
+                        async move {
                             let metric_context = create_operation_context_attribute("put");
 
                             // This is building up a tuple of (repository id, address, fragment, payload)
@@ -189,13 +192,16 @@ impl ReplicationService for LoreReplicationService {
                                 Err(error) => {
                                     warn!(?error, "Error performing put");
                                     Code::Internal
-                                },
+                                }
                             };
                             let elapsed_ms = start.elapsed().as_millis() as f64;
                             histogram.record(
                                 elapsed_ms,
                                 &[
-                                    KeyValue::new(RPC_GRPC_STATUS_CODE, format!("{metrics_code:?}")),
+                                    KeyValue::new(
+                                        RPC_GRPC_STATUS_CODE,
+                                        format!("{metrics_code:?}"),
+                                    ),
                                     metric_context,
                                 ],
                             );
@@ -218,12 +224,13 @@ impl ReplicationService for LoreReplicationService {
 
                             debug!(%address, "Successfully replicated fragment to local store");
                             drop(permit);
-                        }.in_current_span()));
-                    }
+                        }
+                        .in_current_span()
+                    ));
                 }
-                .in_current_span(),
-            ),
-        );
+            }
+            .in_current_span(),
+        ),);
 
         Ok(Response::new(
             Box::pin(ReceiverStream::from(rx)) as Self::PutStream

@@ -136,13 +136,12 @@ impl RequestHandler for GetMetadataHandler {
             REPLICATION_SERVICE_USER_ID.to_string(),
         );
 
-        let result = LORE_CONTEXT
-            .scope(execution, async move {
-                self.immutable_store
-                    .get_metadata(request.header.repository.into(), request.address)
-                    .await
-            })
-            .await?;
+        let result = lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            self.immutable_store
+                .get_metadata(request.header.repository.into(), request.address)
+                .await
+        })
+        .await?;
 
         Ok(serialize_response(result))
     }

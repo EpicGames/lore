@@ -509,6 +509,15 @@ pub async fn prefetch_in_instance(
     run(repository, revision, recording, &options).await
 }
 
+/// [`prefetch_in_instance`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn prefetch_in_instance_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    options: PrefetchOptions,
+) -> impl Future<Output = Result<(), PrefetchError>> + Send + 'static {
+    prefetch_in_instance(repository, options)
+}
+
 /// Fetches what `options` names of a revision of the repository at `repository_url` into the
 /// shared store that cloning that URL uses, or the one below `shared_store_path`, creating the
 /// store where it does not exist, once the remote has resolved the revision. Returns once the
@@ -576,6 +585,17 @@ pub async fn prefetch_by_url(
     );
     repository.set_disable_upload(true);
     run(repository, revision, recording, &options).await
+}
+
+/// [`prefetch_by_url`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn prefetch_by_url_stacked_in_debug<'a>(
+    repository_url: &'a str,
+    identity: &'a str,
+    shared_store_path: Option<String>,
+    options: PrefetchOptions,
+) -> impl Future<Output = Result<(), PrefetchError>> + Send + 'a {
+    prefetch_by_url(repository_url, identity, shared_store_path, options)
 }
 
 /// A context of the repository `id` on `remote` over the given stores, of no instance.

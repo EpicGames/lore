@@ -212,6 +212,16 @@ pub async fn info(
     .await
 }
 
+/// [`info`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn info_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    paths: Vec<RelativePath>,
+    options: InfoOptions,
+) -> impl Future<Output = Result<(), InfoError>> + Send + 'static {
+    info(repository, paths, options)
+}
+
 /// The revision `file info` reports from, and the tree that decides what is tracked and is measured:
 /// `revision` where it names one, both of them; otherwise the current revision, and the staged
 /// tree where something is staged, as [`State::tracks`] decides for status, staging and locks.

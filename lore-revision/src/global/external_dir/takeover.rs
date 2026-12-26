@@ -20,6 +20,8 @@ use super::locks::lock_stores_until;
 use super::locks::store_set;
 use super::moving::MoveError;
 use super::moving::Moved;
+use super::moving::OnHeld;
+use super::moving::Termination;
 use super::moving::blocking;
 use super::moving::path_text;
 use super::moving::refuse_live_mounts;
@@ -110,6 +112,31 @@ pub async fn adopt(
     })
 }
 
+/// [`adopt`] at the argument types of [`adopt_stacked_in_debug`], whose future's size is that of
+/// the future it stores.
+#[cfg(debug_assertions)]
+fn static_adopt(
+    global: &'static Path,
+    target: &'static Path,
+    access: &'static FSLock,
+    termination: Termination<'static>,
+    on_held: OnHeld<'static>,
+) -> impl Future<Output = Result<Moved, MoveError>> {
+    adopt(global, target, access, termination, on_held)
+}
+
+/// [`adopt`] for cross-crate use.
+#[lore_macro::stacked_in_debug(returned_size_of = static_adopt)]
+pub extern "C" fn adopt_stacked_in_debug<'a>(
+    global: &'a Path,
+    target: &'a Path,
+    access: &'a FSLock,
+    termination: Termination<'a>,
+    on_held: OnHeld<'a>,
+) -> impl Future<Output = Result<Moved, MoveError>> + Send + 'a {
+    adopt(global, target, access, termination, on_held)
+}
+
 /// Gives up the unavailable current root of `global` for a new, empty root at `target` with the
 /// next generation, so the old root stays unavailable when it returns, and makes the redirect
 /// match. Refuses while the current root is available, and with no setting. A move that waits for
@@ -182,6 +209,31 @@ pub async fn abandon(
         redirect,
         recovered,
     })
+}
+
+/// [`abandon`] at the argument types of [`abandon_stacked_in_debug`], whose future's size is that
+/// of the future it stores.
+#[cfg(debug_assertions)]
+fn static_abandon(
+    global: &'static Path,
+    target: &'static Path,
+    access: &'static FSLock,
+    termination: Termination<'static>,
+    on_held: OnHeld<'static>,
+) -> impl Future<Output = Result<Moved, MoveError>> {
+    abandon(global, target, access, termination, on_held)
+}
+
+/// [`abandon`] for cross-crate use.
+#[lore_macro::stacked_in_debug(returned_size_of = static_abandon)]
+pub extern "C" fn abandon_stacked_in_debug<'a>(
+    global: &'a Path,
+    target: &'a Path,
+    access: &'a FSLock,
+    termination: Termination<'a>,
+    on_held: OnHeld<'a>,
+) -> impl Future<Output = Result<Moved, MoveError>> + Send + 'a {
+    abandon(global, target, access, termination, on_held)
 }
 
 /// Recovers an interrupted move of `global`, until `termination` while it takes the locks,

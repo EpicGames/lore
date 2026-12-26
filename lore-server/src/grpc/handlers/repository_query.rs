@@ -60,30 +60,14 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let token = get_verified_token(&extensions);
-            let repository = match query {
-                lore_proto::repository_query_request::Query::Id(id) => {
-                    let id: RepositoryId = Context::from(id).into();
-                    repository_query_id(
-                        repository.clone(),
-                        id,
-                        Some(authorizer.as_ref()),
-                        token.as_ref(),
-                    )
-                    .await
-                    .filter_slow_down()?
-                    .map_err(|err| {
-                        lookup_error_status(&err, || {
-                            warn!("Repository ID {id} not known: {err}");
-                            Status::not_found(format!("Repository {id} not found"))
-                        })
-                    })?
-                }
-                lore_proto::repository_query_request::Query::Name(name) => repository_query_name(
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let token = get_verified_token(&extensions);
+        let repository = match query {
+            lore_proto::repository_query_request::Query::Id(id) => {
+                let id: RepositoryId = Context::from(id).into();
+                repository_query_id(
                     repository.clone(),
-                    name.as_str(),
+                    id,
                     Some(authorizer.as_ref()),
                     token.as_ref(),
                 )
@@ -91,20 +75,35 @@ pub async fn handler(
                 .filter_slow_down()?
                 .map_err(|err| {
                     lookup_error_status(&err, || {
-                        warn!("Repository name {name} not known: {err}");
-                        Status::not_found(format!("Repository {name} not found"))
+                        warn!("Repository ID {id} not known: {err}");
+                        Status::not_found(format!("Repository {id} not found"))
                     })
-                })?,
-            };
-            Ok(Response::new(RepositoryQueryResponse {
-                repository: Some(lore_proto::Repository {
-                    id: repository.id.into(),
-                    name: repository.name,
-                    metadata: repository.metadata.into(),
-                }),
-            }))
-        })
-        .await
+                })?
+            }
+            lore_proto::repository_query_request::Query::Name(name) => repository_query_name(
+                repository.clone(),
+                name.as_str(),
+                Some(authorizer.as_ref()),
+                token.as_ref(),
+            )
+            .await
+            .filter_slow_down()?
+            .map_err(|err| {
+                lookup_error_status(&err, || {
+                    warn!("Repository name {name} not known: {err}");
+                    Status::not_found(format!("Repository {name} not found"))
+                })
+            })?,
+        };
+        Ok(Response::new(RepositoryQueryResponse {
+            repository: Some(lore_proto::Repository {
+                id: repository.id.into(),
+                name: repository.name,
+                metadata: repository.metadata.into(),
+            }),
+        }))
+    })
+    .await
 }
 
 pub async fn repository_query_id(

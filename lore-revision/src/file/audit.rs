@@ -367,6 +367,16 @@ pub async fn audit(
     .await
 }
 
+/// [`audit`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn audit_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    path: String,
+    options: AuditOptions,
+) -> impl Future<Output = Result<(), AuditError>> + Send + 'static {
+    audit(repository, path, options)
+}
+
 /// Revision the audit reads the file at: the named revision, the named branch's
 /// latest, or the revision the instance is synced to when the caller names
 /// neither.

@@ -100,44 +100,43 @@ pub async fn handler(
         can_read,
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            // Resolve up-front so the unary part of the call can surface
-            // NotFound / Internal before the stream opens.
-            let (signature, identifier) =
-                resolve_to_identifier(&repository, query.into(), history_step_size, acceleration)
-                    .await?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        // Resolve up-front so the unary part of the call can surface
+        // NotFound / Internal before the stream opens.
+        let (signature, identifier) =
+            resolve_to_identifier(&repository, query.into(), history_step_size, acceleration)
+                .await?;
 
-            if signature.is_zero() {
-                return Err(Status::invalid_argument(
-                    "Cannot get the tree of a zeroed revision",
-                ));
-            }
+        if signature.is_zero() {
+            return Err(Status::invalid_argument(
+                "Cannot get the tree of a zeroed revision",
+            ));
+        }
 
-            let (tx, rx) = mpsc::channel(64);
-            let header = thin_client_v1::RevisionTreeHeader {
-                identifier: Some(identifier),
-                signature: signature.into(),
-                last_revision_included: include_last_revision,
-            };
+        let (tx, rx) = mpsc::channel(64);
+        let header = thin_client_v1::RevisionTreeHeader {
+            identifier: Some(identifier),
+            signature: signature.into(),
+            last_revision_included: include_last_revision,
+        };
 
-            lore_spawn!(
-                stream_tree(
-                    repository,
-                    signature,
-                    path,
-                    max_depth,
-                    header,
-                    tx,
-                    include_last_revision,
-                )
-                .in_current_span()
-            );
+        lore_spawn!(
+            stream_tree(
+                repository,
+                signature,
+                path,
+                max_depth,
+                header,
+                tx,
+                include_last_revision,
+            )
+            .in_current_span()
+        );
 
-            let stream: RevisionTreeStream = Box::pin(ReceiverStream::from(rx));
-            Ok(Response::new(stream))
-        })
-        .await
+        let stream: RevisionTreeStream = Box::pin(ReceiverStream::from(rx));
+        Ok(Response::new(stream))
+    })
+    .await
 }
 
 /// Streams `header`, then the tree of `signature` below `path`. What attribution leaves

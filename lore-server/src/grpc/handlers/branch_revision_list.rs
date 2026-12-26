@@ -60,15 +60,8 @@ pub async fn handler(
         repository,
         no_link_traversal(),
     ));
-    LORE_CONTEXT
-        .scope(execution, async move {
-            list_revisions_stacked_in_debug(
-                repository,
-                branch,
-                Some(limit as usize),
-                source,
-                target,
-            )
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        list_revisions_stacked_in_debug(repository, branch, Some(limit as usize), source, target)
             .await
             .filter_slow_down()?
             .map(|result| {
@@ -97,6 +90,6 @@ pub async fn handler(
                     Status::internal("Failed to retrieve the branch revision list")
                 }
             })
-        })
-        .await
+    })
+    .await
 }

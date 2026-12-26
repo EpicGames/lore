@@ -320,6 +320,20 @@ pub async fn create(
     Ok(())
 }
 
+/// [`create`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn create_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    branch: String,
+    branch_id: Option<BranchId>,
+    category: String,
+    scope: Option<&'a str>,
+    force: bool,
+) -> impl Future<Output = Result<(), CreateError>> + Send + 'a {
+    create(repository, token, branch, branch_id, category, scope, force)
+}
+
 /// The live scope `scope` names, by ID or by name, as the remote answers it
 /// ([`scope::remote::resolve`]). An archived scope, which only its ID names, fails with
 /// [`InvalidArguments`]: a branch inherits an archived scope, and no create names one.

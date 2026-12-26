@@ -88,30 +88,29 @@ where
     F: FnOnce(Arc<StoreInternal>, Arg) -> Fut,
     Fut: Future<Output = Result<ResT, ErrT>> + 'static,
 {
-    LORE_CONTEXT
-        .scope(execution(), async move {
-            let Some(guard) = OpGuard::enter(store_handle) else {
-                let err = ErrT::from(InvalidArguments {
-                    reason: "storage handle is unknown or has been closed".into(),
-                });
-                return execution_context()
-                    .dispatcher
-                    .complete(LoreErrorDetail::from_error(&err))
-                    .await;
-            };
+    lore_base::task_local::scope(&LORE_CONTEXT, execution(), async move {
+        let Some(guard) = OpGuard::enter(store_handle) else {
+            let err = ErrT::from(InvalidArguments {
+                reason: "storage handle is unknown or has been closed".into(),
+            });
+            return execution_context()
+                .dispatcher
+                .complete(LoreErrorDetail::from_error(&err))
+                .await;
+        };
 
-            log_command_info(&caller, &args);
-            let time_start = Instant::now();
+        log_command_info(&caller, &args);
+        let time_start = Instant::now();
 
-            let store = guard.store_clone();
-            let detail = LoreErrorDetail::from_result(&command(store, args).await);
+        let store = guard.store_clone();
+        let detail = LoreErrorDetail::from_result(&command(store, args).await);
 
-            log_command_done(&caller, time_start);
-            let status = execution_context().dispatcher.complete(detail).await;
-            // Explicit drop after Complete: a closer waiting on the in-flight counter must
-            // not be woken before Complete has fired.
-            drop(guard);
-            status
-        })
-        .await
+        log_command_done(&caller, time_start);
+        let status = execution_context().dispatcher.complete(detail).await;
+        // Explicit drop after Complete: a closer waiting on the in-flight counter must
+        // not be woken before Complete has fired.
+        drop(guard);
+        status
+    })
+    .await
 }

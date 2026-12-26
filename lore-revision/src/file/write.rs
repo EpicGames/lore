@@ -391,3 +391,15 @@ pub async fn write_address(
 
     Ok(())
 }
+
+/// [`write_address`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn write_address_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: Option<&'a RepositoryWriteToken>,
+    address: String,
+    output: String,
+    options: WriteAddressOptions,
+) -> impl Future<Output = Result<(), WriteError>> + Send + 'a {
+    write_address(repository, token, address, output, options)
+}

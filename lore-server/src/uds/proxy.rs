@@ -61,7 +61,11 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, future: F) {
-        lore_base::lore_spawn_net!(LORE_CONTEXT.scope(self.0.clone(), future));
+        lore_base::lore_spawn_net!(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            self.0.clone(),
+            future
+        ));
     }
 }
 

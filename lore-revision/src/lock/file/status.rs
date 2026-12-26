@@ -230,3 +230,12 @@ pub async fn status(
 
     Ok(())
 }
+
+/// [`status`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn status_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    options: StatusOptions,
+) -> impl Future<Output = Result<(), StatusError>> + Send + 'static {
+    status(repository, options)
+}

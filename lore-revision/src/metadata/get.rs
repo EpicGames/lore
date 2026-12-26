@@ -88,3 +88,14 @@ pub async fn get_file(
 
     Ok(())
 }
+
+/// [`get_file`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn get_file_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    revision: Option<String>,
+    path: String,
+    key: String,
+) -> impl Future<Output = Result<(), MetadataErrors>> + Send + 'static {
+    get_file(repository, revision, path, key)
+}

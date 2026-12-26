@@ -131,22 +131,21 @@ impl RequestHandler for ImmutableCopyHandler {
             REPLICATION_SERVICE_USER_ID.to_string(),
         );
 
-        LORE_CONTEXT
-            .scope(execution, async move {
-                self.immutable_store
-                    .copy(
-                        self.request.source_partition,
-                        self.request.source_address,
-                        self.request.header.repository.into(),
-                        self.request.destination_context,
-                        CopyBehavior {
-                            durable: self.request.durable,
-                            do_not_replicate: self.request.do_not_replicate,
-                        },
-                    )
-                    .await
-            })
-            .await?;
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            self.immutable_store
+                .copy(
+                    self.request.source_partition,
+                    self.request.source_address,
+                    self.request.header.repository.into(),
+                    self.request.destination_context,
+                    CopyBehavior {
+                        durable: self.request.durable,
+                        do_not_replicate: self.request.do_not_replicate,
+                    },
+                )
+                .await
+        })
+        .await?;
 
         Ok(vec![])
     }

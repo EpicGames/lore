@@ -156,48 +156,47 @@ pub async fn handler(
         can_read,
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            // Resolve both sides up-front so unary errors surface before
-            // the stream opens.
-            let (from_sig, from_id) = resolve_to_identifier(
-                &repository,
-                query_from.into(),
-                history_step_size,
-                acceleration,
-            )
-            .await?;
-            let (to_sig, to_id) = resolve_to_identifier(
-                &repository,
-                query_to.into(),
-                history_step_size,
-                acceleration,
-            )
-            .await?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        // Resolve both sides up-front so unary errors surface before
+        // the stream opens.
+        let (from_sig, from_id) = resolve_to_identifier(
+            &repository,
+            query_from.into(),
+            history_step_size,
+            acceleration,
+        )
+        .await?;
+        let (to_sig, to_id) = resolve_to_identifier(
+            &repository,
+            query_to.into(),
+            history_step_size,
+            acceleration,
+        )
+        .await?;
 
-            let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(256);
 
-            lore_spawn!(
-                async move {
-                    stream_diff(
-                        repository,
-                        from_sig,
-                        from_id,
-                        to_sig,
-                        to_id,
-                        autoresolve,
-                        config,
-                        tx,
-                    )
-                    .await;
-                }
-                .in_current_span()
-            );
+        lore_spawn!(
+            async move {
+                stream_diff(
+                    repository,
+                    from_sig,
+                    from_id,
+                    to_sig,
+                    to_id,
+                    autoresolve,
+                    config,
+                    tx,
+                )
+                .await;
+            }
+            .in_current_span()
+        );
 
-            let stream: RevisionDiffStream = Box::pin(ReceiverStream::from(rx));
-            Ok(Response::new(stream))
-        })
-        .await
+        let stream: RevisionDiffStream = Box::pin(ReceiverStream::from(rx));
+        Ok(Response::new(stream))
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,7 +310,7 @@ async fn branch_stack_contains(
     branch_id: BranchId,
     revision: Hash,
 ) -> Result<bool, Status> {
-    let metadata = match branch::metadata(repository.clone(), branch_id)
+    let metadata = match branch::metadata_stacked_in_debug(repository.clone(), branch_id)
         .await
         .filter_slow_down()?
     {
@@ -797,7 +796,7 @@ async fn link_pins(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
 ) -> Result<Vec<link::LinkAtPath>, Status> {
-    link::link_pins_by_path(state, repository.clone())
+    link::link_pins_by_path_stacked_in_debug(state, repository.clone())
         .await
         .filter_slow_down()?
         .map_err(|err| {

@@ -106,19 +106,18 @@ pub async fn query_implementation(
         caller_context.user_id,
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            lock_store
-                .query_locks(query)
-                .await
-                .map(|result| {
-                    Response::new(QueryResponse {
-                        result: result.into_iter().map(Into::into).collect(),
-                    })
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        lock_store
+            .query_locks(query)
+            .await
+            .map(|result| {
+                Response::new(QueryResponse {
+                    result: result.into_iter().map(Into::into).collect(),
                 })
-                .map_err(handle_lock_error)
-        })
-        .await
+            })
+            .map_err(handle_lock_error)
+    })
+    .await
 }
 
 /// Has the peer named by `forwarded_requests` answer the query, and relays its
@@ -209,20 +208,19 @@ pub async fn lock_implementation(
         caller_context.user_id.clone(),
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            lock_as_user(
-                lock_store,
-                notification,
-                hook,
-                caller_context.repository_id,
-                request.resources,
-                &caller_context.user_id,
-            )
-            .await
-            .map(|locks| Response::new(LockResponse { locks }))
-        })
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        lock_as_user(
+            lock_store,
+            notification,
+            hook,
+            caller_context.repository_id,
+            request.resources,
+            &caller_context.user_id,
+        )
         .await
+        .map(|locks| Response::new(LockResponse { locks }))
+    })
+    .await
 }
 
 /// Has the peer named by `forwarded_requests` take the locks, and relays its
@@ -270,18 +268,17 @@ pub async fn status_implementation(
         caller_context.user_id,
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let locks = lock_store
-                .check_locks_status(caller_context.repository_id, &resources)
-                .await
-                .map_err(handle_lock_error)?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let locks = lock_store
+            .check_locks_status(caller_context.repository_id, &resources)
+            .await
+            .map_err(handle_lock_error)?;
 
-            Ok(Response::new(StatusResponse {
-                locks: locks.into_iter().map(Into::into).collect(),
-            }))
-        })
-        .await
+        Ok(Response::new(StatusResponse {
+            locks: locks.into_iter().map(Into::into).collect(),
+        }))
+    })
+    .await
 }
 
 /// Has the peer named by `forwarded_requests` answer the status request, and
@@ -329,27 +326,26 @@ pub async fn unlock_implementation(
         user_id.clone(),
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            check_request_cancelled()?;
-            let resources = lock_store
-                .unlock_resources(user_id.as_str(), !elevated_caller, repository, &resources)
-                .await
-                .map_err(handle_lock_error)?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        check_request_cancelled()?;
+        let resources = lock_store
+            .unlock_resources(user_id.as_str(), !elevated_caller, repository, &resources)
+            .await
+            .map_err(handle_lock_error)?;
 
-            // TODO: UCS-13626 move branch out of individual resources into the main message
-            // All resources are on the same branch and the lock call has to be made with at least 1 resource
-            if !resources.is_empty() {
-                notification
-                    .resource_unlocked(repository, resources[0].branch, &user_id, &resources)
-                    .await;
-            }
+        // TODO: UCS-13626 move branch out of individual resources into the main message
+        // All resources are on the same branch and the lock call has to be made with at least 1 resource
+        if !resources.is_empty() {
+            notification
+                .resource_unlocked(repository, resources[0].branch, &user_id, &resources)
+                .await;
+        }
 
-            Ok(Response::new(UnlockResponse {
-                resources: resources.into_iter().map(Into::into).collect(),
-            }))
-        })
-        .await
+        Ok(Response::new(UnlockResponse {
+            resources: resources.into_iter().map(Into::into).collect(),
+        }))
+    })
+    .await
 }
 
 /// Has the peer named by `forwarded_requests` release the locks, and relays
@@ -741,20 +737,19 @@ impl LoreLockService {
         let hook = LockHook::new(&self.hook_dispatcher, &correlation_id, &user_id, user_agent);
         let execution = setup_execution(module_path!(), correlation_id, user_id.clone());
 
-        LORE_CONTEXT
-            .scope(execution, async move {
-                lock_as_user(
-                    self.lock_store.as_ref(),
-                    self.notification.as_ref(),
-                    hook,
-                    repository,
-                    resources,
-                    &owner,
-                )
-                .await
-                .map(|locks| Response::new(AdminLockResponse { locks }))
-            })
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            lock_as_user(
+                self.lock_store.as_ref(),
+                self.notification.as_ref(),
+                hook,
+                repository,
+                resources,
+                &owner,
+            )
             .await
+            .map(|locks| Response::new(AdminLockResponse { locks }))
+        })
+        .await
     }
 }
 

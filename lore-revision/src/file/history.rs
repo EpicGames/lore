@@ -706,6 +706,16 @@ pub async fn history(
     Ok(())
 }
 
+/// [`history`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn history_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    path: String,
+    options: HistoryOptions,
+) -> impl Future<Output = Result<(), FileHistoryError>> + Send + 'static {
+    history(repository, path, options)
+}
+
 /// Whether `delta` records an add marked as merged.
 fn is_merged_add(delta: &NodeDelta) -> bool {
     delta.action == FileAction::Add as u16 && delta.flags & crate::change::Flags::Merge != 0

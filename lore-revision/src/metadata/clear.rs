@@ -146,3 +146,13 @@ pub async fn clear_file(
 
     Ok(())
 }
+
+/// [`clear_file`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn clear_file_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    path: String,
+) -> impl Future<Output = Result<(), MetadataErrors>> + Send + 'a {
+    clear_file(repository, token, path)
+}

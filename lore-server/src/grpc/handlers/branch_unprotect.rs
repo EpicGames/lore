@@ -48,28 +48,27 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            require_branch_protection_administration(
-                authorizer,
-                &extensions,
-                repository.clone(),
-                &user_id,
-            )
-            .await?;
-            match branch::unprotect(repository, branch)
-                .await
-                .filter_slow_down()?
-            {
-                Ok(_) => {
-                    info!("Branch unprotected in repository {repository_id}: branch {branch}");
-                    Ok(Response::new(BranchUnprotectResponse {}))
-                }
-                Err(err) => {
-                    warn!("Failed to unprotect branch {branch} in repository {repository_id}");
-                    Err(Status::internal(err.to_string()))
-                }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        require_branch_protection_administration(
+            authorizer,
+            &extensions,
+            repository.clone(),
+            &user_id,
+        )
+        .await?;
+        match branch::unprotect_stacked_in_debug(repository, branch)
+            .await
+            .filter_slow_down()?
+        {
+            Ok(_) => {
+                info!("Branch unprotected in repository {repository_id}: branch {branch}");
+                Ok(Response::new(BranchUnprotectResponse {}))
             }
-        })
-        .await
+            Err(err) => {
+                warn!("Failed to unprotect branch {branch} in repository {repository_id}");
+                Err(Status::internal(err.to_string()))
+            }
+        }
+    })
+    .await
 }

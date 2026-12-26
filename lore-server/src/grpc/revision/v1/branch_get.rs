@@ -95,21 +95,20 @@ pub async fn branch_get_implementation(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            match query {
-                BranchGetQuery::Id(id) => {
-                    let branch_id = BranchId::from(id);
-                    debug!({BRANCH_ID} = %branch_id, "Get branch by id");
-                    get_by_id(repository, branch_id).await
-                }
-                BranchGetQuery::Name(name) => {
-                    debug!(name, "Get branch by name");
-                    get_by_name(repository, &name).await
-                }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        match query {
+            BranchGetQuery::Id(id) => {
+                let branch_id = BranchId::from(id);
+                debug!({BRANCH_ID} = %branch_id, "Get branch by id");
+                get_by_id(repository, branch_id).await
             }
-        })
-        .await
+            BranchGetQuery::Name(name) => {
+                debug!(name, "Get branch by name");
+                get_by_name(repository, &name).await
+            }
+        }
+    })
+    .await
 }
 
 async fn get_by_id(

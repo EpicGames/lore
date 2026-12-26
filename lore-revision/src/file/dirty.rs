@@ -162,6 +162,15 @@ pub async fn dirty(
     dirty_relative_paths(repository, relative_paths).await
 }
 
+/// [`dirty`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn dirty_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    paths: LoreArray<LoreString>,
+) -> impl Future<Output = Result<Hash, DirtyError>> + Send + 'static {
+    dirty(repository, paths)
+}
+
 /// Mark files as dirty in the staged state as [`dirty`] does, except a file both the working tree
 /// and the current revision hold: it is marked modified only where its size or mode differs from
 /// that revision, its modified time from its modified-time record, or its name as the file system
@@ -201,6 +210,15 @@ pub async fn check_dirty(
         marked.anchored(&repository).await
     })
     .await
+}
+
+/// [`check_dirty`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn check_dirty_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    paths: LoreArray<LoreString>,
+) -> impl Future<Output = Result<Hash, DirtyError>> + Send + 'static {
+    check_dirty(repository, paths)
 }
 
 /// `paths`, each relative to the root of `repository`. A path that does not land inside the
@@ -3728,6 +3746,16 @@ pub async fn dirty_move(
     save_staged(&repository, &state, current_revision).await
 }
 
+/// [`dirty_move`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn dirty_move_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    from_path: String,
+    to_path: String,
+) -> impl Future<Output = Result<Hash, DirtyError>> + Send + 'static {
+    dirty_move(repository, from_path, to_path)
+}
+
 /// Marks `replaced` deleted as [`mark_replaced_deleted`] does, and refuses the move to `to_path`
 /// where that leaves it live ([`refuse_kept`]). Boxed by its caller, as only a move onto a held
 /// name takes it.
@@ -4492,4 +4520,14 @@ pub async fn dirty_copy(
         .forward::<DirtyError>("Failed to propagate dirty to destination parent")?;
 
     save_staged(&repository, &state, current_revision).await
+}
+
+/// [`dirty_copy`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn dirty_copy_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    from_path: String,
+    to_path: String,
+) -> impl Future<Output = Result<Hash, DirtyError>> + Send + 'static {
+    dirty_copy(repository, from_path, to_path)
 }

@@ -594,7 +594,11 @@ where
         // The transport-to-handler boundary: everything above this point runs on
         // net, and request processing must not. Pinned rather than `lore_spawn!`,
         // which would inherit net from the caller.
-        lore_spawn_core!(LORE_CONTEXT.scope(execution_context(), fut.instrument(request_span)));
+        lore_spawn_core!(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution_context(),
+            fut.instrument(request_span)
+        ));
 
         Ok(())
     }

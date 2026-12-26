@@ -59,3 +59,12 @@ pub async fn list(url: &str, identity: &str) -> Result<(), RepositoryError> {
 
     Ok(())
 }
+
+/// [`list`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn list_stacked_in_debug<'a>(
+    url: &'a str,
+    identity: &'a str,
+) -> impl Future<Output = Result<(), RepositoryError>> + Send + 'a {
+    list(url, identity)
+}

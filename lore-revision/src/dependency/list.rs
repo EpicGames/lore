@@ -165,6 +165,28 @@ pub async fn list_file_dependencies(
     Ok(results)
 }
 
+/// [`list_file_dependencies`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn list_file_dependencies_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    paths: &'a [&'a str],
+    recursive: bool,
+    reverse: bool,
+    tags: &'a [&'a str],
+    depth_limit: u32,
+    revision_specifier: Option<String>,
+) -> impl Future<Output = Result<Vec<ListFileResult>, DependencyError>> + Send + 'a {
+    list_file_dependencies(
+        repository,
+        paths,
+        recursive,
+        reverse,
+        tags,
+        depth_limit,
+        revision_specifier,
+    )
+}
+
 fn filter_entries<'a>(data: &'a DependencyData, tags: &[&str]) -> Vec<&'a DependencyEntry> {
     data.iter().filter(|e| e.matches_tags(tags)).collect()
 }

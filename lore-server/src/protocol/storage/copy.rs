@@ -98,31 +98,30 @@ pub async fn handle_copy(
 ) -> Result<LoreResponse, MessageHandleError> {
     let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            match immutable_store
-                .copy(
-                    source_repository,
-                    source_address,
-                    destination_repository,
-                    destination_context,
-                    CopyBehavior {
-                        durable: true,
-                        do_not_replicate: false,
-                    },
-                )
-                .await
-            {
-                Ok(()) => Ok(LoreResponse::Copy(CopyResponse::default())),
-                Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
-                Err(StoreError::AddressNotFound(_)) => Err(MessageHandleError::FragmentNotFound),
-                Err(err) => {
-                    warn!(error = ?err, "Failed to copy fragment");
-                    Err(MessageHandleError::StoreFailure)
-                }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        match immutable_store
+            .copy(
+                source_repository,
+                source_address,
+                destination_repository,
+                destination_context,
+                CopyBehavior {
+                    durable: true,
+                    do_not_replicate: false,
+                },
+            )
+            .await
+        {
+            Ok(()) => Ok(LoreResponse::Copy(CopyResponse::default())),
+            Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
+            Err(StoreError::AddressNotFound(_)) => Err(MessageHandleError::FragmentNotFound),
+            Err(err) => {
+                warn!(error = ?err, "Failed to copy fragment");
+                Err(MessageHandleError::StoreFailure)
             }
-        })
-        .await
+        }
+    })
+    .await
 }
 
 #[lore_macro::async_trait_impl]

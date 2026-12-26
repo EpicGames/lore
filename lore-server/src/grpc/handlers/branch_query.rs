@@ -60,21 +60,20 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            match query {
-                lore_proto::branch_query_request::Query::Name(name) => {
-                    debug!(name, "Handling branch query request - name");
-                    query_by_name(repository, &name).await
-                }
-                lore_proto::branch_query_request::Query::Id(id) => {
-                    let id = Context::from(id);
-                    debug!({BRANCH_ID} = %id, "Handling branch query request - ID");
-                    query_by_id(repository, id).await
-                }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        match query {
+            lore_proto::branch_query_request::Query::Name(name) => {
+                debug!(name, "Handling branch query request - name");
+                query_by_name(repository, &name).await
             }
-        })
-        .await
+            lore_proto::branch_query_request::Query::Id(id) => {
+                let id = Context::from(id);
+                debug!({BRANCH_ID} = %id, "Handling branch query request - ID");
+                query_by_id(repository, id).await
+            }
+        }
+    })
+    .await
 }
 
 async fn query_by_name(

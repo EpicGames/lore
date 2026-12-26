@@ -282,44 +282,42 @@ pub async fn handle_put(
     let fragment = put.fragment;
     let payload = put.payload.clone();
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            put.validate_fragment()?;
-            put.validate_hash()?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        put.validate_fragment()?;
+        put.validate_hash()?;
 
-            let mut fragment = fragment;
-            fragment.flags &= !FragmentFlags::PayloadStored;
+        let mut fragment = fragment;
+        fragment.flags &= !FragmentFlags::PayloadStored;
 
-            // Transcode incoming Oodle payloads to Zstd.
-            // The hash is over uncompressed content, so the address is unchanged.
-            #[cfg(feature = "oodle")]
-            let (fragment, payload) = crate::protocol::oodle_ingress::convert_oodle_on_ingress(
-                address, fragment, payload,
-            )
-            .await;
+        // Transcode incoming Oodle payloads to Zstd.
+        // The hash is over uncompressed content, so the address is unchanged.
+        #[cfg(feature = "oodle")]
+        let (fragment, payload) =
+            crate::protocol::oodle_ingress::convert_oodle_on_ingress(address, fragment, payload)
+                .await;
 
-            {
-                let labels = instruments.fragment_labels(&fragment);
-                instruments.payload_size(put.fragment.size_payload, &labels);
-                instruments.content_size(put.fragment.size_content, &labels);
+        {
+            let labels = instruments.fragment_labels(&fragment);
+            instruments.payload_size(put.fragment.size_payload, &labels);
+            instruments.content_size(put.fragment.size_content, &labels);
+        }
+
+        match immutable_store
+            .put(repository, address, fragment, payload, false)
+            .await
+        {
+            Ok(_) => {
+                debug!("Successfully stored fragment for address: {}", address);
+                Ok(LoreResponse::Put(PutResponse::default()))
             }
-
-            match immutable_store
-                .put(repository, address, fragment, payload, false)
-                .await
-            {
-                Ok(_) => {
-                    debug!("Successfully stored fragment for address: {}", address);
-                    Ok(LoreResponse::Put(PutResponse::default()))
-                }
-                Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
-                Err(err) => {
-                    warn!(error = ?err, {ADDRESS} = %address, "Failed to put fragment for address");
-                    Err(MessageHandleError::StoreFailure)
-                }
+            Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
+            Err(err) => {
+                warn!(error = ?err, {ADDRESS} = %address, "Failed to put fragment for address");
+                Err(MessageHandleError::StoreFailure)
             }
-        })
-        .await
+        }
+    })
+    .await
 }
 
 #[lore_macro::async_trait_impl]

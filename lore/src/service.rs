@@ -156,7 +156,7 @@ async fn relay_a_status(connection: UdsStream) -> Result<(), ServiceProcessError
         callback,
     );
     let quiet = crate::call::setup_execution(LoreGlobalArgs::default(), None);
-    match LORE_CONTEXT.scope(quiet, relay).await {
+    match lore_base::task_local::scope(&LORE_CONTEXT, quiet, relay).await {
         Relayed::Ran(_) => Ok(()),
         Relayed::HandedBack(_) => Err(ServiceUnavailable {
             reason: format!("A start reaches no service, and {EXTERNAL_ROOT_MOVING}"),
@@ -233,7 +233,9 @@ fn stop_here(
         if let Some(manager) = MountManagerState::mount_manager() {
             manager
                 .fuse()
-                .unmount_all(lore_revision::lore::execution_context().globals().force())
+                .unmount_all_stacked_in_debug(
+                    lore_revision::lore::execution_context().globals().force(),
+                )
                 .await
                 .forward_any::<ServiceStopError>("Unmounting before the service stops")?;
         }
@@ -473,7 +475,7 @@ pub fn set_external_directory_until(
     globals: LoreGlobalArgs,
     args: LoreServiceSetExternalDirectoryArgs,
     callback: LoreEventCallback,
-    termination: impl Future<Output = ()> + 'static,
+    termination: impl Future<Output = ()> + Send + 'static,
 ) -> impl Future<Output = i32> {
     let (dry_run, force) = (globals.dry_run(), globals.force());
     let working_directory = globals.working_directory().map(PathBuf::from);
@@ -496,7 +498,7 @@ async fn set_external_directory_with(
     dry_run: bool,
     force: bool,
     working_directory: Option<PathBuf>,
-    termination: impl Future<Output = ()>,
+    termination: impl Future<Output = ()> + Send,
 ) -> Result<(), set_external_directory::SetExternalDirectoryError> {
     let form = match (args.adopt != 0, args.abandon != 0) {
         (true, true) => {
@@ -527,7 +529,7 @@ async fn set_external_directory_with(
     _dry_run: bool,
     _force: bool,
     _working_directory: Option<PathBuf>,
-    _termination: impl Future<Output = ()>,
+    _termination: impl Future<Output = ()> + Send,
 ) -> Result<(), ServiceProcessError> {
     Err(ServiceUnavailable {
         reason: "OS doesn't support IPC".to_string(),

@@ -101,66 +101,65 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let hook_ctx = HookContext::builder()
-                .correlation_id(correlation_id)
-                .hook_point(HookPoint::BranchCreate)
-                .repository(repository_id)
-                .user(user_id)
-                .user_agent(user_agent)
-                .branch(branch)
-                .build();
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let hook_ctx = HookContext::builder()
+            .correlation_id(correlation_id)
+            .hook_point(HookPoint::BranchCreate)
+            .repository(repository_id)
+            .user(user_id)
+            .user_agent(user_agent)
+            .branch(branch)
+            .build();
 
-            hook_dispatcher
-                .dispatch_pre(HookPoint::BranchCreate, &hook_ctx)
-                .await
-                .map_err(hook_error_to_status)?;
+        hook_dispatcher
+            .dispatch_pre(HookPoint::BranchCreate, &hook_ctx)
+            .await
+            .map_err(hook_error_to_status)?;
 
-            validate_create_input(&name, &category, &creator)?;
+        validate_create_input(&name, &category, &creator)?;
 
-            let stack: Vec<BranchPoint> = stack.into_iter().map(BranchPoint::from).collect();
-            debug!({BRANCH_ID} = %branch, branch_name = name, stack = ?stack, "Creating branch");
+        let stack: Vec<BranchPoint> = stack.into_iter().map(BranchPoint::from).collect();
+        debug!({BRANCH_ID} = %branch, branch_name = name, stack = ?stack, "Creating branch");
 
-            check_request_cancelled()?;
-            let branch = create_branch_detached(
-                repository.clone(),
-                branch,
-                name,
-                category,
-                creator,
-                created,
-                stack,
-                None,
-                BranchWriteFollowUp {
-                    notification_sender,
-                    hook_dispatcher: hook_dispatcher.clone(),
-                    hook_context: hook_ctx,
-                    instrument_provider: instrument_provider.clone(),
-                },
-            )
-            .await?
-            .filter_slow_down()?
-            .warn_map_err(|err| {
-                if err.is_invalid_arguments() || err.is_branch_already_exists() {
-                    Status::invalid_argument(err.to_string())
-                } else {
-                    Status::internal(err.to_string())
-                }
-            })?;
+        check_request_cancelled()?;
+        let branch = create_branch_detached(
+            repository.clone(),
+            branch,
+            name,
+            category,
+            creator,
+            created,
+            stack,
+            None,
+            BranchWriteFollowUp {
+                notification_sender,
+                hook_dispatcher: hook_dispatcher.clone(),
+                hook_context: hook_ctx,
+                instrument_provider: instrument_provider.clone(),
+            },
+        )
+        .await?
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            if err.is_invalid_arguments() || err.is_branch_already_exists() {
+                Status::invalid_argument(err.to_string())
+            } else {
+                Status::internal(err.to_string())
+            }
+        })?;
 
-            let revision = branch::load_latest(repository, branch)
-                .await
-                // no filter_slow_down()? usage here: the branch is already
-                // created, so a retryable status would invite a retry that can
-                // only fail with BranchAlreadyExists.
-                .unwrap_or_default();
+        let revision = branch::load_latest(repository, branch)
+            .await
+            // no filter_slow_down()? usage here: the branch is already
+            // created, so a retryable status would invite a retry that can
+            // only fail with BranchAlreadyExists.
+            .unwrap_or_default();
 
-            debug!({BRANCH_ID} = %branch, %revision, "Created branch");
+        debug!({BRANCH_ID} = %branch, %revision, "Created branch");
 
-            Ok(Response::new(BranchCreateResponse {
-                revision: revision.into(),
-            }))
-        })
-        .await
+        Ok(Response::new(BranchCreateResponse {
+            revision: revision.into(),
+        }))
+    })
+    .await
 }

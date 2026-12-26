@@ -216,7 +216,7 @@ fn list_local(
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
     repository_call_read(globals, callback, args, list, move |repository, _args| {
-        lore_revision::link::list::list(repository)
+        lore_revision::link::list::list_stacked_in_debug(repository)
     })
 }
 

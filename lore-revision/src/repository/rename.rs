@@ -98,6 +98,16 @@ pub async fn rename(
     Ok(())
 }
 
+/// [`rename`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn rename_stacked_in_debug<'a>(
+    repository_url: Option<&'a str>,
+    name: &'a str,
+    identity: &'a str,
+) -> impl Future<Output = Result<(), RenameError>> + Send + 'a {
+    rename(repository_url, name, identity)
+}
+
 /// The remote URL and the repository a rename addresses. `repository_url` is a full URL, or a
 /// bare name or ID on the remote of the instance at `repository_path`, as for a delete. Without
 /// it, the rename addresses the repository of that instance by its ID.

@@ -192,6 +192,18 @@ pub fn diff(
     )
 }
 
+/// [`diff`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn diff_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    source: String,
+    target: String,
+    path: String,
+    auto_resolve: bool,
+) -> impl Future<Output = Result<(), BranchError>> + Send + 'static {
+    diff(repository, source, target, path, auto_resolve)
+}
+
 /// [`diff`], with each change's and each conflict's event followed by the `FileDiff` event of its
 /// file, where the file has a patch under `options`.
 pub fn diff_with_patches(

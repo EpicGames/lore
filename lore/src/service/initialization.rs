@@ -66,21 +66,20 @@ pub async fn initialize_service(
 
     let execution = setup_execution(globals, service_log_callback(service_state));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let background = recover_before_mounting().await;
-            let detail = LoreErrorDetail::from_result(
-                &MountManagerState::initialize(swfs_settings)
-                    .await
-                    .forward_any::<ServiceInitializationError>(
-                        "Failed initializing mounted repositories",
-                    ),
-            );
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let background = recover_before_mounting().await;
+        let detail = LoreErrorDetail::from_result(
+            &MountManagerState::initialize(swfs_settings)
+                .await
+                .forward_any::<ServiceInitializationError>(
+                    "Failed initializing mounted repositories",
+                ),
+        );
 
-            execution_context().dispatcher.complete(detail).await;
-            Ok(background)
-        })
-        .await
+        execution_context().dispatcher.complete(detail).await;
+        Ok(background)
+    })
+    .await
 }
 
 /// Examines the external root of the service's global data directory as [`examine_at_start`]
@@ -111,7 +110,7 @@ pub fn background_recovery(
         LoreGlobalArgs::default(),
         service_log_callback(service_state),
     );
-    LORE_CONTEXT.scope(execution, async {
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async {
         let Ok(global) = get_global_data_dir() else {
             return;
         };

@@ -68,3 +68,12 @@ pub async fn delete(repository_url: &str, identity: &str) -> Result<(), Reposito
 
     Ok(())
 }
+
+/// [`delete`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn delete_stacked_in_debug<'a>(
+    repository_url: &'a str,
+    identity: &'a str,
+) -> impl Future<Output = Result<(), RepositoryError>> + Send + 'a {
+    delete(repository_url, identity)
+}

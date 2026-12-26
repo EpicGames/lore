@@ -52,12 +52,10 @@ pub async fn handler(
         repository,
         no_link_traversal(),
     ));
-    LORE_CONTEXT
-        .scope(
-            execution,
-            async move { branch_list_handler(repository).await },
-        )
-        .await
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        branch_list_handler(repository).await
+    })
+    .await
 }
 
 async fn branch_list_handler(
@@ -111,9 +109,10 @@ async fn branch_list_handler(
             )
             .await;
 
-            if let Ok(metadata) = branch::metadata(repository.clone(), default_branch)
-                .await
-                .filter_slow_down()?
+            if let Ok(metadata) =
+                branch::metadata_stacked_in_debug(repository.clone(), default_branch)
+                    .await
+                    .filter_slow_down()?
                 && let Ok(branch_meta) =
                     branch::branch_metadata(repository.clone(), default_branch, &metadata)
                         .await
@@ -151,7 +150,7 @@ async fn spawn_metadata_reads(
         lore_spawn!(
             tasks,
             async move {
-                let metadata = branch::metadata(repository.clone(), branch)
+                let metadata = branch::metadata_stacked_in_debug(repository.clone(), branch)
                     .await
                     .inspect_err(|err| warn!(?err, "Failed to retrieve branch metadata"))?;
 

@@ -125,10 +125,11 @@ Use `lore_spawn!` macros directly. Context propagation is automatic.
 `lore_spawn!` works inside any task where `LORE_CONTEXT` is already set. This covers most handler code since gRPC and
 QUIC entry points establish context before dispatching.
 
-Manual `LORE_CONTEXT.scope()` with `runtime().spawn()` is only required at **entry points** where a new execution
-context must be established (for example, gRPC handler top-level, QUIC connection accept, or background service init).
-Once inside a scoped task, child tasks can use either `lore_spawn!` (automatic propagation) or
-`runtime().spawn(LORE_CONTEXT.scope(execution_context(), ...))` (explicit propagation).
+A manual scope, `lore_base::task_local::scope(&LORE_CONTEXT, execution, future)`, is only required at **entry
+points** where a new execution context must be established (for example, gRPC handler top-level, QUIC connection
+accept, or background service init). Once inside a scoped task, child tasks can use either `lore_spawn!` (automatic
+propagation) or `runtime().spawn(lore_base::task_local::scope(&LORE_CONTEXT, execution_context(), ...))` (explicit
+propagation).
 
 ### External service crates (`lore-aws`, `lore-hashicorp`)
 
@@ -138,10 +139,26 @@ However, where `tracing` is a workspace dependency (as in `lore-aws`), spawned t
 preserve tracing span parentage. Without it, spawned tasks run in a detached span and lose the trace link back to the
 originating request.
 
+## Task-local scopes
+
+In library code, run a future with a task-local value set through `lore_base::task_local::scope(&KEY, value, future)`,
+not `KEY.scope(value, future)`. Tokio's `scope` compiles its scope machinery once for each future type it scopes, and
+every one of those copies lands in the same codegen unit of the crate, which then bounds the crate's code generation.
+`lore_base::task_local::scope` polls and drops the future through a `dyn` call in a `TaskLocalFuture` whose type
+depends only on the task-local's type and the output, and otherwise behaves as tokio's `scope` does: the future is
+polled, dropped once it completes, and dropped before it completes, with the value set, except after a poll that
+unwinds ([ADR-00075](../decisions/00075-a-crate-scopes-a-task-local-through-one-future-type-per-task-local-and-output.md)).
+Test code, a `test_util` module's included, may use tokio's `scope`, as [testing.md](testing.md#3-rust-async-tests)
+shows for `LORE_CONTEXT.scope()`, and so do the State's scheduling hooks under `state-stress`, which name tokio's
+`TaskLocalFuture` type.
+`spawned_task`, which every `lore_spawn!` task goes through, keeps tokio's `scope`: each of its scopes is compiled in the
+crate that spawns the task, and there the adapters cost more code than they save, which made `lore-revision` take about
+7% more processor time to compile.
+
 ## Best practices
 
 1. **Always use `lore_spawn!` in library code** for automatic context propagation.
-2. **Use `lore_spawn!` in server code** when context is already set; use manual `LORE_CONTEXT.scope()` only at entry points.
+2. **Use `lore_spawn!` in server code** when context is already set; use a manual scope only at entry points.
 3. **Prefer JoinSet** over individual `JoinHandle`s for multi-task coordination.
 4. **Run CPU work inline, bounded by a cap on its input**, and keep `lore_spawn_blocking!` for short blocking OS calls
    (see [Where work runs](#where-work-runs)).

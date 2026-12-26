@@ -429,6 +429,18 @@ pub fn create(
     }
 }
 
+/// [`create`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn create_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+    name: &'a str,
+    creator: &'a str,
+    created: u64,
+) -> impl Future<Output = Result<Result<Scope, Refused>, ScopeError>> + Send + 'a {
+    create(repository, id, name, creator, created)
+}
+
 /// Answers scope `id`, whose metadata key holds `existing`, to a create of it under `name`:
 /// [`Refused::Archived`] where it is archived, the scope where it is live under `name` with no
 /// pending claim, after a claim of `name` where the name doesn't map to it, and otherwise
@@ -703,6 +715,15 @@ pub fn archive(
     }
 }
 
+/// [`archive`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn archive_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+) -> impl Future<Output = Result<Result<Archived, Refused>, ScopeError>> + Send + 'static {
+    archive(repository, id)
+}
+
 /// Removes the metadata of scope `id` of `repository` that a purge's mark ([`mark_purging`])
 /// answered as `marked`, with a swap of its metadata key from `marked` to zero, which removes the
 /// key. The key is read first, and the removal goes on only while it holds `marked`: a key that
@@ -745,6 +766,16 @@ pub fn remove(
     }
 }
 
+/// [`remove`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn remove_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+    marked: Hash,
+) -> impl Future<Output = Result<Result<(), Refused>, ScopeError>> + Send + 'static {
+    remove(repository, id, marked)
+}
+
 /// Marks the archived scope `id` of `repository` as being purged, with a swap of its metadata to
 /// one that stamps [`PURGING`], so that a restore of it is refused ([`Refused::Purging`]) until a
 /// removal takes the mark away with the metadata, and answers the hash of the marked metadata. A
@@ -783,6 +814,15 @@ pub fn mark_purging(
             lore_debug!("Scope {id} changed since the purge's mark read it");
         }
     }
+}
+
+/// [`mark_purging`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn mark_purging_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+) -> impl Future<Output = Result<Result<Hash, Refused>, ScopeError>> + Send + 'static {
+    mark_purging(repository, id)
 }
 
 /// Checks that the metadata key of scope `id` of `repository` still holds `marked`, the hash a
@@ -909,6 +949,15 @@ pub async fn live_branch_in(
     }
 }
 
+/// [`live_branch_in`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn live_branch_in_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+) -> impl Future<Output = Result<Option<BranchId>, ScopeError>> + Send + 'static {
+    live_branch_in(repository, id)
+}
+
 /// Restores the archived scope `id` of `repository` under `name`, and answers it live, as
 /// [`claim_name`] describes. A scope live under exactly `name`, with no pending claim, answers
 /// itself, as a repeated create does, so a restore sent again after it succeeded answers the
@@ -925,6 +974,16 @@ pub fn restore(
     claim_name(repository, id, name, Claim::Restore)
 }
 
+/// [`restore`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn restore_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+    name: &'a str,
+) -> impl Future<Output = Result<Result<Scope, Refused>, ScopeError>> + Send + 'a {
+    restore(repository, id, name)
+}
+
 /// Renames the live scope `id` of `repository` to `name`, and answers it under that name, as
 /// [`claim_name`] describes. An archived scope is refused with [`Refused::Archived`]. A rename to
 /// the name the scope holds answers the scope, and one that changes only the name's case swaps the
@@ -937,6 +996,16 @@ pub fn rename(
     name: &str,
 ) -> impl Future<Output = Result<Result<Scope, Refused>, ScopeError>> {
     claim_name(repository, id, name, Claim::Rename)
+}
+
+/// [`rename`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn rename_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    id: ScopeId,
+    name: &'a str,
+) -> impl Future<Output = Result<Result<Scope, Refused>, ScopeError>> + Send + 'a {
+    rename(repository, id, name)
 }
 
 /// Claims `name` for scope `id` as `kind` says, in three writes, so that one that stops part way

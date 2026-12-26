@@ -64,19 +64,18 @@ pub async fn handler(
         repository_id,
         can_read,
     ));
-    LORE_CONTEXT
-        .scope(execution, async move {
-            branch_diff_handler(
-                repository,
-                branch_source,
-                revision_source,
-                branch_target,
-                revision_target,
-                auto_resolve,
-            )
-            .await
-        })
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        branch_diff_handler(
+            repository,
+            branch_source,
+            revision_source,
+            branch_target,
+            revision_target,
+            auto_resolve,
+        )
         .await
+    })
+    .await
 }
 
 /// Loads the two states a pin comparison needs. A failure fails the diff for
@@ -115,7 +114,7 @@ async fn branch_diff_handler(
     revision_target: Option<Hash>,
     auto_resolve: bool,
 ) -> Result<Response<BranchDiffResponse>, Status> {
-    let metadata = branch::metadata(repository.clone(), branch_source)
+    let metadata = branch::metadata_stacked_in_debug(repository.clone(), branch_source)
         .await
         .filter_slow_down()?
         .map_err(|err| {
@@ -130,7 +129,7 @@ async fn branch_diff_handler(
             Status::not_found(e.to_string())
         })?;
 
-    let metadata = branch::metadata(repository.clone(), branch_target)
+    let metadata = branch::metadata_stacked_in_debug(repository.clone(), branch_target)
         .await
         .filter_slow_down()?
         .map_err(|err| {

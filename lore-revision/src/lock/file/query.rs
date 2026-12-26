@@ -175,3 +175,12 @@ pub async fn query(
 
     Ok(())
 }
+
+/// [`query`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn query_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    options: QueryOptions,
+) -> impl Future<Output = Result<(), QueryError>> + Send + 'static {
+    query(repository, options)
+}

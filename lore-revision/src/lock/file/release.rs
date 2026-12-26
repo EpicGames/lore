@@ -310,3 +310,12 @@ pub async fn release(
 
     Ok(())
 }
+
+/// [`release`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn release_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    options: ReleaseOptions,
+) -> impl Future<Output = Result<(), ReleaseError>> + Send + 'static {
+    release(repository, options)
+}

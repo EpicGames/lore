@@ -44,19 +44,18 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let metadata_hash = branch::metadata_hash(repository, branch)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn!(%err, "Failed to load branch metadata hash");
-                    Status::not_found(err.to_string())
-                })?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let metadata_hash = branch::metadata_hash(repository, branch)
+            .await
+            .filter_slow_down()?
+            .map_err(|err| {
+                warn!(%err, "Failed to load branch metadata hash");
+                Status::not_found(err.to_string())
+            })?;
 
-            Ok(Response::new(BranchMetadataGetResponse {
-                metadata_hash: metadata_hash.into(),
-            }))
-        })
-        .await
+        Ok(Response::new(BranchMetadataGetResponse {
+            metadata_hash: metadata_hash.into(),
+        }))
+    })
+    .await
 }

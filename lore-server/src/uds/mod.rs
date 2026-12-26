@@ -763,7 +763,11 @@ async fn serve_storage(
             bytes: size,
             answered: false,
         };
-        lore_spawn_core!(LORE_CONTEXT.scope(execution.clone(), handle_request(request, in_flight)));
+        lore_spawn_core!(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution.clone(),
+            handle_request(request, in_flight)
+        ));
     }
 
     connection.writer.close();

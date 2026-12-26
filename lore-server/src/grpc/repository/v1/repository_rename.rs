@@ -83,80 +83,75 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            // Asked before the load, so a repository the caller's grants do not
-            // reach is answered as a missing one.
-            let administration = repository_administration(authorizer, &extensions, id).await?;
-            if administration == RepositoryAdministration::Unreachable {
-                return Err(repository_not_found(id));
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        // Asked before the load, so a repository the caller's grants do not
+        // reach is answered as a missing one.
+        let administration = repository_administration(authorizer, &extensions, id).await?;
+        if administration == RepositoryAdministration::Unreachable {
+            return Err(repository_not_found(id));
+        }
+
+        let (metadata, metadata_hash) = load_metadata(repository.clone()).await?;
+
+        let user_id = execution_context().user_id().await;
+        if !administration.permits(&metadata.creator, &user_id) {
+            info!(
+                repository_id = %id,
+                user_id,
+                creator = metadata.creator,
+                "Repository rename refused"
+            );
+            return Err(Status::permission_denied("Not repository owner"));
+        }
+
+        check_name_free(repository.clone(), &name).await?;
+        if name.len() > metadata.name.len() {
+            check_renamed_size(repository.clone(), metadata_hash, &name).await?;
+        }
+
+        check_request_cancelled()?;
+        registry.rename(authorization, id, &name).await?;
+
+        let bind = bind_new_name(repository.clone(), &name).await?;
+        let previous_name = if metadata.name == name {
+            if let Err(status) = check_name_held(repository.clone(), &name).await {
+                return Err(unbind_after_lost_write(repository, &name, bind, status).await);
             }
-
-            let (metadata, metadata_hash) = load_metadata(repository.clone()).await?;
-
-            let user_id = execution_context().user_id().await;
-            if !administration.permits(&metadata.creator, &user_id) {
-                info!(
-                    repository_id = %id,
-                    user_id,
-                    creator = metadata.creator,
-                    "Repository rename refused"
-                );
-                return Err(Status::permission_denied("Not repository owner"));
-            }
-
-            check_name_free(repository.clone(), &name).await?;
-            if name.len() > metadata.name.len() {
-                check_renamed_size(repository.clone(), metadata_hash, &name).await?;
-            }
-
-            check_request_cancelled()?;
-            registry.rename(authorization, id, &name).await?;
-
-            let bind = bind_new_name(repository.clone(), &name).await?;
-            let previous_name = if metadata.name == name {
-                if let Err(status) = check_name_held(repository.clone(), &name).await {
-                    return Err(unbind_after_lost_write(repository, &name, bind, status).await);
-                }
-                ""
-            } else {
-                let swapped = match swap_metadata_name(
-                    repository.clone(),
-                    metadata_hash,
-                    &metadata.name,
-                    &name,
-                )
-                .await
+            ""
+        } else {
+            let swapped =
+                match swap_metadata_name(repository.clone(), metadata_hash, &metadata.name, &name)
+                    .await
                 {
                     Ok(swapped) => swapped,
                     Err(status) => {
                         return Err(unbind_after_lost_write(repository, &name, bind, status).await);
                     }
                 };
-                // Past the metadata write a repeat no longer knows the old name, so a failed
-                // unbind cannot fail the call.
-                unbind_name(repository.clone(), &metadata.name).await;
-                if swapped { metadata.name.as_str() } else { "" }
-            };
+            // Past the metadata write a repeat no longer knows the old name, so a failed
+            // unbind cannot fail the call.
+            unbind_name(repository.clone(), &metadata.name).await;
+            if swapped { metadata.name.as_str() } else { "" }
+        };
 
-            notification_sender
-                .repository_renamed(id, &name, previous_name, &user_id)
-                .await;
+        notification_sender
+            .repository_renamed(id, &name, previous_name, &user_id)
+            .await;
 
-            info!(
-                repository_id = %id,
-                previous_name = metadata.name,
-                name,
-                "Renamed repository"
-            );
+        info!(
+            repository_id = %id,
+            previous_name = metadata.name,
+            name,
+            "Renamed repository"
+        );
 
-            instrument_provider
-                .counter("num_repositories_renamed")
-                .add(1, &[]);
+        instrument_provider
+            .counter("num_repositories_renamed")
+            .add(1, &[]);
 
-            Ok(Response::new(RepositoryRenameResponse {}))
-        })
-        .await
+        Ok(Response::new(RepositoryRenameResponse {}))
+    })
+    .await
 }
 
 fn repository_not_found(id: RepositoryId) -> Status {

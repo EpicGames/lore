@@ -497,7 +497,7 @@ pub(crate) fn delete_branch_detached(
 ) -> impl Future<Output = Result<Result<(), BranchError>, Status>> {
     run_detached("branch delete", async move {
         let repository_id = repository.id;
-        lore_revision::branch::delete(repository, branch).await?;
+        lore_revision::branch::delete_stacked_in_debug(repository, branch).await?;
         follow_up
             .notification_sender
             .branch_deleted(repository_id, branch)

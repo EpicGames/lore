@@ -71,7 +71,7 @@ fn file_acquire_local(
                 owner: String::default(),
             };
 
-            lore_revision::lock::file::acquire::acquire(repository, options)
+            lore_revision::lock::file::acquire::acquire_stacked_in_debug(repository, options)
         },
     )
 }
@@ -94,7 +94,7 @@ pub async fn file_acquire_as_owner(
                 owner: owner.to_string(),
             };
 
-            lore_revision::lock::file::acquire::acquire(repository, options)
+            lore_revision::lock::file::acquire::acquire_stacked_in_debug(repository, options)
         },
     )
     .await
@@ -157,7 +157,7 @@ fn file_status_local(
                 branch: args.branch.to_string(),
             };
 
-            lore_revision::lock::file::status::status(repository, options)
+            lore_revision::lock::file::status::status_stacked_in_debug(repository, options)
         },
     )
 }
@@ -224,7 +224,7 @@ fn file_query_local(
                 path: args.path.to_string(),
             };
 
-            lore_revision::lock::file::query::query(repository, options)
+            lore_revision::lock::file::query::query_stacked_in_debug(repository, options)
         },
     )
 }
@@ -292,7 +292,7 @@ fn file_release_local(
                 owner_id: args.owner_id.to_string(),
             };
 
-            lore_revision::lock::file::release::release(repository, options)
+            lore_revision::lock::file::release::release_stacked_in_debug(repository, options)
         },
     )
 }

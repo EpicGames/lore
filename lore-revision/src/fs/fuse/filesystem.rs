@@ -4509,9 +4509,9 @@ pub(crate) fn scoped_in<F: Future>(
     work: F,
 ) -> impl Future<Output = F::Output> {
     match context {
-        Some(context) if LORE_CONTEXT.try_with(|_| ()).is_err() => {
-            Either::Left(LORE_CONTEXT.scope(context.clone(), work))
-        }
+        Some(context) if LORE_CONTEXT.try_with(|_| ()).is_err() => Either::Left(
+            lore_base::task_local::scope(&LORE_CONTEXT, context.clone(), work),
+        ),
         _ => Either::Right(work),
     }
 }

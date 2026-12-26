@@ -92,21 +92,20 @@ pub async fn handle_mutable_store(
         key, key_type, repository
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            match mutable_store.store(repository, key, value, key_type).await {
-                Ok(()) => {
-                    debug!("Successfully stored mutable key: {}", key);
-                    Ok(LoreResponse::MutableStore(MutableStoreResponse::default()))
-                }
-                Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
-                Err(err) => {
-                    warn!(error = ?err, "Failed to store mutable key: {}", key);
-                    Err(MessageHandleError::StoreFailure)
-                }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        match mutable_store.store(repository, key, value, key_type).await {
+            Ok(()) => {
+                debug!("Successfully stored mutable key: {}", key);
+                Ok(LoreResponse::MutableStore(MutableStoreResponse::default()))
             }
-        })
-        .await
+            Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
+            Err(err) => {
+                warn!(error = ?err, "Failed to store mutable key: {}", key);
+                Err(MessageHandleError::StoreFailure)
+            }
+        }
+    })
+    .await
 }
 
 #[lore_macro::async_trait_impl]

@@ -77,8 +77,7 @@ pub async fn handler(
 
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
-    LORE_CONTEXT
-        .scope(execution, async move {
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
             if !authorizer
                 .permits(&extensions, repository, Action::Obliterate)
                 .await?

@@ -104,77 +104,76 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            // Deserialize current and proposed blobs for validation
-            let current_metadata = if !expected_hash.is_zero() {
-                Metadata::deserialize(repository.clone(), expected_hash)
-                    .await
-                    .filter_slow_down()?
-                    .map_err(|err| {
-                        warn_error_to_status(&err, |err| {
-                            Status::invalid_argument(format!(
-                                "failed to deserialize current metadata: {err}"
-                            ))
-                        })
-                    })?
-            } else {
-                Metadata::new()
-            };
-
-            let proposed_metadata = read_proposed_metadata(repository.clone(), new_hash).await?;
-
-            // Validate read-only fields are unchanged
-            validate_read_only_fields(&current_metadata, &proposed_metadata)?;
-            if changes_protection(&current_metadata, &proposed_metadata) {
-                require_branch_protection_administration(
-                    authorizer,
-                    &extensions,
-                    repository.clone(),
-                    &user_id,
-                )
-                .await?;
-            }
-
-            // Validate binary blob references exist
-            validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
-
-            // Perform compare-and-swap
-            let (metadata_key, key_type) = branch::mutable_key(
-                repository::SALT_LORE,
-                branch::METADATA,
-                repository_id,
-                branch_id,
-            );
-            let write_token = get_write_token();
-            let previous = repository
-                .write_mutable_store(&write_token)
-                .compare_and_swap(
-                    repository_id,
-                    metadata_key,
-                    expected_hash,
-                    new_hash,
-                    key_type,
-                )
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        // Deserialize current and proposed blobs for validation
+        let current_metadata = if !expected_hash.is_zero() {
+            Metadata::deserialize(repository.clone(), expected_hash)
                 .await
                 .filter_slow_down()?
                 .map_err(|err| {
                     warn_error_to_status(&err, |err| {
-                        Status::internal(format!("failed to update metadata: {err}"))
+                        Status::invalid_argument(format!(
+                            "failed to deserialize current metadata: {err}"
+                        ))
                     })
-                })?;
+                })?
+        } else {
+            Metadata::new()
+        };
 
-            if previous == expected_hash {
-                Ok(Response::new(BranchMetadataSetResponse {
-                    success: true,
-                    current_hash: new_hash.into(),
-                }))
-            } else {
-                Ok(Response::new(BranchMetadataSetResponse {
-                    success: false,
-                    current_hash: previous.into(),
-                }))
-            }
-        })
-        .await
+        let proposed_metadata = read_proposed_metadata(repository.clone(), new_hash).await?;
+
+        // Validate read-only fields are unchanged
+        validate_read_only_fields(&current_metadata, &proposed_metadata)?;
+        if changes_protection(&current_metadata, &proposed_metadata) {
+            require_branch_protection_administration(
+                authorizer,
+                &extensions,
+                repository.clone(),
+                &user_id,
+            )
+            .await?;
+        }
+
+        // Validate binary blob references exist
+        validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
+
+        // Perform compare-and-swap
+        let (metadata_key, key_type) = branch::mutable_key(
+            repository::SALT_LORE,
+            branch::METADATA,
+            repository_id,
+            branch_id,
+        );
+        let write_token = get_write_token();
+        let previous = repository
+            .write_mutable_store(&write_token)
+            .compare_and_swap(
+                repository_id,
+                metadata_key,
+                expected_hash,
+                new_hash,
+                key_type,
+            )
+            .await
+            .filter_slow_down()?
+            .map_err(|err| {
+                warn_error_to_status(&err, |err| {
+                    Status::internal(format!("failed to update metadata: {err}"))
+                })
+            })?;
+
+        if previous == expected_hash {
+            Ok(Response::new(BranchMetadataSetResponse {
+                success: true,
+                current_hash: new_hash.into(),
+            }))
+        } else {
+            Ok(Response::new(BranchMetadataSetResponse {
+                success: false,
+                current_hash: previous.into(),
+            }))
+        }
+    })
+    .await
 }

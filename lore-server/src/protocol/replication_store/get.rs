@@ -150,13 +150,12 @@ impl RequestHandler for GetHandler {
             REPLICATION_SERVICE_USER_ID.to_string(),
         );
 
-        let result = LORE_CONTEXT
-            .scope(execution, async move {
-                self.immutable_store
-                    .get(self.request.header.repository.into(), self.request.address)
-                    .await
-            })
-            .await?;
+        let result = lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            self.immutable_store
+                .get(self.request.header.repository.into(), self.request.address)
+                .await
+        })
+        .await?;
 
         Ok(serialize_response(result))
     }

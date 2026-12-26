@@ -258,6 +258,36 @@ pub fn set(
     }
 }
 
+/// What a stacked form reports each file's unmergeability to.
+pub type Report = fn(&str, bool, LoreUnmergeableSource);
+
+/// [`set`] at the argument types of [`set_stacked_in_debug`], whose future's size is that of the
+/// future it stores.
+#[cfg(debug_assertions)]
+fn static_set(
+    repository: Arc<RepositoryContext>,
+    token: &'static RepositoryWriteToken,
+    paths: &'static [LoreString],
+    decision: LoreUnmergeableDecision,
+    local: bool,
+    report: Report,
+) -> impl Future<Output = Result<(), UnmergeableError>> {
+    set(repository, token, paths, decision, local, report)
+}
+
+/// [`set`] for cross-crate use.
+#[lore_macro::stacked_in_debug(returned_size_of = static_set)]
+pub extern "C" fn set_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    paths: &'a [LoreString],
+    decision: LoreUnmergeableDecision,
+    local: bool,
+    report: Report,
+) -> impl Future<Output = Result<(), UnmergeableError>> + Send + 'a {
+    set(repository, token, paths, decision, local, report)
+}
+
 /// Calls `report` with the path of each file the paths name, the view or not, its unmergeability
 /// and what decided it, read from the staged revision: from the file's node where it carries a
 /// decision, and from the repository's extension list otherwise. The list is read once, the first
@@ -300,6 +330,29 @@ pub fn show(
         }
         Ok(())
     }
+}
+
+/// [`show`] at the argument types of [`show_stacked_in_debug`], whose future's size is that of the
+/// future it stores.
+#[cfg(debug_assertions)]
+fn static_show(
+    repository: Arc<RepositoryContext>,
+    paths: &'static [LoreString],
+    local: bool,
+    report: Report,
+) -> impl Future<Output = Result<(), UnmergeableError>> {
+    show(repository, paths, local, report)
+}
+
+/// [`show`] for cross-crate use.
+#[lore_macro::stacked_in_debug(returned_size_of = static_show)]
+pub extern "C" fn show_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    paths: &'a [LoreString],
+    local: bool,
+    report: Report,
+) -> impl Future<Output = Result<(), UnmergeableError>> + Send + 'a {
+    show(repository, paths, local, report)
 }
 
 /// The unmergeability of the file `node`, named `name`, and what decided it: the file's own

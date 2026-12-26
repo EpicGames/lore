@@ -56,51 +56,49 @@ pub async fn handler(
         can_read,
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let state_source = State::deserialize(repository.clone(), revision_from)
-                .await
-                .filter_slow_down()?
-                .map_err(|_err| Status::invalid_argument("Invalid from state"))?;
-            let state_target = State::deserialize(repository.clone(), revision_to)
-                .await
-                .filter_slow_down()?
-                .map_err(|_err| Status::invalid_argument("Invalid to state"))?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let state_source = State::deserialize(repository.clone(), revision_from)
+            .await
+            .filter_slow_down()?
+            .map_err(|_err| Status::invalid_argument("Invalid from state"))?;
+        let state_target = State::deserialize(repository.clone(), revision_to)
+            .await
+            .filter_slow_down()?
+            .map_err(|_err| Status::invalid_argument("Invalid to state"))?;
 
-            let pin_diffs =
-                link_pin_path_diffs(&repository, &state_source, &state_target, repository_id)
-                    .await?;
+        let pin_diffs =
+            link_pin_path_diffs(&repository, &state_source, &state_target, repository_id).await?;
 
-            let result = collect_stream_with_summary(|tx| {
-                diff::diff_revision_paths_stacked_in_debug(
-                    repository.clone(),
-                    state_source.clone(),
-                    state_target.clone(),
-                    None,
-                    tx,
-                )
-            })
-            .await;
-            match result.filter_slow_down()?.filter_cancelled()? {
-                Ok((_, mut changes)) => {
-                    change::sort_by_path(&mut changes);
-                    debug!("Found {} changes", changes.len());
-                    let mut diffs = Vec::with_capacity(changes.len() + pin_diffs.len());
-                    diffs.extend(pin_diffs);
-                    for change in &changes {
-                        if let Some(diff) = map_to_path_diff(change, repository_id).await {
-                            diffs.push(diff);
-                        }
-                    }
-                    Ok(Response::new(RevisionDiffResponse { diffs }))
-                }
-                Err(err) => {
-                    warn!(?err, %revision_from, %revision_to,
-                        "Failed to calculate diff",
-                    );
-                    Err(Status::internal(err.to_string()))
-                }
-            }
+        let result = collect_stream_with_summary(|tx| {
+            diff::diff_revision_paths_stacked_in_debug(
+                repository.clone(),
+                state_source.clone(),
+                state_target.clone(),
+                None,
+                tx,
+            )
         })
-        .await
+        .await;
+        match result.filter_slow_down()?.filter_cancelled()? {
+            Ok((_, mut changes)) => {
+                change::sort_by_path(&mut changes);
+                debug!("Found {} changes", changes.len());
+                let mut diffs = Vec::with_capacity(changes.len() + pin_diffs.len());
+                diffs.extend(pin_diffs);
+                for change in &changes {
+                    if let Some(diff) = map_to_path_diff(change, repository_id).await {
+                        diffs.push(diff);
+                    }
+                }
+                Ok(Response::new(RevisionDiffResponse { diffs }))
+            }
+            Err(err) => {
+                warn!(?err, %revision_from, %revision_to,
+                    "Failed to calculate diff",
+                );
+                Err(Status::internal(err.to_string()))
+            }
+        }
+    })
+    .await
 }

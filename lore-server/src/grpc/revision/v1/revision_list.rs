@@ -191,106 +191,105 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            // A signature names a revision and not a branch to view it from, so
-            // only an identifier start has a lineage.
-            let lineage = match &start {
-                Start::Identifier(identifier) => {
-                    Some(BranchLineage::new(BranchId::from(&identifier.branch_id)))
-                }
-                Start::Signature(_) => None,
-            };
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        // A signature names a revision and not a branch to view it from, so
+        // only an identifier start has a lineage.
+        let lineage = match &start {
+            Start::Identifier(identifier) => {
+                Some(BranchLineage::new(BranchId::from(&identifier.branch_id)))
+            }
+            Start::Signature(_) => None,
+        };
 
-            let resolved = {
-                let labels = smallvec![KeyValue::new(
-                    METRICS_START_KEY,
-                    start_to_metric_value(&start),
-                )];
-                resolve_start(
-                    start,
-                    lineage.as_ref(),
-                    &repository,
-                    history_step_size,
-                    acceleration,
-                )
-                .observe(
-                    instruments.resolve_start_duration.clone(),
-                    labels,
-                    observe_resolve_start(),
-                )
-                .await
-                .output?
-            };
-
-            let (walked, strategy) = match resolved {
-                ResolveStart::Items {
-                    items,
-                    branch,
-                    next_older,
-                    strategy,
-                } => {
-                    debug!(count = items.len(), %strategy, "Listing revisions from cache");
-                    (
-                        Walked {
-                            items,
-                            branch: Some(branch),
-                            next_older,
-                        },
-                        strategy,
-                    )
-                }
-                ResolveStart::Walk { start, strategy } => {
-                    debug!({REVISION} = %start, %strategy, "Walking revisions");
-                    let walked = walk_revisions(
-                        start,
-                        &strategy,
-                        &repository,
-                        history_step_size,
-                        acceleration,
-                        instruments,
-                    )
-                    .observe_result(
-                        instruments.walk_duration.clone(),
-                        smallvec![KeyValue::new(METRICS_LIST_STRATEGY_KEY, strategy.as_str())],
-                    )
-                    .await
-                    .output?;
-                    (walked, strategy)
-                }
-            };
-
-            debug!(walked_items = walked.items.len(), %strategy, "Finished walk");
-
-            let signature_forward = forward_cursor(
-                &repository,
-                &walked,
+        let resolved = {
+            let labels = smallvec![KeyValue::new(
+                METRICS_START_KEY,
+                start_to_metric_value(&start),
+            )];
+            resolve_start(
+                start,
                 lineage.as_ref(),
+                &repository,
                 history_step_size,
                 acceleration,
             )
-            .await?;
-            let signature_backward = walked.next_older;
+            .observe(
+                instruments.resolve_start_duration.clone(),
+                labels,
+                observe_resolve_start(),
+            )
+            .await
+            .output?
+        };
 
-            debug!(
-                count = walked.items.len(),
-                forward = ?signature_forward,
-                backward = ?signature_backward,
-                "RevisionList response",
-            );
+        let (walked, strategy) = match resolved {
+            ResolveStart::Items {
+                items,
+                branch,
+                next_older,
+                strategy,
+            } => {
+                debug!(count = items.len(), %strategy, "Listing revisions from cache");
+                (
+                    Walked {
+                        items,
+                        branch: Some(branch),
+                        next_older,
+                    },
+                    strategy,
+                )
+            }
+            ResolveStart::Walk { start, strategy } => {
+                debug!({REVISION} = %start, %strategy, "Walking revisions");
+                let walked = walk_revisions(
+                    start,
+                    &strategy,
+                    &repository,
+                    history_step_size,
+                    acceleration,
+                    instruments,
+                )
+                .observe_result(
+                    instruments.walk_duration.clone(),
+                    smallvec![KeyValue::new(METRICS_LIST_STRATEGY_KEY, strategy.as_str())],
+                )
+                .await
+                .output?;
+                (walked, strategy)
+            }
+        };
 
-            let mut response = Response::new(RevisionListResponse {
-                items: walked.items,
-                signature_forward: signature_forward.map(Into::into),
-                signature_backward: signature_backward.map(Into::into),
-            });
-            response.metadata_mut().insert(
-                REVISION_LIST_STRATEGY_HEADER,
-                MetadataValue::from_static(strategy.as_str()),
-            );
-            Ok(response)
-        })
-        .await
+        debug!(walked_items = walked.items.len(), %strategy, "Finished walk");
+
+        let signature_forward = forward_cursor(
+            &repository,
+            &walked,
+            lineage.as_ref(),
+            history_step_size,
+            acceleration,
+        )
+        .await?;
+        let signature_backward = walked.next_older;
+
+        debug!(
+            count = walked.items.len(),
+            forward = ?signature_forward,
+            backward = ?signature_backward,
+            "RevisionList response",
+        );
+
+        let mut response = Response::new(RevisionListResponse {
+            items: walked.items,
+            signature_forward: signature_forward.map(Into::into),
+            signature_backward: signature_backward.map(Into::into),
+        });
+        response.metadata_mut().insert(
+            REVISION_LIST_STRATEGY_HEADER,
+            MetadataValue::from_static(strategy.as_str()),
+        );
+        Ok(response)
+    })
+    .await
 }
 
 /// Resolves the request's `start`: a page built from the cache, or a

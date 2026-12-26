@@ -63,53 +63,52 @@ pub async fn handler(
         repository_id,
         no_link_traversal(),
     ));
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let hook_ctx = HookContext::builder()
-                .correlation_id(correlation_id)
-                .hook_point(HookPoint::BranchDelete)
-                .repository(repository_id)
-                .user(user_id)
-                .user_agent(user_agent)
-                .branch(branch)
-                .build();
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let hook_ctx = HookContext::builder()
+            .correlation_id(correlation_id)
+            .hook_point(HookPoint::BranchDelete)
+            .repository(repository_id)
+            .user(user_id)
+            .user_agent(user_agent)
+            .branch(branch)
+            .build();
 
-            hook_dispatcher
-                .dispatch_pre(HookPoint::BranchDelete, &hook_ctx)
-                .await
-                .map_err(hook_error_to_status)?;
+        hook_dispatcher
+            .dispatch_pre(HookPoint::BranchDelete, &hook_ctx)
+            .await
+            .map_err(hook_error_to_status)?;
 
-            check_request_cancelled()?;
-            match delete_branch_detached(
-                repository,
-                branch,
-                BranchWriteFollowUp {
-                    notification_sender,
-                    hook_dispatcher: hook_dispatcher.clone(),
-                    hook_context: hook_ctx,
-                    instrument_provider: instrument_provider.clone(),
-                },
-            )
-            .await?
-            .filter_slow_down()?
-            {
-                Ok(()) => {
-                    debug!({BRANCH_ID} = %branch, "Branch deleted");
-                    Ok(Response::new(BranchDeleteResponse {}))
-                }
-                Err(err) if err.is_branch_not_found() => {
-                    info!({BRANCH_ID} = %branch, "Failed to delete branch - does not exist");
-                    Ok(Response::new(BranchDeleteResponse {}))
-                }
-                Err(err) if err.is_delete_protected() => {
-                    info!({BRANCH_ID} = %branch, "Failed to delete branch - DeleteProtected");
-                    Err(Status::failed_precondition("Branch is delete protected"))
-                }
-                Err(err) => {
-                    warn!({BRANCH_ID} = %branch, error = ?err, "Failed to delete branch");
-                    Err(Status::internal(err.to_string()))
-                }
+        check_request_cancelled()?;
+        match delete_branch_detached(
+            repository,
+            branch,
+            BranchWriteFollowUp {
+                notification_sender,
+                hook_dispatcher: hook_dispatcher.clone(),
+                hook_context: hook_ctx,
+                instrument_provider: instrument_provider.clone(),
+            },
+        )
+        .await?
+        .filter_slow_down()?
+        {
+            Ok(()) => {
+                debug!({BRANCH_ID} = %branch, "Branch deleted");
+                Ok(Response::new(BranchDeleteResponse {}))
             }
-        })
-        .await
+            Err(err) if err.is_branch_not_found() => {
+                info!({BRANCH_ID} = %branch, "Failed to delete branch - does not exist");
+                Ok(Response::new(BranchDeleteResponse {}))
+            }
+            Err(err) if err.is_delete_protected() => {
+                info!({BRANCH_ID} = %branch, "Failed to delete branch - DeleteProtected");
+                Err(Status::failed_precondition("Branch is delete protected"))
+            }
+            Err(err) => {
+                warn!({BRANCH_ID} = %branch, error = ?err, "Failed to delete branch");
+                Err(Status::internal(err.to_string()))
+            }
+        }
+    })
+    .await
 }

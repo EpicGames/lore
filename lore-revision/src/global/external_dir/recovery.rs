@@ -314,7 +314,7 @@ pub(super) fn copying_as<F: Future>(
     run: Option<CopyRun>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    COPY_RUN.scope(run, future)
+    lore_base::task_local::scope(&COPY_RUN, run, future)
 }
 
 /// How a step renames a root.

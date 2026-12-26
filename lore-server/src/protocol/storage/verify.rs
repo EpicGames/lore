@@ -77,8 +77,7 @@ pub async fn handle_verify(
         StoreMatch::MatchFull
     };
 
-    LORE_CONTEXT
-        .scope(execution, async move {
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
             store.clone().settle(repository, address).await;
             let concrete_local_store: Arc<LocalImmutableStore> =
                 {

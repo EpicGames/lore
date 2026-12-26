@@ -66,15 +66,14 @@ pub async fn handler(
     let (repository, execution) =
         scope_context(&caller, immutable_store, mutable_store, module_path!());
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            require_purge_permission(authorizer, &extensions, repository.id, id, &caller.user_id)
-                .await?;
-            check_request_cancelled()?;
-            purge(repository, id, causal_lock_store, instrument_provider).await?;
-            Ok(Response::new(ScopePurgeResponse {}))
-        })
-        .await
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        require_purge_permission(authorizer, &extensions, repository.id, id, &caller.user_id)
+            .await?;
+        check_request_cancelled()?;
+        purge(repository, id, causal_lock_store, instrument_provider).await?;
+        Ok(Response::new(ScopePurgeResponse {}))
+    })
+    .await
 }
 
 /// Refuses the default scope ([`refuse_default`]), then refuses with `permission_denied` a caller
@@ -126,7 +125,7 @@ fn purge<'a>(
     async move {
         let was_live = run_detached(
             task_name(ScopeVerb::Archive),
-            scope::archive(repository.clone(), id),
+            scope::archive_stacked_in_debug(repository.clone(), id),
         )
         .await?
         .map_err(scope_status)?
@@ -177,7 +176,7 @@ fn clear_archived(
     causal_lock_store: Option<&CausalStore>,
 ) -> impl Future<Output = Result<Hash, Status>> {
     async move {
-        if let Some(branch) = scope::live_branch_in(repository.clone(), id)
+        if let Some(branch) = scope::live_branch_in_stacked_in_debug(repository.clone(), id)
             .await
             .filter_cancelled()?
             .map_err(scope_status)?
@@ -187,7 +186,7 @@ fn clear_archived(
                 "Branch {branch} is in the scope, so the scope can't be purged"
             )));
         }
-        let marked = scope::mark_purging(repository.clone(), id)
+        let marked = scope::mark_purging_stacked_in_debug(repository.clone(), id)
             .await
             .map_err(scope_status)?
             .map_err(refused_status)?;
@@ -227,7 +226,7 @@ async fn remove(
     was_live: bool,
     instrument_provider: impl InstrumentProvider,
 ) -> Result<(), Status> {
-    let removed = scope::remove(repository, id, marked)
+    let removed = scope::remove_stacked_in_debug(repository, id, marked)
         .await
         .map_err(scope_status)
         .and_then(|removed| removed.map_err(refused_status));

@@ -119,8 +119,7 @@ pub async fn handle_put_resolved(
     }
 
     let execution = setup_execution(module_path!(), correlation_id, user_id);
-    LORE_CONTEXT
-        .scope(execution, async move {
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
             match mutable_store
                 .store(repository, key, address.hash, KeyType::Resolve)
                 .await

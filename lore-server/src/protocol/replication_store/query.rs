@@ -172,19 +172,18 @@ impl RequestHandler for QueryHandler {
             REPLICATION_SERVICE_USER_ID.to_string(),
         );
 
-        let results = LORE_CONTEXT
-            .scope(execution, async move {
-                let mut resolved = vec![StoreMatchResult::default(); self.request.addresses.len()];
-                self.immutable_store
-                    .query(
-                        self.request.header.repository.into(),
-                        &self.request.addresses,
-                        &mut resolved,
-                    )
-                    .await
-                    .map(|()| resolved)
-            })
-            .await?;
+        let results = lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            let mut resolved = vec![StoreMatchResult::default(); self.request.addresses.len()];
+            self.immutable_store
+                .query(
+                    self.request.header.repository.into(),
+                    &self.request.addresses,
+                    &mut resolved,
+                )
+                .await
+                .map(|()| resolved)
+        })
+        .await?;
 
         let response = QueryResponse { results };
         Ok(response.data())

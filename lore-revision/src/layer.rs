@@ -842,6 +842,14 @@ pub async fn list(repository: Arc<RepositoryContext>) -> Result<Vec<Layer>, Laye
     Ok(config.layers)
 }
 
+/// [`list`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn list_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<Vec<Layer>, LayerError>> + Send + 'static {
+    list(repository)
+}
+
 /// The mount paths of `layers`, for routing a path to the layer that owns it and
 /// for masking those subtrees out of a parent-repository walk.
 ///

@@ -138,6 +138,15 @@ pub async fn info(repository_url: Option<&str>, identity: &str) -> Result<(), Re
     Ok(())
 }
 
+/// [`info`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn info_stacked_in_debug<'a>(
+    repository_url: Option<&'a str>,
+    identity: &'a str,
+) -> impl Future<Output = Result<(), RepositoryError>> + Send + 'a {
+    info(repository_url, identity)
+}
+
 /// Load repository metadata from the working repository's local store, without
 /// querying the remote for it.
 ///
@@ -153,6 +162,13 @@ pub async fn info_local() -> Result<(), RepositoryError> {
         .await
         .forward::<RepositoryError>("Failed to open repository")?;
     info_local_of(repository).await
+}
+
+/// [`info_local`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn info_local_stacked_in_debug()
+-> impl Future<Output = Result<(), RepositoryError>> + Send + 'static {
+    info_local()
 }
 
 /// [`info_local`] on `repository`, the working repository opened for reading.
@@ -185,4 +201,12 @@ pub async fn info_local_of(repository: Arc<RepositoryContext>) -> Result<(), Rep
     .send();
 
     Ok(())
+}
+
+/// [`info_local_of`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn info_local_of_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<(), RepositoryError>> + Send + 'static {
+    info_local_of(repository)
 }

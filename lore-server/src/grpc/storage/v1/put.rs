@@ -149,69 +149,68 @@ pub async fn handler(
         instrument_provider.latency_histogram_ms(METRICS_STREAMING_MESSAGE_HANDLER_LATENCY),
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            lore_spawn!(async move {
-                let task_limiter = Arc::new(Semaphore::new(super::STREAM_PROCESS_LIMIT));
-                // Ends once nobody reads the answers. An item already started finishes, so no
-                // store operation is cut off part way.
-                let mut stream = pin!(until_request_cancelled(stream));
-                while let Some(req) = stream.next().await {
-                    let permit = match Arc::clone(&task_limiter).acquire_owned().await {
-                        Ok(p) => p,
-                        Err(error) => {
-                            debug!(?error, "Error acquiring put task permit");
-                            break;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        lore_spawn!(async move {
+            let task_limiter = Arc::new(Semaphore::new(super::STREAM_PROCESS_LIMIT));
+            // Ends once nobody reads the answers. An item already started finishes, so no
+            // store operation is cut off part way.
+            let mut stream = pin!(until_request_cancelled(stream));
+            while let Some(req) = stream.next().await {
+                let permit = match Arc::clone(&task_limiter).acquire_owned().await {
+                    Ok(p) => p,
+                    Err(error) => {
+                        debug!(?error, "Error acquiring put task permit");
+                        break;
+                    }
+                };
+
+                let immutable_store = immutable_store.clone();
+                let tx = tx.clone();
+                let usage = usage.clone();
+                let correlation_id = correlation_id.clone();
+                let user_id = user_id.clone();
+                let histogram = histogram.clone();
+
+                let fragment_span = info_span!(
+                    parent: None,
+                    "StoragePutItemTask",
+                    { SAMPLING_TIER_LOW } = true,
+                    { TRANSPORT } = %Transport::Grpc,
+                    { PROTOCOL } = %StorageProtocol::StorageV1,
+                    { REPOSITORY_ID } = %repository,
+                    { CORRELATION_ID } = correlation_id,
+                    { USER_ID } = user_id,
+                );
+
+                lore_spawn!(
+                    async move {
+                        let start = Instant::now();
+                        let metric_context = create_operation_context_attribute("put");
+
+                        let outcome = put_item(
+                            req,
+                            repository,
+                            correlation_id,
+                            user_id,
+                            immutable_store,
+                            usage.as_ref().map(|open| open.window().as_ref()),
+                        )
+                        .await;
+
+                        let code = log_and_code(&outcome);
+                        record_latency(&histogram, start, code, metric_context);
+
+                        if let Err(err) = tx.send(outcome).await {
+                            debug!(err = ?err, "Error sending put response");
                         }
-                    };
-
-                    let immutable_store = immutable_store.clone();
-                    let tx = tx.clone();
-                    let usage = usage.clone();
-                    let correlation_id = correlation_id.clone();
-                    let user_id = user_id.clone();
-                    let histogram = histogram.clone();
-
-                    let fragment_span = info_span!(
-                        parent: None,
-                        "StoragePutItemTask",
-                        { SAMPLING_TIER_LOW } = true,
-                        { TRANSPORT } = %Transport::Grpc,
-                        { PROTOCOL } = %StorageProtocol::StorageV1,
-                        { REPOSITORY_ID } = %repository,
-                        { CORRELATION_ID } = correlation_id,
-                        { USER_ID } = user_id,
-                    );
-
-                    lore_spawn!(
-                        async move {
-                            let start = Instant::now();
-                            let metric_context = create_operation_context_attribute("put");
-
-                            let outcome = put_item(
-                                req,
-                                repository,
-                                correlation_id,
-                                user_id,
-                                immutable_store,
-                                usage.as_ref().map(|open| open.window().as_ref()),
-                            )
-                            .await;
-
-                            let code = log_and_code(&outcome);
-                            record_latency(&histogram, start, code, metric_context);
-
-                            if let Err(err) = tx.send(outcome).await {
-                                debug!(err = ?err, "Error sending put response");
-                            }
-                            drop(permit);
-                        }
-                        .instrument(fragment_span)
-                    );
-                }
-            });
-        })
-        .await;
+                        drop(permit);
+                    }
+                    .instrument(fragment_span)
+                );
+            }
+        });
+    })
+    .await;
 
     let recv_stream = ReceiverStream::from(rx);
     Ok(Response::new(Box::pin(recv_stream) as PutResponseStream))

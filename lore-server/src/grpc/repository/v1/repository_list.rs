@@ -62,56 +62,53 @@ pub async fn handler(
 
     let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-    let candidate_ids = LORE_CONTEXT
-        .scope(execution.clone(), async {
-            let token = token.as_ref().map(VerifiedTokenOwned::as_token);
-            repository_catalog
-                .list_all(token.as_ref(), catalog_budget)
-                .await
-        })
-        .await?;
+    let candidate_ids = lore_base::task_local::scope(&LORE_CONTEXT, execution.clone(), async {
+        let token = token.as_ref().map(VerifiedTokenOwned::as_token);
+        repository_catalog
+            .list_all(token.as_ref(), catalog_budget)
+            .await
+    })
+    .await?;
 
     debug!(count = candidate_ids.len(), "Repository list candidates");
 
     let (tx, rx) = mpsc::channel::<Result<RepositoryListResponse, Status>>(16);
 
     lore_spawn!(
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let mut tasks: JoinSet<()> = JoinSet::new();
-                let cancellation = CancellationCheck::current();
-                for id in candidate_ids {
-                    // Loads already started finish rather than being aborted part way.
-                    if cancellation.check().is_err() || tx.is_closed() {
-                        break;
-                    }
-                    let immutable_store = immutable_store.clone();
-                    let mutable_store = mutable_store.clone();
-                    let creator_filter = creator_filter.clone();
-                    let tx = tx.clone();
-                    lore_spawn!(
-                        tasks,
-                        LORE_CONTEXT
-                            .scope(execution_context(), async move {
-                                let item = load_and_filter_repository(
-                                    immutable_store,
-                                    mutable_store,
-                                    id,
-                                    creator_filter,
-                                )
-                                .await;
-                                if let Some(item) = item
-                                    && tx.send(item).await.is_err()
-                                {
-                                    debug!("Repository list receiver dropped");
-                                }
-                            })
-                            .in_current_span(),
-                    );
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            let mut tasks: JoinSet<()> = JoinSet::new();
+            let cancellation = CancellationCheck::current();
+            for id in candidate_ids {
+                // Loads already started finish rather than being aborted part way.
+                if cancellation.check().is_err() || tx.is_closed() {
+                    break;
                 }
-                while let Some(_done) = tasks.join_next().await {}
-            })
-            .in_current_span(),
+                let immutable_store = immutable_store.clone();
+                let mutable_store = mutable_store.clone();
+                let creator_filter = creator_filter.clone();
+                let tx = tx.clone();
+                lore_spawn!(
+                    tasks,
+                    lore_base::task_local::scope(&LORE_CONTEXT, execution_context(), async move {
+                        let item = load_and_filter_repository(
+                            immutable_store,
+                            mutable_store,
+                            id,
+                            creator_filter,
+                        )
+                        .await;
+                        if let Some(item) = item
+                            && tx.send(item).await.is_err()
+                        {
+                            debug!("Repository list receiver dropped");
+                        }
+                    })
+                    .in_current_span(),
+                );
+            }
+            while let Some(_done) = tasks.join_next().await {}
+        })
+        .in_current_span(),
     );
 
     let recv_stream = ReceiverStream::from(rx);

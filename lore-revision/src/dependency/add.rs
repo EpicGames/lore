@@ -154,6 +154,17 @@ pub async fn add_file_dependencies(
     Ok(AddResult { added })
 }
 
+/// [`add_file_dependencies`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn add_file_dependencies_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    sources: &'a [SourceSpec<'a>],
+    force: bool,
+) -> impl Future<Output = Result<AddResult, DependencyError>> + Send + 'a {
+    add_file_dependencies(repository, token, sources, force)
+}
+
 /// The node of the file at `path` in `state`'s own tree. Returns `NotSupported` when `path` is
 /// inside a link.
 pub async fn resolve_path(

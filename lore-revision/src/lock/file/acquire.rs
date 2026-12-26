@@ -291,3 +291,12 @@ pub async fn acquire(
 
     Ok(())
 }
+
+/// [`acquire`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn acquire_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    options: AcquireOptions,
+) -> impl Future<Output = Result<(), AcquireError>> + Send + 'static {
+    acquire(repository, options)
+}

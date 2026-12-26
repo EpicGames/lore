@@ -118,31 +118,30 @@ where
 {
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let Some(guard) = RevisionTreeGuard::enter(handle) else {
-                on_handle_miss(&args);
-                let err = DispatchError::from(InvalidArguments {
-                    reason: "revision tree handle is unknown or has been closed".into(),
-                });
-                return execution_context()
-                    .dispatcher
-                    .complete(LoreErrorDetail::from_error(&err))
-                    .await;
-            };
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let Some(guard) = RevisionTreeGuard::enter(handle) else {
+            on_handle_miss(&args);
+            let err = DispatchError::from(InvalidArguments {
+                reason: "revision tree handle is unknown or has been closed".into(),
+            });
+            return execution_context()
+                .dispatcher
+                .complete(LoreErrorDetail::from_error(&err))
+                .await;
+        };
 
-            log_command_info(&caller, &args);
-            let time_start = Instant::now();
+        log_command_info(&caller, &args);
+        let time_start = Instant::now();
 
-            let internal = guard.internal_clone();
-            let detail = LoreErrorDetail::from_result(&command(internal, args).await);
+        let internal = guard.internal_clone();
+        let detail = LoreErrorDetail::from_result(&command(internal, args).await);
 
-            log_command_done(&caller, time_start);
-            let status = execution_context().dispatcher.complete(detail).await;
-            drop(guard);
-            status
-        })
-        .await
+        log_command_done(&caller, time_start);
+        let status = execution_context().dispatcher.complete(detail).await;
+        drop(guard);
+        status
+    })
+    .await
 }
 
 /// How an entry of a revision-tree verb failed: the code of its strongest failure, kept as the

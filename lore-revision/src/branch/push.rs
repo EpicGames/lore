@@ -695,6 +695,19 @@ pub async fn push_branch(
     push_targets(&targets, &orders, token, run, Some(report)).await
 }
 
+/// [`push_branch`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn push_branch_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    run: &'a PushRun,
+    branch: BranchId,
+    local_latest: Hash,
+    report: &'a mut PushReport,
+) -> impl Future<Output = Result<(), PushError>> + Send + 'a {
+    push_branch(repository, token, run, branch, local_latest, report)
+}
+
 /// Fails the push where the remote lacks a revision of another repository that a revision `target`
 /// pushes links, or refuses the caller that repository, before anything is pushed. A pin the plan
 /// holds is not asked about.

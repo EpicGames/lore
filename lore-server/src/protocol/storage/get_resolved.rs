@@ -97,59 +97,58 @@ pub async fn handle_get_resolved(
         return Err(MessageHandleError::NotImplemented);
     }
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let resolved = match mutable_store.load(repository, key, KeyType::Resolve).await {
-                Ok(value) => value,
-                Err(StoreError::SlowDown(_)) => return Err(MessageHandleError::SlowDown),
-                Err(StoreError::AddressNotFound(_)) => {
-                    info!("get_resolved: mutable key not found: {}", key);
-                    return Err(MessageHandleError::MutableDataNotFound(key));
-                }
-                Err(err) => {
-                    warn!(error = ?err, "get_resolved: failed to load mutable key: {}", key);
-                    return Err(MessageHandleError::StoreFailure);
-                }
-            };
-
-            let address = Address {
-                hash: resolved,
-                context,
-            };
-            match immutable_store.get(repository, address).await {
-                Ok(data) => {
-                    let mut fragment = data.fragment;
-                    let Some(payload) = data.payload else {
-                        debug!("get_resolved: key {key} resolved to {resolved} with no payload");
-                        return Err(MessageHandleError::FragmentNotFound);
-                    };
-                    debug!(
-                        "get_resolved: key {} -> {} ({} payload / {} content bytes)",
-                        key, resolved, fragment.size_payload, fragment.size_content
-                    );
-                    fragment.flags &= !FragmentFlags::PayloadStored;
-                    fragment.flags |= FragmentFlags::PayloadStoredDurable;
-                    Ok(LoreResponse::GetResolved(GetResolvedResponse {
-                        resolved,
-                        fragment,
-                        payload,
-                    }))
-                }
-                Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
-                Err(StoreError::AddressNotFound(_)) => {
-                    info!(
-                        "get_resolved: key {} resolved to {} but no fragment was found",
-                        key, resolved
-                    );
-                    Err(MessageHandleError::FragmentNotFound)
-                }
-                Err(err) => {
-                    warn!(error = ?err, "get_resolved: failed to get fragment for {}", address);
-                    Err(MessageHandleError::StoreFailure)
-                }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let resolved = match mutable_store.load(repository, key, KeyType::Resolve).await {
+            Ok(value) => value,
+            Err(StoreError::SlowDown(_)) => return Err(MessageHandleError::SlowDown),
+            Err(StoreError::AddressNotFound(_)) => {
+                info!("get_resolved: mutable key not found: {}", key);
+                return Err(MessageHandleError::MutableDataNotFound(key));
             }
-        })
-        .await
+            Err(err) => {
+                warn!(error = ?err, "get_resolved: failed to load mutable key: {}", key);
+                return Err(MessageHandleError::StoreFailure);
+            }
+        };
+
+        let address = Address {
+            hash: resolved,
+            context,
+        };
+        match immutable_store.get(repository, address).await {
+            Ok(data) => {
+                let mut fragment = data.fragment;
+                let Some(payload) = data.payload else {
+                    debug!("get_resolved: key {key} resolved to {resolved} with no payload");
+                    return Err(MessageHandleError::FragmentNotFound);
+                };
+                debug!(
+                    "get_resolved: key {} -> {} ({} payload / {} content bytes)",
+                    key, resolved, fragment.size_payload, fragment.size_content
+                );
+                fragment.flags &= !FragmentFlags::PayloadStored;
+                fragment.flags |= FragmentFlags::PayloadStoredDurable;
+                Ok(LoreResponse::GetResolved(GetResolvedResponse {
+                    resolved,
+                    fragment,
+                    payload,
+                }))
+            }
+            Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
+            Err(StoreError::AddressNotFound(_)) => {
+                info!(
+                    "get_resolved: key {} resolved to {} but no fragment was found",
+                    key, resolved
+                );
+                Err(MessageHandleError::FragmentNotFound)
+            }
+            Err(err) => {
+                warn!(error = ?err, "get_resolved: failed to get fragment for {}", address);
+                Err(MessageHandleError::StoreFailure)
+            }
+        }
+    })
+    .await
 }
 
 /// Dispatched from the v4 path: the defaults return `NotImplemented`, since v0 supplies only one

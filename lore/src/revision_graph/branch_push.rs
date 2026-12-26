@@ -25,7 +25,7 @@ use lore_revision::branch::push::MountPolicy;
 use lore_revision::branch::push::PushError;
 use lore_revision::branch::push::PushReport;
 use lore_revision::branch::push::PushRun;
-use lore_revision::branch::push::push_branch;
+use lore_revision::branch::push::push_branch_stacked_in_debug;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_graph::LoreRevisionGraphBranchPushedEventData;
 use lore_revision::protocol::RemoteEndpoint;
@@ -190,7 +190,15 @@ fn push<'a>(
             expected_local_latest: Some(local_latest),
         };
         let mut report = PushReport::default();
-        let pushed = push_branch(ctx.clone(), token, &run, branch, local_latest, &mut report).await;
+        let pushed = push_branch_stacked_in_debug(
+            ctx.clone(),
+            token,
+            &run,
+            branch,
+            local_latest,
+            &mut report,
+        )
+        .await;
         if let Err(err) = pushed {
             return Err(Box::pin(refused(ctx, args, err, &report, local_latest)).await);
         }

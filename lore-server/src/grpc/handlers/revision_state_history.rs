@@ -59,70 +59,69 @@ pub async fn handler(
         repository,
         no_link_traversal(),
     ));
-    LORE_CONTEXT
-        .scope(execution.clone(), async move {
-            let mut base_revision = true;
-            let mut response = RevisionStateHistoryResponse::default();
-            while depth > 0 {
-                if !base_revision {
-                    trace!("Revision {}", revision);
-                    response.signature.push(revision.into());
-                }
-
-                let state = {
-                    match state::State::deserialize(repository.clone(), revision)
-                        .await
-                        .filter_slow_down()?
-                    {
-                        Ok(state) => state,
-                        Err(ref e) if e.is_not_found() => {
-                            if base_revision {
-                                return Err(Status::not_found("Base revision not found"));
-                            }
-                            warn!(
-                                %revision,
-                                %previous_revision,
-                                "Parent revision state not found",
-                            );
-                            return Err(Status::internal(
-                                "Failed reading state data from immutable store".to_string(),
-                            ));
-                        }
-                        Err(err) => {
-                            warn!(
-                                ?err,
-                                %revision,
-                                %previous_revision,
-                                "Failed to deserialize revision state",
-                            );
-                            return Err(Status::internal(err.to_string()));
-                        }
-                    }
-                };
-
-                if with_metadata && !base_revision {
-                    trace!("Metadata {}", state.metadata_hash());
-                    response.metadata.push(state.metadata_hash().into());
-                }
-
-                if revision.is_zero() {
-                    break;
-                }
-
-                previous_revision = revision;
-                revision = state.parent_self();
-
-                if follow_merge && !state.parent_other().is_zero() {
-                    return Err(Status::unimplemented(
-                        "Revision state history follow merge not implemented",
-                    ));
-                }
-
-                base_revision = false;
-                depth -= 1;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution.clone(), async move {
+        let mut base_revision = true;
+        let mut response = RevisionStateHistoryResponse::default();
+        while depth > 0 {
+            if !base_revision {
+                trace!("Revision {}", revision);
+                response.signature.push(revision.into());
             }
 
-            Ok(Response::new(response))
-        })
-        .await
+            let state = {
+                match state::State::deserialize(repository.clone(), revision)
+                    .await
+                    .filter_slow_down()?
+                {
+                    Ok(state) => state,
+                    Err(ref e) if e.is_not_found() => {
+                        if base_revision {
+                            return Err(Status::not_found("Base revision not found"));
+                        }
+                        warn!(
+                            %revision,
+                            %previous_revision,
+                            "Parent revision state not found",
+                        );
+                        return Err(Status::internal(
+                            "Failed reading state data from immutable store".to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        warn!(
+                            ?err,
+                            %revision,
+                            %previous_revision,
+                            "Failed to deserialize revision state",
+                        );
+                        return Err(Status::internal(err.to_string()));
+                    }
+                }
+            };
+
+            if with_metadata && !base_revision {
+                trace!("Metadata {}", state.metadata_hash());
+                response.metadata.push(state.metadata_hash().into());
+            }
+
+            if revision.is_zero() {
+                break;
+            }
+
+            previous_revision = revision;
+            revision = state.parent_self();
+
+            if follow_merge && !state.parent_other().is_zero() {
+                return Err(Status::unimplemented(
+                    "Revision state history follow merge not implemented",
+                ));
+            }
+
+            base_revision = false;
+            depth -= 1;
+        }
+
+        Ok(Response::new(response))
+    })
+    .await
 }

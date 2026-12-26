@@ -50,36 +50,35 @@ pub async fn handler(
         scope_context(&caller, immutable_store, mutable_store, module_path!());
     let created = lore_revision::util::time::timestamp();
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let written = run_detached(task_name(ScopeVerb::Create), {
-                let instrument_provider = instrument_provider.clone();
-                async move {
-                    let (verb, written) = match scope::create(
-                        repository.clone(),
-                        id,
-                        &name,
-                        &caller.user_id,
-                        created,
-                    )
-                    .await
-                    {
-                        Ok(Err(Refused::Archived)) => (
-                            ScopeVerb::Restore,
-                            scope::restore(repository, id, &name).await,
-                        ),
-                        written => (ScopeVerb::Create, written),
-                    };
-                    if matches!(written, Ok(Ok(_))) {
-                        count(&instrument_provider, verb);
-                    }
-                    written
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let written = run_detached(task_name(ScopeVerb::Create), {
+            let instrument_provider = instrument_provider.clone();
+            async move {
+                let (verb, written) = match scope::create_stacked_in_debug(
+                    repository.clone(),
+                    id,
+                    &name,
+                    &caller.user_id,
+                    created,
+                )
+                .await
+                {
+                    Ok(Err(Refused::Archived)) => (
+                        ScopeVerb::Restore,
+                        scope::restore_stacked_in_debug(repository, id, &name).await,
+                    ),
+                    written => (ScopeVerb::Create, written),
+                };
+                if matches!(written, Ok(Ok(_))) {
+                    count(&instrument_provider, verb);
                 }
-            })
-            .await?
-            .map_err(scope_status)?;
-            let scope = written.map(build_scope).map_err(refused_status)?;
-            Ok(Response::new(ScopeCreateResponse { scope: Some(scope) }))
+                written
+            }
         })
-        .await
+        .await?
+        .map_err(scope_status)?;
+        let scope = written.map(build_scope).map_err(refused_status)?;
+        Ok(Response::new(ScopeCreateResponse { scope: Some(scope) }))
+    })
+    .await
 }

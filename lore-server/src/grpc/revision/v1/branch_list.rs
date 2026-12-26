@@ -167,9 +167,7 @@ fn read_in_own_execution(
                 .await
                 .map(Arc::new)
         };
-        LORE_CONTEXT
-            .scope(shared_read_execution(read_id), read)
-            .await
+        lore_base::task_local::scope(&LORE_CONTEXT, shared_read_execution(read_id), read).await
     }
     .instrument(span)
 }
@@ -275,19 +273,19 @@ pub async fn branch_list_implementation(
     let (tx, rx) = mpsc::channel(64);
 
     lore_spawn!(
-        LORE_CONTEXT
-            .scope(
-                execution,
-                stream_branches(
-                    repository,
-                    read.into_pending(),
-                    creator_filter,
-                    include_deleted,
-                    concurrency,
-                    tx,
-                ),
-            )
-            .instrument(span)
+        lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution,
+            stream_branches(
+                repository,
+                read.into_pending(),
+                creator_filter,
+                include_deleted,
+                concurrency,
+                tx,
+            ),
+        )
+        .instrument(span)
     );
 
     Ok(Response::new(Box::pin(ReceiverStream::from(rx))))

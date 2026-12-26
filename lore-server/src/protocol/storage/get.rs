@@ -119,45 +119,41 @@ pub async fn handle_get_metadata(
 
     debug!("Handling get_metadata request for address {address} in repository {repository}",);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            match immutable_store
-                .get_metadata(repository, address)
-                .await
-            {
-                Ok(StoreGetData {
-                    mut fragment,
-                    match_made,
-                    ..
-                }) => {
-                    // A miss is reported as `Ok` with `MatchNone`, so absence is checked here
-                    // rather than caught as an error. Anything weaker than a full match is still a
-                    // match: the store already applied its own read scope, and refusing what it
-                    // was willing to describe would make this stricter than `handle_get`, which
-                    // serves whatever `get` returns.
-                    if match_made == StoreMatch::MatchNone {
-                        debug!({ADDRESS} = %address, "Did not find any fragment for address");
-                        return Err(MessageHandleError::FragmentNotFound);
-                    }
-                    fragment.flags &= !FragmentFlags::PayloadStored;
-                    fragment.flags |= FragmentFlags::PayloadStoredDurable;
-                    Ok(LoreResponse::Get(GetResponse {
-                        fragment,
-                        payload: Bytes::new(),
-                    }))
-                }
-                Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
-                Err(StoreError::AddressNotFound(_)) => {
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        match immutable_store.get_metadata(repository, address).await {
+            Ok(StoreGetData {
+                mut fragment,
+                match_made,
+                ..
+            }) => {
+                // A miss is reported as `Ok` with `MatchNone`, so absence is checked here
+                // rather than caught as an error. Anything weaker than a full match is still a
+                // match: the store already applied its own read scope, and refusing what it
+                // was willing to describe would make this stricter than `handle_get`, which
+                // serves whatever `get` returns.
+                if match_made == StoreMatch::MatchNone {
                     debug!({ADDRESS} = %address, "Did not find any fragment for address");
-                    Err(MessageHandleError::FragmentNotFound)
+                    return Err(MessageHandleError::FragmentNotFound);
                 }
-                Err(err) => {
-                    warn!(error = ?err, {ADDRESS} = %address, "Failed to query metadata for address");
-                    Err(MessageHandleError::StoreFailure)
-                }
+                fragment.flags &= !FragmentFlags::PayloadStored;
+                fragment.flags |= FragmentFlags::PayloadStoredDurable;
+                Ok(LoreResponse::Get(GetResponse {
+                    fragment,
+                    payload: Bytes::new(),
+                }))
             }
-        })
-        .await
+            Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
+            Err(StoreError::AddressNotFound(_)) => {
+                debug!({ADDRESS} = %address, "Did not find any fragment for address");
+                Err(MessageHandleError::FragmentNotFound)
+            }
+            Err(err) => {
+                warn!(error = ?err, {ADDRESS} = %address, "Failed to query metadata for address");
+                Err(MessageHandleError::StoreFailure)
+            }
+        }
+    })
+    .await
 }
 
 pub async fn handle_get(
@@ -174,39 +170,38 @@ pub async fn handle_get(
         address, repository,
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            match immutable_store
-                .get(repository, address)
-                .await
-                .and_then(lore_storage::StoreGetData::into_payload)
-            {
-                Ok((mut fragment, payload)) => {
-                    debug!(
-                        "Found fragment for address: {} with length: {} for {}",
-                        address, fragment.size_payload, fragment.size_content
-                    );
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        match immutable_store
+            .get(repository, address)
+            .await
+            .and_then(lore_storage::StoreGetData::into_payload)
+        {
+            Ok((mut fragment, payload)) => {
+                debug!(
+                    "Found fragment for address: {} with length: {} for {}",
+                    address, fragment.size_payload, fragment.size_content
+                );
 
-                    let instruments = instruments();
-                    instruments.payload_size(fragment.size_payload);
-                    instruments.content_size(fragment.size_content);
+                let instruments = instruments();
+                instruments.payload_size(fragment.size_payload);
+                instruments.content_size(fragment.size_content);
 
-                    fragment.flags &= !FragmentFlags::PayloadStored;
-                    fragment.flags |= FragmentFlags::PayloadStoredDurable;
-                    Ok(LoreResponse::Get(GetResponse { fragment, payload }))
-                }
-                Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
-                Err(StoreError::AddressNotFound(_)) => {
-                    info!({ADDRESS} = %address, "Did not find any fragment for address");
-                    Err(MessageHandleError::FragmentNotFound)
-                }
-                Err(err) => {
-                    warn!(error = ?err, {ADDRESS} = %address, "Failed to get fragment for address");
-                    Err(MessageHandleError::StoreFailure)
-                }
+                fragment.flags &= !FragmentFlags::PayloadStored;
+                fragment.flags |= FragmentFlags::PayloadStoredDurable;
+                Ok(LoreResponse::Get(GetResponse { fragment, payload }))
             }
-        })
-        .await
+            Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
+            Err(StoreError::AddressNotFound(_)) => {
+                info!({ADDRESS} = %address, "Did not find any fragment for address");
+                Err(MessageHandleError::FragmentNotFound)
+            }
+            Err(err) => {
+                warn!(error = ?err, {ADDRESS} = %address, "Failed to get fragment for address");
+                Err(MessageHandleError::StoreFailure)
+            }
+        }
+    })
+    .await
 }
 
 #[lore_macro::async_trait_impl]

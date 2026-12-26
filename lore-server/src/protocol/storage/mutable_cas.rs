@@ -73,26 +73,25 @@ pub async fn handle_mutable_cas(
         key, key_type, repository
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            match mutable_store
-                .compare_and_swap(repository, key, expected, value, key_type)
-                .await
-            {
-                Ok(current) => {
-                    debug!("CAS for key {} returned current: {}", key, current);
-                    Ok(LoreResponse::MutableCas(MutableCasResponse {
-                        current_value: current,
-                    }))
-                }
-                Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
-                Err(err) => {
-                    warn!(error = ?err, "Failed to CAS mutable key: {}", key);
-                    Err(MessageHandleError::StoreFailure)
-                }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        match mutable_store
+            .compare_and_swap(repository, key, expected, value, key_type)
+            .await
+        {
+            Ok(current) => {
+                debug!("CAS for key {} returned current: {}", key, current);
+                Ok(LoreResponse::MutableCas(MutableCasResponse {
+                    current_value: current,
+                }))
             }
-        })
-        .await
+            Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
+            Err(err) => {
+                warn!(error = ?err, "Failed to CAS mutable key: {}", key);
+                Err(MessageHandleError::StoreFailure)
+            }
+        }
+    })
+    .await
 }
 
 #[lore_macro::async_trait_impl]

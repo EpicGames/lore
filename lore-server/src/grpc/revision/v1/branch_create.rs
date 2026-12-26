@@ -168,83 +168,82 @@ pub async fn branch_create_implementation(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            validate_create_input(&name, &category, &creator)?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        validate_create_input(&name, &category, &creator)?;
 
-            let hook_ctx = HookContext::builder()
-                .correlation_id(&context.correlation_id)
-                .hook_point(HookPoint::BranchCreate)
-                .repository(context.repository_id)
-                .user(&context.user_id)
-                .user_agent(context.user_agent.as_deref())
-                .branch(branch)
-                .metadata(METADATA_BRANCH_NAME, &name)
-                .metadata(
-                    METADATA_IS_SERVICE_ACCOUNT,
-                    context.is_service_account.to_string(),
-                )
-                .build();
-
-            hook_dispatcher
-                .dispatch_pre(HookPoint::BranchCreate, &hook_ctx)
-                .await
-                .map_err(hook_error_to_status)?;
-
-            debug!({BRANCH_ID} = %branch, branch_name = %name, stack = ?stack, "Creating branch");
-
-            check_request_cancelled()?;
-            let branch_id = create_branch_detached(
-                repository.clone(),
-                branch,
-                name,
-                category,
-                creator,
-                created,
-                stack,
-                scope,
-                BranchWriteFollowUp {
-                    notification_sender,
-                    hook_dispatcher: hook_dispatcher.clone(),
-                    hook_context: hook_ctx,
-                    instrument_provider: instrument_provider.clone(),
-                },
+        let hook_ctx = HookContext::builder()
+            .correlation_id(&context.correlation_id)
+            .hook_point(HookPoint::BranchCreate)
+            .repository(context.repository_id)
+            .user(&context.user_id)
+            .user_agent(context.user_agent.as_deref())
+            .branch(branch)
+            .metadata(METADATA_BRANCH_NAME, &name)
+            .metadata(
+                METADATA_IS_SERVICE_ACCOUNT,
+                context.is_service_account.to_string(),
             )
-            .await?
-            .filter_slow_down()?
-            .warn_map_err(|err| {
-                if err.is_branch_already_exists() {
-                    Status::already_exists(err.to_string())
-                } else if err.is_invalid_arguments() {
-                    Status::invalid_argument(err.to_string())
-                } else {
-                    Status::internal(err.to_string())
-                }
-            })?;
+            .build();
 
-            // no filter_slow_down()? usage here: the branch is already created,
-            // so these response reads must not return a retryable status — the
-            // retry can only fail with BranchAlreadyExists.
-            let metadata_hash = branch::metadata_hash(repository.clone(), branch_id)
-                .await
-                .warn_map_err(|err| Status::internal(err.to_string()))?;
-            let metadata = branch::load_metadata(repository.clone(), metadata_hash)
-                .await
-                .warn_map_err(|err| Status::internal(err.to_string()))?;
+        hook_dispatcher
+            .dispatch_pre(HookPoint::BranchCreate, &hook_ctx)
+            .await
+            .map_err(hook_error_to_status)?;
 
-            debug!({BRANCH_ID} = %branch_id, "Created branch");
+        debug!({BRANCH_ID} = %branch, branch_name = %name, stack = ?stack, "Creating branch");
 
-            // no filter_slow_down()? usage here: the branch exists, so an
-            // unreadable latest must not fail a create that has already
-            // committed.
-            let latest = branch::load_latest(repository, branch_id)
-                .await
-                .unwrap_or_default();
-            let response_branch = build_branch(branch_id, &metadata, metadata_hash, false, latest);
+        check_request_cancelled()?;
+        let branch_id = create_branch_detached(
+            repository.clone(),
+            branch,
+            name,
+            category,
+            creator,
+            created,
+            stack,
+            scope,
+            BranchWriteFollowUp {
+                notification_sender,
+                hook_dispatcher: hook_dispatcher.clone(),
+                hook_context: hook_ctx,
+                instrument_provider: instrument_provider.clone(),
+            },
+        )
+        .await?
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            if err.is_branch_already_exists() {
+                Status::already_exists(err.to_string())
+            } else if err.is_invalid_arguments() {
+                Status::invalid_argument(err.to_string())
+            } else {
+                Status::internal(err.to_string())
+            }
+        })?;
 
-            Ok(Response::new(BranchCreateResponse {
-                branch: Some(response_branch),
-            }))
-        })
-        .await
+        // no filter_slow_down()? usage here: the branch is already created,
+        // so these response reads must not return a retryable status — the
+        // retry can only fail with BranchAlreadyExists.
+        let metadata_hash = branch::metadata_hash(repository.clone(), branch_id)
+            .await
+            .warn_map_err(|err| Status::internal(err.to_string()))?;
+        let metadata = branch::load_metadata(repository.clone(), metadata_hash)
+            .await
+            .warn_map_err(|err| Status::internal(err.to_string()))?;
+
+        debug!({BRANCH_ID} = %branch_id, "Created branch");
+
+        // no filter_slow_down()? usage here: the branch exists, so an
+        // unreadable latest must not fail a create that has already
+        // committed.
+        let latest = branch::load_latest(repository, branch_id)
+            .await
+            .unwrap_or_default();
+        let response_branch = build_branch(branch_id, &metadata, metadata_hash, false, latest);
+
+        Ok(Response::new(BranchCreateResponse {
+            branch: Some(response_branch),
+        }))
+    })
+    .await
 }

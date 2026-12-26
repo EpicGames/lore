@@ -64,84 +64,83 @@ pub async fn handler(
 
     let user_id = get_user_id_from_token(user_info);
     let execution = setup_execution(module_path!(), correlation_id, user_id);
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let repository = match repository_id.parse::<Context>() {
-                Ok(repository_id) => {
-                    match http_permits(
-                        state.repository_authorizer.as_ref(),
-                        &extensions,
-                        repository_id.into(),
-                        Action::Write,
-                    )
-                    .await
-                    {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            return (
-                                StatusCode::FORBIDDEN,
-                                header_error,
-                                Body::from("Not permitted"),
-                            )
-                                .into_response();
-                        }
-                        Err(status) => {
-                            return (
-                                failed_authorization_status(&status),
-                                header_error,
-                                Body::from("Authorization check failed"),
-                            )
-                                .into_response();
-                        }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let repository = match repository_id.parse::<Context>() {
+            Ok(repository_id) => {
+                match http_permits(
+                    state.repository_authorizer.as_ref(),
+                    &extensions,
+                    repository_id.into(),
+                    Action::Write,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            header_error,
+                            Body::from("Not permitted"),
+                        )
+                            .into_response();
                     }
-                    Arc::new(RepositoryContext::new_server_context(
-                        state.immutable_store.clone(),
-                        state.mutable_store.clone(),
-                        repository_id.into(),
-                        no_link_traversal(),
-                    ))
+                    Err(status) => {
+                        return (
+                            failed_authorization_status(&status),
+                            header_error,
+                            Body::from("Authorization check failed"),
+                        )
+                            .into_response();
+                    }
                 }
-                Err(error) => {
-                    debug!("Error parsing the repository ID {}", error);
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        header_error,
-                        Body::from("Wrong repository"),
-                    )
-                        .into_response();
-                }
-            };
+                Arc::new(RepositoryContext::new_server_context(
+                    state.immutable_store.clone(),
+                    state.mutable_store.clone(),
+                    repository_id.into(),
+                    no_link_traversal(),
+                ))
+            }
+            Err(error) => {
+                debug!("Error parsing the repository ID {}", error);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    header_error,
+                    Body::from("Wrong repository"),
+                )
+                    .into_response();
+            }
+        };
 
-            let context = uuid::Uuid::now_v7().into();
-            let address = match immutable::write(
-                repository.clone(),
-                context,
-                data,
-                WriteOptions::default().with_remote_write(),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    debug!("Failed to write into immutable store. {}", error);
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        header_error,
-                        Body::from("Malformed data"),
-                    )
-                        .into_response();
-                }
-            };
-
-            (
-                StatusCode::OK,
-                Json(ResponseSuccess {
-                    data: ResponseData {
-                        address: format!("{address}"),
-                    },
-                }),
-            )
-                .into_response()
-        })
+        let context = uuid::Uuid::now_v7().into();
+        let address = match immutable::write(
+            repository.clone(),
+            context,
+            data,
+            WriteOptions::default().with_remote_write(),
+        )
         .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                debug!("Failed to write into immutable store. {}", error);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    header_error,
+                    Body::from("Malformed data"),
+                )
+                    .into_response();
+            }
+        };
+
+        (
+            StatusCode::OK,
+            Json(ResponseSuccess {
+                data: ResponseData {
+                    address: format!("{address}"),
+                },
+            }),
+        )
+            .into_response()
+    })
+    .await
 }

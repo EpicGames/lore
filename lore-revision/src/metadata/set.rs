@@ -397,3 +397,17 @@ pub async fn set_file(
 
     Ok(())
 }
+
+/// [`set_file`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn set_file_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    paths: &'a [&'a str],
+    keys: &'a [&'a [u8]],
+    values: &'a [&'a [u8]],
+    formats: &'a [MetadataType],
+    entries: &'a [u32],
+) -> impl Future<Output = Result<(), SetError>> + Send + 'a {
+    set_file(repository, token, paths, keys, values, formats, entries)
+}

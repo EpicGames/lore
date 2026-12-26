@@ -71,50 +71,49 @@ pub async fn handler(
     ));
     Span::current().record("requested_repo_id", id.to_string());
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let hook_ctx = HookContext::builder()
-                .correlation_id(correlation_id)
-                .hook_point(HookPoint::RepositoryCreate)
-                .repository(id)
-                .user(user_id)
-                .user_agent(user_agent)
-                .build();
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let hook_ctx = HookContext::builder()
+            .correlation_id(correlation_id)
+            .hook_point(HookPoint::RepositoryCreate)
+            .repository(id)
+            .user(user_id)
+            .user_agent(user_agent)
+            .build();
 
-            hook_dispatcher
-                .dispatch_pre(HookPoint::RepositoryCreate, &hook_ctx)
-                .await
-                .map_err(hook_error_to_status)?;
-
-            let default_branch_id = req.default_branch_id.into();
-            let repository = repository_create(
-                repository,
-                req.name.as_str(),
-                req.description.as_str(),
-                default_branch_id,
-                req.default_branch_name.as_str(),
-                req.creator.as_str(),
-                req.created,
-                registry,
-                authorization,
-            )
+        hook_dispatcher
+            .dispatch_pre(HookPoint::RepositoryCreate, &hook_ctx)
             .await
-            .inspect_err(|err| warn!(error = ?err, "Repository create failed"))?;
+            .map_err(hook_error_to_status)?;
 
-            hook_dispatcher.spawn_post(HookPoint::RepositoryCreate, hook_ctx);
-
-            let num_repositories_created = instrument_provider.counter("num_repositories_created");
-            num_repositories_created.add(1, &[]);
-
-            Ok(Response::new(RepositoryCreateResponse {
-                repository: Some(lore_proto::Repository {
-                    id: repository.id.into(),
-                    name: repository.name,
-                    metadata: repository.metadata.into(),
-                }),
-            }))
-        })
+        let default_branch_id = req.default_branch_id.into();
+        let repository = repository_create(
+            repository,
+            req.name.as_str(),
+            req.description.as_str(),
+            default_branch_id,
+            req.default_branch_name.as_str(),
+            req.creator.as_str(),
+            req.created,
+            registry,
+            authorization,
+        )
         .await
+        .inspect_err(|err| warn!(error = ?err, "Repository create failed"))?;
+
+        hook_dispatcher.spawn_post(HookPoint::RepositoryCreate, hook_ctx);
+
+        let num_repositories_created = instrument_provider.counter("num_repositories_created");
+        num_repositories_created.add(1, &[]);
+
+        Ok(Response::new(RepositoryCreateResponse {
+            repository: Some(lore_proto::Repository {
+                id: repository.id.into(),
+                name: repository.name,
+                metadata: repository.metadata.into(),
+            }),
+        }))
+    })
+    .await
 }
 
 // Reject oversized string fields early to prevent resource exhaustion.

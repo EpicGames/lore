@@ -35,46 +35,46 @@ pub async fn handler(
 
     let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-    LORE_CONTEXT
-        .scope(
-            execution,
-            async move {
-                let req = request.into_inner();
+    lore_base::task_local::scope(
+        &LORE_CONTEXT,
+        execution,
+        async move {
+            let req = request.into_inner();
 
-                if req.addresses.len() > crate::protocol::storage::query::MAX_FRAGMENTS {
-                    return Err(Status::invalid_argument(format!(
-                        "too many addresses: {} exceeds limit {}",
-                        req.addresses.len(),
-                        crate::protocol::storage::query::MAX_FRAGMENTS,
-                    )));
-                }
-
-                let mut address = BytesMut::with_count_capacity::<Address>(req.addresses.len());
-                for addr in req.addresses {
-                    address.extend_from_slice(
-                        Address {
-                            hash: Hash::from(addr.hash),
-                            context: Context::from(addr.context),
-                        }
-                        .as_bytes(),
-                    );
-                }
-                let address = address.freeze();
-
-                handle_query(&address, repository, immutable_store)
-                    .await
-                    .map(|resp| {
-                        let LoreResponse::Query(resp) = resp else {
-                            panic!("Query handler returned the wrong response type");
-                        };
-
-                        let results = resp.results.iter().map(|res| *res as i32).collect();
-                        Response::new(storage_v1::QueryResponse { results })
-                    })
-                    .map_err(simple_map_message_handle_error)
-                    .inspect_err(log_server_error)
+            if req.addresses.len() > crate::protocol::storage::query::MAX_FRAGMENTS {
+                return Err(Status::invalid_argument(format!(
+                    "too many addresses: {} exceeds limit {}",
+                    req.addresses.len(),
+                    crate::protocol::storage::query::MAX_FRAGMENTS,
+                )));
             }
-            .in_current_span(),
-        )
-        .await
+
+            let mut address = BytesMut::with_count_capacity::<Address>(req.addresses.len());
+            for addr in req.addresses {
+                address.extend_from_slice(
+                    Address {
+                        hash: Hash::from(addr.hash),
+                        context: Context::from(addr.context),
+                    }
+                    .as_bytes(),
+                );
+            }
+            let address = address.freeze();
+
+            handle_query(&address, repository, immutable_store)
+                .await
+                .map(|resp| {
+                    let LoreResponse::Query(resp) = resp else {
+                        panic!("Query handler returned the wrong response type");
+                    };
+
+                    let results = resp.results.iter().map(|res| *res as i32).collect();
+                    Response::new(storage_v1::QueryResponse { results })
+                })
+                .map_err(simple_map_message_handle_error)
+                .inspect_err(log_server_error)
+        }
+        .in_current_span(),
+    )
+    .await
 }

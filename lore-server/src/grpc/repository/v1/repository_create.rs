@@ -164,46 +164,45 @@ pub async fn repository_create_implementation(
     ));
     Span::current().record("requested_repo_id", id.to_string());
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let hook_ctx = HookContext::builder()
-                .correlation_id(correlation_id)
-                .hook_point(HookPoint::RepositoryCreate)
-                .repository(id)
-                .user(user_id)
-                .user_agent(user_agent)
-                .build();
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let hook_ctx = HookContext::builder()
+            .correlation_id(correlation_id)
+            .hook_point(HookPoint::RepositoryCreate)
+            .repository(id)
+            .user(user_id)
+            .user_agent(user_agent)
+            .build();
 
-            hook_dispatcher
-                .dispatch_pre(HookPoint::RepositoryCreate, &hook_ctx)
-                .await
-                .map_err(hook_error_to_status)?;
-
-            let (created_metadata, metadata_hash) = repository_create_inner(
-                repository.clone(),
-                &name,
-                &description,
-                default_branch_id,
-                &default_branch_name,
-                &creator,
-                created,
-                registry,
-                authorization,
-            )
+        hook_dispatcher
+            .dispatch_pre(HookPoint::RepositoryCreate, &hook_ctx)
             .await
-            .inspect_err(|err| warn!(error = ?err, "Repository create failed"))?;
+            .map_err(hook_error_to_status)?;
 
-            hook_dispatcher.spawn_post(HookPoint::RepositoryCreate, hook_ctx);
-
-            instrument_provider
-                .counter("num_repositories_created")
-                .add(1, &[]);
-
-            Ok(Response::new(RepositoryCreateResponse {
-                repository: Some(build_repository(id, &created_metadata, metadata_hash)),
-            }))
-        })
+        let (created_metadata, metadata_hash) = repository_create_inner(
+            repository.clone(),
+            &name,
+            &description,
+            default_branch_id,
+            &default_branch_name,
+            &creator,
+            created,
+            registry,
+            authorization,
+        )
         .await
+        .inspect_err(|err| warn!(error = ?err, "Repository create failed"))?;
+
+        hook_dispatcher.spawn_post(HookPoint::RepositoryCreate, hook_ctx);
+
+        instrument_provider
+            .counter("num_repositories_created")
+            .add(1, &[]);
+
+        Ok(Response::new(RepositoryCreateResponse {
+            repository: Some(build_repository(id, &created_metadata, metadata_hash)),
+        }))
+    })
+    .await
 }
 
 /// Reject oversized string fields early to prevent resource exhaustion.

@@ -57,18 +57,17 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            repository_delete(repository, registry, authorizer, &extensions, authorization)
-                .await
-                .inspect_err(|err| warn!("Repository delete failed: {err}"))?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        repository_delete(repository, registry, authorizer, &extensions, authorization)
+            .await
+            .inspect_err(|err| warn!("Repository delete failed: {err}"))?;
 
-            let num_repositories_deleted = instrument_provider.counter("num_repositories_deleted");
-            num_repositories_deleted.add(1, &[]);
+        let num_repositories_deleted = instrument_provider.counter("num_repositories_deleted");
+        num_repositories_deleted.add(1, &[]);
 
-            Ok(Response::new(RepositoryDeleteResponse {}))
-        })
-        .await
+        Ok(Response::new(RepositoryDeleteResponse {}))
+    })
+    .await
 }
 
 async fn repository_delete(

@@ -2364,6 +2364,14 @@ pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), Ins
     Ok(())
 }
 
+/// [`instance_list`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn instance_list_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<(), InstanceError>> + Send + 'static {
+    instance_list(repository)
+}
+
 /// Prune stale instances: those whose path no longer exists, those whose path
 /// now holds a repository with a different current instance, and those whose
 /// path holds no checkout at all. An SWFS instance with an external `.lore` is
@@ -2412,6 +2420,14 @@ pub async fn instance_prune(repository: Arc<RepositoryContext>) -> Result<u32, I
         Some(cancelled) => Err(cancelled.into()),
         None => Ok(u32::try_from(stale.len()).unwrap_or(u32::MAX)),
     }
+}
+
+/// [`instance_prune`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn instance_prune_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<u32, InstanceError>> + Send + 'static {
+    instance_prune(repository)
 }
 
 /// Remove each registration whose data is missing from the local store or malformed, as
@@ -2481,6 +2497,14 @@ pub async fn update_path(repository: Arc<RepositoryContext>) -> Result<(), Insta
         .forward::<InstanceError>("registering the instance at its current path")?;
     lore_debug!("Updated instance path to {current_path}");
     Ok(())
+}
+
+/// [`update_path`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub fn update_path_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<(), InstanceError>> + Send + 'static {
+    update_path(repository)
 }
 
 /// Whether the instance's stores are shared, and so outside its directory.
@@ -2872,6 +2896,14 @@ async fn deregister_instance(
 /// controls when they are held.
 pub async fn instance_delete(repository: Arc<RepositoryContext>) -> Result<(), InstanceError> {
     instance_delete_with(repository, deregister_instance_at).await
+}
+
+/// [`instance_delete`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn instance_delete_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<(), InstanceError>> + Send + 'static {
+    instance_delete(repository)
 }
 
 /// [`instance_delete`] with the step that deregisters the instance supplied by the caller, so a
@@ -3296,6 +3328,15 @@ pub async fn instance_move(
     target_path: &str,
 ) -> Result<(), InstanceError> {
     instance_move_with(repository, target_path, register_instance_at).await
+}
+
+/// [`instance_move`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn instance_move_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    target_path: &'a str,
+) -> impl Future<Output = Result<(), InstanceError>> + Send + 'a {
+    instance_move(repository, target_path)
 }
 
 /// [`instance_move`] with the step that records an instance's path supplied by the caller, so a
@@ -3870,6 +3911,16 @@ pub async fn instance_clone_plan(
     .await
 }
 
+/// [`instance_clone_plan`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn instance_clone_plan_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    target_path: &'a str,
+    allow_copy: bool,
+) -> impl Future<Output = Result<Option<InstanceClonePlan>, InstanceError>> + Send + 'a {
+    instance_clone_plan(repository, target_path, allow_copy)
+}
+
 /// [`instance_clone_plan`] through `provider` in place of the instance's own.
 #[lore_macro::test_pub]
 async fn instance_clone_plan_with(
@@ -4050,6 +4101,15 @@ pub async fn instance_clone(
     plan: &InstanceClonePlan,
 ) -> Result<(), InstanceError> {
     instance_clone_with(repository, plan, move_clone_into_place, register_clone).await
+}
+
+/// [`instance_clone`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn instance_clone_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    plan: &'a InstanceClonePlan,
+) -> impl Future<Output = Result<(), InstanceError>> + Send + 'a {
+    instance_clone(repository, plan)
 }
 
 /// [`instance_clone`] with the step that moves the copy to its destination taken from
@@ -4481,6 +4541,14 @@ pub async fn instance_clone_finish(plan: InstanceClonePlan) {
     }
     // With the directory gone, dropping the lock stats and removes its file: blocking IO.
     let _ = lore_base::lore_spawn_blocking!(move || drop(lock)).await;
+}
+
+/// [`instance_clone_finish`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn instance_clone_finish_stacked_in_debug(
+    plan: InstanceClonePlan,
+) -> impl Future<Output = ()> + Send + 'static {
+    instance_clone_finish(plan)
 }
 
 /// The lock of a clone's in-progress directory, held from the plan to the finish. Dropped with

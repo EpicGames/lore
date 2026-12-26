@@ -1756,6 +1756,15 @@ pub async fn resolve(
     resolve_default(repository, branch).await
 }
 
+/// [`resolve`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn resolve_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    branch: &'a str,
+) -> impl Future<Output = Result<BranchStatus, BranchError>> + Send + 'a {
+    resolve(repository, branch)
+}
+
 /// Strict local-only branch resolution. No remote calls at any step.
 async fn resolve_local(
     repository: Arc<RepositoryContext>,
@@ -2036,6 +2045,15 @@ pub async fn metadata(
         }
         local_metadata => local_metadata,
     }
+}
+
+/// [`metadata`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn metadata_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<Metadata, BranchError>> + Send + 'static {
+    metadata(repository, branch)
 }
 
 /// The remote's metadata of `branch`, for a [`metadata`] read whose local read failed with
@@ -4885,6 +4903,15 @@ pub fn delete(
     }
 }
 
+/// [`delete`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn delete_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<ArchivedName, BranchError>> + Send + 'static {
+    delete(repository, branch)
+}
+
 /// What [`delete`] archived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchivedName {
@@ -5192,6 +5219,15 @@ pub async fn archive_remote(
     }
 }
 
+/// [`archive_remote`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn archive_remote_stacked_in_debug<'a>(
+    repository: &'a RepositoryContext,
+    branch: BranchId,
+) -> impl Future<Output = Result<bool, BranchError>> + Send + 'a {
+    archive_remote(repository, branch)
+}
+
 /// Archives `branch` in the local store of `repository` with [`delete`], then awaits the archive on
 /// the remote that `remote` makes, and sends
 /// [`LoreEvent::BranchArchive`](event::LoreEvent::BranchArchive) once the local archive succeeds,
@@ -5250,12 +5286,30 @@ pub async fn protect(
     Ok(())
 }
 
+/// [`protect`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn protect_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<(), BranchError>> + Send + 'static {
+    protect(repository, branch)
+}
+
 pub async fn unprotect(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<(), BranchError> {
     set_protect(repository, branch, false).await?;
     Ok(())
+}
+
+/// [`unprotect`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn unprotect_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<(), BranchError>> + Send + 'static {
+    unprotect(repository, branch)
 }
 
 pub fn require_online_for_protect() -> Result<(), BranchError> {

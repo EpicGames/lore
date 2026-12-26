@@ -43,6 +43,14 @@ pub async fn list(repository: Arc<RepositoryContext>) -> Result<(), LinkError> {
     .await
 }
 
+/// [`list`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn list_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<(), LinkError>> + Send + 'static {
+    list(repository)
+}
+
 /// A link of the state a listing walks, where the working tree holds it.
 struct Row {
     reference: LinkReference,

@@ -48,8 +48,7 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
             require_branch_protection_administration(
                 authorizer,
                 &extensions,
@@ -57,7 +56,7 @@ pub async fn handler(
                 &user_id,
             )
             .await?;
-            match branch::protect(repository, branch).await.filter_slow_down()? {
+            match branch::protect_stacked_in_debug(repository, branch).await.filter_slow_down()? {
                 Ok(_) => {
                     info!("Branch protected in repository {repository_id}: branch {branch}");
                     Ok(Response::new(BranchProtectResponse {}))

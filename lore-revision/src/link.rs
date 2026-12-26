@@ -3528,6 +3528,15 @@ pub async fn link_pins_by_path(
     links_at_paths(state, repository, &links).await
 }
 
+/// [`link_pins_by_path`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn link_pins_by_path_stacked_in_debug<'a>(
+    state: &'a Arc<State>,
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<Vec<LinkAtPath>, LinkError>> + Send + 'a {
+    link_pins_by_path(state, repository)
+}
+
 /// A function of its own so its loop's locals, which cross two awaits, are not
 /// reserved while [`link_pins_by_path`] reads the registry.
 async fn links_at_paths(

@@ -44,18 +44,17 @@ pub async fn handler(
         repository,
         no_link_traversal(),
     ));
-    LORE_CONTEXT
-        .scope(execution, async move {
-            branch_get_handler(repository, branch).await
-        })
-        .await
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        branch_get_handler(repository, branch).await
+    })
+    .await
 }
 
 async fn branch_get_handler(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<Response<BranchGetResponse>, Status> {
-    let metadata = branch::metadata(repository.clone(), branch)
+    let metadata = branch::metadata_stacked_in_debug(repository.clone(), branch)
         .await
         .filter_slow_down()?
         .map_err(|err| {

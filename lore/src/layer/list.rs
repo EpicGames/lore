@@ -10,7 +10,7 @@ use lore_revision::layer::LoreLayerEntryEventData;
 use lore_revision::repository::RepositoryContext;
 
 pub async fn list(repository: Arc<RepositoryContext>) -> Result<(), LayerError> {
-    let layers = layer::list(repository).await?;
+    let layers = layer::list_stacked_in_debug(repository).await?;
 
     for layer in layers {
         event::LoreEvent::LayerEntry(LoreLayerEntryEventData {

@@ -110,3 +110,13 @@ pub async fn remove_file_dependencies(
 
     Ok(RemoveResult { removed })
 }
+
+/// [`remove_file_dependencies`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn remove_file_dependencies_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    sources: &'a [super::add::SourceSpec<'a>],
+) -> impl Future<Output = Result<RemoveResult, DependencyError>> + Send + 'a {
+    remove_file_dependencies(repository, token, sources)
+}

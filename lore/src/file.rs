@@ -117,7 +117,7 @@ async fn info_impl(
         filtered: args.filtered != 0,
     };
 
-    file::info::info(repository, paths, options).await
+    file::info::info_stacked_in_debug(repository, paths, options).await
 }
 
 /// Arguments for diffing files between two revisions.
@@ -189,7 +189,7 @@ async fn diff_impl(
         vec![]
     };
 
-    file::diff::diff(
+    file::diff::diff_stacked_in_debug(
         repository,
         args.source_revision.into(),
         args.target_revision.into(),
@@ -266,7 +266,8 @@ fn metadata_clear_local(
         args,
         metadata_clear,
         move |repository, token, args| async move {
-            metadata::clear::clear_file(repository, &token, args.path.to_string()).await
+            metadata::clear::clear_file_stacked_in_debug(repository, &token, args.path.to_string())
+                .await
         },
     )
 }
@@ -324,7 +325,7 @@ fn metadata_get_local(
         args,
         metadata_get,
         move |repository, args| {
-            metadata::get::get_file(
+            metadata::get::get_file_stacked_in_debug(
                 repository,
                 args.revision.into(),
                 args.path.to_string(),
@@ -385,7 +386,11 @@ fn metadata_list_local(
         args,
         metadata_list,
         move |repository, args| {
-            metadata::list::list_file(repository, args.revision.into(), args.path.to_string())
+            metadata::list::list_file_stacked_in_debug(
+                repository,
+                args.revision.into(),
+                args.path.to_string(),
+            )
         },
     )
 }
@@ -488,7 +493,7 @@ async fn metadata_set_impl(
         value_slices.push(v.as_slice());
     }
 
-    metadata::set::set_file(
+    metadata::set::set_file_stacked_in_debug(
         repository,
         token,
         &path_slices,
@@ -566,7 +571,7 @@ fn unmergeable_set_local(
         args,
         unmergeable_set,
         |repository, token, args| async move {
-            file::unmergeable::set(
+            file::unmergeable::set_stacked_in_debug(
                 repository,
                 &token,
                 args.paths.as_slice(),
@@ -632,7 +637,7 @@ fn unmergeable_show_local(
         args,
         unmergeable_show,
         |repository, args| async move {
-            file::unmergeable::show(
+            file::unmergeable::show_stacked_in_debug(
                 repository,
                 args.paths.as_slice(),
                 execution_context().globals().offline_or_local(),
@@ -914,9 +919,11 @@ fn dirty_local(
         dirty,
         move |repository, _token, args| {
             if args.check_dirty != 0 {
-                Either::Left(file::dirty::check_dirty(repository, args.paths))
+                Either::Left(file::dirty::check_dirty_stacked_in_debug(
+                    repository, args.paths,
+                ))
             } else {
-                Either::Right(file::dirty::dirty(repository, args.paths))
+                Either::Right(file::dirty::dirty_stacked_in_debug(repository, args.paths))
             }
         },
     ))
@@ -956,7 +963,7 @@ fn dirty_move_local(
         move |repository, _token, args| {
             let from = args.from_path.to_string();
             let to = args.to_path.to_string();
-            file::dirty::dirty_move(repository, from, to)
+            file::dirty::dirty_move_stacked_in_debug(repository, from, to)
         },
     ))
 }
@@ -995,7 +1002,7 @@ fn dirty_copy_local(
         move |repository, _token, args| {
             let from = args.from_path.to_string();
             let to = args.to_path.to_string();
-            file::dirty::dirty_copy(repository, from, to)
+            file::dirty::dirty_copy_stacked_in_debug(repository, from, to)
         },
     ))
 }
@@ -1317,8 +1324,10 @@ async fn write_impl(
 
         let address = args.address.to_string();
 
-        lore_revision::file::write::write_address(repository, token, address, output, options)
-            .await?;
+        lore_revision::file::write::write_address_stacked_in_debug(
+            repository, token, address, output, options,
+        )
+        .await?;
     } else {
         let options = WriteFileOptions {
             revision: args.revision.into(),
@@ -1527,7 +1536,7 @@ async fn hash_impl(
     args: LoreFileHashArgs,
 ) -> Result<(), HashError> {
     for path in args.paths.as_slice().iter() {
-        file::hash::hash(repository.clone(), path.as_str()).await?;
+        file::hash::hash_stacked_in_debug(repository.clone(), path.as_str()).await?;
     }
     Ok(())
 }
@@ -1596,7 +1605,7 @@ fn history_local(
             depth: args.depth,
         };
 
-        file::history::history(repository, path, options)
+        file::history::history_stacked_in_debug(repository, path, options)
     })
 }
 
@@ -1677,7 +1686,7 @@ fn audit_local(
             },
         };
 
-        file::audit::audit(repository, path, options)
+        file::audit::audit_stacked_in_debug(repository, path, options)
     })
 }
 

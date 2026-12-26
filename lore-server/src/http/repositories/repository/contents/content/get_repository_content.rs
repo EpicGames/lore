@@ -153,54 +153,52 @@ pub async fn handler(
     let range = requested_range(&method, &headers);
     let head = method == Method::HEAD;
     let execution = setup_execution(module_path!(), correlation_id, user_id);
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let repository = Arc::new(RepositoryContext::new_server_context(
-                immutable_store,
-                mutable_store,
-                parsed_repository.into(),
-                no_link_traversal(),
-            ));
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store,
+            mutable_store,
+            parsed_repository.into(),
+            no_link_traversal(),
+        ));
 
-            let options = immutable::read_options_from_repository(&repository);
+        let options = immutable::read_options_from_repository(&repository);
 
-            let (fragment, buffer) =
-                immutable::load_root(repository.clone(), parsed_address, options)
-                    .await
-                    .map_err(GetContentError::ReadStream)?;
-            let total = fragment.size_content;
-            let selection = select(range, total);
-            if selection == Selection::Unsatisfiable {
-                let mut response_headers = HeaderMap::new();
-                let status = range_headers(&selection, total, &mut response_headers)
-                    .map_err(GetContentError::HeaderGeneration)?;
-                return Ok((status, response_headers, Body::empty()));
-            }
-
-            let (content_length, body) = if head {
-                (total, Body::empty())
-            } else {
-                let (tx, rx) = channel(CHUNKED_RESPONSE_BUFFER_SIZE);
-                let content_length = immutable::stream_root(
-                    repository,
-                    parsed_address,
-                    fragment,
-                    buffer,
-                    read_range(&selection),
-                    options,
-                    tx,
-                )
-                .await
-                .map_err(GetContentError::ReadStream)?;
-                (content_length, Body::from_stream(ReceiverStream::new(rx)))
-            };
-
-            let mut response_headers = create_stream_response_headers(query, content_length)
-                .map_err(GetContentError::HeaderGeneration)?;
+        let (fragment, buffer) = immutable::load_root(repository.clone(), parsed_address, options)
+            .await
+            .map_err(GetContentError::ReadStream)?;
+        let total = fragment.size_content;
+        let selection = select(range, total);
+        if selection == Selection::Unsatisfiable {
+            let mut response_headers = HeaderMap::new();
             let status = range_headers(&selection, total, &mut response_headers)
                 .map_err(GetContentError::HeaderGeneration)?;
+            return Ok((status, response_headers, Body::empty()));
+        }
 
-            Ok((status, response_headers, body))
-        })
-        .await
+        let (content_length, body) = if head {
+            (total, Body::empty())
+        } else {
+            let (tx, rx) = channel(CHUNKED_RESPONSE_BUFFER_SIZE);
+            let content_length = immutable::stream_root(
+                repository,
+                parsed_address,
+                fragment,
+                buffer,
+                read_range(&selection),
+                options,
+                tx,
+            )
+            .await
+            .map_err(GetContentError::ReadStream)?;
+            (content_length, Body::from_stream(ReceiverStream::new(rx)))
+        };
+
+        let mut response_headers = create_stream_response_headers(query, content_length)
+            .map_err(GetContentError::HeaderGeneration)?;
+        let status = range_headers(&selection, total, &mut response_headers)
+            .map_err(GetContentError::HeaderGeneration)?;
+
+        Ok((status, response_headers, body))
+    })
+    .await
 }

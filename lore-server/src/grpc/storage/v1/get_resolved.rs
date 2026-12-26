@@ -159,127 +159,126 @@ pub async fn handler(
         instrument_provider.latency_histogram_ms(METRICS_STREAMING_MESSAGE_HANDLER_LATENCY),
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            lore_spawn!(async move {
-                let task_limiter = Arc::new(Semaphore::new(super::STREAM_PROCESS_LIMIT));
-                // Ends once nobody reads the answers. An item already started finishes, so no
-                // store operation is cut off part way.
-                let mut stream = pin!(until_request_cancelled(stream));
-                while let Some(request) = stream.next().await {
-                    let permit = match Arc::clone(&task_limiter).acquire_owned().await {
-                        Ok(p) => p,
-                        Err(error) => {
-                            debug!(?error, "Error acquiring get_resolved task permit");
-                            break;
-                        }
-                    };
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        lore_spawn!(async move {
+            let task_limiter = Arc::new(Semaphore::new(super::STREAM_PROCESS_LIMIT));
+            // Ends once nobody reads the answers. An item already started finishes, so no
+            // store operation is cut off part way.
+            let mut stream = pin!(until_request_cancelled(stream));
+            while let Some(request) = stream.next().await {
+                let permit = match Arc::clone(&task_limiter).acquire_owned().await {
+                    Ok(p) => p,
+                    Err(error) => {
+                        debug!(?error, "Error acquiring get_resolved task permit");
+                        break;
+                    }
+                };
 
-                    let mutable_store = mutable_store.clone();
-                    let immutable_store = immutable_store.clone();
-                    let tx = tx.clone();
-                    let usage = usage.clone();
-                    let correlation_id = correlation_id.clone();
-                    let user_id = user_id.clone();
-                    let histogram = histogram.clone();
+                let mutable_store = mutable_store.clone();
+                let immutable_store = immutable_store.clone();
+                let tx = tx.clone();
+                let usage = usage.clone();
+                let correlation_id = correlation_id.clone();
+                let user_id = user_id.clone();
+                let histogram = histogram.clone();
 
-                    let item_span = info_span!(
-                        parent: None,
-                        "StorageGetResolvedItemTask",
-                        { SAMPLING_TIER_LOW } = true,
-                        { TRANSPORT } = %Transport::Grpc,
-                        { PROTOCOL } = %StorageProtocol::StorageV1,
-                        { REPOSITORY_ID } = %repository,
-                        { CORRELATION_ID } = correlation_id,
-                        { USER_ID } = user_id,
-                    );
+                let item_span = info_span!(
+                    parent: None,
+                    "StorageGetResolvedItemTask",
+                    { SAMPLING_TIER_LOW } = true,
+                    { TRANSPORT } = %Transport::Grpc,
+                    { PROTOCOL } = %StorageProtocol::StorageV1,
+                    { REPOSITORY_ID } = %repository,
+                    { CORRELATION_ID } = correlation_id,
+                    { USER_ID } = user_id,
+                );
 
-                    lore_spawn!(
-                        async move {
-                            let start = Instant::now();
-                            let metric_context = create_operation_context_attribute("get_resolved");
+                lore_spawn!(
+                    async move {
+                        let start = Instant::now();
+                        let metric_context = create_operation_context_attribute("get_resolved");
 
-                            let parsed = match request {
-                                Ok(request) => {
-                                    parse_request(request).map_err(|Uncorrelatable(status)| status)
-                                }
-                                Err(stream_error) => Err(interpret_streaming_error(stream_error)),
-                            };
-                            let parsed_address = parsed
-                                .as_ref()
-                                .ok()
-                                .and_then(|p| p.as_ref().ok())
-                                .map(|p| p.key_address);
+                        let parsed = match request {
+                            Ok(request) => {
+                                parse_request(request).map_err(|Uncorrelatable(status)| status)
+                            }
+                            Err(stream_error) => Err(interpret_streaming_error(stream_error)),
+                        };
+                        let parsed_address = parsed
+                            .as_ref()
+                            .ok()
+                            .and_then(|p| p.as_ref().ok())
+                            .map(|p| p.key_address);
 
-                            let response = match parsed {
-                                Ok(Ok(parsed)) => {
-                                    let request_id = parsed.request_id;
-                                    match resolve_item(
-                                        parsed,
-                                        repository,
-                                        correlation_id,
-                                        user_id,
-                                        mutable_store,
-                                        immutable_store,
-                                    )
-                                    .await
-                                    {
-                                        Ok(response) => Ok(response),
-                                        Err(status) => {
-                                            log_server_error(&status);
-                                            Ok(error_response(request_id, &status))
-                                        }
+                        let response = match parsed {
+                            Ok(Ok(parsed)) => {
+                                let request_id = parsed.request_id;
+                                match resolve_item(
+                                    parsed,
+                                    repository,
+                                    correlation_id,
+                                    user_id,
+                                    mutable_store,
+                                    immutable_store,
+                                )
+                                .await
+                                {
+                                    Ok(response) => Ok(response),
+                                    Err(status) => {
+                                        log_server_error(&status);
+                                        Ok(error_response(request_id, &status))
                                     }
                                 }
-                                Ok(Err((request_id, status))) => {
-                                    log_server_error(&status);
-                                    Ok(error_response(request_id, &status))
-                                }
-                                Err(status) => Err(status),
-                            };
-
-                            let code = match &response {
-                                Ok(response) => response
-                                    .status
-                                    .as_ref()
-                                    .map_or(Code::Ok, |s| Code::from_i32(s.code as i32)),
-                                Err(status) => {
-                                    log_server_error(status);
-                                    status.code()
-                                }
-                            };
-                            if let Some(usage) = &usage
-                                && let Ok(response) = &response
-                                && code == Code::Ok
-                                && let Some(fragment) = &response.fragment
-                            {
-                                usage
-                                    .window()
-                                    .record_get(&Fragment::from(fragment), response.payload.len());
                             }
-                            let elapsed_ms = start.elapsed().as_millis() as f64;
-                            histogram.record(
-                                elapsed_ms,
-                                &[
-                                    KeyValue::new(RPC_GRPC_STATUS_CODE, rpc_code_to_str(&code)),
-                                    metric_context,
-                                ],
-                            );
-
-                            if let Err(err) = tx.send(response).await {
-                                debug!(err = ?err,
-                                    {{ ADDRESS }} = ?parsed_address,
-                                    "Error sending response for resolved key"
-                                );
+                            Ok(Err((request_id, status))) => {
+                                log_server_error(&status);
+                                Ok(error_response(request_id, &status))
                             }
-                            drop(permit);
+                            Err(status) => Err(status),
+                        };
+
+                        let code = match &response {
+                            Ok(response) => response
+                                .status
+                                .as_ref()
+                                .map_or(Code::Ok, |s| Code::from_i32(s.code as i32)),
+                            Err(status) => {
+                                log_server_error(status);
+                                status.code()
+                            }
+                        };
+                        if let Some(usage) = &usage
+                            && let Ok(response) = &response
+                            && code == Code::Ok
+                            && let Some(fragment) = &response.fragment
+                        {
+                            usage
+                                .window()
+                                .record_get(&Fragment::from(fragment), response.payload.len());
                         }
-                        .instrument(item_span)
-                    );
-                }
-            });
-        })
-        .await;
+                        let elapsed_ms = start.elapsed().as_millis() as f64;
+                        histogram.record(
+                            elapsed_ms,
+                            &[
+                                KeyValue::new(RPC_GRPC_STATUS_CODE, rpc_code_to_str(&code)),
+                                metric_context,
+                            ],
+                        );
+
+                        if let Err(err) = tx.send(response).await {
+                            debug!(err = ?err,
+                                {{ ADDRESS }} = ?parsed_address,
+                                "Error sending response for resolved key"
+                            );
+                        }
+                        drop(permit);
+                    }
+                    .instrument(item_span)
+                );
+            }
+        });
+    })
+    .await;
 
     let recv_stream = ReceiverStream::from(rx);
     Ok(Response::new(

@@ -135,8 +135,13 @@ async fn dependency_add_impl(
         .map(|((path, _), dspecs)| (path.as_str(), dspecs.as_slice()))
         .collect();
 
-    let result =
-        dependency::add::add_file_dependencies(repository, token, &source_specs, force).await?;
+    let result = dependency::add::add_file_dependencies_stacked_in_debug(
+        repository,
+        token,
+        &source_specs,
+        force,
+    )
+    .await?;
 
     LoreEvent::FileDependencyAddEnd(LoreFileDependencyAddEndEventData {
         added_count: result.added as u64,
@@ -245,8 +250,12 @@ async fn dependency_remove_impl(
         .map(|((path, _), dspecs)| (path.as_str(), dspecs.as_slice()))
         .collect();
 
-    let result =
-        dependency::remove::remove_file_dependencies(repository, token, &source_specs).await?;
+    let result = dependency::remove::remove_file_dependencies_stacked_in_debug(
+        repository,
+        token,
+        &source_specs,
+    )
+    .await?;
 
     LoreEvent::FileDependencyRemoveEnd(LoreFileDependencyRemoveEndEventData {
         removed_count: result.removed as u64,
@@ -310,7 +319,7 @@ async fn dependency_list_impl(
 
     let revision: Option<String> = args.revision.into();
 
-    let results = dependency::list::list_file_dependencies(
+    let results = dependency::list::list_file_dependencies_stacked_in_debug(
         repository,
         &paths,
         recursive,

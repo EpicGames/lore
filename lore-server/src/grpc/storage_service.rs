@@ -163,32 +163,35 @@ impl StorageService for LoreStorageService {
         let histogram =
             Arc::new(self.latency_histogram_ms(METRICS_STREAMING_MESSAGE_HANDLER_LATENCY));
 
-        lore_spawn!(LORE_CONTEXT.scope(execution, async move {
-            // Ends once nobody reads the answers. An item already started finishes, so no
-            // store operation is cut off part way.
-            let mut stream = pin!(until_request_cancelled(stream));
-            while let Some(request) = stream.next().await {
-                let immutable_store = immutable_store.clone();
-                let repository_authorizer = repository_authorizer.clone();
-                let tx = tx.clone();
-                let attrs = attrs.clone();
-                let correlation_id = correlation_id.clone();
+        lore_spawn!(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution,
+            async move {
+                // Ends once nobody reads the answers. An item already started finishes, so no
+                // store operation is cut off part way.
+                let mut stream = pin!(until_request_cancelled(stream));
+                while let Some(request) = stream.next().await {
+                    let immutable_store = immutable_store.clone();
+                    let repository_authorizer = repository_authorizer.clone();
+                    let tx = tx.clone();
+                    let attrs = attrs.clone();
+                    let correlation_id = correlation_id.clone();
 
-                let histogram = histogram.clone();
+                    let histogram = histogram.clone();
 
-                let fragment_span = info_span!(
-                    parent: None,
-                    "StorageGetItemTask",
-                    { SAMPLING_TIER_LOW } = true,
-                    { TRANSPORT } = %Transport::Grpc,
-                    { PROTOCOL } = %StorageProtocol::StorageV0,
-                    { REPOSITORY_ID } = repository_id_from_context(&attrs),
-                    { CORRELATION_ID } = correlation_id,
-                    { USER_ID } = get_user_id_from_context(&attrs),
-                );
+                    let fragment_span = info_span!(
+                        parent: None,
+                        "StorageGetItemTask",
+                        { SAMPLING_TIER_LOW } = true,
+                        { TRANSPORT } = %Transport::Grpc,
+                        { PROTOCOL } = %StorageProtocol::StorageV0,
+                        { REPOSITORY_ID } = repository_id_from_context(&attrs),
+                        { CORRELATION_ID } = correlation_id,
+                        { USER_ID } = get_user_id_from_context(&attrs),
+                    );
 
-                lore_spawn!(
-                    LORE_CONTEXT.scope(
+                    lore_spawn!(lore_base::task_local::scope(
+                        &LORE_CONTEXT,
                         execution_context(),
                         async move {
                             let start = Instant::now();
@@ -262,10 +265,10 @@ impl StorageService for LoreStorageService {
                             }
                         }
                         .instrument(fragment_span),
-                    ),
-                );
+                    ),);
+                }
             }
-        }));
+        ));
 
         let recv_stream = ReceiverStream::from(rx);
 
@@ -314,7 +317,7 @@ impl StorageService for LoreStorageService {
         let histogram =
             Arc::new(self.latency_histogram_ms(METRICS_STREAMING_MESSAGE_HANDLER_LATENCY));
 
-        lore_spawn!(LORE_CONTEXT.scope(execution, async move {
+        lore_spawn!(lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
             // Ends once nobody reads the answers. An item already started finishes, so no
             // store operation is cut off part way.
             let mut stream = pin!(until_request_cancelled(stream));
@@ -341,7 +344,8 @@ impl StorageService for LoreStorageService {
                 // Spawn task to store fragment - may want to just do this one at a time,
                 // we'll see how this performs at scale
                 lore_spawn!(
-                    LORE_CONTEXT.scope(
+                    lore_base::task_local::scope(
+                        &LORE_CONTEXT,
                         execution_context(),
                         async move {
                                     let start = Instant::now();
@@ -458,54 +462,53 @@ impl StorageService for LoreStorageService {
 
         let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let context = Arc::new(metadata_to_attribute(
-                    request.metadata(),
-                    request.extensions(),
-                )?);
-                let req = request.into_inner();
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            let context = Arc::new(metadata_to_attribute(
+                request.metadata(),
+                request.extensions(),
+            )?);
+            let req = request.into_inner();
 
-                if req.addresses.len() > crate::protocol::storage::query::MAX_FRAGMENTS {
-                    return Err(Status::invalid_argument(format!(
-                        "too many addresses: {} exceeds limit {}",
-                        req.addresses.len(),
-                        crate::protocol::storage::query::MAX_FRAGMENTS,
-                    )));
-                }
+            if req.addresses.len() > crate::protocol::storage::query::MAX_FRAGMENTS {
+                return Err(Status::invalid_argument(format!(
+                    "too many addresses: {} exceeds limit {}",
+                    req.addresses.len(),
+                    crate::protocol::storage::query::MAX_FRAGMENTS,
+                )));
+            }
 
-                let mut address = BytesMut::with_count_capacity::<Address>(req.addresses.len());
-                for addr in req.addresses {
-                    address.extend_from_slice(
-                        Address {
-                            hash: Hash::from(addr.hash),
-                            context: Context::from(addr.context),
-                        }
-                        .as_bytes(),
-                    );
-                }
+            let mut address = BytesMut::with_count_capacity::<Address>(req.addresses.len());
+            for addr in req.addresses {
+                address.extend_from_slice(
+                    Address {
+                        hash: Hash::from(addr.hash),
+                        context: Context::from(addr.context),
+                    }
+                    .as_bytes(),
+                );
+            }
 
-                let msg = Query {
-                    address: address.freeze(),
+            let msg = Query {
+                address: address.freeze(),
+            };
+
+            msg.handle(
+                context,
+                self.immutable_store.clone(),
+                self.repository_authorizer.clone(),
+            )
+            .await
+            .map(|resp| {
+                let LoreResponse::Query(resp) = resp else {
+                    panic!("Query handler returned the wrong response type");
                 };
 
-                msg.handle(
-                    context,
-                    self.immutable_store.clone(),
-                    self.repository_authorizer.clone(),
-                )
-                .await
-                .map(|resp| {
-                    let LoreResponse::Query(resp) = resp else {
-                        panic!("Query handler returned the wrong response type");
-                    };
-
-                    let results = resp.results.iter().map(|res| *res as i32).collect();
-                    Response::new(lore_proto::QueryResponse { results })
-                })
-                .map_err(simple_map_message_handle_error)
+                let results = resp.results.iter().map(|res| *res as i32).collect();
+                Response::new(lore_proto::QueryResponse { results })
             })
-            .await
+            .map_err(simple_map_message_handle_error)
+        })
+        .await
     }
 
     type CopyStream = CopyResponseStream;
@@ -532,154 +535,147 @@ impl StorageService for LoreStorageService {
         let histogram =
             Arc::new(self.latency_histogram_ms(METRICS_STREAMING_MESSAGE_HANDLER_LATENCY));
 
-        lore_spawn!(
-            LORE_CONTEXT.scope(
-                execution,
-                async move {
-                    // Ends once nobody reads the answers. An item already started finishes, so no
-                    // store operation is cut off part way.
-                    let mut stream = pin!(until_request_cancelled(stream));
-                    while let Some(req) = stream.next().await {
-                        let immutable_store = immutable_store.clone();
-                        let repository_authorizer = repository_authorizer.clone();
-                        let tx = tx.clone();
-                        let attrs = attrs.clone();
-                        let histogram = histogram.clone();
+        lore_spawn!(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution,
+            async move {
+                // Ends once nobody reads the answers. An item already started finishes, so no
+                // store operation is cut off part way.
+                let mut stream = pin!(until_request_cancelled(stream));
+                while let Some(req) = stream.next().await {
+                    let immutable_store = immutable_store.clone();
+                    let repository_authorizer = repository_authorizer.clone();
+                    let tx = tx.clone();
+                    let attrs = attrs.clone();
+                    let histogram = histogram.clone();
 
-                        let fragment_span = info_span!(
-                            parent: None,
-                            "StorageCopyItemTask",
-                            { SAMPLING_TIER_LOW } = true,
-                            { TRANSPORT } = %Transport::Grpc,
-                            { PROTOCOL } = %StorageProtocol::StorageV0,
-                            { REPOSITORY_ID } = repository_id_from_context(&attrs),
-                            { CORRELATION_ID } = correlation_id,
-                            { USER_ID } = get_user_id_from_context(&attrs),
-                        );
+                    let fragment_span = info_span!(
+                        parent: None,
+                        "StorageCopyItemTask",
+                        { SAMPLING_TIER_LOW } = true,
+                        { TRANSPORT } = %Transport::Grpc,
+                        { PROTOCOL } = %StorageProtocol::StorageV0,
+                        { REPOSITORY_ID } = repository_id_from_context(&attrs),
+                        { CORRELATION_ID } = correlation_id,
+                        { USER_ID } = get_user_id_from_context(&attrs),
+                    );
 
-                        lore_spawn!(
-                            async move {
-                                let start = Instant::now();
-                                let metric_context = create_operation_context_attribute("copy");
+                    lore_spawn!(
+                        async move {
+                            let start = Instant::now();
+                            let metric_context = create_operation_context_attribute("copy");
 
-                                let request;
-                                if let Err(streaming_error) = req {
-                                    request = Err(interpret_streaming_error(streaming_error));
-                                } else {
-                                    request = req.and_then(|r| {
-                                        let source_repository_id = r.source_repository_id.clone();
-                                        let target_context_bytes = r.target_context.clone();
-                                        r.source_address
-                                            .ok_or_else(|| {
-                                                Status::invalid_argument(
-                                                    "CopyRequest.source_address is required",
+                            let request;
+                            if let Err(streaming_error) = req {
+                                request = Err(interpret_streaming_error(streaming_error));
+                            } else {
+                                request = req.and_then(|r| {
+                                    let source_repository_id = r.source_repository_id.clone();
+                                    let target_context_bytes = r.target_context.clone();
+                                    r.source_address
+                                        .ok_or_else(|| {
+                                            Status::invalid_argument(
+                                                "CopyRequest.source_address is required",
+                                            )
+                                        })
+                                        .map(|addr| {
+                                            let source_address: lore_storage::Address = addr.into();
+                                            // Empty target_context preserves legacy semantics:
+                                            // destination context = source context. Lore-storage/0.4
+                                            // callers send a non-empty value to relocate the dedup
+                                            // tag without payload transfer.
+                                            let target_context = if target_context_bytes.is_empty()
+                                            {
+                                                source_address.context
+                                            } else {
+                                                lore_storage::Context::from(
+                                                    &target_context_bytes[..],
                                                 )
-                                            })
-                                            .map(|addr| {
-                                                let source_address: lore_storage::Address =
-                                                    addr.into();
-                                                // Empty target_context preserves legacy semantics:
-                                                // destination context = source context. Lore-storage/0.4
-                                                // callers send a non-empty value to relocate the dedup
-                                                // tag without payload transfer.
-                                                let target_context =
-                                                    if target_context_bytes.is_empty() {
-                                                        source_address.context
-                                                    } else {
-                                                        lore_storage::Context::from(
-                                                            &target_context_bytes[..],
-                                                        )
-                                                    };
-                                                Copy {
-                                                    source_repository: source_repository_id.into(),
-                                                    source_address,
-                                                    target_context,
-                                                }
-                                            })
-                                    });
-                                }
-
-                                let response = match request {
-                                    Ok(msg) => {
-                                        let resp = msg
-                                            .handle(attrs, immutable_store, repository_authorizer)
-                                            .await;
-                                        match resp {
-                                            Ok(LoreResponse::Copy(_)) => {
-                                                Ok(lore_proto::CopyResponse {
-                                                    source_address: Some(msg.source_address.into()),
-                                                })
+                                            };
+                                            Copy {
+                                                source_repository: source_repository_id.into(),
+                                                source_address,
+                                                target_context,
                                             }
-                                            Ok(_) => Err(Status::internal(
-                                                "Copy handler returned wrong response type",
-                                            )),
-                                            Err(err) => {
-                                                // Encode the failed source address in the
-                                                // status's details so the streaming client
-                                                // can correlate the error to the right
-                                                // inflight request. Without this, the client
-                                                // (`storage_client::spawn_copy_stream`) has
-                                                // no way to map the error back and the
-                                                // request future hangs.
-                                                let response = warn_error_to_status(&err, |err| {
-                                                    match err {
-                                                        MessageHandleError::FragmentNotFound => {
-                                                            Status::with_details(
-                                                                Code::NotFound,
-                                                                format!(
-                                                                    "Source fragment not found: {}",
-                                                                    msg.source_address
-                                                                ),
-                                                                msg.source_address.into(),
-                                                            )
-                                                        }
-                                                        MessageHandleError::AuthorizationFailure(
-                                                            m,
-                                                        ) => Status::with_details(
+                                        })
+                                });
+                            }
+
+                            let response = match request {
+                                Ok(msg) => {
+                                    let resp = msg
+                                        .handle(attrs, immutable_store, repository_authorizer)
+                                        .await;
+                                    match resp {
+                                        Ok(LoreResponse::Copy(_)) => Ok(lore_proto::CopyResponse {
+                                            source_address: Some(msg.source_address.into()),
+                                        }),
+                                        Ok(_) => Err(Status::internal(
+                                            "Copy handler returned wrong response type",
+                                        )),
+                                        Err(err) => {
+                                            // Encode the failed source address in the
+                                            // status's details so the streaming client
+                                            // can correlate the error to the right
+                                            // inflight request. Without this, the client
+                                            // (`storage_client::spawn_copy_stream`) has
+                                            // no way to map the error back and the
+                                            // request future hangs.
+                                            let response =
+                                                warn_error_to_status(&err, |err| match err {
+                                                    MessageHandleError::FragmentNotFound => {
+                                                        Status::with_details(
+                                                            Code::NotFound,
+                                                            format!(
+                                                                "Source fragment not found: {}",
+                                                                msg.source_address
+                                                            ),
+                                                            msg.source_address.into(),
+                                                        )
+                                                    }
+                                                    MessageHandleError::AuthorizationFailure(m) => {
+                                                        Status::with_details(
                                                             Code::PermissionDenied,
                                                             m.clone(),
                                                             msg.source_address.into(),
-                                                        ),
-                                                        _ => Status::with_details(
-                                                            unmapped_error_code(err),
-                                                            format!(
-                                                                "Error copying fragment: {err}"
-                                                            ),
-                                                            msg.source_address.into(),
-                                                        ),
+                                                        )
                                                     }
+                                                    _ => Status::with_details(
+                                                        unmapped_error_code(err),
+                                                        format!("Error copying fragment: {err}"),
+                                                        msg.source_address.into(),
+                                                    ),
                                                 });
-                                                Err(response)
-                                            }
+                                            Err(response)
                                         }
                                     }
-                                    Err(status) => Err(status),
-                                };
-
-                                let code = match &response {
-                                    Ok(_) => Code::Ok,
-                                    Err(status) => status.code(),
-                                };
-                                let elapsed_ms = start.elapsed().as_millis() as f64;
-                                histogram.record(
-                                    elapsed_ms,
-                                    &[
-                                        KeyValue::new(RPC_GRPC_STATUS_CODE, rpc_code_to_str(&code)),
-                                        metric_context,
-                                    ],
-                                );
-
-                                if let Err(err) = tx.send(response).await {
-                                    debug!("Error sending copy response: {err}");
                                 }
+                                Err(status) => Err(status),
+                            };
+
+                            let code = match &response {
+                                Ok(_) => Code::Ok,
+                                Err(status) => status.code(),
+                            };
+                            let elapsed_ms = start.elapsed().as_millis() as f64;
+                            histogram.record(
+                                elapsed_ms,
+                                &[
+                                    KeyValue::new(RPC_GRPC_STATUS_CODE, rpc_code_to_str(&code)),
+                                    metric_context,
+                                ],
+                            );
+
+                            if let Err(err) = tx.send(response).await {
+                                debug!("Error sending copy response: {err}");
                             }
-                            .instrument(fragment_span)
-                        );
-                    }
+                        }
+                        .instrument(fragment_span)
+                    );
                 }
-                .in_current_span(),
-            ),
-        );
+            }
+            .in_current_span(),
+        ),);
 
         let recv_stream = ReceiverStream::from(rx);
         Ok(Response::new(Box::pin(recv_stream) as Self::CopyStream))
@@ -699,47 +695,47 @@ impl StorageService for LoreStorageService {
 
         let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-        LORE_CONTEXT
-            .scope(
-                execution,
-                async move {
-                    let context = Arc::new(metadata_to_attribute(
-                        request.metadata(),
-                        request.extensions(),
-                    )?);
-                    let req = request.into_inner();
+        lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution,
+            async move {
+                let context = Arc::new(metadata_to_attribute(
+                    request.metadata(),
+                    request.extensions(),
+                )?);
+                let req = request.into_inner();
 
-                    let address: Address = req
-                        .address
-                        .ok_or_else(|| Status::invalid_argument("Missing address"))?
-                        .into();
+                let address: Address = req
+                    .address
+                    .ok_or_else(|| Status::invalid_argument("Missing address"))?
+                    .into();
 
-                    let msg = Verify {
-                        address,
-                        heal: if req.heal { 1 } else { 0 },
+                let msg = Verify {
+                    address,
+                    heal: if req.heal { 1 } else { 0 },
+                };
+
+                msg.handle_with(
+                    context,
+                    self.local_store.clone(),
+                    self.immutable_store.clone(),
+                )
+                .await
+                .map(|resp| {
+                    let LoreResponse::Verify(resp) = resp else {
+                        panic!("Verify handler returned the wrong response type");
                     };
 
-                    msg.handle_with(
-                        context,
-                        self.local_store.clone(),
-                        self.immutable_store.clone(),
-                    )
-                    .await
-                    .map(|resp| {
-                        let LoreResponse::Verify(resp) = resp else {
-                            panic!("Verify handler returned the wrong response type");
-                        };
-
-                        Response::new(lore_proto::VerifyResponse {
-                            corrupted: resp.corrupted != 0,
-                            healed: resp.healed as i32,
-                        })
+                    Response::new(lore_proto::VerifyResponse {
+                        corrupted: resp.corrupted != 0,
+                        healed: resp.healed as i32,
                     })
-                    .map_err(simple_map_message_handle_error)
-                }
-                .in_current_span(),
-            )
-            .await
+                })
+                .map_err(simple_map_message_handle_error)
+            }
+            .in_current_span(),
+        )
+        .await
     }
 
     #[instrument(name = "LoreStorageService::MutableLoad", skip_all)]
@@ -753,38 +749,37 @@ impl StorageService for LoreStorageService {
         let correlation_id = extract_correlation_id(&request).unwrap_or_default();
         let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let context = Arc::new(metadata_to_attribute(
-                    request.metadata(),
-                    request.extensions(),
-                )?);
-                let req = request.into_inner();
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            let context = Arc::new(metadata_to_attribute(
+                request.metadata(),
+                request.extensions(),
+            )?);
+            let req = request.into_inner();
 
-                let key = Hash::from(&req.key[..]);
-                let key_type = KeyType::try_from(req.key_type).map_err(|_err| {
-                    Status::invalid_argument(format!("Invalid key_type: {}", req.key_type))
-                })?;
-                let msg = crate::protocol::storage::requests::MutableLoad { key, key_type };
+            let key = Hash::from(&req.key[..]);
+            let key_type = KeyType::try_from(req.key_type).map_err(|_err| {
+                Status::invalid_argument(format!("Invalid key_type: {}", req.key_type))
+            })?;
+            let msg = crate::protocol::storage::requests::MutableLoad { key, key_type };
 
-                msg.handle_mutable(context, mutable_store)
-                    .await
-                    .map(|resp| {
-                        let LoreResponse::MutableLoad(resp) = resp else {
-                            panic!("MutableLoad handler returned the wrong response type");
-                        };
-                        Response::new(lore_proto::MutableLoadResponse {
-                            value: bytes::Bytes::copy_from_slice(resp.value.as_ref()),
-                        })
+            msg.handle_mutable(context, mutable_store)
+                .await
+                .map(|resp| {
+                    let LoreResponse::MutableLoad(resp) = resp else {
+                        panic!("MutableLoad handler returned the wrong response type");
+                    };
+                    Response::new(lore_proto::MutableLoadResponse {
+                        value: bytes::Bytes::copy_from_slice(resp.value.as_ref()),
                     })
-                    .map_err(|e| match e {
-                        MessageHandleError::MutableDataNotFound(_) => {
-                            Status::not_found("Mutable key not found")
-                        }
-                        other => simple_map_message_handle_error(other),
-                    })
-            })
-            .await
+                })
+                .map_err(|e| match e {
+                    MessageHandleError::MutableDataNotFound(_) => {
+                        Status::not_found("Mutable key not found")
+                    }
+                    other => simple_map_message_handle_error(other),
+                })
+        })
+        .await
     }
 
     #[instrument(name = "LoreStorageService::MutableStore", skip_all)]
@@ -799,31 +794,30 @@ impl StorageService for LoreStorageService {
         let correlation_id = extract_correlation_id(&request).unwrap_or_default();
         let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let context = Arc::new(metadata_to_attribute(
-                    request.metadata(),
-                    request.extensions(),
-                )?);
-                let req = request.into_inner();
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            let context = Arc::new(metadata_to_attribute(
+                request.metadata(),
+                request.extensions(),
+            )?);
+            let req = request.into_inner();
 
-                let key = Hash::from(&req.key[..]);
-                let value = Hash::from(&req.value[..]);
-                let key_type = KeyType::try_from(req.key_type).map_err(|_err| {
-                    Status::invalid_argument(format!("Invalid key_type: {}", req.key_type))
-                })?;
-                let msg = crate::protocol::storage::requests::MutableStoreOp {
-                    key,
-                    value,
-                    key_type,
-                };
+            let key = Hash::from(&req.key[..]);
+            let value = Hash::from(&req.value[..]);
+            let key_type = KeyType::try_from(req.key_type).map_err(|_err| {
+                Status::invalid_argument(format!("Invalid key_type: {}", req.key_type))
+            })?;
+            let msg = crate::protocol::storage::requests::MutableStoreOp {
+                key,
+                value,
+                key_type,
+            };
 
-                msg.handle_mutable(context, mutable_store)
-                    .await
-                    .map(|_| Response::new(lore_proto::MutableStoreResponse {}))
-                    .map_err(simple_map_message_handle_error)
-            })
-            .await
+            msg.handle_mutable(context, mutable_store)
+                .await
+                .map(|_| Response::new(lore_proto::MutableStoreResponse {}))
+                .map_err(simple_map_message_handle_error)
+        })
+        .await
     }
 
     #[instrument(name = "LoreStorageService::MutableCompareAndSwap", skip_all)]
@@ -838,44 +832,39 @@ impl StorageService for LoreStorageService {
         let correlation_id = extract_correlation_id(&request).unwrap_or_default();
         let execution = setup_execution(module_path!(), correlation_id, user_id);
 
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let context = Arc::new(metadata_to_attribute(
-                    request.metadata(),
-                    request.extensions(),
-                )?);
-                let req = request.into_inner();
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            let context = Arc::new(metadata_to_attribute(
+                request.metadata(),
+                request.extensions(),
+            )?);
+            let req = request.into_inner();
 
-                let key = Hash::from(&req.key[..]);
-                let expected = Hash::from(&req.expected[..]);
-                let value = Hash::from(&req.value[..]);
-                let key_type = KeyType::try_from(req.key_type).map_err(|_err| {
-                    Status::invalid_argument(format!("Invalid key_type: {}", req.key_type))
-                })?;
-                let msg = crate::protocol::storage::requests::MutableCas {
-                    key,
-                    expected,
-                    value,
-                    key_type,
-                };
+            let key = Hash::from(&req.key[..]);
+            let expected = Hash::from(&req.expected[..]);
+            let value = Hash::from(&req.value[..]);
+            let key_type = KeyType::try_from(req.key_type).map_err(|_err| {
+                Status::invalid_argument(format!("Invalid key_type: {}", req.key_type))
+            })?;
+            let msg = crate::protocol::storage::requests::MutableCas {
+                key,
+                expected,
+                value,
+                key_type,
+            };
 
-                msg.handle_mutable(context, mutable_store)
-                    .await
-                    .map(|resp| {
-                        let LoreResponse::MutableCas(resp) = resp else {
-                            panic!(
-                                "MutableCompareAndSwap handler returned the wrong response type"
-                            );
-                        };
-                        Response::new(lore_proto::MutableCompareAndSwapResponse {
-                            current_value: bytes::Bytes::copy_from_slice(
-                                resp.current_value.as_ref(),
-                            ),
-                        })
+            msg.handle_mutable(context, mutable_store)
+                .await
+                .map(|resp| {
+                    let LoreResponse::MutableCas(resp) = resp else {
+                        panic!("MutableCompareAndSwap handler returned the wrong response type");
+                    };
+                    Response::new(lore_proto::MutableCompareAndSwapResponse {
+                        current_value: bytes::Bytes::copy_from_slice(resp.current_value.as_ref()),
                     })
-                    .map_err(simple_map_message_handle_error)
-            })
-            .await
+                })
+                .map_err(simple_map_message_handle_error)
+        })
+        .await
     }
 }
 

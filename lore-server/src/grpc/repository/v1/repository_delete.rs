@@ -61,63 +61,62 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            // Asked before the load, so a repository the caller's grants do not
-            // reach is answered as a missing one.
-            let administration = repository_administration(authorizer, &extensions, id).await?;
-            if administration == RepositoryAdministration::Unreachable {
-                return Err(Status::not_found(format!("Repository {id} not found")));
-            }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        // Asked before the load, so a repository the caller's grants do not
+        // reach is answered as a missing one.
+        let administration = repository_administration(authorizer, &extensions, id).await?;
+        if administration == RepositoryAdministration::Unreachable {
+            return Err(Status::not_found(format!("Repository {id} not found")));
+        }
 
-            let (metadata, metadata_hash) = repository_load_id(repository.clone(), id, None, None)
-                .await
-                .filter_slow_down()?
-                .map_err(|_err| Status::not_found(format!("Repository {id} not found")))?;
+        let (metadata, metadata_hash) = repository_load_id(repository.clone(), id, None, None)
+            .await
+            .filter_slow_down()?
+            .map_err(|_err| Status::not_found(format!("Repository {id} not found")))?;
 
-            let user_id = execution_context().user_id().await;
-            if !administration.permits(&metadata.creator, &user_id) {
-                info!(
-                    "Repository delete refused for user {user_id}, creator {}",
-                    metadata.creator
-                );
-                return Err(Status::permission_denied("Not repository owner"));
-            }
-            check_request_cancelled()?;
-            registry.remove(authorization, id).await?;
-
-            repository::unbind_name_to_id(repository.clone(), metadata.name.as_str(), id)
-                .await
-                .filter_slow_down()?
-                .warn_map_err(|err| {
-                    Status::internal(format!("Failed to delete repository name mapping: {err}"))
-                })?;
-
-            repository::metadata_store_hash(repository.clone(), Hash::default())
-                .await
-                .filter_slow_down()?
-                .warn_map_err(|err| {
-                    Status::internal(format!("Failed to delete repository metadata: {err}"))
-                })?;
-
-            // no filter_slow_down()? usage here: the repository record is
-            // already torn down above, so this purge is past the point of no
-            // return. A retryable status would invite a retry that only finds
-            // the repository gone, leaving these keys orphaned.
-            branch::purge_mapped_branches(repository.clone()).await;
-
+        let user_id = execution_context().user_id().await;
+        if !administration.permits(&metadata.creator, &user_id) {
             info!(
-                "Deleted repository {} with ID {}",
-                metadata.name, repository.id
+                "Repository delete refused for user {user_id}, creator {}",
+                metadata.creator
             );
+            return Err(Status::permission_denied("Not repository owner"));
+        }
+        check_request_cancelled()?;
+        registry.remove(authorization, id).await?;
 
-            instrument_provider
-                .counter("num_repositories_deleted")
-                .add(1, &[]);
+        repository::unbind_name_to_id(repository.clone(), metadata.name.as_str(), id)
+            .await
+            .filter_slow_down()?
+            .warn_map_err(|err| {
+                Status::internal(format!("Failed to delete repository name mapping: {err}"))
+            })?;
 
-            Ok(Response::new(RepositoryDeleteResponse {
-                repository: Some(build_repository(id, &metadata, metadata_hash)),
-            }))
-        })
-        .await
+        repository::metadata_store_hash(repository.clone(), Hash::default())
+            .await
+            .filter_slow_down()?
+            .warn_map_err(|err| {
+                Status::internal(format!("Failed to delete repository metadata: {err}"))
+            })?;
+
+        // no filter_slow_down()? usage here: the repository record is
+        // already torn down above, so this purge is past the point of no
+        // return. A retryable status would invite a retry that only finds
+        // the repository gone, leaving these keys orphaned.
+        branch::purge_mapped_branches(repository.clone()).await;
+
+        info!(
+            "Deleted repository {} with ID {}",
+            metadata.name, repository.id
+        );
+
+        instrument_provider
+            .counter("num_repositories_deleted")
+            .add(1, &[]);
+
+        Ok(Response::new(RepositoryDeleteResponse {
+            repository: Some(build_repository(id, &metadata, metadata_hash)),
+        }))
+    })
+    .await
 }

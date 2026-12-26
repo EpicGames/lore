@@ -74,76 +74,75 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            authorizer
-                .check_repository_access(
-                    get_verified_token(&extensions).as_ref(),
-                    repository_id.into(),
-                    Action::Write,
-                )
-                .await
-                .map_err(flatten_denial)?;
-
-            let current_metadata = if !expected.is_zero() {
-                Metadata::deserialize(repository.clone(), expected)
-                    .await
-                    .filter_slow_down()?
-                    .map_err(|err| {
-                        warn_error_to_status(&err, |err| {
-                            Status::invalid_argument(format!(
-                                "failed to deserialize current metadata: {err}"
-                            ))
-                        })
-                    })?
-            } else {
-                Metadata::new()
-            };
-
-            let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
-
-            validate_read_only_fields(&current_metadata, &proposed_metadata)?;
-            authorize_unmergeable(
-                &authorizer,
-                &extensions,
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        authorizer
+            .check_repository_access(
+                get_verified_token(&extensions).as_ref(),
                 repository_id.into(),
-                &current_metadata,
-                &proposed_metadata,
+                Action::Write,
             )
-            .await?;
-            validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
+            .await
+            .map_err(flatten_denial)?;
 
-            let metadata_key = hash::hash_function_arg(
-                repository::SALT_LORE,
-                repository::METADATA,
-                hex::encode(repository_id.data()).as_str(),
-            );
-            let write_token = get_write_token();
-            let previous = repository
-                .write_mutable_store(&write_token)
-                .compare_and_swap(
-                    repository_id.into(),
-                    metadata_key,
-                    expected,
-                    updated,
-                    KeyType::RepositoryMetadata,
-                )
+        let current_metadata = if !expected.is_zero() {
+            Metadata::deserialize(repository.clone(), expected)
                 .await
                 .filter_slow_down()?
                 .map_err(|err| {
                     warn_error_to_status(&err, |err| {
-                        Status::internal(format!("failed to update metadata: {err}"))
+                        Status::invalid_argument(format!(
+                            "failed to deserialize current metadata: {err}"
+                        ))
                     })
-                })?;
+                })?
+        } else {
+            Metadata::new()
+        };
 
-            let metadata = if previous == expected {
-                updated
-            } else {
-                previous
-            };
-            Ok(Response::new(RepositoryMetadataSetResponse {
-                metadata: metadata.into(),
-            }))
-        })
-        .await
+        let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
+
+        validate_read_only_fields(&current_metadata, &proposed_metadata)?;
+        authorize_unmergeable(
+            &authorizer,
+            &extensions,
+            repository_id.into(),
+            &current_metadata,
+            &proposed_metadata,
+        )
+        .await?;
+        validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
+
+        let metadata_key = hash::hash_function_arg(
+            repository::SALT_LORE,
+            repository::METADATA,
+            hex::encode(repository_id.data()).as_str(),
+        );
+        let write_token = get_write_token();
+        let previous = repository
+            .write_mutable_store(&write_token)
+            .compare_and_swap(
+                repository_id.into(),
+                metadata_key,
+                expected,
+                updated,
+                KeyType::RepositoryMetadata,
+            )
+            .await
+            .filter_slow_down()?
+            .map_err(|err| {
+                warn_error_to_status(&err, |err| {
+                    Status::internal(format!("failed to update metadata: {err}"))
+                })
+            })?;
+
+        let metadata = if previous == expected {
+            updated
+        } else {
+            previous
+        };
+        Ok(Response::new(RepositoryMetadataSetResponse {
+            metadata: metadata.into(),
+        }))
+    })
+    .await
 }

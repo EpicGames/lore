@@ -71,3 +71,12 @@ pub async fn list(
     }
     Ok(())
 }
+
+/// [`list`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn list_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    options: ListOptions,
+) -> impl Future<Output = Result<(), BranchError>> + Send + 'static {
+    list(repository, options)
+}

@@ -404,7 +404,7 @@ pub mod test_util {
         work: F,
     ) -> impl Future<Output = F::Output> {
         register_call();
-        LORE_CONTEXT.scope(Arc::new(Call(cancellation.clone())), work)
+        crate::task_local::scope(&LORE_CONTEXT, Arc::new(Call(cancellation.clone())), work)
     }
 
     /// [`cancelled_at_its_first_wait_in`] the context of [`on_call`], which it registers as
@@ -430,7 +430,7 @@ pub mod test_util {
         let sweep = start_sweep(&cancellation, 1);
         let output = tokio::time::timeout(
             Duration::from_secs(10),
-            LORE_CONTEXT.scope(context(cancellation), work),
+            crate::task_local::scope(&LORE_CONTEXT, context(cancellation), work),
         )
         .await
         .expect("the cancel ends the wait");

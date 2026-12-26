@@ -132,12 +132,11 @@ async fn resolve_user_info_local(
             with_claims: 0,
         };
         let execution = setup_execution(globals, callback);
-        return LORE_CONTEXT
-            .scope(execution, async move {
-                let result = emit_local_user_info(&local_args, false).await;
-                execution_context().dispatcher.complete_result(result).await
-            })
-            .await;
+        return lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            let result = emit_local_user_info(&local_args, false).await;
+            execution_context().dispatcher.complete_result(result).await
+        })
+        .await;
     }
 
     repository_call_read(
@@ -301,30 +300,25 @@ async fn login_with_token_local(
 
     let auth_url: Option<String> = args.auth_url.clone().into();
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let result = async move {
-                if args.client_id.is_empty() {
-                    login_with_token_impl(
-                        remote_url.as_str(),
-                        args.token.as_str(),
-                        args.token_type.as_str(),
-                        auth_url.as_deref(),
-                    )
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let result = async move {
+            if args.client_id.is_empty() {
+                login_with_token_impl(
+                    remote_url.as_str(),
+                    args.token.as_str(),
+                    args.token_type.as_str(),
+                    auth_url.as_deref(),
+                )
+                .await
+            } else {
+                login_with_client_credentials_impl(remote_url.as_str(), &args, auth_url.as_deref())
                     .await
-                } else {
-                    login_with_client_credentials_impl(
-                        remote_url.as_str(),
-                        &args,
-                        auth_url.as_deref(),
-                    )
-                    .await
-                }
             }
-            .await;
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+        }
+        .await;
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 async fn login_with_token_impl(
@@ -425,27 +419,26 @@ async fn login_interactive_local(
 
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let result = async move {
-                match auth::login::interactive(
-                    remote_url.as_str(),
-                    args.no_browser != 0,
-                    args.reuse_session != 0,
-                )
-                .await
-                {
-                    Ok(user_info) => {
-                        send_user_info(user_info);
-                        Ok(())
-                    }
-                    Err(err) => Err(err),
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let result = async move {
+            match auth::login::interactive(
+                remote_url.as_str(),
+                args.no_browser != 0,
+                args.reuse_session != 0,
+            )
+            .await
+            {
+                Ok(user_info) => {
+                    send_user_info(user_info);
+                    Ok(())
                 }
+                Err(err) => Err(err),
             }
-            .await;
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+        }
+        .await;
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 /// Arguments for listing all stored authentication identities across endpoints.
@@ -509,33 +502,32 @@ async fn list_local(
 ) -> i32 {
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let result = async move {
-                let identities =
-                    lore_credential::token_store::load_all_identities(args.with_token != 0)
-                        .await
-                        .forward::<AuthStoreError>("accessing token store")?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let result = async move {
+            let identities =
+                lore_credential::token_store::load_all_identities(args.with_token != 0)
+                    .await
+                    .forward::<AuthStoreError>("accessing token store")?;
 
-                for identity in identities {
-                    LoreEvent::AuthIdentity(LoreAuthIdentityEventData {
-                        auth_url: identity.auth_url.into(),
-                        resource: identity.resource.into(),
-                        user_id: identity.user_id.into(),
-                        authorized_domains: identity.acceptable_root_domains.join(", ").into(),
-                        expires: identity.expires_ms,
-                        token: identity.token.into(),
-                        claims: LoreString::default(),
-                    })
-                    .send();
-                }
-
-                Ok::<(), AuthStoreError>(())
+            for identity in identities {
+                LoreEvent::AuthIdentity(LoreAuthIdentityEventData {
+                    auth_url: identity.auth_url.into(),
+                    resource: identity.resource.into(),
+                    user_id: identity.user_id.into(),
+                    authorized_domains: identity.acceptable_root_domains.join(", ").into(),
+                    expires: identity.expires_ms,
+                    token: identity.token.into(),
+                    claims: LoreString::default(),
+                })
+                .send();
             }
-            .await;
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+
+            Ok::<(), AuthStoreError>(())
+        }
+        .await;
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 /// Arguments for removing stored authentication and authorization tokens.
@@ -595,45 +587,41 @@ async fn logout_local(
 
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let result = async move {
-                let (auth_url, endpoint) =
-                    logout_endpoint(args.auth_url.as_str(), &repository_path).await?;
-                let auth_url = auth_url.as_str();
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let result = async move {
+            let (auth_url, endpoint) =
+                logout_endpoint(args.auth_url.as_str(), &repository_path).await?;
+            let auth_url = auth_url.as_str();
 
-                if execution_context().globals().dry_run() {
-                    return Ok(());
-                }
+            if execution_context().globals().dry_run() {
+                return Ok(());
+            }
 
-                let removed = if args.user_id.is_empty() {
-                    lore_credential::token_store::remove_all_tokens_for_auth_url(auth_url)
-                        .await
-                        .forward::<AuthStoreError>("accessing token store")?
-                } else if args.resource.is_empty() {
-                    lore_credential::token_store::remove_user_tokens_for_auth_url(
-                        auth_url,
-                        args.user_id.as_str(),
-                    )
+            let removed = if args.user_id.is_empty() {
+                lore_credential::token_store::remove_all_tokens_for_auth_url(auth_url)
                     .await
                     .forward::<AuthStoreError>("accessing token store")?
-                } else {
-                    let store_key = format!("{}/{}", auth_url, args.resource.as_str());
-                    lore_credential::token_store::remove_user_token(
-                        &store_key,
-                        args.user_id.as_str(),
-                    )
+            } else if args.resource.is_empty() {
+                lore_credential::token_store::remove_user_tokens_for_auth_url(
+                    auth_url,
+                    args.user_id.as_str(),
+                )
+                .await
+                .forward::<AuthStoreError>("accessing token store")?
+            } else {
+                let store_key = format!("{}/{}", auth_url, args.resource.as_str());
+                lore_credential::token_store::remove_user_token(&store_key, args.user_id.as_str())
                     .await
                     .forward::<AuthStoreError>("accessing token store")?;
-                    Vec::new()
-                };
-                let correlation_id = execution_context().globals().correlation_id.to_string();
-                revoke_refresh_tokens(auth_url, endpoint.as_ref(), removed, &correlation_id).await
-            }
-            .await;
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+                Vec::new()
+            };
+            let correlation_id = execution_context().globals().correlation_id.to_string();
+            revoke_refresh_tokens(auth_url, endpoint.as_ref(), removed, &correlation_id).await
+        }
+        .await;
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 /// Arguments for clearing all stored authentication identities and tokens.
@@ -681,20 +669,19 @@ async fn clear_local(
 ) -> i32 {
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let result = async move {
-                if !execution_context().globals().dry_run() {
-                    lore_credential::token_store::reset_tokens()
-                        .await
-                        .forward::<AuthStoreError>("accessing token store")?;
-                }
-                Ok::<(), AuthStoreError>(())
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let result = async move {
+            if !execution_context().globals().dry_run() {
+                lore_credential::token_store::reset_tokens()
+                    .await
+                    .forward::<AuthStoreError>("accessing token store")?;
             }
-            .await;
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+            Ok::<(), AuthStoreError>(())
+        }
+        .await;
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 /// Arguments for resolving user identities from locally stored JWT tokens.
@@ -938,12 +925,11 @@ async fn local_user_info_impl(
 
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let result = emit_local_user_info(&args, true).await;
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let result = emit_local_user_info(&args, true).await;
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 /// Resolves the requested identities from locally stored tokens and emits an

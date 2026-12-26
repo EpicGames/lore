@@ -39,43 +39,43 @@ pub async fn handler(
 
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
-    LORE_CONTEXT
-        .scope(
-            execution,
-            async move {
-                let req = request.into_inner();
+    lore_base::task_local::scope(
+        &LORE_CONTEXT,
+        execution,
+        async move {
+            let req = request.into_inner();
 
-                let address: Address = req
-                    .address
-                    .ok_or_else(|| Status::invalid_argument("Missing address"))?
-                    .into();
+            let address: Address = req
+                .address
+                .ok_or_else(|| Status::invalid_argument("Missing address"))?
+                .into();
 
-                let heal_flag = if req.heal { 1 } else { 0 };
+            let heal_flag = if req.heal { 1 } else { 0 };
 
-                handle_verify(
-                    address,
-                    heal_flag,
-                    repository,
-                    correlation_id,
-                    user_id,
-                    local_immutable_store,
-                    immutable_store,
-                )
-                .await
-                .map(|resp| {
-                    let LoreResponse::Verify(resp) = resp else {
-                        panic!("Verify handler returned the wrong response type");
-                    };
+            handle_verify(
+                address,
+                heal_flag,
+                repository,
+                correlation_id,
+                user_id,
+                local_immutable_store,
+                immutable_store,
+            )
+            .await
+            .map(|resp| {
+                let LoreResponse::Verify(resp) = resp else {
+                    panic!("Verify handler returned the wrong response type");
+                };
 
-                    Response::new(storage_v1::VerifyResponse {
-                        corrupted: resp.corrupted != 0,
-                        healed: resp.healed as i32,
-                    })
+                Response::new(storage_v1::VerifyResponse {
+                    corrupted: resp.corrupted != 0,
+                    healed: resp.healed as i32,
                 })
-                .map_err(simple_map_message_handle_error)
-                .inspect_err(log_server_error)
-            }
-            .in_current_span(),
-        )
-        .await
+            })
+            .map_err(simple_map_message_handle_error)
+            .inspect_err(log_server_error)
+        }
+        .in_current_span(),
+    )
+    .await
 }

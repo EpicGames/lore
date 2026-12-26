@@ -59,25 +59,24 @@ pub async fn handle_mutable_load(
         key, key_type, repository
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            match mutable_store.load(repository, key, key_type).await {
-                Ok(value) => {
-                    debug!("Found mutable value for key: {}", key);
-                    Ok(LoreResponse::MutableLoad(MutableLoadResponse { value }))
-                }
-                Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
-                Err(StoreError::AddressNotFound(_)) => {
-                    info!("Mutable key not found: {}", key);
-                    Err(MessageHandleError::MutableDataNotFound(key))
-                }
-                Err(err) => {
-                    warn!(error = ?err, "Failed to load mutable key: {}", key);
-                    Err(MessageHandleError::StoreFailure)
-                }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        match mutable_store.load(repository, key, key_type).await {
+            Ok(value) => {
+                debug!("Found mutable value for key: {}", key);
+                Ok(LoreResponse::MutableLoad(MutableLoadResponse { value }))
             }
-        })
-        .await
+            Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
+            Err(StoreError::AddressNotFound(_)) => {
+                info!("Mutable key not found: {}", key);
+                Err(MessageHandleError::MutableDataNotFound(key))
+            }
+            Err(err) => {
+                warn!(error = ?err, "Failed to load mutable key: {}", key);
+                Err(MessageHandleError::StoreFailure)
+            }
+        }
+    })
+    .await
 }
 
 #[lore_macro::async_trait_impl]

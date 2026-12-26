@@ -486,14 +486,13 @@ impl PushReport {
         execution: Arc<ExecutionContext>,
         body: impl AsyncFnOnce(&mut PushReport) -> Result<T, Status>,
     ) -> Result<T, Status> {
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let result = body(&mut self).await;
-                self.failure = PushFailure::of(&result);
-                self.finish();
-                result
-            })
-            .await
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            let result = body(&mut self).await;
+            self.failure = PushFailure::of(&result);
+            self.finish();
+            result
+        })
+        .await
     }
 
     /// Closes the running phase and marks the push as returned rather than cancelled.

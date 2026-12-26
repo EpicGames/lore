@@ -392,7 +392,7 @@ fn relay_quietly(
 /// callback.
 fn quietly<Relay: Future>(relay: Relay) -> impl Future<Output = Relay::Output> {
     let quiet = crate::call::setup_execution(LoreGlobalArgs::default(), None);
-    LORE_CONTEXT.scope(quiet, relay)
+    lore_base::task_local::scope(&LORE_CONTEXT, quiet, relay)
 }
 
 /// The refusal of a move while another process holds the service socket.

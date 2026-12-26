@@ -182,66 +182,65 @@ pub async fn handler(
 
     let immutable_store = state.immutable_store.clone();
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            // Verify the address exists before issuing a URL for it.
-            let match_result = query_one(&immutable_store, repository, parsed_address)
-                .await
-                .map_err(|e| {
-                    warn!(%e, "Presign resolve check failed");
-                    PresignError::StoreError
-                })?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        // Verify the address exists before issuing a URL for it.
+        let match_result = query_one(&immutable_store, repository, parsed_address)
+            .await
+            .map_err(|e| {
+                warn!(%e, "Presign resolve check failed");
+                PresignError::StoreError
+            })?;
 
-            if match_result.match_made != StoreMatch::MatchFull {
-                return Err(PresignError::NotFound);
-            }
+        if match_result.match_made != StoreMatch::MatchFull {
+            return Err(PresignError::NotFound);
+        }
 
-            // Clamp TTL to configured bounds.
-            let ttl = body
-                .ttl_seconds
-                .unwrap_or(presign_config.default_ttl_seconds);
-            let ttl = ttl.clamp(
-                presign_config.min_ttl_seconds,
-                presign_config.max_ttl_seconds,
-            );
+        // Clamp TTL to configured bounds.
+        let ttl = body
+            .ttl_seconds
+            .unwrap_or(presign_config.default_ttl_seconds);
+        let ttl = ttl.clamp(
+            presign_config.min_ttl_seconds,
+            presign_config.max_ttl_seconds,
+        );
 
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(PresignError::SystemTime)?
-                .as_secs();
-            let expires_at = now + ttl;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(PresignError::SystemTime)?
+            .as_secs();
+        let expires_at = now + ttl;
 
-            let payload = PresignTokenPayload {
-                version: CURRENT_TOKEN_VERSION,
-                key_id: presign_config.key_id.clone(),
-                repository: repository_id.clone(),
-                address: address.clone(),
+        let payload = PresignTokenPayload {
+            version: CURRENT_TOKEN_VERSION,
+            key_id: presign_config.key_id.clone(),
+            repository: repository_id.clone(),
+            address: address.clone(),
+            expires_at,
+            content_type: body.content_type,
+            content_encoding: body.content_encoding,
+            content_disposition: body.content_disposition,
+        };
+
+        let token_str = sign(&payload, &presign_config.hmac_key);
+        info!(
+            user_id,
+            key_id = payload.key_id,
+            repository = payload.repository,
+            address = payload.address,
+            expires_at,
+            token_hash = token_hash(&token_str),
+            "Minted presigned URL"
+        );
+
+        let url_suffix = format!("/v1/presigned/{repository_id}/{address}?token={token_str}");
+
+        Ok((
+            StatusCode::OK,
+            Json(PresignResponse {
+                url_suffix,
                 expires_at,
-                content_type: body.content_type,
-                content_encoding: body.content_encoding,
-                content_disposition: body.content_disposition,
-            };
-
-            let token_str = sign(&payload, &presign_config.hmac_key);
-            info!(
-                user_id,
-                key_id = payload.key_id,
-                repository = payload.repository,
-                address = payload.address,
-                expires_at,
-                token_hash = token_hash(&token_str),
-                "Minted presigned URL"
-            );
-
-            let url_suffix = format!("/v1/presigned/{repository_id}/{address}?token={token_str}");
-
-            Ok((
-                StatusCode::OK,
-                Json(PresignResponse {
-                    url_suffix,
-                    expires_at,
-                }),
-            ))
-        })
-        .await
+            }),
+        ))
+    })
+    .await
 }

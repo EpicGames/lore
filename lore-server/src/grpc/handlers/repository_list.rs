@@ -51,63 +51,61 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let token = token.as_ref().map(VerifiedTokenOwned::as_token);
-            let visible = repository_catalog
-                .list_all(token.as_ref(), catalog_budget)
-                .await?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let token = token.as_ref().map(VerifiedTokenOwned::as_token);
+        let visible = repository_catalog
+            .list_all(token.as_ref(), catalog_budget)
+            .await?;
 
-            // TODO(mjansson): Change this to a streaming response
-            let mut authorized_repositories = JoinSet::new();
-            for id in visible {
-                let repository = Arc::new(repository.to_server_context(id));
-                lore_spawn!(
-                    authorized_repositories,
-                    LORE_CONTEXT
-                        .scope(execution_context(), async move {
-                            (id, repository::metadata_hash(repository).await)
-                        })
-                        .in_current_span(),
-                );
-            }
-
-            debug!(
-                "Repository list found {} entries",
-                authorized_repositories.len()
+        // TODO(mjansson): Change this to a streaming response
+        let mut authorized_repositories = JoinSet::new();
+        for id in visible {
+            let repository = Arc::new(repository.to_server_context(id));
+            lore_spawn!(
+                authorized_repositories,
+                lore_base::task_local::scope(&LORE_CONTEXT, execution_context(), async move {
+                    (id, repository::metadata_hash(repository).await)
+                })
+                .in_current_span(),
             );
+        }
 
-            let mut repositories: Vec<lore_proto::Repository> = vec![];
-            while let Some(task_result) = authorized_repositories.join_next().await {
-                let (id, result) = task_result.warn_map_err(|err| {
-                    warn!("Repository list metadata failed: {err}");
-                    Status::internal(format!("Failed repository metadata task: {err:?}"))
-                })?;
+        debug!(
+            "Repository list found {} entries",
+            authorized_repositories.len()
+        );
 
-                match result.filter_slow_down()? {
-                    Ok(metadata_hash) => {
-                        let repository = Arc::new(repository.to_server_context(id));
-                        match repository::metadata(repository, metadata_hash)
-                            .await
-                            .filter_slow_down()?
-                        {
-                            Ok(metadata) => {
-                                repositories.push(lore_proto::Repository {
-                                    id: Context::from(id).into(),
-                                    name: metadata.name,
-                                    metadata: metadata_hash.into(),
-                                });
-                            }
-                            Err(err) => warn!("Failed to load repository metadata: {err}"),
+        let mut repositories: Vec<lore_proto::Repository> = vec![];
+        while let Some(task_result) = authorized_repositories.join_next().await {
+            let (id, result) = task_result.warn_map_err(|err| {
+                warn!("Repository list metadata failed: {err}");
+                Status::internal(format!("Failed repository metadata task: {err:?}"))
+            })?;
+
+            match result.filter_slow_down()? {
+                Ok(metadata_hash) => {
+                    let repository = Arc::new(repository.to_server_context(id));
+                    match repository::metadata(repository, metadata_hash)
+                        .await
+                        .filter_slow_down()?
+                    {
+                        Ok(metadata) => {
+                            repositories.push(lore_proto::Repository {
+                                id: Context::from(id).into(),
+                                name: metadata.name,
+                                metadata: metadata_hash.into(),
+                            });
                         }
+                        Err(err) => warn!("Failed to load repository metadata: {err}"),
                     }
-                    Err(err) => warn!("Failed to retrieve repository metadata: {err}"),
                 }
+                Err(err) => warn!("Failed to retrieve repository metadata: {err}"),
             }
+        }
 
-            debug!("Repository list with {} entries", repositories.len());
+        debug!("Repository list with {} entries", repositories.len());
 
-            Ok(Response::new(RepositoryListResponse { repositories }))
-        })
-        .await
+        Ok(Response::new(RepositoryListResponse { repositories }))
+    })
+    .await
 }

@@ -174,77 +174,76 @@ pub async fn handler(
         instrument_provider.latency_histogram_ms(METRICS_STREAMING_MESSAGE_HANDLER_LATENCY),
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            lore_spawn!(async move {
-                let task_limiter = Arc::new(Semaphore::new(super::STREAM_PROCESS_LIMIT));
-                // Ends once nobody reads the answers. An item already started finishes, so no
-                // store operation is cut off part way.
-                let mut stream = pin!(until_request_cancelled(stream));
-                while let Some(req) = stream.next().await {
-                    let permit = match Arc::clone(&task_limiter).acquire_owned().await {
-                        Ok(p) => p,
-                        Err(error) => {
-                            debug!(?error, "Error acquiring copy task permit");
-                            break;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        lore_spawn!(async move {
+            let task_limiter = Arc::new(Semaphore::new(super::STREAM_PROCESS_LIMIT));
+            // Ends once nobody reads the answers. An item already started finishes, so no
+            // store operation is cut off part way.
+            let mut stream = pin!(until_request_cancelled(stream));
+            while let Some(req) = stream.next().await {
+                let permit = match Arc::clone(&task_limiter).acquire_owned().await {
+                    Ok(p) => p,
+                    Err(error) => {
+                        debug!(?error, "Error acquiring copy task permit");
+                        break;
+                    }
+                };
+
+                let immutable_store = immutable_store.clone();
+                let repository_authorizer = repository_authorizer.clone();
+                let tx = tx.clone();
+                let usage = usage.clone();
+                let correlation_id = correlation_id.clone();
+                let user_id = user_id.clone();
+                let auth_token = auth_token.clone();
+                let histogram = histogram.clone();
+
+                let fragment_span = info_span!(
+                    parent: None,
+                    "StorageCopyItemTask",
+                    { SAMPLING_TIER_LOW } = true,
+                    { TRANSPORT } = %Transport::Grpc,
+                    { PROTOCOL } = %StorageProtocol::StorageV1,
+                    { REPOSITORY_ID } = %destination_repository,
+                    { CORRELATION_ID } = correlation_id,
+                    { USER_ID } = user_id,
+                );
+
+                lore_spawn!(
+                    async move {
+                        let start = Instant::now();
+                        let metric_context = create_operation_context_attribute("copy");
+
+                        let outcome = copy_item(
+                            req,
+                            destination_repository,
+                            auth_token,
+                            repository_authorizer,
+                            correlation_id,
+                            user_id,
+                            immutable_store,
+                        )
+                        .await;
+
+                        let code = log_and_code(&outcome);
+                        record_latency(&histogram, start, code, metric_context);
+                        if let Some(usage) = &usage
+                            && code == Code::Ok
+                        {
+                            usage.window().record_copy();
                         }
-                    };
 
-                    let immutable_store = immutable_store.clone();
-                    let repository_authorizer = repository_authorizer.clone();
-                    let tx = tx.clone();
-                    let usage = usage.clone();
-                    let correlation_id = correlation_id.clone();
-                    let user_id = user_id.clone();
-                    let auth_token = auth_token.clone();
-                    let histogram = histogram.clone();
-
-                    let fragment_span = info_span!(
-                        parent: None,
-                        "StorageCopyItemTask",
-                        { SAMPLING_TIER_LOW } = true,
-                        { TRANSPORT } = %Transport::Grpc,
-                        { PROTOCOL } = %StorageProtocol::StorageV1,
-                        { REPOSITORY_ID } = %destination_repository,
-                        { CORRELATION_ID } = correlation_id,
-                        { USER_ID } = user_id,
-                    );
-
-                    lore_spawn!(
-                        async move {
-                            let start = Instant::now();
-                            let metric_context = create_operation_context_attribute("copy");
-
-                            let outcome = copy_item(
-                                req,
-                                destination_repository,
-                                auth_token,
-                                repository_authorizer,
-                                correlation_id,
-                                user_id,
-                                immutable_store,
-                            )
-                            .await;
-
-                            let code = log_and_code(&outcome);
-                            record_latency(&histogram, start, code, metric_context);
-                            if let Some(usage) = &usage
-                                && code == Code::Ok
-                            {
-                                usage.window().record_copy();
-                            }
-
-                            if let Err(err) = tx.send(outcome).await {
-                                debug!(err = ?err, "Error sending copy response");
-                            }
-                            drop(permit);
+                        if let Err(err) = tx.send(outcome).await {
+                            debug!(err = ?err, "Error sending copy response");
                         }
-                        .instrument(fragment_span)
-                    );
-                }
-            });
-        })
-        .await;
+                        drop(permit);
+                    }
+                    .instrument(fragment_span)
+                );
+            }
+        });
+    })
+    .await;
 
     let recv_stream = ReceiverStream::from(rx);
     Ok(Response::new(Box::pin(recv_stream) as CopyResponseStream))

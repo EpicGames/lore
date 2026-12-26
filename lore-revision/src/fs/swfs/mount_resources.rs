@@ -392,7 +392,7 @@ impl MountResources {
     }
 
     pub async fn run_with_context<F: Future>(&self, f: F) -> F::Output {
-        LORE_CONTEXT.scope(self.context.clone(), f).await
+        lore_base::task_local::scope(&LORE_CONTEXT, self.context.clone(), f).await
     }
 
     pub fn repository(&self) -> Arc<RepositoryContext> {

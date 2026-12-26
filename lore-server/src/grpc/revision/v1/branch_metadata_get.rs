@@ -52,27 +52,26 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            debug!({BRANCH_ID} = %branch_id, "Reading branch metadata pointer");
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        debug!({BRANCH_ID} = %branch_id, "Reading branch metadata pointer");
 
-            let metadata_hash = branch::metadata_hash(repository, branch_id)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    info!({BRANCH_ID} = %branch_id, ?err, "Failed to load branch metadata pointer");
-                    Status::not_found(format!("Branch {branch_id} not found"))
-                })?;
+        let metadata_hash = branch::metadata_hash(repository, branch_id)
+            .await
+            .filter_slow_down()?
+            .map_err(|err| {
+                info!({BRANCH_ID} = %branch_id, ?err, "Failed to load branch metadata pointer");
+                Status::not_found(format!("Branch {branch_id} not found"))
+            })?;
 
-            debug!(
-                {BRANCH_ID} = %branch_id,
-                {METADATA} = %metadata_hash,
-                "Branch metadata get response",
-            );
+        debug!(
+            {BRANCH_ID} = %branch_id,
+            {METADATA} = %metadata_hash,
+            "Branch metadata get response",
+        );
 
-            Ok(Response::new(BranchMetadataGetResponse {
-                metadata: metadata_hash.into(),
-            }))
-        })
-        .await
+        Ok(Response::new(BranchMetadataGetResponse {
+            metadata: metadata_hash.into(),
+        }))
+    })
+    .await
 }

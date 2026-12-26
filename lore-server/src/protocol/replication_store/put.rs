@@ -147,19 +147,18 @@ impl RequestHandler for PutHandler {
 
         let flags = PutFlags::from(self.request.flags);
 
-        LORE_CONTEXT
-            .scope(execution, async move {
-                self.immutable_store
-                    .put(
-                        self.request.header.repository.into(),
-                        self.request.address,
-                        self.request.fragment,
-                        self.request.payload,
-                        flags.force,
-                    )
-                    .await
-            })
-            .await?;
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            self.immutable_store
+                .put(
+                    self.request.header.repository.into(),
+                    self.request.address,
+                    self.request.fragment,
+                    self.request.payload,
+                    flags.force,
+                )
+                .await
+        })
+        .await?;
 
         Ok(vec![])
     }

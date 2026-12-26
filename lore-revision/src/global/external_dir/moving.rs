@@ -6,6 +6,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use lore_base::error::Cancelled;
@@ -249,6 +250,39 @@ pub async fn move_root(
             }
         }
     }
+}
+
+/// The termination a stacked form of a move takes.
+pub type Termination<'a> = Pin<&'a mut (dyn Future<Output = ()> + Send)>;
+
+/// What a stacked form of a move names each held store to.
+pub type OnHeld<'a> = &'a mut (dyn FnMut(&Path) + Send);
+
+/// [`move_root`] at the argument types of [`move_root_stacked_in_debug`], whose future's size is
+/// that of the future it stores.
+#[cfg(debug_assertions)]
+fn static_move_root(
+    global: &'static Path,
+    target: &'static Path,
+    access: &'static FSLock,
+    termination: Termination<'static>,
+    on_held: OnHeld<'static>,
+    on_copying: fn(&str),
+) -> impl Future<Output = Result<Moved, MoveError>> {
+    move_root(global, target, access, termination, on_held, on_copying)
+}
+
+/// [`move_root`] for cross-crate use.
+#[lore_macro::stacked_in_debug(returned_size_of = static_move_root)]
+pub extern "C" fn move_root_stacked_in_debug<'a>(
+    global: &'a Path,
+    target: &'a Path,
+    access: &'a FSLock,
+    termination: Termination<'a>,
+    on_held: OnHeld<'a>,
+    on_copying: fn(&str),
+) -> impl Future<Output = Result<Moved, MoveError>> + Send + 'a {
+    move_root(global, target, access, termination, on_held, on_copying)
 }
 
 /// The progress of a move's copy, which holds the copy once it has copied an entry until it is

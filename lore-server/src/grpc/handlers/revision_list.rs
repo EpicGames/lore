@@ -99,48 +99,46 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let Some(start) = req.start else {
-                return Err(Status::invalid_argument("invalid start revision"));
-            };
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let Some(start) = req.start else {
+            return Err(Status::invalid_argument("invalid start revision"));
+        };
 
-            let (hash, strategy) = {
-                let labels = smallvec![KeyValue::new(
-                    METRICS_START_KEY,
-                    start_to_metric_value(&start)
-                )];
-                resolve_start(start, &repository, history_step_size, acceleration)
-                    .observe(
-                        instruments.resolve_start_duration.clone(),
-                        labels,
-                        observe_resolve_start(),
-                    )
-                    .await
-                    .output?
-            };
+        let (hash, strategy) = {
+            let labels = smallvec![KeyValue::new(
+                METRICS_START_KEY,
+                start_to_metric_value(&start)
+            )];
+            resolve_start(start, &repository, history_step_size, acceleration)
+                .observe(
+                    instruments.resolve_start_duration.clone(),
+                    labels,
+                    observe_resolve_start(),
+                )
+                .await
+                .output?
+        };
 
-            let items =
-                walk_revisions(hash, &strategy, &repository, history_step_size, instruments)
-                    .observe_result(
-                        instruments.walk_duration.clone(),
-                        smallvec![KeyValue::new(METRICS_LIST_STRATEGY_KEY, strategy.as_str())],
-                    )
-                    .await
-                    .output?;
+        let items = walk_revisions(hash, &strategy, &repository, history_step_size, instruments)
+            .observe_result(
+                instruments.walk_duration.clone(),
+                smallvec![KeyValue::new(METRICS_LIST_STRATEGY_KEY, strategy.as_str())],
+            )
+            .await
+            .output?;
 
-            let mut response = Response::new(RevisionListResponse {
-                items,
-                ..Default::default()
-            });
+        let mut response = Response::new(RevisionListResponse {
+            items,
+            ..Default::default()
+        });
 
-            response.metadata_mut().insert(
-                REVISION_LIST_STRATEGY_HEADER,
-                MetadataValue::from_static(strategy.as_str()),
-            );
-            Ok(response)
-        })
-        .await
+        response.metadata_mut().insert(
+            REVISION_LIST_STRATEGY_HEADER,
+            MetadataValue::from_static(strategy.as_str()),
+        );
+        Ok(response)
+    })
+    .await
 }
 
 async fn resolve_start(

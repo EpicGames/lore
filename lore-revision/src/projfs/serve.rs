@@ -404,7 +404,8 @@ unsafe extern "system" fn start_directory_enumeration(
 
     let instance_context = instance_context(&cbdata);
 
-    let timestamp = runtime().block_on(LORE_CONTEXT.scope(
+    let timestamp = runtime().block_on(lore_base::task_local::scope(
+        &LORE_CONTEXT,
         instance_context.execution.clone(),
         async move {
             lore_debug!("Start enumeration: {path}");
@@ -462,8 +463,10 @@ unsafe extern "system" fn get_directory_enumeration(
         return 0;
     };
 
-    match runtime().block_on(
-        LORE_CONTEXT.scope(instance_context.execution.clone(), unsafe {
+    match runtime().block_on(lore_base::task_local::scope(
+        &LORE_CONTEXT,
+        instance_context.execution.clone(),
+        unsafe {
             get_directory_enumeration_async(
                 instance_context,
                 enum_instance.value_mut(),
@@ -471,8 +474,8 @@ unsafe extern "system" fn get_directory_enumeration(
                 search_expression,
                 dir_entry_buffer_handle,
             )
-        }),
-    ) {
+        },
+    )) {
         Ok(()) => 0,
         Err(code) => code,
     }
@@ -804,11 +807,11 @@ unsafe extern "system" fn get_placeholder_info(
         unsafe { slice::from_raw_parts((*cbdata).FilePathName, wcslen((*cbdata).FilePathName)) };
     let path = String::from_utf16_lossy(path);
 
-    match runtime().block_on(
-        LORE_CONTEXT.scope(instance_context.execution.clone(), unsafe {
-            get_placeholder_info_async(instance_context, cbdata, path)
-        }),
-    ) {
+    match runtime().block_on(lore_base::task_local::scope(
+        &LORE_CONTEXT,
+        instance_context.execution.clone(),
+        unsafe { get_placeholder_info_async(instance_context, cbdata, path) },
+    )) {
         Ok(()) => 0,
         Err(code) => code,
     }
@@ -917,7 +920,8 @@ unsafe extern "system" fn query_file_name(
     )
     .unwrap_or_default();
 
-    let node_link = runtime().block_on(LORE_CONTEXT.scope(
+    let node_link = runtime().block_on(lore_base::task_local::scope(
+        &LORE_CONTEXT,
         instance_context.execution.clone(),
         query_file_name_async(instance_context, relative_path),
     ));
@@ -963,7 +967,8 @@ unsafe extern "system" fn get_file_data(
     )
     .unwrap_or_default();
 
-    match runtime().block_on(LORE_CONTEXT.scope(
+    match runtime().block_on(lore_base::task_local::scope(
+        &LORE_CONTEXT,
         instance_context.execution.clone(),
         get_file_data_async(
             instance_context,

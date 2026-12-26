@@ -39,23 +39,22 @@ pub async fn handler(
     let (repository, execution) =
         scope_context(&caller, immutable_store, mutable_store, module_path!());
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let scope = administer(
-                authorizer,
-                &extensions,
-                repository.clone(),
-                id,
-                &caller.user_id,
-                ScopeVerb::Archive,
-                instrument_provider.clone(),
-                move || {
-                    scope::archive(repository, id)
-                        .map_ok(|archived| archived.map(|archived| archived.scope))
-                },
-            )
-            .await?;
-            Ok(Response::new(ScopeArchiveResponse { scope: Some(scope) }))
-        })
-        .await
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let scope = administer(
+            authorizer,
+            &extensions,
+            repository.clone(),
+            id,
+            &caller.user_id,
+            ScopeVerb::Archive,
+            instrument_provider.clone(),
+            move || {
+                scope::archive_stacked_in_debug(repository, id)
+                    .map_ok(|archived| archived.map(|archived| archived.scope))
+            },
+        )
+        .await?;
+        Ok(Response::new(ScopeArchiveResponse { scope: Some(scope) }))
+    })
+    .await
 }

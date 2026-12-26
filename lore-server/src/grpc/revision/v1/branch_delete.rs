@@ -131,92 +131,90 @@ pub async fn branch_delete_implementation(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            // Load before delete so the idempotent already-deleted path
-            // can still build the response from the preserved metadata.
-            let pre_metadata = branch::metadata(repository.clone(), branch_id)
-                .await
-                .filter_slow_down()?
-                .map_err(|_err| Status::not_found(format!("Branch {branch_id} not found")))?;
-
-            let hook_ctx = HookContext::builder()
-                .correlation_id(correlation_id)
-                .hook_point(HookPoint::BranchDelete)
-                .repository(repository_id)
-                .user(user_id)
-                .user_agent(user_agent)
-                .branch(branch_id)
-                .metadata(
-                    METADATA_BRANCH_NAME,
-                    branch::name(&pre_metadata).unwrap_or_default(),
-                )
-                .metadata(METADATA_IS_SERVICE_ACCOUNT, is_service_account.to_string())
-                .build();
-
-            hook_dispatcher
-                .dispatch_pre(HookPoint::BranchDelete, &hook_ctx)
-                .await
-                .map_err(hook_error_to_status)?;
-
-            debug!({BRANCH_ID} = %branch_id, "Deleting branch");
-
-            check_request_cancelled()?;
-            match delete_branch_detached(
-                repository.clone(),
-                branch_id,
-                BranchWriteFollowUp {
-                    notification_sender,
-                    hook_dispatcher: hook_dispatcher.clone(),
-                    hook_context: hook_ctx,
-                    instrument_provider: instrument_provider.clone(),
-                },
-            )
-            .await?
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        // Load before delete so the idempotent already-deleted path
+        // can still build the response from the preserved metadata.
+        let pre_metadata = branch::metadata_stacked_in_debug(repository.clone(), branch_id)
+            .await
             .filter_slow_down()?
-            {
-                Ok(()) => debug!({BRANCH_ID} = %branch_id, "Branch deleted"),
-                Err(err) if err.is_branch_not_found() => {
-                    info!({BRANCH_ID} = %branch_id, "Branch already deleted");
-                }
-                Err(err) if err.is_delete_protected() => {
-                    info!({BRANCH_ID} = %branch_id, "Branch is delete-protected");
-                    return Err(Status::failed_precondition("Branch is delete protected"));
-                }
-                Err(err) if err.is_delete_current() => {
-                    info!({BRANCH_ID} = %branch_id, "Cannot delete currently-checked-out branch");
-                    return Err(Status::failed_precondition(
-                        "Branch is currently checked out",
-                    ));
-                }
-                Err(err) if err.is_delete_default() => {
-                    info!({BRANCH_ID} = %branch_id, "Cannot delete default branch");
-                    return Err(Status::failed_precondition("Branch is the default branch"));
-                }
-                Err(err) => {
-                    warn!({BRANCH_ID} = %branch_id, error = ?err, "Failed to delete branch");
-                    return Err(Status::internal(err.to_string()));
-                }
+            .map_err(|_err| Status::not_found(format!("Branch {branch_id} not found")))?;
+
+        let hook_ctx = HookContext::builder()
+            .correlation_id(correlation_id)
+            .hook_point(HookPoint::BranchDelete)
+            .repository(repository_id)
+            .user(user_id)
+            .user_agent(user_agent)
+            .branch(branch_id)
+            .metadata(
+                METADATA_BRANCH_NAME,
+                branch::name(&pre_metadata).unwrap_or_default(),
+            )
+            .metadata(METADATA_IS_SERVICE_ACCOUNT, is_service_account.to_string())
+            .build();
+
+        hook_dispatcher
+            .dispatch_pre(HookPoint::BranchDelete, &hook_ctx)
+            .await
+            .map_err(hook_error_to_status)?;
+
+        debug!({BRANCH_ID} = %branch_id, "Deleting branch");
+
+        check_request_cancelled()?;
+        match delete_branch_detached(
+            repository.clone(),
+            branch_id,
+            BranchWriteFollowUp {
+                notification_sender,
+                hook_dispatcher: hook_dispatcher.clone(),
+                hook_context: hook_ctx,
+                instrument_provider: instrument_provider.clone(),
+            },
+        )
+        .await?
+        .filter_slow_down()?
+        {
+            Ok(()) => debug!({BRANCH_ID} = %branch_id, "Branch deleted"),
+            Err(err) if err.is_branch_not_found() => {
+                info!({BRANCH_ID} = %branch_id, "Branch already deleted");
             }
+            Err(err) if err.is_delete_protected() => {
+                info!({BRANCH_ID} = %branch_id, "Branch is delete-protected");
+                return Err(Status::failed_precondition("Branch is delete protected"));
+            }
+            Err(err) if err.is_delete_current() => {
+                info!({BRANCH_ID} = %branch_id, "Cannot delete currently-checked-out branch");
+                return Err(Status::failed_precondition(
+                    "Branch is currently checked out",
+                ));
+            }
+            Err(err) if err.is_delete_default() => {
+                info!({BRANCH_ID} = %branch_id, "Cannot delete default branch");
+                return Err(Status::failed_precondition("Branch is the default branch"));
+            }
+            Err(err) => {
+                warn!({BRANCH_ID} = %branch_id, error = ?err, "Failed to delete branch");
+                return Err(Status::internal(err.to_string()));
+            }
+        }
 
-            // no filter_slow_down()? usage here: the delete has already
-            // happened, so this response read must not return a retryable
-            // status.
-            let metadata_hash = branch::metadata_hash(repository.clone(), branch_id)
-                .await
-                .warn_map_err(|err| Status::internal(err.to_string()))?;
+        // no filter_slow_down()? usage here: the delete has already
+        // happened, so this response read must not return a retryable
+        // status.
+        let metadata_hash = branch::metadata_hash(repository.clone(), branch_id)
+            .await
+            .warn_map_err(|err| Status::internal(err.to_string()))?;
 
-            // no filter_slow_down()? usage here: the delete has already
-            // happened, so an unreadable latest must not fail it.
-            let latest = branch::load_latest(repository, branch_id)
-                .await
-                .unwrap_or_default();
-            let response_branch =
-                build_branch(branch_id, &pre_metadata, metadata_hash, true, latest);
+        // no filter_slow_down()? usage here: the delete has already
+        // happened, so an unreadable latest must not fail it.
+        let latest = branch::load_latest(repository, branch_id)
+            .await
+            .unwrap_or_default();
+        let response_branch = build_branch(branch_id, &pre_metadata, metadata_hash, true, latest);
 
-            Ok(Response::new(BranchDeleteResponse {
-                branch: Some(response_branch),
-            }))
-        })
-        .await
+        Ok(Response::new(BranchDeleteResponse {
+            branch: Some(response_branch),
+        }))
+    })
+    .await
 }

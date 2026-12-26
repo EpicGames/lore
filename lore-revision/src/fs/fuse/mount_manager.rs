@@ -934,6 +934,15 @@ impl FuseMountManager {
         }
     }
 
+    /// [`Self::unmount_all`] for cross-crate use.
+    #[lore_macro::stacked_in_debug(returned_size_of = Self::unmount_all)]
+    pub extern "C" fn unmount_all_stacked_in_debug(
+        &self,
+        force: bool,
+    ) -> impl Future<Output = Result<(), MountManagerError>> + Send + '_ {
+        self.unmount_all(force)
+    }
+
     /// Lets a manager whose stop went ahead mount again, for a test process that goes on using it.
     #[cfg(feature = "test-util")]
     pub fn resume_mounting(&self) {
@@ -960,7 +969,9 @@ impl FuseMountManager {
 
     async fn in_service_context<T>(&self, work: impl Future<Output = T>) -> T {
         match &self.context {
-            Some(context) => LORE_CONTEXT.scope(context.clone(), work).await,
+            Some(context) => {
+                lore_base::task_local::scope(&LORE_CONTEXT, context.clone(), work).await
+            }
             None => work.await,
         }
     }
@@ -982,7 +993,7 @@ impl FuseMountManager {
             (Some(service), Some(environment)) => {
                 let serving: Arc<dyn Any + Send + Sync> =
                     Arc::new(service.serving(service.globals().clone(), Some(environment)));
-                LORE_CONTEXT.scope(serving, work).await
+                lore_base::task_local::scope(&LORE_CONTEXT, serving, work).await
             }
             _ => self.in_service_context(work).await,
         }

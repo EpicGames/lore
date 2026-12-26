@@ -113,7 +113,7 @@ pub fn with_request_cancellation<F: Future>(
     cancellation: Cancellation,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    REQUEST_CANCELLATION.scope(cancellation, future)
+    lore_base::task_local::scope(&REQUEST_CANCELLATION, cancellation, future)
 }
 
 /// Runs one poll of a request handler, `poll`, as the handling of a request whose cancellation

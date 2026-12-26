@@ -39,20 +39,19 @@ pub async fn handler(
     let (repository, execution) =
         scope_context(&caller, immutable_store, mutable_store, module_path!());
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let scope = administer(
-                authorizer,
-                &extensions,
-                repository.clone(),
-                id,
-                &caller.user_id,
-                ScopeVerb::Rename,
-                instrument_provider.clone(),
-                move || async move { scope::rename(repository, id, &name).await },
-            )
-            .await?;
-            Ok(Response::new(ScopeRenameResponse { scope: Some(scope) }))
-        })
-        .await
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let scope = administer(
+            authorizer,
+            &extensions,
+            repository.clone(),
+            id,
+            &caller.user_id,
+            ScopeVerb::Rename,
+            instrument_provider.clone(),
+            move || async move { scope::rename_stacked_in_debug(repository, id, &name).await },
+        )
+        .await?;
+        Ok(Response::new(ScopeRenameResponse { scope: Some(scope) }))
+    })
+    .await
 }

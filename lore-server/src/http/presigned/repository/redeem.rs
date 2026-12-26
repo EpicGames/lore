@@ -230,79 +230,77 @@ async fn redeem(
 
     let range = requested_range(&Method::GET, &headers);
     let execution = setup_execution(module_path!(), correlation_id, "<presigned>".to_string());
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let repository = Arc::new(RepositoryContext::new_server_context(
-                immutable_store,
-                mutable_store,
-                parsed_repository,
-                no_link_traversal(),
-            ));
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store,
+            mutable_store,
+            parsed_repository,
+            no_link_traversal(),
+        ));
 
-            let options = read_options_from_repository(&repository);
+        let options = read_options_from_repository(&repository);
 
-            let (fragment, buffer) =
-                immutable::load_root(repository.clone(), parsed_address, options)
-                    .await
-                    .map_err(RedeemError::ReadStream)?;
-            let total = fragment.size_content;
-            let selection = select(range, total);
-            if selection == Selection::Unsatisfiable {
-                let mut response_headers = HeaderMap::new();
-                let status = range_headers(&selection, total, &mut response_headers)
-                    .map_err(RedeemError::HeaderGeneration)?;
-                apply_security_headers(&mut response_headers);
-                return Ok((status, response_headers, Body::empty()));
-            }
-
-            let (tx, rx) = channel(CHUNKED_RESPONSE_BUFFER_SIZE);
-
-            let content_length = immutable::stream_root(
-                repository,
-                parsed_address,
-                fragment,
-                buffer,
-                read_range(&selection),
-                options,
-                tx,
-            )
+        let (fragment, buffer) = immutable::load_root(repository.clone(), parsed_address, options)
             .await
             .map_err(RedeemError::ReadStream)?;
-
+        let total = fragment.size_content;
+        let selection = select(range, total);
+        if selection == Selection::Unsatisfiable {
             let mut response_headers = HeaderMap::new();
             let status = range_headers(&selection, total, &mut response_headers)
                 .map_err(RedeemError::HeaderGeneration)?;
             apply_security_headers(&mut response_headers);
-            response_headers.insert(CONTENT_TYPE, content_type);
-            if let Some(ce) = content_encoding {
-                response_headers.insert(
-                    CONTENT_ENCODING,
-                    HeaderValue::from_str(&ce).map_err(RedeemError::HeaderGeneration)?,
-                );
-            }
-            if let Some(cd) = content_disposition {
-                response_headers.insert(
-                    CONTENT_DISPOSITION,
-                    HeaderValue::from_str(&cd).map_err(RedeemError::HeaderGeneration)?,
-                );
-            }
+            return Ok((status, response_headers, Body::empty()));
+        }
 
-            response_headers.insert(
-                CONTENT_LENGTH,
-                HeaderValue::from_str(&format!("{content_length}"))
-                    .map_err(RedeemError::HeaderGeneration)?,
-            );
+        let (tx, rx) = channel(CHUNKED_RESPONSE_BUFFER_SIZE);
 
-            let remaining_ttl = payload.expires_at.saturating_sub(now);
-            response_headers.insert(
-                axum::http::header::CACHE_CONTROL,
-                HeaderValue::from_str(&format!("public, immutable, max-age={remaining_ttl}"))
-                    .map_err(RedeemError::HeaderGeneration)?,
-            );
-
-            redemption.bytes_served = content_length;
-            let stream = ReceiverStream::new(rx);
-            Ok((status, response_headers, Body::from_stream(stream)))
-        })
+        let content_length = immutable::stream_root(
+            repository,
+            parsed_address,
+            fragment,
+            buffer,
+            read_range(&selection),
+            options,
+            tx,
+        )
         .await
+        .map_err(RedeemError::ReadStream)?;
+
+        let mut response_headers = HeaderMap::new();
+        let status = range_headers(&selection, total, &mut response_headers)
+            .map_err(RedeemError::HeaderGeneration)?;
+        apply_security_headers(&mut response_headers);
+        response_headers.insert(CONTENT_TYPE, content_type);
+        if let Some(ce) = content_encoding {
+            response_headers.insert(
+                CONTENT_ENCODING,
+                HeaderValue::from_str(&ce).map_err(RedeemError::HeaderGeneration)?,
+            );
+        }
+        if let Some(cd) = content_disposition {
+            response_headers.insert(
+                CONTENT_DISPOSITION,
+                HeaderValue::from_str(&cd).map_err(RedeemError::HeaderGeneration)?,
+            );
+        }
+
+        response_headers.insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&format!("{content_length}"))
+                .map_err(RedeemError::HeaderGeneration)?,
+        );
+
+        let remaining_ttl = payload.expires_at.saturating_sub(now);
+        response_headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_str(&format!("public, immutable, max-age={remaining_ttl}"))
+                .map_err(RedeemError::HeaderGeneration)?,
+        );
+
+        redemption.bytes_served = content_length;
+        let stream = ReceiverStream::new(rx);
+        Ok((status, response_headers, Body::from_stream(stream)))
+    })
+    .await
 }

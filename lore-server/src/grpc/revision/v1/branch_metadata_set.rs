@@ -81,95 +81,94 @@ pub async fn handler(
         no_link_traversal(),
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            debug!(
-                {BRANCH_ID} = %branch_id,
-                expected = %expected,
-                updated = %updated,
-                "Branch metadata CAS",
-            );
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        debug!(
+            {BRANCH_ID} = %branch_id,
+            expected = %expected,
+            updated = %updated,
+            "Branch metadata CAS",
+        );
 
-            // Reject writes to branches that have no metadata pointer
-            // at all (never created). Deleted branches keep their
-            // metadata blob and pass this check.
-            branch::metadata_hash(repository.clone(), branch_id)
+        // Reject writes to branches that have no metadata pointer
+        // at all (never created). Deleted branches keep their
+        // metadata blob and pass this check.
+        branch::metadata_hash(repository.clone(), branch_id)
+            .await
+            .filter_slow_down()?
+            .map_err(|err| {
+                info!({BRANCH_ID} = %branch_id, ?err, "Branch metadata not found");
+                Status::not_found(format!("Branch {branch_id} not found"))
+            })?;
+
+        // Caller-supplied `expected` is treated as authoritative for
+        // the validation pass: it lets the server check that the
+        // proposed transformation is well-formed even if the
+        // underlying state has moved. The CAS itself ensures
+        // atomicity against the actual current pointer.
+        let current_metadata = if expected.is_zero() {
+            Metadata::new()
+        } else {
+            Metadata::deserialize(repository.clone(), expected)
                 .await
                 .filter_slow_down()?
                 .map_err(|err| {
-                    info!({BRANCH_ID} = %branch_id, ?err, "Branch metadata not found");
-                    Status::not_found(format!("Branch {branch_id} not found"))
-                })?;
-
-            // Caller-supplied `expected` is treated as authoritative for
-            // the validation pass: it lets the server check that the
-            // proposed transformation is well-formed even if the
-            // underlying state has moved. The CAS itself ensures
-            // atomicity against the actual current pointer.
-            let current_metadata = if expected.is_zero() {
-                Metadata::new()
-            } else {
-                Metadata::deserialize(repository.clone(), expected)
-                    .await
-                    .filter_slow_down()?
-                    .map_err(|err| {
-                        warn_error_to_status(&err, |err| {
-                            Status::invalid_argument(format!(
-                                "failed to deserialize expected metadata: {err}"
-                            ))
-                        })
-                    })?
-            };
-
-            let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
-
-            validate_read_only_fields(&current_metadata, &proposed_metadata)?;
-            if changes_protection(&current_metadata, &proposed_metadata) {
-                require_branch_protection_administration(
-                    authorizer,
-                    &extensions,
-                    repository.clone(),
-                    &user_id,
-                )
-                .await?;
-            }
-            validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
-
-            let (metadata_key, key_type) = branch::mutable_key(
-                repository::SALT_LORE,
-                branch::METADATA,
-                repository_id,
-                branch_id,
-            );
-            let write_token = get_write_token();
-            let previous = repository
-                .write_mutable_store(&write_token)
-                .compare_and_swap(repository_id, metadata_key, expected, updated, key_type)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn!({BRANCH_ID} = %branch_id, ?err, "Branch metadata CAS failed");
                     warn_error_to_status(&err, |err| {
-                        Status::internal(format!("failed to update branch metadata: {err}"))
+                        Status::invalid_argument(format!(
+                            "failed to deserialize expected metadata: {err}"
+                        ))
                     })
-                })?;
+                })?
+        };
 
-            let metadata = if previous == expected {
-                updated
-            } else {
-                previous
-            };
+        let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
 
-            debug!(
-                {BRANCH_ID} = %branch_id,
-                {METADATA} = %metadata,
-                hit = previous == expected,
-                "Branch metadata CAS response",
-            );
+        validate_read_only_fields(&current_metadata, &proposed_metadata)?;
+        if changes_protection(&current_metadata, &proposed_metadata) {
+            require_branch_protection_administration(
+                authorizer,
+                &extensions,
+                repository.clone(),
+                &user_id,
+            )
+            .await?;
+        }
+        validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
 
-            Ok(Response::new(BranchMetadataSetResponse {
-                metadata: metadata.into(),
-            }))
-        })
-        .await
+        let (metadata_key, key_type) = branch::mutable_key(
+            repository::SALT_LORE,
+            branch::METADATA,
+            repository_id,
+            branch_id,
+        );
+        let write_token = get_write_token();
+        let previous = repository
+            .write_mutable_store(&write_token)
+            .compare_and_swap(repository_id, metadata_key, expected, updated, key_type)
+            .await
+            .filter_slow_down()?
+            .map_err(|err| {
+                warn!({BRANCH_ID} = %branch_id, ?err, "Branch metadata CAS failed");
+                warn_error_to_status(&err, |err| {
+                    Status::internal(format!("failed to update branch metadata: {err}"))
+                })
+            })?;
+
+        let metadata = if previous == expected {
+            updated
+        } else {
+            previous
+        };
+
+        debug!(
+            {BRANCH_ID} = %branch_id,
+            {METADATA} = %metadata,
+            hit = previous == expected,
+            "Branch metadata CAS response",
+        );
+
+        Ok(Response::new(BranchMetadataSetResponse {
+            metadata: metadata.into(),
+        }))
+    })
+    .await
 }
