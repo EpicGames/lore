@@ -873,6 +873,8 @@ async fn merged_across(
         .await?,
     );
 
+    let merged = Arc::new(MergedHistories::default());
+
     // Producer loop acquires a permit before spawning, so the in-flight
     // set never exceeds `permits` tasks — each in-flight walk pins an
     // `Arc<State>` over a deserialised revision blob, and at 10k+
@@ -929,6 +931,7 @@ async fn merged_across(
         let target_conflict = target_conflict.clone();
         let state_branch_point = state_base.clone();
         let deletions = deletions.clone();
+        let merged = merged.clone();
         lore_spawn!(history_walks, async move {
             let _permit = permit;
             let is_merged_from_target = is_last_change_merged(
@@ -938,6 +941,7 @@ async fn merged_across(
                 source_branch,
                 state_branch_point.clone(),
                 &deletions,
+                &merged,
             )
             .await?;
             let is_merged_from_source = is_last_change_merged(
@@ -947,6 +951,7 @@ async fn merged_across(
                 target_branch,
                 state_branch_point,
                 &deletions,
+                &merged,
             )
             .await?;
             Ok(HistoryWalkOutcome {
@@ -3268,6 +3273,14 @@ pub(crate) fn diff_result_from_summary_and_items(
     diff
 }
 
+/// Whether the last change the source side made to the file of `source_conflict` was merged into
+/// the target side: the revision that made it is in the history of the last revision the target
+/// side merged the file from.
+///
+/// Numbers alone cannot answer. A revision is numbered above its parents, so one numbered above
+/// the merged revision is not in its history, but revisions committed on diverged histories of
+/// one branch have the same numbers without either holding the other.
+#[lore_macro::test_pub]
 async fn is_last_change_merged(
     source_conflict: NodeChange,
     source_branch: BranchId,
@@ -3275,6 +3288,7 @@ async fn is_last_change_merged(
     target_branch: BranchId,
     state_branch_point: Arc<State>,
     deletions: &deletions::Deletions,
+    merged: &MergedHistories,
 ) -> Result<bool, StateError> {
     lore_debug!(
         "{} find last modified source revision",
@@ -3316,7 +3330,15 @@ async fn is_last_change_merged(
             last_merged_from_source_revision_number,
         );
 
-        if last_source_modified_revision_number <= last_merged_from_source_revision_number {
+        if last_source_modified_revision_number <= last_merged_from_source_revision_number
+            && merged
+                .holds(
+                    &target_conflict.to.mapping.repository,
+                    last_merged_from_source_revision,
+                    last_source_modified_revision,
+                )
+                .await?
+        {
             lore_debug!(
                 "Final change check for {} is MERGED - last source merged revision {}, last source modified revision {}",
                 source_conflict.path().as_str(),
@@ -3701,6 +3723,40 @@ async fn held_names(
         .node(NodeFileMetadata::index(node))
         .revision
         .contains(&revision)
+}
+
+/// The histories of the revisions a 3-way diff finds merged, each kept across the diff's conflicts,
+/// which mostly name the same few merges.
+#[lore_macro::test_pub]
+#[derive(Default)]
+struct MergedHistories(parking_lot::Mutex<HashMap<(RepositoryId, Hash), BaseHistory>>);
+
+impl MergedHistories {
+    /// Whether `revision` is `merged` or in its history.
+    #[lore_macro::test_pub]
+    async fn holds(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        merged: Hash,
+        revision: Hash,
+    ) -> Result<bool, StateError> {
+        if merged == revision {
+            return Ok(true);
+        }
+        // Taken out for the walk rather than locked over it: a conflict that asks about the same
+        // merge meanwhile walks a history of its own.
+        let key = (repository.id, merged);
+        let kept = self.0.lock().remove(&key);
+        let mut history = if let Some(history) = kept {
+            history
+        } else {
+            let state = State::deserialize(repository.clone(), merged).await?;
+            BaseHistory::new(repository.clone(), &state, CancellationCheck::current())
+        };
+        let holds = history.holds(revision).await?;
+        self.0.lock().insert(key, history);
+        Ok(holds)
+    }
 }
 
 /// The history of a 3-way diff's base, walked through both parents as far as [`Self::holds`] asks

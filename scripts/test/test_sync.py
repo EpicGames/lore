@@ -1556,6 +1556,61 @@ def test_sync_merge_of_divergent_history_keeps_the_remote_latest_first(
 
 @pytest.mark.smoke
 @pytest.mark.parametrize(
+    "ours, merged",
+    [
+        ("first\nmiddle\nlast\nours\n", None),
+        ("ours\nfirst\nmiddle\nlast\n", "ours\nfirst\nmiddle\nlast\ntheirs\n"),
+    ],
+    ids=["same-place", "apart"],
+)
+def test_sync_keeps_a_change_numbered_as_one_the_remote_merged(
+    new_lore_repo, ours, merged
+):
+    """
+    Three clones commit on one revision, so the three commits have the same number. One
+    clone merges its change of a file with another clone's commit and pushes the merge.
+    The sync of the third clone, which changed the same file, merges its change too, or
+    reports a conflict where both changes are at the same place.
+    """
+    repo = new_lore_repo()
+    with repo.open_file("shared.txt", "w+") as f:
+        f.write("first\nmiddle\nlast\n")
+    repo.stage("shared.txt")
+    repo.commit("Base")
+    repo.push()
+
+    theirs = repo.clone()
+    clone = repo.clone()
+
+    with repo.open_file("other.txt", "w+") as f:
+        f.write("other")
+    repo.stage("other.txt")
+    repo.commit("Unrelated change")
+    repo.push()
+
+    with theirs.open_file("shared.txt", "w") as f:
+        f.write("first\nmiddle\nlast\ntheirs\n")
+    theirs.stage("shared.txt")
+    theirs.commit("Their change", local=True)
+    theirs.sync()
+    theirs.push()
+
+    with clone.open_file("shared.txt", "w") as f:
+        f.write(ours)
+    clone.stage("shared.txt")
+    clone.commit("Our change", local=True)
+    clone.sync()
+
+    if merged is None:
+        with clone.open_file("shared.txt~mine", "r") as f:
+            assert f.read() == ours
+    else:
+        with clone.open_file("shared.txt", "r") as f:
+            assert f.read() == merged
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
     "conflict", [False, True], ids=["sync-commit", "resolved-conflict"]
 )
 def test_sync_merge_of_divergent_history_leaves_the_branch_ahead_of_the_remote(
