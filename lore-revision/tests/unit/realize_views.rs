@@ -132,11 +132,13 @@ impl Fixture {
         arriving: &[u8],
     ) -> Self {
         let instance = test_repository_create(
-            immutable_store.clone(),
-            mutable_store.clone(),
+            immutable_store,
+            mutable_store,
             RepositoryId::from(uuid::Uuid::now_v7()),
         )
         .await;
+        let immutable_store = instance.repository.immutable_store();
+        let mutable_store = instance.repository.mutable_store.clone();
 
         std::fs::create_dir_all(instance.path.join(DIRECTORY)).expect("Create directory failed");
         let moved = instance.path.join(MOVED);

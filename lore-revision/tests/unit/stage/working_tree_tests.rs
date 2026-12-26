@@ -2636,7 +2636,7 @@ async fn exact_fixture(
     Arc<HoldingFilesystem>,
     Hash,
 ) {
-    let instance = test_repository_create(
+    let instance = test_repository_create_over_stores(
         immutable_store,
         mutable_store,
         RepositoryId::from(uuid::Uuid::now_v7()),
@@ -2861,7 +2861,7 @@ async fn exact_layer_fixture(
         layers: Vec<lore_revision::layer::Layer>,
     }
 
-    let source = test_repository_create(
+    let source = test_repository_create_over_stores(
         immutable_store.clone(),
         mutable_store.clone(),
         RepositoryId::from(uuid::Uuid::now_v7()),

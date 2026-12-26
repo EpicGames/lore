@@ -73,7 +73,7 @@ async fn save_layers(repository: &Arc<RepositoryContext>, layers: Vec<Layer>) {
 async fn layered() -> Layered {
     let (immutable_store, mutable_store, _execution) =
         test_store_create().await.expect("Failed to create stores");
-    let source = test_repository_create(
+    let source = test_repository_create_over_stores(
         immutable_store.clone(),
         mutable_store.clone(),
         RepositoryId::from(uuid::Uuid::now_v7()),
@@ -87,7 +87,7 @@ async fn layered() -> Layered {
     test_file_write(source.path.join("dir/inner.txt").as_path(), b"inner");
     let layer_revision = test_commit_tree(&source, "Layer content").await.revision();
 
-    let instance = test_repository_create(
+    let instance = test_repository_create_over_stores(
         immutable_store,
         mutable_store,
         RepositoryId::from(uuid::Uuid::now_v7()),

@@ -17,7 +17,7 @@ use super::instance::create_branch;
 use super::instance::current;
 use super::instance::merge_branch;
 use super::instance::revision_state;
-use super::instance::run;
+use super::instance::run_on_disk;
 use super::instance::stage_and_commit;
 use super::instance::switch_to;
 use super::instance::write;
@@ -76,7 +76,7 @@ async fn record(instance: &Instance, pushed: Hash) -> bool {
 
 #[tokio::test]
 async fn a_local_latest_behind_the_pushed_revision_is_advanced_to_it() {
-    run("interrupted-push-behind", &TREE, |instance| async move {
+    run_on_disk("interrupted-push-behind", &TREE, |instance| async move {
         let (parent, _, _) = records(&instance).await;
         let pushed = commit_change(&instance, "a.txt", "Second").await;
         store_records_as_on_disk(&instance, pushed, parent).await;
@@ -90,7 +90,7 @@ async fn a_local_latest_behind_the_pushed_revision_is_advanced_to_it() {
 
 #[tokio::test]
 async fn a_local_latest_several_revisions_behind_is_advanced_to_the_pushed_revision() {
-    run(
+    run_on_disk(
         "interrupted-push-far-behind",
         &TREE,
         |instance| async move {
@@ -110,7 +110,7 @@ async fn a_local_latest_several_revisions_behind_is_advanced_to_the_pushed_revis
 
 #[tokio::test]
 async fn a_local_latest_merged_into_the_pushed_revision_is_advanced_to_it() {
-    run("interrupted-push-merged", &TREE, |instance| async move {
+    run_on_disk("interrupted-push-merged", &TREE, |instance| async move {
         create_branch(&instance, "feature").await;
         let merged = commit_change(&instance, "b.txt", "Feature").await;
         switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
@@ -132,7 +132,7 @@ async fn a_local_latest_merged_into_the_pushed_revision_is_advanced_to_it() {
 
 #[tokio::test]
 async fn a_zero_local_latest_is_advanced_to_the_pushed_revision() {
-    run("interrupted-push-zero", &TREE, |instance| async move {
+    run_on_disk("interrupted-push-zero", &TREE, |instance| async move {
         let pushed = commit_change(&instance, "a.txt", "Second").await;
         store_records_as_on_disk(&instance, pushed, Hash::default()).await;
 
@@ -145,7 +145,7 @@ async fn a_zero_local_latest_is_advanced_to_the_pushed_revision() {
 
 #[tokio::test]
 async fn a_pushed_local_latest_still_marked_divergent_is_marked_convergent() {
-    run("interrupted-push-divergent", &TREE, |instance| async move {
+    run_on_disk("interrupted-push-divergent", &TREE, |instance| async move {
         let pushed = commit_change(&instance, "a.txt", "Second").await;
         let (latest, diverged, last_sync) = records(&instance).await;
         assert_eq!(latest, pushed);
@@ -161,7 +161,7 @@ async fn a_pushed_local_latest_still_marked_divergent_is_marked_convergent() {
 
 #[tokio::test]
 async fn a_recorded_pushed_revision_is_kept() {
-    run("interrupted-push-recorded", &TREE, |instance| async move {
+    run_on_disk("interrupted-push-recorded", &TREE, |instance| async move {
         let pushed = commit_change(&instance, "a.txt", "Second").await;
         assert!(record(&instance, pushed).await);
 
@@ -174,7 +174,7 @@ async fn a_recorded_pushed_revision_is_kept() {
 
 #[tokio::test]
 async fn a_dry_run_records_nothing() {
-    run("interrupted-push-dry-run", &TREE, |instance| async move {
+    run_on_disk("interrupted-push-dry-run", &TREE, |instance| async move {
         let (parent, _, _) = records(&instance).await;
         let pushed = commit_change(&instance, "a.txt", "Second").await;
         store_records_as_on_disk(&instance, pushed, parent).await;
@@ -198,7 +198,7 @@ async fn a_dry_run_records_nothing() {
 
 #[tokio::test]
 async fn a_local_latest_ahead_of_the_pushed_revision_is_kept() {
-    run("interrupted-push-ahead", &TREE, |instance| async move {
+    run_on_disk("interrupted-push-ahead", &TREE, |instance| async move {
         let pushed = commit_change(&instance, "a.txt", "Second").await;
         assert!(record(&instance, pushed).await);
         let ahead = commit_change(&instance, "b.txt", "Third").await;
@@ -214,7 +214,7 @@ async fn a_local_latest_ahead_of_the_pushed_revision_is_kept() {
 
 #[tokio::test]
 async fn a_local_latest_on_another_line_numbered_below_the_pushed_revision_is_kept() {
-    run(
+    run_on_disk(
         "interrupted-push-other-line",
         &TREE,
         |instance| async move {
@@ -237,7 +237,7 @@ async fn a_local_latest_on_another_line_numbered_below_the_pushed_revision_is_ke
 
 #[tokio::test]
 async fn an_unreadable_local_latest_is_kept() {
-    run(
+    run_on_disk(
         "interrupted-push-unreadable",
         &TREE,
         |instance| async move {
@@ -256,7 +256,7 @@ async fn an_unreadable_local_latest_is_kept() {
 
 #[tokio::test]
 async fn a_history_walk_answers_where_it_decides_and_fails_where_it_cannot() {
-    run(
+    run_on_disk(
         "interrupted-push-history-walk",
         &TREE,
         |instance| async move {
@@ -313,7 +313,7 @@ async fn a_history_walk_answers_where_it_decides_and_fails_where_it_cannot() {
 
 #[tokio::test]
 async fn a_local_latest_behind_the_pushed_revision_is_advanced_where_only_behind_is_accepted() {
-    run(
+    run_on_disk(
         "interrupted-push-behind-only",
         &TREE,
         |instance| async move {
@@ -331,7 +331,7 @@ async fn a_local_latest_behind_the_pushed_revision_is_advanced_where_only_behind
 
 #[tokio::test]
 async fn a_local_latest_at_the_pushed_revision_is_kept_where_only_behind_is_accepted() {
-    run(
+    run_on_disk(
         "interrupted-push-at-behind-only",
         &TREE,
         |instance| async move {
@@ -349,7 +349,7 @@ async fn a_local_latest_at_the_pushed_revision_is_kept_where_only_behind_is_acce
 
 #[tokio::test]
 async fn a_local_latest_past_the_search_limit_is_kept() {
-    run(
+    run_on_disk(
         "interrupted-push-past-limit",
         &TREE,
         |instance| async move {

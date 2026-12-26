@@ -149,8 +149,8 @@ async fn a_write_into_the_working_tree_through_a_context_holding_no_token_takes_
         .spawn(
             lore_base::runtime::LORE_CONTEXT.scope(execution, async move {
                 let instance = crate::helper::test_repository_create(
-                    immutable_store.clone(),
-                    mutable_store.clone(),
+                    immutable_store,
+                    mutable_store,
                     lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
                 )
                 .await;
@@ -161,8 +161,8 @@ async fn a_write_into_the_working_tree_through_a_context_holding_no_token_takes_
                 let holding_none =
                     std::sync::Arc::new(lore_revision::repository::RepositoryContext::new(
                         crate::helper::default_repository_creation_args(
-                            immutable_store,
-                            mutable_store,
+                            instance.repository.immutable_store(),
+                            instance.repository.mutable_store.clone(),
                         )
                         .with_path(&instance.path)
                         .with_id(instance.repository.id)

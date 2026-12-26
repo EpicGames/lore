@@ -50,7 +50,8 @@ use crate::helper::in_place;
 use crate::helper::test_file_write;
 use crate::helper::test_store_create;
 
-/// A repository on a working tree of its own, its stores in the tree's `.lore` directory.
+/// A repository on a working tree of its own, its stores in memory or in the tree's `.lore`
+/// directory.
 pub(super) struct Instance {
     pub(super) repository: Arc<RepositoryContext>,
     pub(super) write_token: RepositoryWriteToken,
@@ -61,15 +62,57 @@ pub(super) struct Instance {
 
 /// Runs `test` offline on an instance with `tree` committed on the main branch and returns the
 /// result of `test`. Each file contains its own path. The instance's directory name starts with
-/// `name`, the calling test's name.
+/// `name`, the calling test's name. It runs under the global `in_memory`, so its stores are in memory,
+/// where an open of its path also reaches them, and its working tree and `.lore` directory are on
+/// disk. Under [`lore_base::test_util::stores_on_disk`], it is [`run_on_disk`].
 pub(super) async fn run<F, Fut>(name: &str, tree: &'static [&'static str], test: F) -> Fut::Output
+where
+    F: FnOnce(Instance) -> Fut,
+    Fut: Future,
+{
+    if lore_base::test_util::stores_on_disk() {
+        return run_on_disk(name, tree, test).await;
+    }
+    run_under(
+        name,
+        tree,
+        LoreGlobalArgs {
+            in_memory: 1,
+            ..LoreGlobalArgs::default().set_offline()
+        },
+        test,
+    )
+    .await
+}
+
+/// [`run`] with the instance's stores on disk, in its `.lore` directory, for a test of a commit or a
+/// push cut short, or of the checks for a cancel the stores' flush makes.
+pub(super) async fn run_on_disk<F, Fut>(
+    name: &str,
+    tree: &'static [&'static str],
+    test: F,
+) -> Fut::Output
+where
+    F: FnOnce(Instance) -> Fut,
+    Fut: Future,
+{
+    run_under(name, tree, LoreGlobalArgs::default().set_offline(), test).await
+}
+
+/// [`run`] under the global arguments `globals`.
+async fn run_under<F, Fut>(
+    name: &str,
+    tree: &'static [&'static str],
+    globals: LoreGlobalArgs,
+    test: F,
+) -> Fut::Output
 where
     F: FnOnce(Instance) -> Fut,
     Fut: Future,
 {
     test_store_create().await.expect("Failed to create stores");
     let execution = Arc::new(ExecutionContext::new_client(
-        LoreGlobalArgs::default().set_offline(),
+        globals,
         EventDispatcher::no_dispatch(),
     ));
     execution.set_user_id("operator@example.com").await;
@@ -77,6 +120,7 @@ where
     in_place(LORE_CONTEXT.scope(execution, async move {
         let tempdir = TempDir::new(&prefix);
         let path = tempdir.to_path_buf();
+        let _release = ReleasedOnDrop(path.clone());
         let main = BranchId::from(uuid::Uuid::now_v7());
         let write_token = RepositoryWriteToken::acquire(&path).await;
         let repository = repository::create_local(
@@ -104,6 +148,16 @@ where
         test(instance).await
     }))
     .await
+}
+
+/// Releases the in-memory stores this process caches for the instance at its path
+/// ([`repository::repository_release`]) when dropped, whether the test passed or failed.
+struct ReleasedOnDrop(PathBuf);
+
+impl Drop for ReleasedOnDrop {
+    fn drop(&mut self) {
+        repository::repository_release(&self.0);
+    }
 }
 
 /// Writes `content` to the file at `path` in the working tree, creating its directory.

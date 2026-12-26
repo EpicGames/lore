@@ -175,6 +175,7 @@ async fn test_repository_excluding(
         write_token,
         path,
         _tempdir: tempdir,
+        _created: None,
     }
 }
 

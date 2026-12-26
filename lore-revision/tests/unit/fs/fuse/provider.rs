@@ -383,7 +383,7 @@ async fn listing_trusts_local_node_blocks() {
         .iter()
         .map(|(path, contents)| (path.as_str(), contents.as_slice()))
         .collect();
-    let fixture = fuse_fixture::committed(&files).await;
+    let fixture = fuse_fixture::committed_over_test_stores(&files).await;
     lore_base::runtime::LORE_CONTEXT
         .scope(
             fuse_fixture::setup_test_execution(),

@@ -13,7 +13,7 @@ use super::instance::commit;
 use super::instance::create_branch;
 use super::instance::current;
 use super::instance::revision_state;
-use super::instance::run;
+use super::instance::run_on_disk;
 use super::instance::stage;
 use super::instance::start_merge;
 use super::instance::switch_to;
@@ -31,13 +31,13 @@ use crate::commit::cancel_tests::swept;
 
 const TREE: [&str; 3] = ["a.txt", "b.txt", "dir/c.txt"];
 
-/// Runs `test` on an instance of [`run`] holding [`TREE`], answering the outcome it answers.
+/// Runs `test` on an instance of [`run_on_disk`] holding [`TREE`], answering the outcome it answers.
 async fn outcome_on<F, Fut>(name: &str, test: F) -> Outcome
 where
     F: FnOnce(Instance) -> Fut,
     Fut: Future<Output = Outcome>,
 {
-    run(name, &TREE, test).await
+    run_on_disk(name, &TREE, test).await
 }
 
 /// A commit of this instance cut short before its anchors reached disk, then a commit with nothing

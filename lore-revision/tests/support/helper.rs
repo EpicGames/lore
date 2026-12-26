@@ -160,11 +160,27 @@ pub struct TestRepository {
     pub repository: std::sync::Arc<lore_revision::repository::RepositoryContext>,
     pub write_token: lore_revision::repository::RepositoryWriteToken,
     pub path: std::path::PathBuf,
+    /// The context the creation returned, where `repository` runs on its on-disk stores
+    /// ([`test_repository_create`]): it holds the creation's claims on them, as every context
+    /// over on-disk stores holds them for its lifetime. Declared before `_tempdir`, so the claims
+    /// are released before the directory holding the stores is removed.
+    pub(crate) _created: Option<std::sync::Arc<lore_revision::repository::RepositoryContext>>,
     pub(crate) _tempdir: TempDir,
 }
 
 /// Creates a repository backed by `immutable_store` and `mutable_store` in a
 /// fresh temporary directory, on a generated default branch.
+///
+/// The working tree and the dot directory are on disk, the dot directory marked as
+/// a new instance's ([`lore_revision::records::mark_new_instance`]), as a creation
+/// on disk marks it. The stores the creation opens are in memory, since the
+/// repository uses `immutable_store` and `mutable_store` in their place.
+///
+/// Under [`lore_base::test_util::stores_on_disk`], the creation opens its stores on
+/// disk, in the dot directory, and the repository uses them in place of
+/// `immutable_store` and `mutable_store`, so the caller reaches them through
+/// `repository` alone, and the fixture holds the creation's claims on them. A caller that needs
+/// the repository on its own stores calls [`test_repository_create_over_stores`].
 ///
 /// Call from inside a `LORE_CONTEXT` scope; repository creation reads the
 /// execution context.
@@ -193,11 +209,68 @@ pub async fn test_repository_create_with_remote(
     repository_id: lore_revision::lore::RepositoryId,
     remote: Result<std::sync::Arc<lore_transport::Connection>, lore_transport::ProtocolError>,
 ) -> TestRepository {
+    test_repository_create_on(
+        immutable_store,
+        mutable_store,
+        repository_id,
+        remote,
+        lore_base::test_util::stores_on_disk(),
+    )
+    .await
+}
+
+/// [`test_repository_create`] that uses `immutable_store` and `mutable_store` under
+/// [`lore_base::test_util::stores_on_disk`] too, for a test that can't run on the stores a
+/// creation on disk opens: it shares the stores it passed with another repository or context,
+/// wraps them to count, refuse or stop what a call does in them, writes what a creation on disk
+/// already wrote, such as the default branch's metadata, or stores data the on-disk store
+/// refuses, such as a block whose content doesn't match its address. Under the variable the
+/// creation opens its stores on disk, which the repository doesn't use.
+#[allow(dead_code)]
+pub async fn test_repository_create_over_stores(
+    immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
+    repository_id: lore_revision::lore::RepositoryId,
+) -> TestRepository {
+    test_repository_create_over_stores_with_remote(
+        immutable_store,
+        mutable_store,
+        repository_id,
+        Err(lore_transport::ProtocolError::from(
+            lore_base::error::NoRemote,
+        )),
+    )
+    .await
+}
+
+/// [`test_repository_create_over_stores`] whose context answers `remote` as its remote
+/// connection.
+#[allow(dead_code)]
+pub async fn test_repository_create_over_stores_with_remote(
+    immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
+    repository_id: lore_revision::lore::RepositoryId,
+    remote: Result<std::sync::Arc<lore_transport::Connection>, lore_transport::ProtocolError>,
+) -> TestRepository {
+    test_repository_create_on(immutable_store, mutable_store, repository_id, remote, false).await
+}
+
+/// Creates the repository [`test_repository_create`] describes, with its stores on disk under
+/// [`lore_base::test_util::stores_on_disk`]. It runs on the stores the creation opens where
+/// `on_created_stores`, else on `immutable_store` and `mutable_store`.
+async fn test_repository_create_on(
+    immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
+    repository_id: lore_revision::lore::RepositoryId,
+    remote: Result<std::sync::Arc<lore_transport::Connection>, lore_transport::ProtocolError>,
+    on_created_stores: bool,
+) -> TestRepository {
     let tempdir = generate_tempdir();
     let path = tempdir.to_path_buf();
     let default_branch_id = lore_base::types::Context::from(uuid::Uuid::now_v7());
     let write_token =
         lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+    let stores_on_disk = lore_base::test_util::stores_on_disk();
     let created = lore_revision::repository::create_local(
         path.as_path(),
         &write_token,
@@ -205,17 +278,35 @@ pub async fn test_repository_create_with_remote(
         default_branch_id,
         lore_revision::branch::DEFAULT_DEFAULT_NAME.to_string(),
         lore_revision::repository::RepositoryConfig::default(),
-        false,
+        !stores_on_disk,
     )
     .await
     .expect("Failed to initialize repository");
+    if !stores_on_disk {
+        lore_revision::records::mark_new_instance(
+            &path.join(lore_revision::repository::DOT_LORE),
+            &write_token,
+        )
+        .await
+        .expect("Failed to mark the records of the new instance");
+    }
+    let instance_id = created.instance_id;
+    let (immutable_store, mutable_store, created) = if on_created_stores {
+        (
+            created.immutable_store.clone(),
+            created.mutable_store.clone(),
+            Some(created),
+        )
+    } else {
+        (immutable_store, mutable_store, None)
+    };
 
     let repository = std::sync::Arc::new(
         lore_revision::repository::RepositoryContext::new(
             default_repository_creation_args(immutable_store, mutable_store)
                 .with_path(&path)
                 .with_id(repository_id)
-                .with_instance_id(created.instance_id)
+                .with_instance_id(instance_id)
                 .with_remote(remote),
         )
         .with_write_token(write_token.share()),
@@ -230,6 +321,7 @@ pub async fn test_repository_create_with_remote(
         write_token,
         path,
         _tempdir: tempdir,
+        _created: created,
     }
 }
 
@@ -1112,9 +1204,6 @@ pub fn in_place<F: std::future::Future>(body: F) -> std::pin::Pin<Box<F>> {
     Box::pin(body)
 }
 
-/// A repository opened as the command line opens it, so a status run finds its branch and
-/// reads `ignore` as the `.loreignore` it holds, with `files` and one more file committed.
-/// The write token it holds is what lets a scan persist a node it creates.
 /// Drops the fragment at `hash` from `repository`'s store, so a read of it goes to the remote.
 #[allow(dead_code)]
 pub async fn drop_fragment(
@@ -1132,10 +1221,41 @@ pub async fn drop_fragment(
         .expect("dropping the fragment");
 }
 
+/// A repository on a temporary directory with `ignore` as its ignore file and `seed.txt` and each of
+/// `files` committed, opened for writing, so a scan can persist a node it creates. Its filter reads
+/// `ignore` as the `.loreignore` it holds. Its working tree and `.lore` directory are on disk. Its
+/// stores and the instance's records are in memory, held by the returned context alone: an open of
+/// the path, as a command makes it, doesn't reach them. Under
+/// [`lore_base::test_util::stores_on_disk`], it is [`committed_repository_on_disk`].
 #[allow(dead_code)]
 pub async fn committed_repository(
     ignore: &str,
     files: &[String],
+) -> (
+    std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    TempDir,
+) {
+    committed_repository_with_stores(ignore, files, !lore_base::test_util::stores_on_disk()).await
+}
+
+/// [`committed_repository`] with its stores on disk, in its `.lore` directory, opened from there as
+/// a command opens them, for a test of what is on disk.
+#[allow(dead_code)]
+pub async fn committed_repository_on_disk(
+    ignore: &str,
+    files: &[String],
+) -> (
+    std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    TempDir,
+) {
+    committed_repository_with_stores(ignore, files, false).await
+}
+
+/// [`committed_repository`] with its stores in memory where `in_memory`, else on disk.
+async fn committed_repository_with_stores(
+    ignore: &str,
+    files: &[String],
+    in_memory: bool,
 ) -> (
     std::sync::Arc<lore_revision::repository::RepositoryContext>,
     TempDir,
@@ -1145,14 +1265,14 @@ pub async fn committed_repository(
     let branch_id = lore_revision::lore::BranchId::from(uuid::Uuid::now_v7());
     let write_token =
         lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-    lore_revision::repository::create_local(
+    let created = lore_revision::repository::create_local(
         path.as_path(),
         &write_token,
         lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
         branch_id,
         lore_revision::branch::DEFAULT_DEFAULT_NAME.to_string(),
         lore_revision::repository::RepositoryConfig::default(),
-        false,
+        in_memory,
     )
     .await
     .expect("Failed to initialize repository");
@@ -1169,13 +1289,23 @@ pub async fn committed_repository(
         test_file_write(file.as_path(), b"committed");
     }
 
-    let repository = lore_revision::repository::load_and_connect_with_token(
-        path.as_path(),
-        lore_revision::repository::RepositoryAccess::ReadWrite,
-        Some(write_token),
-    )
-    .await
-    .expect("Failed to open the repository");
+    let repository = if in_memory {
+        let filter =
+            lore_revision::repository::load_filter(&path).expect("Failed to load the filter");
+        let repository = std::sync::Arc::new(created.to_filter_context(filter));
+        #[cfg(target_family = "windows")]
+        repository.set_written_time(lore_revision::repository::volume_written_time(&path).await);
+        repository
+    } else {
+        drop(created);
+        lore_revision::repository::load_and_connect_with_token(
+            path.as_path(),
+            lore_revision::repository::RepositoryAccess::ReadWrite,
+            Some(write_token),
+        )
+        .await
+        .expect("Failed to open the repository")
+    };
     lore_revision::instance::store_current_anchor_branch(&repository, branch_id)
         .await
         .expect("Failed to store anchor branch");

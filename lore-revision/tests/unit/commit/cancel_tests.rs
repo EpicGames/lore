@@ -47,6 +47,7 @@ use crate::helper::mount_intermediate_at;
 use crate::helper::test_commit;
 use crate::helper::test_file_write;
 use crate::helper::test_repository_create;
+use crate::helper::test_repository_create_over_stores;
 
 /// The fixtures of this module that tests of other unit test binaries share, each binary using a
 /// part of them.
@@ -54,17 +55,20 @@ use crate::helper::test_repository_create;
 mod fixture;
 pub(crate) use fixture::*;
 
-/// Runs `test` on an instance of its own, on in-memory stores, answering what it answers.
+/// Runs `test` on an instance of its own ([`test_repository_create`]), answering what it answers.
 pub(crate) async fn on_instance<T, Fut>(test: impl FnOnce(TestRepository) -> Fut) -> T
 where
     Fut: Future<Output = T>,
 {
-    on_instance_over(|store| store, test).await
+    on_instance_over(|store| store, false, test).await
 }
 
-/// [`on_instance`], with the immutable store `over` makes of the in-memory one.
+/// [`on_instance`], with the immutable store `over` makes of the in-memory one, which the instance
+/// keeps under [`lore_base::test_util::stores_on_disk`] too
+/// ([`test_repository_create_over_stores`]) where `over_stores`.
 async fn on_instance_over<T, Fut>(
     over: impl FnOnce(Arc<dyn ImmutableStore>) -> Arc<dyn ImmutableStore>,
+    over_stores: bool,
     test: impl FnOnce(TestRepository) -> Fut,
 ) -> T
 where
@@ -74,12 +78,16 @@ where
         test_store_create().await.expect("Failed to create stores");
     LORE_CONTEXT
         .scope(execution, async move {
-            let instance = test_repository_create(
+            let (immutable_store, repository_id) = (
                 over(immutable_store),
-                mutable_store,
                 RepositoryId::from(uuid::Uuid::now_v7()),
-            )
-            .await;
+            );
+            let instance = if over_stores {
+                test_repository_create_over_stores(immutable_store, mutable_store, repository_id)
+                    .await
+            } else {
+                test_repository_create(immutable_store, mutable_store, repository_id).await
+            };
             test(instance).await
         })
         .await
@@ -214,7 +222,7 @@ async fn a_commit_stopped_at_its_first_check_has_read_no_state() {
             Ok(())
         })
     };
-    on_instance_over(counting, |instance| async move {
+    on_instance_over(counting, true, |instance| async move {
         committed(&instance, &TREE).await;
         test_file_write(&instance.path.join("a/one.txt"), b"edited one");
         stage_all(&instance).await;

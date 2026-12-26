@@ -580,7 +580,7 @@ async fn committed_with_time(
 ) -> (TestRepository, RelativePath) {
     let (immutable_store, mutable_store, _execution) =
         test_store_create().await.expect("Failed to create stores");
-    let created = test_repository_create(
+    let created = test_repository_create_over_stores(
         immutable_store,
         mutable_store,
         RepositoryId::from(uuid::Uuid::now_v7()),

@@ -19,15 +19,19 @@ use lore_revision::state::State;
 pub use crate::helper::*;
 
 /// A committed, disk-backed fixture. `state` is the result of staging and
-/// committing everything written under the fixture's working tree; the
-/// temporary directory itself is not kept alive past `committed` returning,
-/// since every test built on this reads through `state` and `repository`,
-/// never the filesystem again.
+/// committing everything written under the fixture's working tree. The
+/// temporary directory lives as long as the fixture, since the repository's
+/// stores are in its `.lore` directory under
+/// [`lore_base::test_util::stores_on_disk`].
 pub struct FuseFixture {
     pub repository: Arc<RepositoryContext>,
     pub write_token: RepositoryWriteToken,
     pub path: PathBuf,
     pub state: Arc<State>,
+    /// The creation's context, holding its claims on the stores ([`TestRepository`]'s
+    /// `_created`). Declared before `_tempdir`, so the claims are released first.
+    _created: Option<Arc<RepositoryContext>>,
+    _tempdir: TempDir,
 }
 
 /// Writes each `(relative path, contents)` pair under a fresh repository's
@@ -42,6 +46,22 @@ pub async fn committed(files: &[(&str, &[u8])]) -> FuseFixture {
 /// Every commit after the first records file history, which only then fills
 /// the tree's file metadata blocks.
 pub async fn committed_revisions(revisions: &[&[(&str, &[u8])]]) -> FuseFixture {
+    committed_revisions_on(revisions, false).await
+}
+
+/// As [`committed`], on stores in memory under [`lore_base::test_util::stores_on_disk`] too
+/// ([`test_repository_create_over_stores`]), for a test that stores data the on-disk store
+/// refuses, such as a block whose content doesn't match its address.
+pub async fn committed_over_test_stores(files: &[(&str, &[u8])]) -> FuseFixture {
+    committed_revisions_on(&[files], true).await
+}
+
+/// [`committed_revisions`], keeping the stores [`test_store_create`] makes under
+/// [`lore_base::test_util::stores_on_disk`] too where `over_test_stores`.
+async fn committed_revisions_on(
+    revisions: &[&[(&str, &[u8])]],
+    over_test_stores: bool,
+) -> FuseFixture {
     let (immutable_store, mutable_store, execution) = test_store_create()
         .await
         .expect("test store creation must succeed");
@@ -49,8 +69,12 @@ pub async fn committed_revisions(revisions: &[&[(&str, &[u8])]]) -> FuseFixture 
     lore_base::runtime::LORE_CONTEXT
         .scope(execution, async move {
             let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
-            let instance =
-                test_repository_create(immutable_store, mutable_store, repository_id).await;
+            let instance = if over_test_stores {
+                test_repository_create_over_stores(immutable_store, mutable_store, repository_id)
+                    .await
+            } else {
+                test_repository_create(immutable_store, mutable_store, repository_id).await
+            };
 
             let mut state = None;
             for files in revisions {
@@ -72,6 +96,8 @@ pub async fn committed_revisions(revisions: &[&[(&str, &[u8])]]) -> FuseFixture 
                 write_token: instance.write_token,
                 path: instance.path.clone(),
                 state,
+                _created: instance._created,
+                _tempdir: instance._tempdir,
             }
         })
         .await
@@ -146,7 +172,7 @@ async fn released_with(
     let stores = (immutable.clone(), mutable.clone());
     let (repository, path, state) = lore_base::runtime::LORE_CONTEXT
         .scope(execution, async move {
-            let instance = test_repository_create(
+            let instance = test_repository_create_over_stores(
                 stores.0,
                 stores.1,
                 RepositoryId::from(uuid::Uuid::now_v7()),
@@ -199,6 +225,7 @@ async fn released_with(
                 write_token,
                 path,
                 _tempdir: directory,
+                ..
             } = instance;
             drop(write_token);
             (

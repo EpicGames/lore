@@ -247,7 +247,7 @@ async fn live_tree(
     big_file_mb: usize,
     baseline: Option<&Path>,
 ) -> Live {
-    let instance = fuse_fixture::test_repository_create(
+    let instance = fuse_fixture::test_repository_create_over_stores(
         immutable,
         mutable,
         RepositoryId::from(uuid::Uuid::now_v7()),

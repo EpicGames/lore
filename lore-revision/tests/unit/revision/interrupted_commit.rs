@@ -47,7 +47,7 @@ use super::instance::create_branch;
 use super::instance::current;
 use super::instance::merge_branch;
 use super::instance::revision_state;
-use super::instance::run;
+use super::instance::run_on_disk;
 use super::instance::stage;
 use super::instance::stage_and_commit;
 use super::instance::switch_to;
@@ -137,7 +137,7 @@ async fn assert_completed(instance: &Instance, committed: Hash) {
 
 #[tokio::test]
 async fn a_commit_killed_before_its_current_anchor_reached_disk_is_completed() {
-    run("interrupted-commit-current", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-current", &TREE, |instance| async move {
         let (parent, staged, committed) = commit_change(&instance).await;
         cut_short(&instance, committed, parent, staged).await;
 
@@ -150,7 +150,7 @@ async fn a_commit_killed_before_its_current_anchor_reached_disk_is_completed() {
 /// staged delete of a path its revision no longer holds is the commit's own.
 #[tokio::test]
 async fn a_commit_of_a_delete_killed_before_its_current_anchor_reached_disk_is_completed() {
-    run("interrupted-commit-delete", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-delete", &TREE, |instance| async move {
         let parent = current(&instance).await;
         std::fs::remove_file(instance.path.join("b.txt")).expect("Failed to delete b.txt");
         stage(&instance, &instance.path.join("b.txt")).await;
@@ -167,7 +167,7 @@ async fn a_commit_of_a_delete_killed_before_its_current_anchor_reached_disk_is_c
 
 #[tokio::test]
 async fn a_commit_killed_before_its_staged_anchor_reached_disk_is_completed() {
-    run("interrupted-commit-staged", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-staged", &TREE, |instance| async move {
         let (_parent, staged, committed) = commit_change(&instance).await;
         cut_short(&instance, committed, committed, staged).await;
 
@@ -180,7 +180,7 @@ async fn a_commit_killed_before_its_staged_anchor_reached_disk_is_completed() {
 /// reached disk while the current anchor did not: the dirty node is carried over and stays dirty.
 #[tokio::test]
 async fn a_commit_killed_after_its_reparented_staged_anchor_reached_disk_is_completed() {
-    run(
+    run_on_disk(
         "interrupted-commit-reparented",
         &TREE,
         |instance| async move {
@@ -237,7 +237,7 @@ async fn a_commit_killed_after_its_reparented_staged_anchor_reached_disk_is_comp
 /// the dirty nodes and drop the merge.
 #[tokio::test]
 async fn a_merge_staged_over_a_reparented_staged_anchor_leaves_the_commit_unfinished() {
-    run(
+    run_on_disk(
         "interrupted-commit-reparented-merge-since",
         &TREE,
         |instance| async move {
@@ -323,7 +323,7 @@ async fn last_sync(instance: &Instance) -> Hash {
 #[tokio::test]
 async fn a_merge_of_divergent_history_killed_with_its_current_anchor_on_its_second_parent_is_completed()
  {
-    run(
+    run_on_disk(
         "interrupted-commit-sync-merge",
         &TREE,
         |instance| async move {
@@ -344,7 +344,7 @@ async fn a_merge_of_divergent_history_killed_with_its_current_anchor_on_its_seco
 #[tokio::test]
 async fn a_merge_of_divergent_history_killed_with_its_current_anchor_on_disk_stores_the_last_sync()
 {
-    run(
+    run_on_disk(
         "interrupted-commit-sync-merge-current",
         &TREE,
         |instance| async move {
@@ -362,7 +362,7 @@ async fn a_merge_of_divergent_history_killed_with_its_current_anchor_on_disk_sto
 /// leaves the commit unfinished.
 #[tokio::test]
 async fn a_modification_of_another_path_staged_after_a_commit_was_cut_short_leaves_it_unfinished() {
-    run(
+    run_on_disk(
         "interrupted-commit-modify-since",
         &TREE,
         |instance| async move {
@@ -381,7 +381,7 @@ async fn a_modification_of_another_path_staged_after_a_commit_was_cut_short_leav
 /// current anchor on its second parent, names no commit cut short.
 #[tokio::test]
 async fn a_branch_merge_with_the_current_anchor_on_its_second_parent_is_not_completed() {
-    run(
+    run_on_disk(
         "interrupted-commit-branch-merge",
         &TREE,
         |instance| async move {
@@ -418,7 +418,7 @@ async fn a_branch_merge_with_the_current_anchor_on_its_second_parent_is_not_comp
 /// reading as a branch latest the intent does not name.
 #[tokio::test]
 async fn a_branch_latest_that_cannot_be_read_keeps_the_intent() {
-    run(
+    run_on_disk(
         "interrupted-commit-unreadable",
         &TREE,
         |instance| async move {
@@ -442,7 +442,7 @@ async fn a_branch_latest_that_cannot_be_read_keeps_the_intent() {
 
 #[tokio::test]
 async fn a_branch_latest_the_anchor_moved_away_from_is_not_taken_for_an_interrupted_commit() {
-    run("interrupted-commit-moved", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-moved", &TREE, |instance| async move {
         let (parent, staged, committed) = commit_change(&instance).await;
         store_anchor_as_on_disk(&instance, ANCHOR_COMMITTING, committed).await;
         lore_revision::instance::store_current_anchor(&instance.repository, parent)
@@ -468,7 +468,7 @@ async fn a_branch_latest_the_anchor_moved_away_from_is_not_taken_for_an_interrup
 /// the intent's commit was not made over.
 #[tokio::test]
 async fn an_intent_left_behind_a_moved_current_anchor_is_not_taken_for_an_interrupted_commit() {
-    run("interrupted-commit-stale", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-stale", &TREE, |instance| async move {
         let (first_parent, _staged, _committed) = commit_change(&instance).await;
         write(&instance, "b.txt", "changed");
         let committed = stage_and_commit(&instance, &instance.path, "Third").await;
@@ -494,7 +494,7 @@ async fn an_intent_left_behind_a_moved_current_anchor_is_not_taken_for_an_interr
 /// reached disk leaves it, leaves the next commit to run as it would without one.
 #[tokio::test]
 async fn an_intent_the_branch_latest_does_not_name_leaves_the_commit_to_run() {
-    run(
+    run_on_disk(
         "interrupted-commit-unpublished",
         &TREE,
         |instance| async move {
@@ -520,7 +520,7 @@ async fn an_intent_the_branch_latest_does_not_name_leaves_the_commit_to_run() {
 /// revision the current anchor was left on.
 #[tokio::test]
 async fn an_amend_after_a_commit_was_cut_short_amends_its_revision() {
-    run("interrupted-commit-amend", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-amend", &TREE, |instance| async move {
         let (parent, staged, committed) = commit_change(&instance).await;
         cut_short(&instance, committed, parent, staged).await;
 
@@ -566,7 +566,7 @@ async fn assert_left_as_is(instance: &Instance, committed: Hash) {
 /// An add staged after a commit was cut short leaves the commit unfinished.
 #[tokio::test]
 async fn an_add_staged_after_a_commit_was_cut_short_leaves_it_unfinished() {
-    run(
+    run_on_disk(
         "interrupted-commit-add-since",
         &TREE,
         |instance| async move {
@@ -586,7 +586,7 @@ async fn an_add_staged_after_a_commit_was_cut_short_leaves_it_unfinished() {
 /// commit unfinished.
 #[tokio::test]
 async fn an_add_staged_with_the_current_anchor_on_the_commit_leaves_it_unfinished() {
-    run(
+    run_on_disk(
         "interrupted-commit-add-since-current",
         &TREE,
         |instance| async move {
@@ -606,7 +606,7 @@ async fn an_add_staged_with_the_current_anchor_on_the_commit_leaves_it_unfinishe
 /// commits over the anchors as they are, as a forced commit did before commits recorded an intent.
 #[tokio::test]
 async fn a_forced_commit_over_an_add_staged_after_a_commit_was_cut_short_clears_the_intent() {
-    run(
+    run_on_disk(
         "interrupted-commit-add-since-forced",
         &TREE,
         |instance| async move {
@@ -634,7 +634,7 @@ async fn a_forced_commit_over_an_add_staged_after_a_commit_was_cut_short_clears_
 /// `BranchAdvanced` and leaves the intent, the anchors and the branch latest as they are.
 #[tokio::test]
 async fn a_dry_run_after_a_commit_was_cut_short_leaves_it_as_it_is() {
-    run("interrupted-commit-dry-run", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-dry-run", &TREE, |instance| async move {
         let (parent, read, committed) = commit_change(&instance).await;
         cut_short(&instance, committed, parent, read).await;
 
@@ -663,7 +663,7 @@ async fn a_dry_run_after_a_commit_was_cut_short_leaves_it_as_it_is() {
 /// clears.
 #[tokio::test]
 async fn a_dry_run_keeps_an_intent_that_names_no_commit_cut_short() {
-    run(
+    run_on_disk(
         "interrupted-commit-dry-run-stale",
         &TREE,
         |instance| async move {
@@ -707,7 +707,7 @@ async fn commit_under(
 /// revision it replaces, is completed.
 #[tokio::test]
 async fn an_amend_killed_before_its_current_anchor_reached_disk_is_completed() {
-    run("interrupted-commit-amended", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-amended", &TREE, |instance| async move {
         let (_, _, committed) = commit_change(&instance).await;
         let amended = amend_revision_boxed(
             instance.repository.clone(),
@@ -730,7 +730,7 @@ async fn an_amend_killed_before_its_current_anchor_reached_disk_is_completed() {
 /// carried over.
 #[tokio::test]
 async fn an_amend_killed_over_a_staged_state_of_dirty_nodes_is_completed() {
-    run(
+    run_on_disk(
         "interrupted-commit-amended-dirty",
         &TREE,
         |instance| async move {
@@ -784,7 +784,7 @@ async fn an_amend_killed_over_a_staged_state_of_dirty_nodes_is_completed() {
 /// A move staged after a commit was cut short leaves the commit unfinished.
 #[tokio::test]
 async fn a_move_staged_after_a_commit_was_cut_short_leaves_it_unfinished() {
-    run(
+    run_on_disk(
         "interrupted-commit-move-since",
         &TREE,
         |instance| async move {
@@ -812,7 +812,7 @@ async fn a_move_staged_after_a_commit_was_cut_short_leaves_it_unfinished() {
 /// unfinished.
 #[tokio::test]
 async fn a_merge_staged_after_a_commit_was_cut_short_leaves_it_unfinished() {
-    run(
+    run_on_disk(
         "interrupted-commit-merge-since",
         &TREE,
         |instance| async move {
@@ -840,7 +840,7 @@ async fn a_merge_staged_after_a_commit_was_cut_short_leaves_it_unfinished() {
 /// is completed.
 #[tokio::test]
 async fn a_first_commit_killed_before_its_current_anchor_reached_disk_is_completed() {
-    run("interrupted-commit-first", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-first", &TREE, |instance| async move {
         let first = current(&instance).await;
         let parent = revision_state(&instance, first).await.parent_self();
         assert!(
@@ -858,7 +858,7 @@ async fn a_first_commit_killed_before_its_current_anchor_reached_disk_is_complet
 /// reading as a current anchor on no revision.
 #[tokio::test]
 async fn a_current_anchor_that_cannot_be_read_keeps_the_intent() {
-    run(
+    run_on_disk(
         "interrupted-commit-unreadable-current",
         &TREE,
         |instance| async move {
@@ -885,7 +885,7 @@ async fn a_current_anchor_that_cannot_be_read_keeps_the_intent() {
 /// been staged after it.
 #[tokio::test]
 async fn a_staged_anchor_that_cannot_be_read_keeps_the_intent() {
-    run(
+    run_on_disk(
         "interrupted-commit-unreadable-staged",
         &TREE,
         |instance| async move {
@@ -912,7 +912,7 @@ async fn a_staged_anchor_that_cannot_be_read_keeps_the_intent() {
 /// reading the branch from the legacy anchor file or as no branch.
 #[tokio::test]
 async fn a_current_branch_that_cannot_be_read_keeps_the_intent() {
-    run(
+    run_on_disk(
         "interrupted-commit-unreadable-branch",
         &TREE,
         |instance| async move {
@@ -942,7 +942,7 @@ async fn a_current_branch_that_cannot_be_read_keeps_the_intent() {
 /// A commit intent that cannot be read fails the commit, rather than reading as no intent.
 #[tokio::test]
 async fn an_intent_that_cannot_be_read_fails_the_commit() {
-    run(
+    run_on_disk(
         "interrupted-commit-unreadable-intent",
         &TREE,
         |instance| async move {
@@ -967,7 +967,7 @@ async fn an_intent_that_cannot_be_read_fails_the_commit() {
 /// the intent, the branch latest and the anchors as they were.
 #[tokio::test]
 async fn a_commit_whose_branch_latest_read_fails_publishes_nothing() {
-    run("commit-failed-latest", &TREE, |instance| async move {
+    run_on_disk("commit-failed-latest", &TREE, |instance| async move {
         let parent = current(&instance).await;
         write(&instance, "a.txt", "changed");
         stage(&instance, &instance.path).await;
@@ -995,7 +995,7 @@ async fn a_commit_whose_branch_latest_read_fails_publishes_nothing() {
 /// the intent, the branch latest and the current anchor as they were.
 #[tokio::test]
 async fn an_amend_whose_branch_latest_read_fails_publishes_nothing() {
-    run("amend-failed-latest", &TREE, |instance| async move {
+    run_on_disk("amend-failed-latest", &TREE, |instance| async move {
         let parent = current(&instance).await;
         let keys = Keys::of(&instance);
         let amending = failing_load_of(&instance, keys.latest.0, cancelled);
@@ -1196,7 +1196,7 @@ fn cancelled() -> StoreError {
 /// clears the intent.
 #[tokio::test]
 async fn a_commit_writes_its_anchors_only_once_its_branch_latest_is_on_disk() {
-    run("interrupted-commit-order", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-order", &TREE, |instance| async move {
         write(&instance, "a.txt", "changed");
         stage(&instance, &instance.path).await;
         let keys = Keys::of(&instance);
@@ -1238,7 +1238,7 @@ async fn a_commit_writes_its_anchors_only_once_its_branch_latest_is_on_disk() {
 /// the anchor.
 #[tokio::test]
 async fn a_current_anchor_write_clears_the_commit_intent_on_disk_first() {
-    run("interrupted-commit-cleared", &TREE, |instance| async move {
+    run_on_disk("interrupted-commit-cleared", &TREE, |instance| async move {
         let (parent, _staged, committed) = commit_change(&instance).await;
         let keys = Keys::of(&instance);
         let (store, moving) = over_store(&instance, &[keys.intent, keys.current]).await;

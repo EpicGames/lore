@@ -189,11 +189,13 @@ mod tests {
         runtime()
             .spawn(LORE_CONTEXT.scope(execution, async move {
                 let instance = test_repository_create(
-                    immutable_store.clone(),
-                    mutable_store.clone(),
+                    immutable_store,
+                    mutable_store,
                     RepositoryId::from(uuid::Uuid::now_v7()),
                 )
                 .await;
+                let immutable_store = instance.repository.immutable_store();
+                let mutable_store = instance.repository.mutable_store.clone();
                 for index in 0..top_level() {
                     for sub in 0..SUBDIRECTORIES {
                         let directory = instance.path.join(subdirectory(index, sub));

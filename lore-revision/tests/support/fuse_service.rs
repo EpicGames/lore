@@ -182,6 +182,7 @@ impl Twin {
             write_token,
             path,
             _tempdir: tempdir,
+            _created: None,
         })
     }
 

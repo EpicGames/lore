@@ -208,11 +208,13 @@ impl Fixture {
         tree: &Tree,
     ) -> Self {
         let instance = test_repository_create(
-            immutable_store.clone(),
-            mutable_store.clone(),
+            immutable_store,
+            mutable_store,
             RepositoryId::from(uuid::Uuid::now_v7()),
         )
         .await;
+        let immutable_store = instance.repository.immutable_store();
+        let mutable_store = instance.repository.mutable_store.clone();
 
         for path in &tree.files {
             write_file(&instance, path, 1);

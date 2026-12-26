@@ -1746,8 +1746,7 @@ async fn staging_a_removed_file_fails_when_the_committed_tree_cannot_be_read() {
     let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
     in_place(LORE_CONTEXT.scope(execution.clone(), async move {
-        let fixture =
-            test_repository_create(immutable_store.clone(), mutable_store, repository_id).await;
+        let fixture = test_repository_create(immutable_store, mutable_store, repository_id).await;
         let repository = fixture.repository.clone();
         write_path(&fixture, "item.txt", b"committed");
         let block_list = test_commit_tree(&fixture, "Initial")
@@ -1770,7 +1769,8 @@ async fn staging_a_removed_file_fails_when_the_committed_tree_cannot_be_read() {
         .expect("Committed block list");
         let first_block = Hash::read_from_bytes(&block_hashes[..size_of::<Hash>()])
             .expect("Committed block hash");
-        immutable_store
+        repository
+            .immutable_store()
             .obliterate(
                 repository.id,
                 Address::zero_context_hash(first_block),

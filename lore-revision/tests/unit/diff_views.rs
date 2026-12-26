@@ -227,11 +227,13 @@ impl Fixture {
         shape: Shape,
     ) -> Self {
         let instance = test_repository_create(
-            immutable_store.clone(),
-            mutable_store.clone(),
+            immutable_store,
+            mutable_store,
             RepositoryId::from(uuid::Uuid::now_v7()),
         )
         .await;
+        let immutable_store = instance.repository.immutable_store();
+        let mutable_store = instance.repository.mutable_store.clone();
 
         std::fs::create_dir_all(instance.path.join(NESTED)).expect("Create directory failed");
         let file = instance.path.join(FILE);

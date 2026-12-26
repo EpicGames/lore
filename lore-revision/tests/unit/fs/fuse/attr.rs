@@ -136,7 +136,7 @@ fn mtime_uses_base_time_when_no_recorded_time() {
     assert_eq!(attr.mtimensec, 123_000_000);
 }
 
-/// Two instances on one store, each with a Lore directory and a write token, run under the
+/// Two instances of one repository, each with a Lore directory and a write token, run under the
 /// fixture's execution context.
 async fn two_instances(
     work: impl AsyncFnOnce(&super::fuse_fixture::TestRepository, &super::fuse_fixture::TestRepository),
@@ -221,7 +221,8 @@ async fn swap_times_are_kept_in_the_instance_records_and_a_copy_carries_them() {
 async fn the_mount_shares_the_records_of_the_instances_commands() {
     lore_base::runtime::LORE_CONTEXT
         .scope(super::fuse_fixture::setup_test_execution(), async {
-            let (repository, _directory) = crate::helper::committed_repository("", &[]).await;
+            let (repository, _directory) =
+                crate::helper::committed_repository_on_disk("", &[]).await;
             let salt = repository.salt();
             let record_key = |path: &RelativePath| {
                 lore_revision::state::file_modified_time_record_key(salt, path)

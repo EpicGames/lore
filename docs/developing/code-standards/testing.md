@@ -416,6 +416,20 @@ the Rust equivalent of the smoke tests' `--keep-test-data`. The prefix is all
 there is to identify one afterwards, so give it the test's name wherever several
 tests in a module would otherwise share it.
 
+Set `LORE_TEST_STORES_ON_DISK=1` to put the stores of `lore-revision`'s test
+fixtures on disk, in each repository's `.lore` directory. Without it these
+fixtures keep a repository's stores in memory, while its working tree and
+`.lore` directory stay on disk: `test_repository_create` and `with_fixture`,
+`committed_repository`, the `revision` tests' `run`, and the fixtures of
+`diff3_streaming` and `merge_metadata_inherit`. With it,
+`committed_repository` and `run` do what `committed_repository_on_disk` and
+`run_on_disk` do, and the others run on the on-disk stores the repository is
+created with. A test that can't run on those stores keeps the stores it passes
+through `test_repository_create_over_stores`, whose documentation gives the
+reasons, while its creation still opens stores on disk. No CI run sets it: run
+the unit suite with it by hand, `LORE_TEST_STORES_ON_DISK=1 cargo unit`, to
+cover the on-disk store path with these tests too.
+
 A test that moves the external root needs its global directory and its targets on one volume, outside any Lore working tree, on a file system the move reads as local and durable. It makes them in the base `lore_io::test_util::verified_scratch_base` finds, through `verified_temp_dir` in `lore-revision/tests/support/helper.rs`, or with the `verified_volume` marker in the smoke tests: the system temp directory where it qualifies, else the build's temp directory, else `lore-test-scratch` beside the outermost working tree that holds the build. The last lies outside pytest's base temp directory, so the session sweep doesn't reach it: the process that chose it removes it once empty as it exits, a Rust test binary only on Unix. Where no candidate qualifies, the test fails, naming each.
 
 In the Rust tests a candidate qualifies wherever it lies outside every working tree, whatever its file system, and the base is a directory of the test process's own inside it, which the process trusts from then on through `lore_io::test_util::trust_scratch`. That arms the test point `lore_io::test_util::is_trusted_scratch`: the base reads as local, and passes the rule on a new root's parent and the rule that a root is the user's alone. The tests therefore run under any umask, on any file system that passes the capability probe of a move. A test of the locality check or of those rules uses a path outside the base: `/dev/shm` for a file system Lore hasn't verified, or a `TempDir` whose access the test sets. On Windows the process leaves its base behind, empty, as it does `lore-test-scratch`. The smoke tests run the shipped binary, which has no test point, so on Linux their candidate also has to be on a file system Lore verifies.

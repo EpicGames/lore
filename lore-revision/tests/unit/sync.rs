@@ -605,6 +605,7 @@ async fn local_repository() -> TestRepository {
         write_token,
         path,
         _tempdir: tempdir,
+        _created: None,
     }
 }
 
@@ -1231,8 +1232,8 @@ async fn a_scanned_untracked_entry_drops_out_once_ignored() {
 
     in_place(LORE_CONTEXT.scope(execution, async move {
         let instance = test_repository_create(
-            immutable_store.clone(),
-            mutable_store.clone(),
+            immutable_store,
+            mutable_store,
             RepositoryId::from(uuid::Uuid::now_v7()),
         )
         .await;
@@ -1252,8 +1253,8 @@ async fn a_scanned_untracked_entry_drops_out_once_ignored() {
 
         let ignoring = test_filter_context(
             &instance,
-            immutable_store,
-            mutable_store,
+            instance.repository.immutable_store(),
+            instance.repository.mutable_store.clone(),
             &["built.log"],
             &[],
         );

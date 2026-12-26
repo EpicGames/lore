@@ -246,7 +246,7 @@ async fn tree(content: Content, files: &[(String, Source)]) -> Tree {
     )
     .await
     .expect("mutable store");
-    let instance = fuse_fixture::test_repository_create(
+    let instance = fuse_fixture::test_repository_create_over_stores(
         immutable.clone(),
         mutable,
         RepositoryId::from(uuid::Uuid::now_v7()),

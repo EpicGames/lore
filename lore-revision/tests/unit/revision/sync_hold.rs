@@ -17,16 +17,17 @@ use crate::fs::filesystem_provider::TestFilesystemProvider;
 use crate::fs::filesystem_provider::test_execution_with;
 use crate::fs::filesystem_provider::test_repository_over;
 use crate::fs::filesystem_provider::test_store_create;
+use crate::helper::TestRepository;
 use crate::helper::test_commit_tree;
 use crate::helper::test_file_write;
 use crate::helper::test_repository_create;
 
-/// Two committed states over the same real, OS-backed fixture: the first with one file, the
-/// second with a second file added.
+/// An instance on a real, OS-backed fixture with two committed states: the first with one file,
+/// the second with a second file added.
 async fn two_committed_states(
     immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
-) -> (Arc<State>, Arc<State>) {
+) -> (TestRepository, Arc<State>, Arc<State>) {
     let instance = test_repository_create(
         immutable_store,
         mutable_store,
@@ -37,7 +38,7 @@ async fn two_committed_states(
     let first = test_commit_tree(&instance, "First").await;
     test_file_write(&instance.path.join("second.txt"), b"second");
     let second = test_commit_tree(&instance, "Second").await;
-    (first, second)
+    (instance, first, second)
 }
 
 /// What a sync onto a provider holding its state did.
@@ -61,14 +62,14 @@ async fn sync_onto(
         test_store_create().await.expect("Failed to create stores");
     LORE_CONTEXT
         .scope(execution, async move {
-            let (state_current, state_target) = Box::pin(two_committed_states(
-                immutable_store.clone(),
-                mutable_store.clone(),
-            ))
-            .await;
+            let (instance, state_current, state_target) =
+                Box::pin(two_committed_states(immutable_store, mutable_store)).await;
             let filesystem = Arc::new(filesystem);
-            let repository =
-                test_repository_over(immutable_store, mutable_store, filesystem.clone());
+            let repository = test_repository_over(
+                instance.repository.immutable_store(),
+                instance.repository.mutable_store.clone(),
+                filesystem.clone(),
+            );
             let target = state_target.clone();
             let result = LORE_CONTEXT
                 .scope(test_execution_with(args), async move {

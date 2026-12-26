@@ -204,8 +204,8 @@ async fn a_sync_that_cannot_begin_its_operation_leaves_the_repository_unheld() {
     LORE_CONTEXT
         .scope(execution, async move {
             let instance = test_repository_create(
-                immutable.clone(),
-                mutable.clone(),
+                immutable,
+                mutable,
                 RepositoryId::from(uuid::Uuid::now_v7()),
             )
             .await;
@@ -217,11 +217,14 @@ async fn a_sync_that_cannot_begin_its_operation_leaves_the_repository_unheld() {
             let filesystem = Arc::new(TestFilesystemProvider::failing_begin());
             let repository = Arc::new(
                 RepositoryContext::new(
-                    default_repository_creation_args(immutable, mutable)
-                        .with_path(&instance.path)
-                        .with_id(instance.repository.id)
-                        .with_instance_id(instance.repository.instance_id)
-                        .with_filesystem_provider(filesystem.clone()),
+                    default_repository_creation_args(
+                        instance.repository.immutable_store(),
+                        instance.repository.mutable_store.clone(),
+                    )
+                    .with_path(&instance.path)
+                    .with_id(instance.repository.id)
+                    .with_instance_id(instance.repository.instance_id)
+                    .with_filesystem_provider(filesystem.clone()),
                 )
                 .with_write_token(instance.write_token.share()),
             );
@@ -276,12 +279,8 @@ async fn instance_over_remote(
     use crate::helper::test_repository_create;
 
     let (immutable, mutable, _) = test_store_create().await.expect("creating the stores");
-    let instance = test_repository_create(
-        immutable.clone(),
-        mutable.clone(),
-        RepositoryId::from(uuid::Uuid::now_v7()),
-    )
-    .await;
+    let instance =
+        test_repository_create(immutable, mutable, RepositoryId::from(uuid::Uuid::now_v7())).await;
     let mut commits = Vec::with_capacity(files.len());
     for file in files {
         test_file_write(&instance.path.join(format!("{file}.txt")), file.as_bytes());
@@ -298,11 +297,14 @@ async fn instance_over_remote(
     );
     let repository = Arc::new(
         RepositoryContext::new(
-            default_repository_creation_args(immutable, mutable)
-                .with_path(&instance.path)
-                .with_id(instance.repository.id)
-                .with_instance_id(instance.repository.instance_id)
-                .with_remote(Ok(connection)),
+            default_repository_creation_args(
+                instance.repository.immutable_store(),
+                instance.repository.mutable_store.clone(),
+            )
+            .with_path(&instance.path)
+            .with_id(instance.repository.id)
+            .with_instance_id(instance.repository.instance_id)
+            .with_remote(Ok(connection)),
         )
         .with_write_token(instance.write_token.share()),
     );

@@ -43,7 +43,7 @@ use lore_storage::FlushOptions;
 use lore_storage::test_util::fail_packfile_syncs;
 use lore_storage::test_util::packfile_sync_failures_left;
 
-use crate::helper::committed_repository;
+use crate::helper::committed_repository_on_disk;
 use crate::helper::in_place;
 use crate::helper::relative_path;
 use crate::helper::stage_paths;
@@ -913,7 +913,7 @@ where
 {
     let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
     in_execution_with(args, async move {
-        let (repository, tempdir) = committed_repository("", &[]).await;
+        let (repository, tempdir) = committed_repository_on_disk("", &[]).await;
         let path = tempdir.to_path_buf();
         if !files.is_empty() {
             commit_dated(&repository, &path, &files).await;

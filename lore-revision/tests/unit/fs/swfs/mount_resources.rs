@@ -59,7 +59,7 @@ use super::listing_fixture::revision_state;
 use super::listing_fixture::stored;
 use super::listing_fixture::test_repository;
 use super::listing_fixture::writable_test_repository;
-use crate::helper::committed_repository;
+use crate::helper::committed_repository_on_disk;
 use crate::helper::setup_test_execution;
 use crate::immutable::serving::Serving;
 use crate::immutable::serving::serving_remote;
@@ -485,7 +485,8 @@ async fn write_instance(
 /// Mounts an instance of a committed repository whose store lacks the revision, with the remote
 /// holding it: the instance as a clone leaves it, mounted as the service mounts it when it starts.
 async fn evicted_mount() -> EvictedMount {
-    let (source, source_dir) = committed_repository("", &["dir/file.txt".to_string()]).await;
+    let (source, source_dir) =
+        committed_repository_on_disk("", &["dir/file.txt".to_string()]).await;
     let anchor = load_current_anchor_boxed(&source)
         .await
         .expect("the source has a current revision");

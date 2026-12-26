@@ -71,6 +71,8 @@ async fn offline_execution() -> Arc<lore_revision::interface::ExecutionContext> 
     execution
 }
 
+/// A repository with its working tree on disk and its stores in memory, or on disk under
+/// [`lore_base::test_util::stores_on_disk`], with its write token.
 struct Fixture {
     repository: Arc<RepositoryContext>,
     write_token: RepositoryWriteToken,
@@ -95,7 +97,7 @@ impl Fixture {
             main_branch_id,
             branch::DEFAULT_DEFAULT_NAME.to_string(),
             repository::RepositoryConfig::default(),
-            false,
+            !lore_base::test_util::stores_on_disk(),
         )
         .await
         .expect("Failed to initialize repository");

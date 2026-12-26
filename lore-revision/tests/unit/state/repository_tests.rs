@@ -4523,7 +4523,7 @@ mod collect_fragment_lists {
                     }
                 },
             );
-            let fixture = test_repository_create(
+            let fixture = test_repository_create_over_stores(
                 store,
                 mutable_store,
                 RepositoryId::from(uuid::Uuid::now_v7()),

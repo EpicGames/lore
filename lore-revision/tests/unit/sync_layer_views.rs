@@ -202,7 +202,7 @@ impl Fixture {
         own_below_mount: Option<&str>,
         remote_latest: Option<Hash>,
     ) -> Self {
-        let source = test_repository_create(
+        let source = test_repository_create_over_stores(
             immutable_store.clone(),
             mutable_store.clone(),
             RepositoryId::from(uuid::Uuid::now_v7()),
@@ -226,7 +226,7 @@ impl Fixture {
             )),
             None => Err(ProtocolError::from(lore_base::error::NoRemote)),
         };
-        let instance = test_repository_create_with_remote(
+        let instance = test_repository_create_over_stores_with_remote(
             immutable_store.clone(),
             mutable_store.clone(),
             instance_id,
@@ -2607,7 +2607,7 @@ const FIRST_LAYER_MOUNT: &str = "first";
 /// A layer repository holding [`SOURCE_KEPT`] committed, its revision stored as the latest of the
 /// instance's branch, and that revision.
 async fn first_layer_repository(fixture: &Fixture) -> (TestRepository, Hash) {
-    let first = test_repository_create(
+    let first = test_repository_create_over_stores(
         fixture.immutable_store.clone(),
         fixture.mutable_store.clone(),
         RepositoryId::from(uuid::Uuid::now_v7()),
