@@ -131,93 +131,109 @@ async fn run_to_the_end(evicts: bool) -> (usize, BTreeMap<String, &'static Locat
     )
 }
 
-/// Stops a pass once at each place it checks, each time on a fixture of its own. Each stopped pass
-/// reports `Cancelled` and leaves the resume point of compaction no later than the group it had
-/// work left in. The store then takes a put, reads back every local payload and flushes, and a
-/// store opened again over the same directory, as the next process opens it, reads them back and
-/// verifies the group. A later pass finishes, leaving the group as a pass that was never stopped
-/// leaves it.
+/// Stops a pass once at each place it checks, each time on a fixture of its own, all at once:
+/// sweeps over calls of different cancellations run side by side. Each stopped pass is checked as
+/// [`stopped_at`] describes.
 async fn sweep_collection(evicts: bool, checks: usize) {
     let (finished_size, sites) = run_to_the_end(evicts).await;
     assert_eq!(sites.len(), checks, "the pass checks at {sites:#?}");
-    for (site, &location) in &sites {
-        let fixture = Fixture::new("lore-storage-collection-stopped-").await;
-        let cancellation = Cancellation::new();
-        let sweep = start_sweep_at(&cancellation, location);
-        let collected = on_call(&cancellation, collect(fixture.collected(), evicts)).await;
-        end_sweep(&sweep);
-        assert_eq!(
-            sweep.stopped_at().map(ToString::to_string).as_ref(),
-            Some(site)
-        );
-        assert!(
-            collected.as_ref().is_err_and(StoreError::is_cancelled),
-            "stopped at {site}: {collected:?}"
-        );
-        assert!(
-            fixture
-                .collected()
-                .compact_resume_at()
-                .await
-                .is_none_or(|at| at <= fixture.group_index),
-            "stopped at {site}, compaction resumes no later than the group with work left"
-        );
+    let mut stops = tokio::task::JoinSet::new();
+    for (site, location) in sites {
+        lore_base::lore_spawn!(stops, stopped_at(evicts, finished_size, site, location));
+    }
+    while let Some(stopped) = stops.join_next().await {
+        stopped.expect("the pass stopped at a check");
+    }
+}
 
-        let other_group = if fixture.group_index == 0 {
-            1..256
-        } else {
-            0..fixture.group_index
-        };
-        let added = payload_in_groups(other_group);
-        let added_address = put_payload(
-            &fixture.store,
-            partition(),
-            Context::default(),
-            &added,
-            false,
-        )
-        .await;
-        let mut stored = fixture.local.clone();
-        stored.push((added_address, added));
-        assert_payloads_read_back(&fixture.store, partition(), stored.clone()).await;
+/// Stops a pass at `location`, the check at `site`, on a fixture of its own. The stopped pass
+/// reports `Cancelled` and leaves the resume point of compaction no later than the group it had
+/// work left in. The store then takes a put, reads back every local payload and flushes, and a
+/// store opened again over the same directory, as the next process opens it, reads them back and
+/// verifies the group. A later pass finishes, leaving the group of `finished_size` bytes, as a
+/// pass that was never stopped leaves it.
+async fn stopped_at(
+    evicts: bool,
+    finished_size: usize,
+    site: String,
+    location: &'static Location<'static>,
+) {
+    let fixture = Fixture::new("lore-storage-collection-stopped-").await;
+    let cancellation = Cancellation::new();
+    let sweep = start_sweep_at(&cancellation, location);
+    let collected = on_call(&cancellation, collect(fixture.collected(), evicts)).await;
+    end_sweep(&sweep);
+    assert_eq!(
+        sweep.stopped_at().map(ToString::to_string).as_ref(),
+        Some(&site)
+    );
+    assert!(
+        collected.as_ref().is_err_and(StoreError::is_cancelled),
+        "stopped at {site}: {collected:?}"
+    );
+    assert!(
         fixture
             .collected()
-            .flush(FlushOptions::SYNC_DATA)
+            .compact_resume_at()
             .await
-            .expect("the flush after a stop");
+            .is_none_or(|at| at <= fixture.group_index),
+        "stopped at {site}, compaction resumes no later than the group with work left"
+    );
 
-        let Fixture {
-            dir, group_index, ..
-        } = fixture;
-        let reopened = LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
-            .await
-            .expect("the store opens again");
-        reopened
-            .deserialize_all_buckets()
-            .await
-            .expect("the store loads");
-        assert_payloads_read_back(&reopened, partition(), stored.clone()).await;
-        reopened
-            .group_verify_store(group_index, None)
-            .await
-            .expect("the group verifies");
+    let other_group = if fixture.group_index == 0 {
+        1..256
+    } else {
+        0..fixture.group_index
+    };
+    let added = payload_in_groups(other_group);
+    let added_address = put_payload(
+        &fixture.store,
+        partition(),
+        Context::default(),
+        &added,
+        false,
+    )
+    .await;
+    let mut stored = fixture.local.clone();
+    stored.push((added_address, added));
+    assert_payloads_read_back(&fixture.store, partition(), stored.clone()).await;
+    fixture
+        .collected()
+        .flush(FlushOptions::SYNC_DATA)
+        .await
+        .expect("the flush after a stop");
 
-        let reopened = Fixture {
-            dir,
-            store: reopened,
-            group_index,
-            local: stored,
-        };
-        collect(reopened.collected(), evicts)
-            .await
-            .expect("a later pass finishes");
-        assert_eq!(
-            reopened.group_size().await,
-            finished_size,
-            "stopped at {site}, the later pass finishes the work"
-        );
-        assert_payloads_read_back(&reopened.store, partition(), reopened.local.clone()).await;
-    }
+    let Fixture {
+        dir, group_index, ..
+    } = fixture;
+    let reopened = LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
+        .await
+        .expect("the store opens again");
+    reopened
+        .deserialize_all_buckets()
+        .await
+        .expect("the store loads");
+    assert_payloads_read_back(&reopened, partition(), stored.clone()).await;
+    reopened
+        .group_verify_store(group_index, None)
+        .await
+        .expect("the group verifies");
+
+    let reopened = Fixture {
+        dir,
+        store: reopened,
+        group_index,
+        local: stored,
+    };
+    collect(reopened.collected(), evicts)
+        .await
+        .expect("a later pass finishes");
+    assert_eq!(
+        reopened.group_size().await,
+        finished_size,
+        "stopped at {site}, the later pass finishes the work"
+    );
+    assert_payloads_read_back(&reopened.store, partition(), reopened.local.clone()).await;
 }
 
 /// Eviction checks before its permit, after it and before each group, and compaction checks

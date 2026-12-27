@@ -301,44 +301,64 @@ async fn assert_held(
     moved
 }
 
-/// Run `pass` over a store holding every combination, then reopen the store and check it again.
-async fn collect_every_combination(dir_prefix: &str, pass: Pass) {
+/// Run `pass` over stores holding every combination between them, up to 100 to a store, then
+/// reopen each store and check it again. The stores are collected at once, each in a task of its
+/// own.
+async fn collect_every_combination(dir_prefix: &'static str, pass: Pass) {
     let combinations = combinations();
     assert_eq!(combinations.len(), 7 + 7 * 7 + 7 * 7 * 7);
+    let mut chunks = tokio::task::JoinSet::new();
     for (chunk_index, chunk) in combinations.chunks(100).enumerate() {
-        let dir = lore_base::test_util::TempDir::new(&format!("{dir_prefix}{chunk_index}_"));
-        let (store, group_index, payloads) = store_holding(dir.as_ref(), chunk, pass).await;
-        let before = entries_by_address(&store, group_index).await;
-
-        if pass.capacity {
-            store.clone().evict(1, false, None).await.unwrap();
-        }
-        assert!(compact_group_toward(&store, group_index, 1, pass.protect).await);
-        let moved = assert_held(&store, group_index, chunk, &payloads, &before, pass).await;
-        if pass.protect {
-            assert!(moved > 0, "compaction rewrites the packfile");
-        } else {
-            assert_eq!(
-                store.group[group_index]
-                    .packstore
-                    .total_size()
-                    .await
-                    .unwrap(),
-                0,
-                "a server store reclaims every payload"
-            );
-        }
-
-        drop(store);
-        let store = open_store(dir.as_ref(), pass).await;
-        assert_held(&store, group_index, chunk, &payloads, &before, pass).await;
+        lore_base::lore_spawn!(
+            chunks,
+            collect_combinations(dir_prefix, chunk_index, chunk.to_vec(), pass)
+        );
     }
+    while let Some(collected) = chunks.join_next().await {
+        collected.expect("the combinations of a store are collected");
+    }
+}
+
+/// Run `pass` over a store holding `chunk`, the chunk numbered `chunk_index` of the combinations
+/// of [`collect_every_combination`], then reopen the store and check it again.
+async fn collect_combinations(
+    dir_prefix: &str,
+    chunk_index: usize,
+    chunk: Vec<Vec<Held>>,
+    pass: Pass,
+) {
+    let dir = lore_base::test_util::TempDir::new(&format!("{dir_prefix}{chunk_index}_"));
+    let (store, group_index, payloads) = store_holding(dir.as_ref(), &chunk, pass).await;
+    let before = entries_by_address(&store, group_index).await;
+
+    if pass.capacity {
+        store.clone().evict(1, false, None).await.unwrap();
+    }
+    assert!(compact_group_toward(&store, group_index, 1, pass.protect).await);
+    let moved = assert_held(&store, group_index, &chunk, &payloads, &before, pass).await;
+    if pass.protect {
+        assert!(moved > 0, "compaction rewrites the packfile");
+    } else {
+        assert_eq!(
+            store.group[group_index]
+                .packstore
+                .total_size()
+                .await
+                .unwrap(),
+            0,
+            "a server store reclaims every payload"
+        );
+    }
+
+    drop(store);
+    let store = open_store(dir.as_ref(), pass).await;
+    assert_held(&store, group_index, &chunk, &payloads, &before, pass).await;
 }
 
 /// Size eviction evicts a payload only when every entry at its location is durable, compaction
 /// moves every entry at a location it keeps together and changes nothing else, and an entry
 /// that holds no payload is left as it is, in every combination.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn size_eviction_and_compaction_keep_every_combination_of_entries_consistent() {
     let pass = Pass {
         capacity: false,
@@ -349,7 +369,7 @@ async fn size_eviction_and_compaction_keep_every_combination_of_entries_consiste
 
 /// Capacity eviction removes every durable entry, whatever else holds its payload, and leaves
 /// every other entry, which compaction then moves together, in every combination.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn capacity_eviction_and_compaction_keep_every_combination_of_entries_consistent() {
     let pass = Pass {
         capacity: true,
@@ -360,7 +380,7 @@ async fn capacity_eviction_and_compaction_keep_every_combination_of_entries_cons
 
 /// A server store, which protects nothing, evicts every payload by size and leaves every entry
 /// without one, and compaction reclaims every byte, in every combination.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_size_eviction_reclaims_every_combination() {
     let pass = Pass {
         capacity: false,
@@ -371,7 +391,7 @@ async fn server_size_eviction_reclaims_every_combination() {
 
 /// A server store's capacity eviction removes every entry, tombstones included, and compaction
 /// reclaims every byte, in every combination.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_capacity_eviction_removes_every_combination() {
     let pass = Pass {
         capacity: true,

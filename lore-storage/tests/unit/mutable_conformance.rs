@@ -218,11 +218,15 @@ async fn the_race_fails_a_store_answering_a_swap_to_the_expected_value_unread() 
         KeyType::BranchMetadata,
         &keys,
         8,
-        200,
+        FAULT_RACE_SWAPS,
     )
     .await;
     assert!(raced.is_err(), "{raced:?}");
 }
+
+/// The swaps each racer makes in a race that must fail a faulty store: enough that the racers
+/// overlap on a machine whose processors other work keeps busy.
+const FAULT_RACE_SWAPS: usize = 2_000;
 
 /// A mutable store whose list also sends each key a store or a swap to zero removed, holding zero,
 /// as a store that keeps an entry holding zero does. It passes every call to `base`.
@@ -453,7 +457,7 @@ async fn the_race_fails_a_store_whose_swap_reads_and_writes_apart() {
         KeyType::BranchMetadata,
         &keys,
         8,
-        200,
+        FAULT_RACE_SWAPS,
     )
     .await;
     assert!(raced.is_err(), "{raced:?}");

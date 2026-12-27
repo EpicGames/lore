@@ -1680,76 +1680,87 @@ async fn a_flush_that_cannot_record_a_new_group_s_level_writes_none_of_its_bucke
 /// The fragments are durable and the store does not flush in the background, so it schedules no
 /// delayed flush and the test's flushes are the only writes. A delayed flush writes through a
 /// renamed temporary file, and one that wakes before the second flush would replace the files that
-/// flush is to write.
-#[tokio::test]
+/// flush is to write. The four cases run at once, each on a store of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flush_writes_bucket_files_in_place_only_with_fast_flush() {
-    use lore_storage::immutable_store::ImmutableStore;
+    let mut flushes = tokio::task::JoinSet::new();
     for fast_flush in [false, true] {
         for sync_data in [false, true] {
-            let dir = lore_base::test_util::TempDir::new("is_fast_flush_");
-            let partition = Partition::from([7u8; 16]);
-            let root = dir.path().join("immutable").join("index");
-            let mut addresses = Vec::new();
-            {
-                let store = LocalImmutableStore::new(
-                    Some(dir.path().to_path_buf()),
-                    ImmutableStoreSettings {
-                        flush_background: false,
-                        ..client_settings()
-                    },
-                )
-                .await
-                .expect("store opens");
-                let dyn_store: Arc<dyn ImmutableStore> = store.clone();
-                let mut before = None;
-                // Enough fragments per batch that the second lands in groups the first wrote.
-                for seeds in [0..256u16, 256..512] {
-                    for seed in seeds {
-                        let (address, payload) = payload_off_bucket_zero(seed);
-                        let fragment = Fragment {
-                            flags: FragmentFlags::PayloadStoredDurable.bits(),
-                            size_payload: payload.len() as u32,
-                            size_content: payload.len() as u64,
-                        };
-                        dyn_store
-                            .clone()
-                            .put(partition, address, fragment, Some(payload), false)
-                            .await
-                            .expect("put succeeds");
-                        addresses.push(address);
-                    }
-                    dyn_store
-                        .clone()
-                        .flush(FlushOptions {
-                            sync_data,
-                            fast_flush,
-                        })
-                        .await
-                        .expect("flush succeeds");
-                    match &before {
-                        None => before = Some(super::bucket_files(&root)),
-                        Some(before) => super::assert_rewritten(&root, before, fast_flush),
-                    }
-                }
-            }
+            lore_base::lore_spawn!(flushes, flushes_and_reopens(fast_flush, sync_data));
+        }
+    }
+    while let Some(flushed) = flushes.join_next().await {
+        flushed.expect("the flushes of a store are checked");
+    }
+}
 
-            let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), client_settings())
-                .await
-                .expect("store reopens");
-            let dyn_store: Arc<dyn ImmutableStore> = store.clone();
-            for address in &addresses {
+/// The case of [`a_flush_writes_bucket_files_in_place_only_with_fast_flush`] for `fast_flush` and
+/// `sync_data`, on a store of its own.
+async fn flushes_and_reopens(fast_flush: bool, sync_data: bool) {
+    use lore_storage::immutable_store::ImmutableStore;
+    let dir =
+        lore_base::test_util::TempDir::new(&format!("is_fast_flush_{fast_flush}_{sync_data}_"));
+    let partition = Partition::from([7u8; 16]);
+    let root = dir.path().join("immutable").join("index");
+    let mut addresses = Vec::new();
+    {
+        let store = LocalImmutableStore::new(
+            Some(dir.path().to_path_buf()),
+            ImmutableStoreSettings {
+                flush_background: false,
+                ..client_settings()
+            },
+        )
+        .await
+        .expect("store opens");
+        let dyn_store: Arc<dyn ImmutableStore> = store.clone();
+        let mut before = None;
+        // Enough fragments per batch that the second lands in groups the first wrote.
+        for seeds in [0..256u16, 256..512] {
+            for seed in seeds {
+                let (address, payload) = payload_off_bucket_zero(seed);
+                let fragment = Fragment {
+                    flags: FragmentFlags::PayloadStoredDurable.bits(),
+                    size_payload: payload.len() as u32,
+                    size_content: payload.len() as u64,
+                };
                 dyn_store
                     .clone()
-                    .get(partition, *address)
+                    .put(partition, address, fragment, Some(payload), false)
                     .await
-                    .unwrap_or_else(|err| {
-                        panic!(
-                            "fast flush {fast_flush} sync data {sync_data}: {address} reads back \
-                             as {err:?}"
-                        )
-                    });
+                    .expect("put succeeds");
+                addresses.push(address);
+            }
+            dyn_store
+                .clone()
+                .flush(FlushOptions {
+                    sync_data,
+                    fast_flush,
+                })
+                .await
+                .expect("flush succeeds");
+            match &before {
+                None => before = Some(super::bucket_files(&root)),
+                Some(before) => super::assert_rewritten(&root, before, fast_flush),
             }
         }
+    }
+
+    let store = LocalImmutableStore::new(Some(dir.path().to_path_buf()), client_settings())
+        .await
+        .expect("store reopens");
+    let dyn_store: Arc<dyn ImmutableStore> = store.clone();
+    for address in &addresses {
+        dyn_store
+            .clone()
+            .get(partition, *address)
+            .await
+            .unwrap_or_else(|err| {
+                panic!(
+                    "fast flush {fast_flush} sync data {sync_data}: {address} reads back \
+                     as {err:?}"
+                )
+            });
     }
 }
 
