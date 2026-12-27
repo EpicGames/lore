@@ -61,6 +61,10 @@ from service_util import LORE_TEST_VFS_VAR, name_service_executable
 
 logger = logging.getLogger(__name__)
 
+#: The most characters of paths `Lore.write_commit_push` names in one `lore stage`, unless one
+#: path alone is longer.
+STAGE_ARGUMENTS_LENGTH = 8_000
+
 
 def run_vfs(vfs: str | None) -> str | None:
     """`vfs`, or the VFS `LORE_TEST_VFS` names for the run where the test names
@@ -2978,12 +2982,30 @@ class Lore:
     ) -> None:
         self.write_files(files_and_contents)
 
-        for file_name in files_and_contents.keys():
-            self.stage(file_name, offline=offline)
+        for paths in self._staged_together(list(files_and_contents.keys())):
+            self.stage(paths, offline=offline)
 
         self.commit(message=commit_message, offline=offline)
         if not offline:
             self.push()
+
+    def _staged_together(self, paths: list[str | Path]) -> list[list[str | Path]]:
+        """`paths` in runs that one `lore stage` each takes: as few runs as keep the paths of each,
+        as the command names them, within `STAGE_ARGUMENTS_LENGTH` characters, well inside the
+        32 KiB a Windows command line holds."""
+        runs: list[list[str | Path]] = []
+        run: list[str | Path] = []
+        length = 0
+        for path in paths:
+            size = len(self._fix_path(path)) + 1
+            if run and length + size > STAGE_ARGUMENTS_LENGTH:
+                runs.append(run)
+                run, length = [], 0
+            run.append(path)
+            length += size
+        if run:
+            runs.append(run)
+        return runs
 
     def compare_file(
         self,

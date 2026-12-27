@@ -25,6 +25,7 @@ FILES_PER_DIR = 100
 
 
 @pytest.mark.smoke
+@pytest.mark.slow
 @pytest.mark.runs_in_process("terminates the process carrying out a commit")
 def test_file(new_lore_repo, lore_executable_path):
     repo: Lore = new_lore_repo()

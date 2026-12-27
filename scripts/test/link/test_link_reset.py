@@ -981,11 +981,14 @@ def test_link_reset_of_a_linked_path_leaves_a_parent_move_beside_a_deleted_node(
 ):
     """A reset of a path inside a link resets the linked file and keeps the parent's dirty move
     onto a deleted node of the same name, though both repositories number that node alike."""
+    # README.txt is the only file of the parent's first revision, as of the linked repository's,
+    # so both number it alike; b.txt follows in a revision of its own.
     repo, _link_repo = make_parent_with_link(
         new_lore_repo,
-        parent_files={"README.txt": "parent\n", "b.txt": "moved\n"},
+        parent_files={"README.txt": "parent\n"},
         link_files={"README.txt": "linked\n"},
     )
+    repo.write_commit_push("Add b.txt", {"b.txt": "moved\n"})
     linked = f"{DEFAULT_LINK_MOUNT}/README.txt"
     assert dumped_id(repo, "README.txt") == dumped_id(repo, linked)
     repo.remove_file("README.txt")

@@ -141,6 +141,7 @@ def _wait_for_port_free(host: str, port: int, deadline_s: float = 10.0) -> None:
 
 
 @pytest.mark.smoke
+@pytest.mark.slow
 def test_sync_survives_mid_flight_disconnect(
     request,
     tmp_path_factory,

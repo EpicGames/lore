@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 @pytest.mark.own_vfs("re-clones over the files an ordinary clone leaves on disk")
 @pytest.mark.smoke
+@pytest.mark.slow
 def test_sync(new_lore_repo):
     repo: Lore = new_lore_repo()
     # Generate some files
