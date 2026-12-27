@@ -658,3 +658,303 @@ mod publish_free_space {
         assert_eq!(cache.bytes(), Some(4000));
     }
 }
+
+mod checks {
+    use std::cell::Cell;
+    use std::num::NonZeroU64;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use lore_server::settings::LocalStoreMonitorSettings;
+
+    use super::*;
+
+    /// Longer than any test waits for a check, so that the first check of
+    /// each test is the only one it sees.
+    const INTERVAL: NonZeroU64 = NonZeroU64::new(3600).unwrap();
+
+    /// How long a test waits for something that takes milliseconds.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// A runtime of one worker, which a check run on the runtime holds.
+    fn one_worker_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("the runtime should build")
+    }
+
+    /// A check whose volume reading stops answering holds no worker of the
+    /// runtime the monitor was started from: a task spawned there runs while
+    /// the check is still blocked.
+    #[test]
+    fn a_check_that_blocks_holds_no_runtime_worker() {
+        let runtime = one_worker_runtime();
+        let (entered, check_entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let _monitor = runtime.block_on(async {
+            start_checks(INTERVAL, move || {
+                let _ = entered.send(());
+                let _ = released.recv_timeout(PATIENCE * 3);
+            })
+            .expect("the checks should start")
+        });
+        check_entered
+            .recv_timeout(PATIENCE)
+            .expect("the first check should run at once");
+
+        let (answer, answered) = mpsc::channel();
+        runtime.spawn(async move {
+            let _ = answer.send(());
+        });
+        let worker_free = answered.recv_timeout(PATIENCE);
+        drop(release);
+
+        assert!(worker_free.is_ok());
+    }
+
+    /// The thread runs the first check at once, under the name the monitor
+    /// gives it, and ends once the monitor is dropped, which drops the check.
+    #[test]
+    fn the_thread_checks_at_once_and_ends_when_the_monitor_is_dropped() {
+        let (entered, check_entered) = mpsc::channel();
+        let monitor = start_checks(INTERVAL, move || {
+            let _ = entered.send(std::thread::current().name().map(str::to_owned));
+        })
+        .expect("the checks should start");
+        let name = check_entered
+            .recv_timeout(PATIENCE)
+            .expect("the first check should run at once");
+
+        drop(monitor);
+
+        assert_eq!(name.as_deref(), Some(CHECK_THREAD_NAME));
+        assert_eq!(
+            check_entered.recv_timeout(PATIENCE),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    /// The checks of a monitor dropped before its thread runs: none runs.
+    #[test]
+    fn a_monitor_dropped_before_its_thread_runs_makes_no_check() {
+        let (stop, stopped) = mpsc::channel();
+        drop(stop);
+        let mut checks = 0;
+
+        run_checks(
+            INTERVAL,
+            Instant::now(),
+            || checks += 1,
+            |due| wait_on_monitor(&stopped, due),
+        );
+
+        assert_eq!(checks, 0);
+    }
+
+    /// While the monitor lives, a wait lasts until the due time.
+    #[test]
+    fn a_wait_on_a_live_monitor_lasts_until_the_due_time() {
+        let (_stop, stopped) = mpsc::channel();
+        let due = Instant::now() + Duration::from_millis(20);
+
+        let woke = wait_on_monitor(&stopped, due);
+
+        assert!(woke.is_some_and(|woke| woke >= due));
+        assert!(Instant::now() >= due);
+    }
+
+    /// While the monitor lives, a wait for a due time already past returns at
+    /// once the time it returned at, not the due time.
+    #[test]
+    fn a_wait_for_a_past_due_time_returns_the_time_it_ends() {
+        let (_stop, stopped) = mpsc::channel();
+        let called = Instant::now();
+        let due = called
+            .checked_sub(Duration::from_secs(1))
+            .expect("the clock should be past one second");
+
+        let woke = wait_on_monitor(&stopped, due);
+
+        assert!(woke.is_some_and(|woke| woke >= called));
+    }
+
+    /// Once the monitor is dropped, a wait ends at once, before its due time.
+    #[test]
+    fn a_wait_on_a_dropped_monitor_ends_at_once() {
+        let (stop, stopped) = mpsc::channel();
+        drop(stop);
+        let due = Instant::now() + PATIENCE;
+
+        let woke = wait_on_monitor(&stopped, due);
+
+        assert_eq!(woke, None);
+        assert!(Instant::now() < due);
+    }
+
+    /// What a run of the checks did on a clock that moves only as its checks
+    /// and waits move it: the times the checks started and the due times
+    /// waited for, measured from the start of the run.
+    #[derive(Debug, PartialEq, Eq)]
+    struct ScriptedRun {
+        started: Vec<Duration>,
+        waited_until: Vec<Duration>,
+    }
+
+    /// Runs the checks on a scripted clock, each check taking the time
+    /// `taking` gives it, and ends them at the wait after the last check.
+    fn scripted_run(interval_seconds: u64, taking: &[Duration]) -> ScriptedRun {
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let mut started = Vec::new();
+        let mut waited_until = Vec::new();
+
+        run_checks(
+            NonZeroU64::new(interval_seconds).expect("the interval should not be zero"),
+            start,
+            || {
+                started.push(now.get() - start);
+                now.set(now.get() + taking[started.len() - 1]);
+            },
+            |due| {
+                waited_until.push(due - start);
+                now.set(now.get().max(due));
+                (waited_until.len() <= taking.len()).then(|| now.get())
+            },
+        );
+
+        ScriptedRun {
+            started,
+            waited_until,
+        }
+    }
+
+    fn secs(seconds: &[u64]) -> Vec<Duration> {
+        seconds.iter().copied().map(Duration::from_secs).collect()
+    }
+
+    #[test]
+    fn checks_run_at_once_and_then_at_each_interval() {
+        let run = scripted_run(10, &secs(&[0, 0, 0]));
+
+        assert_eq!(
+            run,
+            ScriptedRun {
+                started: secs(&[0, 10, 20]),
+                waited_until: secs(&[0, 10, 20, 30]),
+            }
+        );
+    }
+
+    #[test]
+    fn a_check_shorter_than_the_interval_keeps_the_schedule() {
+        let run = scripted_run(10, &secs(&[4, 7, 0]));
+
+        assert_eq!(run.started, secs(&[0, 10, 20]));
+    }
+
+    /// The check that came due while one overran runs once that one returns,
+    /// and the check after it is due on the original schedule.
+    #[test]
+    fn a_check_that_overruns_the_interval_is_followed_by_one_at_once_then_by_the_schedule() {
+        let run = scripted_run(10, &secs(&[15, 0, 0]));
+
+        assert_eq!(run.started, secs(&[0, 15, 20]));
+    }
+
+    /// The checks missed while one ran past two intervals are skipped.
+    #[test]
+    fn a_check_that_overruns_two_intervals_skips_the_checks_it_missed() {
+        let run = scripted_run(10, &secs(&[25, 0, 0]));
+
+        assert_eq!(run.started, secs(&[0, 25, 30]));
+    }
+
+    /// An interval longer than the longest is cut to it, so its due times stay
+    /// within what an `Instant` holds.
+    #[test]
+    fn an_interval_past_the_longest_waits_the_longest() {
+        let run = scripted_run(u64::MAX, &secs(&[0, 0]));
+
+        assert_eq!(
+            run.waited_until,
+            [
+                Duration::ZERO,
+                LONGEST_CHECK_INTERVAL,
+                LONGEST_CHECK_INTERVAL * 2
+            ]
+        );
+    }
+
+    #[test]
+    fn a_check_on_time_makes_the_next_due_an_interval_later() {
+        assert_eq!(
+            next_check_due(Duration::from_secs(10), Duration::ZERO),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn a_check_late_by_less_than_the_interval_keeps_the_schedule() {
+        assert_eq!(
+            next_check_due(Duration::from_secs(10), Duration::from_secs(3)),
+            Duration::from_secs(10)
+        );
+    }
+
+    /// A check that started on a later due time skips to the due time after
+    /// it.
+    #[test]
+    fn a_check_late_by_a_whole_interval_makes_the_next_due_on_the_due_time_after_it() {
+        assert_eq!(
+            next_check_due(Duration::from_secs(10), Duration::from_secs(10)),
+            Duration::from_secs(20)
+        );
+    }
+
+    /// Checks missed while an earlier one ran are skipped: the next is the
+    /// first due after this one started, on the original schedule.
+    #[test]
+    fn a_check_late_by_more_than_an_interval_skips_the_checks_it_missed() {
+        assert_eq!(
+            next_check_due(Duration::from_secs(10), Duration::from_secs(25)),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn a_store_path_and_an_interval_start_a_monitor() {
+        let monitor = start_local_store_monitor(
+            vec![std::env::temp_dir()],
+            Vec::new(),
+            &LocalStoreMonitorSettings::default(),
+        );
+
+        assert!(monitor.is_some());
+    }
+
+    #[test]
+    fn no_store_path_starts_no_monitor() {
+        let monitor = start_local_store_monitor(
+            Vec::new(),
+            Vec::new(),
+            &LocalStoreMonitorSettings::default(),
+        );
+
+        assert!(monitor.is_none());
+    }
+
+    #[test]
+    fn an_interval_of_zero_starts_no_monitor() {
+        let settings = LocalStoreMonitorSettings {
+            check_interval_seconds: 0,
+            ..LocalStoreMonitorSettings::default()
+        };
+
+        let monitor = start_local_store_monitor(vec![std::env::temp_dir()], Vec::new(), &settings);
+
+        assert!(monitor.is_none());
+    }
+}

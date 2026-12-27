@@ -2331,7 +2331,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         configure_mutable_store_via_plugin(&plugin_registry, &settings, immutable_store.clone())
             .await?;
 
-    crate::util::local_store_monitor::start_local_store_monitor(
+    let _local_store_monitor = crate::util::local_store_monitor::start_local_store_monitor(
         monitored_local_store_paths(local_stores),
         published_free_space,
         &settings.server.local_store_monitor,

@@ -1,18 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::convert::Infallible;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::mpsc;
 use std::time::Duration;
+use std::time::Instant;
 
-use lore_base::lore_spawn;
+use lore_base::runtime::core_runtime;
 use lore_io::clone::Capacity;
 use lore_io::clone::VolumeKey;
 use lore_revision::store::composite::FreeSpace;
 use smallvec::SmallVec;
-use tokio::time::MissedTickBehavior;
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
@@ -420,44 +423,146 @@ fn check_available_space(
     publish_free_space(&volumes, published);
 }
 
-/// Starts periodic monitoring of the disk space available to the local stores.
+/// The name of the thread the checks run on.
+#[lore_macro::test_pub]
+const CHECK_THREAD_NAME: &str = "lore-disk-space";
+
+/// The longest interval between checks, to which a longer one is cut, so that
+/// a due time stays within what an [`Instant`] holds and an interval in
+/// nanoseconds within a `u64`, as [`next_check_due`] takes it.
+#[lore_macro::test_pub]
+const LONGEST_CHECK_INTERVAL: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+/// The time from the due time of a check that started `late` after it to the
+/// due time of the next check: the first due time after the check started, on
+/// the schedule `interval` apart, so that the checks missed while an earlier
+/// one ran are skipped, as tokio's `MissedTickBehavior::Skip` skips them.
+/// `interval` is neither zero nor longer than [`LONGEST_CHECK_INTERVAL`].
+#[lore_macro::test_pub]
+fn next_check_due(interval: Duration, late: Duration) -> Duration {
+    let into_interval = late.as_nanos() % interval.as_nanos();
+
+    late + interval - Duration::from_nanos(into_interval as u64)
+}
+
+/// The thread running the local store disk-space checks. Dropping it ends the
+/// thread once no check runs.
+pub struct LocalStoreMonitor {
+    _stop: mpsc::Sender<Infallible>,
+}
+
+/// Runs `check` first when `start` is due and then every `interval_seconds`,
+/// cut to [`LONGEST_CHECK_INTERVAL`]. Before each check, the first included,
+/// `wait_until` waits until the check is due and returns the time the wait
+/// ended, or `None` once the checks are to end, and the run then returns. A check
+/// that came due while one ran runs once that one returns, and the checks
+/// after it keep the schedule, as [`next_check_due`] sets it.
+#[lore_macro::test_pub]
+fn run_checks(
+    interval_seconds: NonZeroU64,
+    start: Instant,
+    mut check: impl FnMut(),
+    mut wait_until: impl FnMut(Instant) -> Option<Instant>,
+) {
+    let interval = Duration::from_secs(interval_seconds.get()).min(LONGEST_CHECK_INTERVAL);
+    let mut due = start;
+
+    while let Some(now) = wait_until(due) {
+        due += next_check_due(interval, now.saturating_duration_since(due));
+        check();
+    }
+}
+
+/// Waits on `stopped`, whose sender is the [`LocalStoreMonitor`], until `due`,
+/// and returns the time then, or `None` once the monitor is dropped. Looks at
+/// the channel before it waits, so it returns `None` at once for a dropped
+/// monitor even when `due` has passed.
+#[lore_macro::test_pub]
+fn wait_on_monitor(stopped: &mpsc::Receiver<Infallible>, due: Instant) -> Option<Instant> {
+    match stopped.recv_timeout(due.saturating_duration_since(Instant::now())) {
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(Instant::now()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        Ok(never) => match never {},
+    }
+}
+
+/// Runs the checks as [`run_checks`] does, on a thread of its own named
+/// [`CHECK_THREAD_NAME`]. The thread is not joined: dropping the
+/// [`LocalStoreMonitor`] wakes it, and it ends at once if it was waiting, or
+/// once the check it is running returns.
+#[lore_macro::test_pub]
+#[must_use = "dropping the monitor ends the checks"]
+fn start_checks(
+    interval_seconds: NonZeroU64,
+    check: impl FnMut() + Send + 'static,
+) -> io::Result<LocalStoreMonitor> {
+    let (stop, stopped) = mpsc::channel::<Infallible>();
+    let core = core_runtime();
+
+    std::thread::Builder::new()
+        .name(CHECK_THREAD_NAME.to_owned())
+        .spawn(move || {
+            let _core = core.enter();
+            run_checks(interval_seconds, Instant::now(), check, |due| {
+                wait_on_monitor(&stopped, due)
+            });
+        })?;
+
+    Ok(LocalStoreMonitor { _stop: stop })
+}
+
+/// Starts periodic monitoring of the disk space available to the local stores,
+/// on a thread of its own that runs until the returned monitor is dropped.
 ///
-/// The first tick fires immediately, so a server starting on a full volume says
-/// so at once. Duplicate paths are collapsed, stores on one volume that see
-/// the same total size are warned about once, and a `check_interval_seconds`
-/// of zero turns monitoring off.
+/// A volume read in a check can stop answering, and the call then blocks in
+/// the kernel with no time limit, so the checks hold neither a runtime worker
+/// nor a thread of the core blocking pool.
+///
+/// The first check runs at once, so a server starting on a full volume says
+/// so at once, and checks missed while one ran are skipped. Duplicate paths
+/// are collapsed, stores on one volume that see the same total size are warned
+/// about once, and a `check_interval_seconds` of zero turns monitoring off.
+/// Returns no monitor when monitoring is off, no path is given, or the system
+/// refuses the thread.
 ///
 /// Each check records the free space read at each path of `published` in its
 /// reading. A reading stays empty while monitoring is off, and for a path not
 /// among `paths`.
+#[must_use = "dropping the monitor ends the checks"]
 pub fn start_local_store_monitor(
     mut paths: Vec<PathBuf>,
     published: Vec<(PathBuf, Arc<FreeSpace>)>,
     settings: &LocalStoreMonitorSettings,
-) {
+) -> Option<LocalStoreMonitor> {
     paths.sort();
     paths.dedup();
 
     if paths.is_empty() {
-        return;
+        return None;
     }
 
-    if settings.check_interval_seconds == 0 {
+    let Some(interval_seconds) = NonZeroU64::new(settings.check_interval_seconds) else {
         info!("Local store disk space monitoring is disabled by configuration");
-        return;
-    }
+        return None;
+    };
 
     let threshold_bytes = settings.low_space_threshold_bytes;
-    let interval = Duration::from_secs(settings.check_interval_seconds);
+    let mut warned_unreadable = vec![false; paths.len()];
 
-    lore_spawn!(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut warned_unreadable = vec![false; paths.len()];
-
-        loop {
-            ticker.tick().await;
-            check_available_space(&paths, &published, threshold_bytes, &mut warned_unreadable);
-        }
+    let started = start_checks(interval_seconds, move || {
+        check_available_space(&paths, &published, threshold_bytes, &mut warned_unreadable);
     });
+
+    match started {
+        Ok(monitor) => Some(monitor),
+        Err(error) => {
+            warn!(
+                %error,
+                "The local store disk space monitor failed to start: {}. Free space is going \
+                 unmonitored.",
+                error,
+            );
+            None
+        }
+    }
 }
