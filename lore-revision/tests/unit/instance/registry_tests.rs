@@ -64,6 +64,10 @@ use lore_storage::test_util::answered;
 
 use crate::helper::*;
 
+/// The host the remotes of these tests' instances name: nothing listens there, and a connect to it
+/// fails at once on every platform.
+const UNANSWERED_HOST: &str = "0.0.0.0";
+
 /// The fixtures of this module that tests of other unit test binaries share.
 mod fixture;
 pub(crate) use fixture::*;
@@ -1725,7 +1729,7 @@ async fn recreating_a_checkout_on_a_shared_store_keeps_the_earlier_registration(
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
         let default_branch = Context::from(uuid::Uuid::now_v7());
         let config = RepositoryConfig {
-            remote_url: Some("lore://localhost/lore-instance-test".to_string()),
+            remote_url: Some(format!("lore://{UNANSWERED_HOST}/lore-instance-test")),
             shared_store_to_use: Some(SharedStoreToUseConfig {
                 use_shared_store: Some(true),
                 shared_store_path: Some(shared.display().to_string()),
@@ -2132,7 +2136,7 @@ async fn the_current_instance_registration_is_kept() {
 /// repository lock alone. It has a branch and no revision yet.
 async fn new_shared_store_instance(root: &Path, shared: &Path) -> Arc<RepositoryContext> {
     let config = RepositoryConfig {
-        remote_url: Some("lore://localhost/lore-instance-clone-test".to_string()),
+        remote_url: Some(format!("lore://{UNANSWERED_HOST}/lore-instance-clone-test")),
         shared_store_to_use: Some(SharedStoreToUseConfig {
             use_shared_store: Some(true),
             shared_store_path: Some(shared.display().to_string()),
@@ -3499,7 +3503,7 @@ impl FilesystemProvider for DetachedProvider {
 #[tokio::test]
 async fn a_dropped_clone_keeps_the_lock_until_its_copy_ends() {
     // Offline, so the command's open reaches the lock without first dialing the instance's
-    // remote, which nothing serves and which Windows takes seconds to refuse.
+    // remote, which nothing serves.
     let execution =
         test_execution_with(lore_revision::interface::LoreGlobalArgs::default().set_offline());
 
