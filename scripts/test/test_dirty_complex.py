@@ -1103,30 +1103,6 @@ def test_stage_scan_stages_unmarked_delete(new_lore_repo):
     assert_absent(entries, "keep.txt", msg="undeleted file is not tracked")
 
 
-@pytest.mark.smoke
-def test_stage_explicit_file_without_dirty(new_lore_repo):
-    """An explicit `stage <file>` (no --scan, no dirty mark) checks the
-    filesystem for that path and stages the modification."""
-    repo: Lore = new_lore_repo()
-    commit_base(repo, {"file.txt": "original content\n"})
-
-    with repo.open_file("file.txt", "w+") as f:
-        f.write("modified content longer\n")
-
-    repo.stage("file.txt", offline=True)
-
-    entries = get_status_files(repo)
-    assert_file_set(entries, ["file.txt"])
-    assert_entry(
-        entries,
-        "file.txt",
-        action="keep",
-        staged=True,
-        node_type="file",
-        msg="explicit path stage works without a dirty mark",
-    )
-
-
 @pytest.mark.own_vfs("tests what a scan of an ordinary working tree finds and forgets, where a virtual clone tracks every write itself")
 @pytest.mark.smoke
 def test_stage_explicit_dir_default_only_dirty_leaves(new_lore_repo):

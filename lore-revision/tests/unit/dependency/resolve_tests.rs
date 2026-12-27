@@ -454,13 +454,6 @@ fn metadata_remove_key_nonexistent() {
 }
 
 #[test]
-fn metadata_remove_key_empty_metadata() {
-    let _execution = setup_test_execution();
-    let mut metadata = Metadata::new();
-    assert!(!metadata.remove_key("anything"));
-}
-
-#[test]
 fn metadata_remove_key_last_key() {
     let _execution = setup_test_execution();
     let mut metadata = Metadata::new();

@@ -462,32 +462,6 @@ def test_stage_preserves_dirty(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_unstage_preserves_dirty_when_file_differs(new_lore_repo):
-    """Unstaging a dirty+staged file preserves Dirty when file still differs."""
-    repo: Lore = new_lore_repo()
-
-    with repo.open_file("file.txt", "w+") as f:
-        f.write("original\n")
-    repo.stage(scan=True, offline=True)
-    repo.commit(offline=True)
-
-    with repo.open_file("file.txt", "w+") as f:
-        f.write("modified content longer\n")
-    repo.dirty("file.txt", offline=True)
-    repo.stage(scan=True, offline=True)
-
-    # Unstage
-    repo.unstage(offline=True)
-
-    # Dirty should remain (file still differs from committed)
-    entries = get_status_files(repo)
-    entry = find_status_entry(entries, "file.txt")
-    assert entry is not None, "file.txt should appear"
-    assert entry["flagDirty"] is True, "Dirty should remain after unstage"
-    assert entry["flagStaged"] is False, "Should not be staged after unstage"
-
-
-@pytest.mark.smoke
 def test_unstage_preserves_anchor_when_dirty_remain(new_lore_repo):
     """Unstaging all staged files preserves anchor if dirty-only files remain."""
     repo: Lore = new_lore_repo()

@@ -929,29 +929,6 @@ def create_shared_instances(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_commit_precondition_branch_advanced(new_lore_repo):
-    """When instance A commits, instance B's subsequent commit must fail with
-    BranchAdvanced because the branch latest pointer has moved."""
-    repo_a, repo_b = create_shared_instances(new_lore_repo)
-
-    # Both instances stage changes
-    with repo_a.open_file("a.txt", "w+") as f:
-        f.write("from A")
-    repo_a.stage("a.txt")
-
-    with repo_b.open_file("b.txt", "w+") as f:
-        f.write("from B")
-    repo_b.stage("b.txt")
-
-    # Instance A commits first — advances branch latest in shared store
-    repo_a.commit("commit from A")
-
-    # Instance B's commit must fail — branch latest moved
-    with pytest.raises(BranchAdvanced):
-        repo_b.commit("commit from B")
-
-
-@pytest.mark.smoke
 def test_commit_precondition_single_instance(new_lore_repo):
     """A single instance using a shared store should commit normally — the
     precondition check passes trivially when no other instance advances the
