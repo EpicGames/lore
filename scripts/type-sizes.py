@@ -1,10 +1,10 @@
-"""Future sizes of the lore crates, from a release build with `-Zprint-type-sizes`.
+"""Future sizes of the lore crates, from a `dev` build with `-Zprint-type-sizes`.
 
     python3 scripts/type-sizes.py build <label> [-p <package>]...
     python3 scripts/type-sizes.py compare <base-label> <new-label>
     python3 scripts/type-sizes.py show <label> <regex> [--limit 8]
 
-`build` recompiles the crates of this working tree's workspace in release, non-incrementally, into
+`build` recompiles the crates of this working tree's workspace on `dev`, non-incrementally, into
 `target/type-sizes/build`: every workspace package, or those `-p` names. It records each future's
 size and states in `target/type-sizes/<label>.json`, with the sources that name its async blocks,
 and copies the `lore` binary to `target/type-sizes/<label>-lore`. The workspace crates are
@@ -134,12 +134,11 @@ def build(args):
         os.environ,
         CARGO_TARGET_DIR=str(OUT / "build"),
         CARGO_INCREMENTAL="0",
-        CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="off",
+        CARGO_PROFILE_DEV_SPLIT_DEBUGINFO="off",
     )
     clean = [
         "cargo",
         "clean",
-        "--release",
         *(f"--package={member}" for member in members),
     ]
     if subprocess.run(clean, cwd=ROOT, env=environment, check=False).returncode != 0:
@@ -152,7 +151,7 @@ def build(args):
             else ["--workspace"]
         )
         result = subprocess.run(
-            ["cargo", "build", "--release", *packages],
+            ["cargo", "build", *packages],
             cwd=ROOT,
             env=environment,
             check=False,
@@ -168,7 +167,7 @@ def build(args):
     }
     model = OUT / f"{args.label}.json"
     model.write_text(json.dumps({"futures": futures, "sources": sources}))
-    binary = OUT / "build" / "release" / "lore"
+    binary = OUT / "build" / "debug" / "lore"
     if binary.is_file():
         shutil.copy2(binary, OUT / f"{args.label}-lore")
     print(f"{len(futures)} futures in {model}")

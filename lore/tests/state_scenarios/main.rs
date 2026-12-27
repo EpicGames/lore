@@ -4,8 +4,8 @@
 //! verbs, on a handle loaded over in-memory stores, through the harness lore-revision's scenarios
 //! and its stress example share (`lore-revision/examples/state_stress/harness/`). They build
 //! lore-revision with its scheduling points, so a plain `cargo test` leaves them out to test the
-//! build that ships, and they run by hand: `cargo test --release -p lore --features state-stress
-//! --test state_scenarios`.
+//! build that ships, and they run by hand: `cargo test -p lore --features state-stress --test
+//! state_scenarios`.
 
 mod capi;
 mod delete_under_shared_claim;

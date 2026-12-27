@@ -64,30 +64,6 @@ pub fn has_flag(cargo_args: &[OsString], flag: &str) -> bool {
     cargo_args.iter().any(|arg| arg == flag)
 }
 
-/// The forwarded arguments with only the first `--release` or `-r` among cargo's arguments, and
-/// none where they name a `--profile`, so that `cargo unit --release`, whose alias passes
-/// `--release` already, runs as `cargo unit`, and `cargo unit --profile <name>` builds with that
-/// profile, which cargo refuses beside `--release`.
-pub fn without_conflicting_release(forwarded: &[OsString]) -> Vec<OsString> {
-    let (cargo_args, libtest_args) = split_at_separator(forwarded);
-    let mut seen = !option_values(cargo_args, "--profile").is_empty();
-    let mut kept: Vec<OsString> = cargo_args
-        .iter()
-        .filter(|arg| {
-            let release = *arg == "--release" || *arg == "-r";
-            let keep = !(release && seen);
-            seen |= release;
-            keep
-        })
-        .cloned()
-        .collect();
-    if cargo_args.len() < forwarded.len() {
-        kept.push(OsString::from("--"));
-        kept.extend(libtest_args.iter().cloned());
-    }
-    kept
-}
-
 /// Cargo's options that select packages and targets and take a value.
 const CARGO_SELECTING_OPTIONS: &[&str] = &[
     "-p",
@@ -99,7 +75,8 @@ const CARGO_SELECTING_OPTIONS: &[&str] = &[
     "--bench",
 ];
 
-/// Cargo's flags that select packages, targets or what `cargo unit` passes itself.
+/// Cargo's flags that select packages or targets, and `--no-fail-fast`, which the launcher passes
+/// itself.
 const CARGO_SELECTING_FLAGS: &[&str] = &[
     "--workspace",
     "--all",
@@ -110,8 +87,6 @@ const CARGO_SELECTING_FLAGS: &[&str] = &[
     "--benches",
     "--all-targets",
     "--doc",
-    "--release",
-    "-r",
     "--no-fail-fast",
 ];
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Tests of `scripts/build-both.py`, and of `--lore-client-binary` and `--lore-server-binary`, which
 name the binaries in the target directory the script builds into, wherever it is: `smoke` those it
-builds, `release` those of a plain `cargo build --release`."""
+builds, `debug` those of a plain `cargo build` and `release` those of `cargo build --release`."""
 
 import functools
 import json
@@ -103,11 +103,12 @@ def test_the_binary_options_name_the_binaries_where_cargo_builds_them(
     built_into = _build_both().target_dir()
     for name in ("lore", "loreserver"):
         assert Path(conftest._binary_path("smoke", name)) == (
-            built_into / "smoke" / "release" / f"{name}{EXE}"
+            built_into / "smoke" / "debug" / f"{name}{EXE}"
         )
-        assert Path(conftest._binary_path("release", name)) == (
-            built_into / "release" / f"{name}{EXE}"
-        )
+        for profile_dir in ("debug", "release"):
+            assert Path(conftest._binary_path(profile_dir, name)) == (
+                built_into / profile_dir / f"{name}{EXE}"
+            )
     if target is not None:
         assert built_into == target
 
@@ -127,8 +128,45 @@ def test_without_cargo_the_binary_options_take_the_target_directory_from_the_env
         target = scratch_dir("smoke-target")
         monkeypatch.setenv(variable, str(target))
     assert Path(conftest._binary_path("smoke", "lore")) == (
-        target / "smoke" / "release" / f"lore{EXE}"
+        target / "smoke" / "debug" / f"lore{EXE}"
     )
+
+
+class _Options:
+    """Stands in for pytest's config, with `--lore-client-binary` set to `client`."""
+
+    def __init__(self, client: str):
+        self.client = client
+
+    def getoption(self, name: str) -> str:
+        assert name == "--lore-client-binary"
+        return self.client
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("named_by", ["option", "LORE_EXECUTABLE_PATH"])
+def test_the_c_api_tests_load_the_library_beside_a_client_named_by_path(
+    monkeypatch, scratch_dir, named_by
+):
+    from lore_ffi import library_filename
+
+    build = scratch_dir("elsewhere-build", create=True)
+    client = build / f"lore{EXE}"
+    client.write_bytes(b"")
+    monkeypatch.delenv("LORE_LIBRARY_PATH", raising=False)
+    monkeypatch.delenv("LORE_EXECUTABLE_PATH", raising=False)
+    if named_by == "option":
+        options = _Options(str(client))
+    else:
+        monkeypatch.setenv("LORE_EXECUTABLE_PATH", str(client))
+        options = _Options("debug")
+    assert (
+        Path(conftest._library_path(options)) == (build / library_filename()).resolve()
+    )
+
+    named = build / "named-library"
+    monkeypatch.setenv("LORE_LIBRARY_PATH", str(named))
+    assert Path(conftest._library_path(options)) == named.resolve()
 
 
 @pytest.mark.smoke

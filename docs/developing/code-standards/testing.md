@@ -48,20 +48,20 @@ Edge cases belong in unit tests. The smoke test covers the happy path only.
 
 ### Build profile
 
-Build and run tests on the `release` profile, one test or a full suite alike. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and the same builds serve every test run. Its code runs slower than that of `release-lto`, the shipped build's profile. An integer overflow panics in a `release` build, as in a `dev` build, and wraps in `release-lto`. While iterating on a change, run only the tests it touches: a unit test by its name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
+Build and run tests on the `dev` profile, the one `cargo build` and `cargo test` use without `--release` or `--profile`, one test or a full suite alike. It optimizes the code, and compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and the same builds serve every test run. Its code runs slower than that of `release-lto`, the shipped build's profile. A `dev` build keeps debug assertions, and an integer overflow panics in it and wraps in `release-lto`. While iterating on a change, run only the tests it touches: a unit test by its name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
 
 ```bash
 # One unit test, in whichever test binary of its package holds it
 python3 scripts/lore-crate-flags/cargo.py unit -p lore-telemetry -- observe::result::can_observe_success_no_callback --exact
 
 # One unit test, or the tests a name matches, by its test binary
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore-telemetry --test unit observe::result::can_observe_success_no_callback
+python3 scripts/lore-crate-flags/cargo.py test -p lore-telemetry --test unit observe::result::can_observe_success_no_callback
 
 # One test of lore-client or lore-server, from the package that holds their tests
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore-server-tests --test unit topology::
+python3 scripts/lore-crate-flags/cargo.py test -p lore-server-tests --test unit topology::
 
 # One smoke test, against the smoke binaries in target/smoke
-python3 scripts/lore-crate-flags/cargo.py build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
+python3 scripts/lore-crate-flags/cargo.py build --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
 uv run pytest "scripts/test/<file>.py::<test>" --lore-client-binary=smoke --lore-server-binary=smoke
 
 # The full unit and smoke suites: both builds at once, then both suites
@@ -71,48 +71,52 @@ python3 scripts/build-both.py --unit --smoke
 python3 scripts/lore-crate-flags/cargo.py unit
 ```
 
-`python3 scripts/lore-crate-flags/cargo.py` runs the cargo command after it with the workspace's crates compiled through a compiler wrapper, which builds them fastest cold and about as fast after an edit, as [The fastest `release` builds](#the-fastest-release-builds) describes. Without it, each command builds as plain cargo does, more slowly.
+`python3 scripts/lore-crate-flags/cargo.py` runs the cargo command after it with the workspace's crates compiled through a compiler wrapper, which builds them fastest cold and about as fast after an edit, as [The fastest `dev` builds](#the-fastest-dev-builds) describes. Without it, each command builds as plain cargo does, more slowly.
 
 Without `--test`, the test name goes after `--`, as in the first command. With the name before `--`, cargo also builds the package's library as a test, whatever `[lib] test = false` says. That build compiles the crate a second time, and in `lore` it fails to link.
 
-The two suites need two builds: the smoke binaries without test hooks, and the unit tests with them. A test build writes no smoke binary (see [A crate that holds a smoke binary keeps its tests in a package of their own](#a-crate-that-holds-a-smoke-binary-keeps-its-tests-in-a-package-of-their-own)), so the smoke tests run what the smoke build built. Cargo locks the `release` directory of a target directory for the whole of a build, so in one target directory a second release build waits for the first. The smoke binaries therefore build into a target directory of their own, `target/smoke`.
+The two suites need two builds: the smoke binaries without test hooks, and the unit tests with them. A test build writes no smoke binary (see [A crate that holds a smoke binary keeps its tests in a package of their own](#a-crate-that-holds-a-smoke-binary-keeps-its-tests-in-a-package-of-their-own)), so the smoke tests run what the smoke build built. Cargo locks the profile's directory of a target directory, `debug` for `dev`, for the whole of a build, so in one target directory a second build waits for the first. The smoke binaries therefore build into a target directory of their own, `target/smoke`. `cargo check`, `cargo clippy` and an editor's rust-analyzer use the `debug` directory too, so each waits for a build there, and a build waits for it. Give the editor a target directory of its own, as rust-analyzer's `rust-analyzer.cargo.targetDir` setting does.
 
 `scripts/build-both.py` runs the two builds at once, within one job limit: `--jobs`, else `CARGO_BUILD_JOBS`, else `build.jobs` in a cargo configuration file or a file it includes, else the processors available. Both cargo processes take their jobs from one job server that the script creates, so together they run no more jobs than one build would. `--unit` then runs `cargo unit`, which runs the test binaries of the unit tests' build, and `--smoke` runs the smoke suite against the smoke binaries, with the options after `--`, such as `-- -n 8 -k <expression>`. A test file or node ID among them, such as `-- "scripts/test/<file>.py::<test>"`, runs in place of the whole suite. `target/smoke` holds a build of every dependency of the smoke binaries, so the first build into empty target directories compiles the dependencies that the two builds share twice, once in each.
 
-The value `smoke` of `--lore-client-binary` and `--lore-server-binary` names the smoke binaries. Like `release` and `debug`, it looks in the target directory that `cargo metadata` reports from the repository's root, as the script does: `target`, unless `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or a `build.target-dir` in a cargo configuration file names another. The smoke binaries are then in `smoke/release` inside that directory. Where one of these names the target directory, the smoke build by hand passes `--target-dir` with `smoke` inside that directory, as in `--target-dir "$CARGO_TARGET_DIR/smoke"`, since `--target-dir` takes precedence over all three. The smoke tests of the C API load `liblore` from beside the client binary that `release`, `debug` or `smoke` names, from `release` in the target directory for a path, or from the path `LORE_LIBRARY_PATH` names, and skip without it. The smoke build builds no `liblore`: `python3 scripts/lore-crate-flags/cargo.py build --release --target-dir target/smoke -p lore-capi` builds it beside the smoke binaries.
+The value `smoke` of `--lore-client-binary` and `--lore-server-binary` names the smoke binaries. Like `release` and `debug`, it looks in the target directory that `cargo metadata` reports from the repository's root, as the script does: `target`, unless `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or a `build.target-dir` in a cargo configuration file names another. The smoke binaries are then in `smoke/debug` inside that directory. Where one of these names the target directory, the smoke build by hand passes `--target-dir` with `smoke` inside that directory, as in `--target-dir "$CARGO_TARGET_DIR/smoke"`, since `--target-dir` takes precedence over all three. The smoke tests of the C API load `liblore` from the path `LORE_LIBRARY_PATH` names, else from beside the client binary the run uses, and skip without it. The smoke build builds no `liblore`: `python3 scripts/lore-crate-flags/cargo.py build --target-dir target/smoke -p lore-capi` builds it beside the smoke binaries.
 
-Where no test build shares the target directory, as in CI, a plain `cargo build --release` builds the smoke binaries into `target/release`, and the smoke suite run with its defaults, which name `release`, runs them:
+Where no test build shares the target directory, a plain `cargo build` builds the smoke binaries into `target/debug`, and the smoke suite run with its defaults, which name `debug`, runs them:
 
 ```bash
-cargo build --release
+cargo build
 uv run pytest scripts/test/
 ```
 
-`cargo unit`, an alias in `.cargo/config.toml` for the workspace's `lore-test-launcher`, takes the options and test name filter of `cargo test`, and the options after `--` of the test binaries, and builds as `cargo test --release` builds. It then runs the test binaries in parallel, longest first, within one budget of test threads (`RUST_TEST_THREADS`, else the processors) shared out among the binaries running at once, while cargo runs the doc tests, each in a process of its own as under `cargo test`. It runs every binary whether or not another failed, as `cargo test --no-fail-fast` does, prints each binary's output whole, then each failed test with the command that runs it again, and exits as `cargo test` does. `cargo test --release` runs the same tests, one binary after another. The launcher's documentation in `lore-test-launcher/src/lib.rs` covers its environment variables and the files it keeps in `<target dir>/release/test-launcher/`: each binary's output in the last run, its wall time and its wall time times its threads, which order the next run and share out its threads, the report of the run, and the lock a run holds while it uses them, so a second run in the same target directory waits for the first.
+CI doesn't rely on these defaults: its smoke jobs pass `--lore-client-binary` and `--lore-server-binary` the paths of the binaries in its own build's directory.
 
-#### The fastest `release` builds
+`cargo unit`, an alias in `.cargo/config.toml` for the workspace's `lore-test-launcher`, takes the options and test name filter of `cargo test`, and the options after `--` of the test binaries, and builds as `cargo test` builds, on `dev` unless its options name another profile, such as `cargo unit --release`. It then runs the test binaries in parallel, longest first, within one budget of test threads (`RUST_TEST_THREADS`, else the processors) shared out among the binaries running at once, while cargo runs the doc tests, each in a process of its own as under `cargo test`. It runs every binary whether or not another failed, as `cargo test --no-fail-fast` does, prints each binary's output whole, then each failed test with the command that runs it again, and exits as `cargo test` does. `cargo test` runs the same tests, one binary after another. The launcher's documentation in `lore-test-launcher/src/lib.rs` covers its environment variables and the files it keeps in `<target dir>/debug/test-launcher/` for `dev`: each binary's output in the last run, its wall time and its wall time times its threads, which order the next run and share out its threads, the report of the run, and the lock a run holds while it uses them, so a second run in the same target directory waits for the first.
 
-`python3 scripts/lore-crate-flags/cargo.py <cargo arguments>` runs a cargo command with the workspace's own crates compiled through the compiler wrapper `scripts/lore-crate-flags/lore-crate-flags.rs`, with the options that the `release` builds of CI's change-request validation give them, compiling the same wrapper from the checkout. The options, and why, are listed in one place, the wrapper's doc comment. Build `release` through it, cold and while iterating: `python3 scripts/lore-crate-flags/cargo.py build --release` for the binaries and libraries, and any `release` command of this page as `python3 scripts/lore-crate-flags/cargo.py <its arguments>`. `scripts/build-both.py` builds, and runs `cargo unit`, through it. [ADR-00077](../decisions/00077-release-builds-for-development-compile-lore-s-crates-through-compiler-wrapper.md) records the decision.
+#### The fastest `dev` builds
 
-Measured on x86-64 Linux with 44 processors and rustc 1.99.1, as medians of three or more runs with the arms alternating, on a shared machine, with incremental compilation as the profile sets it. A cold build rebuilds every workspace crate, its dependencies already built; an edit changes one line in a function body:
+`python3 scripts/lore-crate-flags/cargo.py <cargo arguments>` runs a cargo command with the workspace's own crates compiled through the compiler wrapper `scripts/lore-crate-flags/lore-crate-flags.rs`, with the options that the builds of CI's change-request validation give them, compiling the same wrapper from the checkout. The options, and why, are listed in one place, the wrapper's doc comment. Build through it, cold and while iterating: `python3 scripts/lore-crate-flags/cargo.py build` for the binaries and libraries, and any cargo command of this page as `python3 scripts/lore-crate-flags/cargo.py <its arguments>`. `scripts/build-both.py` builds, and runs `cargo unit`, through it. [ADR-00077](../decisions/00077-release-builds-for-development-compile-lore-s-crates-through-compiler-wrapper.md) records the decision.
+
+Measured on x86-64 Linux with 44 processors and rustc 1.99.1, as medians of three or more runs with the arms alternating, on a shared machine, with incremental compilation as the profile sets it, on the `release` profile, whose settings `dev` shares. A cold build rebuilds every workspace crate, its dependencies already built; an edit changes one line in a function body:
 
 | Build | Plain | Through the wrapper |
 | --- | --- | --- |
-| `cargo build --release`, cold | 271 s | 155 s |
-| The unit suite's build, `cargo test --release --no-run`, cold | 356 s | 186 s |
-| `cargo build --release` after an edit in `lore-revision` | 25 s | 25 s |
-| `cargo build --release` after an edit in `lore` | 8.0 s | 8.4 s |
+| `cargo build`, cold | 271 s | 155 s |
+| The unit suite's build, `cargo test --no-run`, cold | 356 s | 186 s |
+| `cargo build` after an edit in `lore-revision` | 25 s | 25 s |
+| `cargo build` after an edit in `lore` | 8.0 s | 8.4 s |
 | The unit suite's build after an edit in `lore-revision` | 31 s | 29 s |
 | The unit suite's build after an edit in `lore` | 11 s | 8.3 s |
 | The unit suite's run, `cargo unit` once built | 50 s | 67 s |
 
+On `dev`, on the same machine, `python3 scripts/build-both.py` built both from empty target directories in 182 s, the smoke binaries in 98 to 102 s and the unit tests in 181 s, into 22 GiB, 6.4 GiB of it in `target/smoke`. After a comment line added to a source file of `lore-revision`, it took 23 s: the smoke binaries 19 s and the unit tests 23 s.
+
 A full run of the unit suite takes longer through the wrapper, whose builds run CPU-bound code slower, as below. The build time it saves outweighs that, cold above all. While iterating, run only the tests a change touches.
 
-Keep the profile's settings. With 8 code generation units for `lore-revision` and `lore`, cold builds through the wrapper took 122 s and 188 s, and builds after an edit 1.7 to 2.2 times as long (46 s and 52 s after the edit in `lore-revision`). With `CARGO_INCREMENTAL=0`, a cold `cargo build --release` took 122 s but the unit suite's build no less (189 s), and every build after it is cold.
+Keep the profile's settings. With 8 code generation units for `lore-revision` and `lore`, cold builds through the wrapper took 122 s and 188 s, and builds after an edit 1.7 to 2.2 times as long (46 s and 52 s after the edit in `lore-revision`). With `CARGO_INCREMENTAL=0`, a cold `cargo build` took 122 s but the unit suite's build no less (189 s), and every build after it is cold.
 
-The script compiles the wrapper with `rustc` the first time and after each change to its source. It runs cargo in the repository's root, so a command without `-p` builds the whole workspace wherever it starts, with the wrapper named as both `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`, and hands each compile on to the compiler wrapper cargo would otherwise use, such as sccache, which `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` names, in a configuration file or a `--config` option of the command. A command that already has a workspace wrapper, which `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` or `build.rustc-workspace-wrapper` names, ends with an error that names it, since the script's wrapper would replace it. The dependencies compile as in a plain build, and the two share them. Cargo keeps the workspace's crates built through the wrapper apart from those of a plain cargo command, so switching between the two rebuilds neither. A change to the wrapper's source builds them again, and so does a change between an inner wrapper that is sccache and one that isn't, which names the wrapper `sccache` so that the `cc` crate's compiles reach sccache through it. A plain `cargo build --release` and `cargo unit` build without the wrapper.
+The script compiles the wrapper with `rustc` the first time and after each change to its source. It runs cargo in the repository's root, so a command without `-p` builds the whole workspace wherever it starts, with the wrapper named as both `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`, and hands each compile on to the compiler wrapper cargo would otherwise use, such as sccache, which `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` names, in a configuration file or a `--config` option of the command. A command that already has a workspace wrapper, which `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` or `build.rustc-workspace-wrapper` names, ends with an error that names it, since the script's wrapper would replace it. The dependencies compile as in a plain build, and the two share them. Cargo keeps the workspace's crates built through the wrapper apart from those of a plain cargo command, so switching between the two rebuilds neither. A change to the wrapper's source builds them again, and so does a change between an inner wrapper that is sccache and one that isn't, which names the wrapper `sccache` so that the `cc` crate's compiles reach sccache through it. A plain `cargo build` and `cargo unit` build without the wrapper.
 
-A build through the wrapper runs CPU-bound code slower than a plain `release` build: the wrapper's doc comment says why. Measure run time, allocations or memory copies, such as for [async-futures.md §10](async-futures.md#10-measurement-and-tests) and [Instruction counts](#6-instruction-counts), on binaries a plain build built: run those scripts outside the script, with neither `RUSTC_WRAPPER` nor `RUSTC_WORKSPACE_WRAPPER` naming the wrapper, and time binaries that a plain build built into a target directory of its own, as `cargo build --release --target-dir target/plain`. Both builds write `target/release`, and a cdylib such as `liblore`, or an executable on Windows, has the same file in `deps` in both, so a plain build can find a file the wrapper's build wrote fresh and keep it.
+A build through the wrapper runs CPU-bound code slower than a plain build: the wrapper's doc comment says why. Measure run time, allocations or memory copies, such as for [async-futures.md §10](async-futures.md#10-measurement-and-tests) and [Instruction counts](#6-instruction-counts), on binaries a plain build built: run those scripts outside the script, with neither `RUSTC_WRAPPER` nor `RUSTC_WORKSPACE_WRAPPER` naming the wrapper, and time binaries that a plain build built into a target directory of its own, as `cargo build --target-dir target/plain`. Both builds write `target/debug`, and a cdylib such as `liblore`, or an executable on Windows, has the same file in `deps` in both, so a plain build can find a file the wrapper's build wrote fresh and keep it.
 
 Neither agents nor the CI of a change request build the unit suite on `release-lto`, the shipped build's profile: that is the nightly release workflow's alone, and it may take long.
 
@@ -124,8 +128,8 @@ When a change touches the State's implementation, `lore-revision/src/state.rs` a
 
 ```bash
 # The State node operations' deterministic scenarios, and their lint
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore-revision --features state-stress --test state_scenarios
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore --features state-stress --test state_scenarios
+python3 scripts/lore-crate-flags/cargo.py test -p lore-revision --features state-stress --test state_scenarios
+python3 scripts/lore-crate-flags/cargo.py test -p lore --features state-stress --test state_scenarios
 cargo clippy -p lore-revision --features state-stress --all-targets -- -D warnings --no-deps
 cargo clippy -p lore --features state-stress --all-targets -- -D warnings --no-deps
 ```
@@ -157,7 +161,7 @@ The unit tests cover specific interleavings of branch and scope operations (`cre
 When changing branch or scope record writes (`lore-revision/src/branch.rs`, `lore-revision/src/branch/record.rs`, `lore-revision/src/scope.rs`) or the race tests themselves, run and lint this target:
 
 ```bash
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore-revision --features race-orders --test race_orders
+python3 scripts/lore-crate-flags/cargo.py test -p lore-revision --features race-orders --test race_orders
 cargo clippy -p lore-revision --features race-orders --all-targets -- -D warnings --no-deps
 ```
 
@@ -201,7 +205,7 @@ Don't add a file directly to `tests/`. Every such file is another binary to comp
 
 ```bash
 # One test of a crate's standalone binary, or the tests of one of its modules
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore --test standalone service_api::
+python3 scripts/lore-crate-flags/cargo.py test -p lore --test standalone service_api::
 ```
 
 Every process of the binary runs its constructors. A `#[ctor::ctor]` that sets process-wide state for the tests of one module returns at once unless `lore_base::test_util::own_process::runs_test_of(module_path!())` says the process runs one of them. A test that starts the binary again to run another test names it with `own_process::test_in(module_path!(), "<test>")`.
@@ -226,11 +230,11 @@ Each binary compiles again the generic code its tests reach, the futures they aw
 
 ### A crate that holds a smoke binary keeps its tests in a package of their own
 
-Cargo builds a package's binaries along with its integration tests, with the test build's features, into the same `target/release/` as the normal build. So the tests of `lore-client`, which holds `lore`, and of `lore-server`, which holds `loreserver`, are packages of their own in the crate's `tests/` directory: `lore-client-tests` in `lore-client/tests/` and `lore-server-tests` in `lore-server/tests/` ([ADR-00067](../decisions/00067-the-tests-of-a-crate-that-holds-a-smoke-binary-are-a-package-of-their-own.md)). They reach the crate as a library, with its `test-util` feature, so a test build never builds the smoke binaries. The crate sets `autotests = false`, so that cargo doesn't take the directory's binaries for its own. A command that selects the binaries and the tests at once, such as `cargo build --release --all-targets`, still builds the binaries with the tests' features. A crate that comes to hold a binary the smoke tests run moves its tests the same way.
+Cargo builds a package's binaries along with its integration tests, with the test build's features, into the same `target/debug/` as the normal build. So the tests of `lore-client`, which holds `lore`, and of `lore-server`, which holds `loreserver`, are packages of their own in the crate's `tests/` directory: `lore-client-tests` in `lore-client/tests/` and `lore-server-tests` in `lore-server/tests/` ([ADR-00067](../decisions/00067-the-tests-of-a-crate-that-holds-a-smoke-binary-are-a-package-of-their-own.md)). They reach the crate as a library, with its `test-util` feature, so a test build never builds the smoke binaries. The crate sets `autotests = false`, so that cargo doesn't take the directory's binaries for its own. A command that selects the binaries and the tests at once, such as `cargo build --all-targets`, still builds the binaries with the tests' features. A crate that comes to hold a binary the smoke tests run moves its tests the same way.
 
-Name the test package to run these tests: `python3 scripts/lore-crate-flags/cargo.py test --release -p lore-client-tests`, or `python3 scripts/lore-crate-flags/cargo.py test --release -p lore-server-tests --test unit <name>` for one test. `cargo test -p lore-client` and `cargo test -p lore-server` run none of them. Each test package forwards `oodle` to its crate: `cargo test --release -p lore-server-tests --features oodle` runs the server's tests with Oodle, the tests of the Oodle ingress among them, and `cargo test --release -p lore-client-tests --features oodle` tests the client built with Oodle. A test that needs a feature of its crate is declared through a macro the crate exports with `test-util`, which expands as the crate was built, not under a `cfg` of the test package: the tests of the Oodle ingress are declared in `lore_server::cfg_oodle!`, so they compile whenever the server they link has Oodle, whichever package turned it on, `--features lore-server/oodle` included. A `cfg` of the test package would drop them without failing. A test's working directory and `CARGO_MANIFEST_DIR` are its package's, one level below its crate's.
+Name the test package to run these tests: `python3 scripts/lore-crate-flags/cargo.py test -p lore-client-tests`, or `python3 scripts/lore-crate-flags/cargo.py test -p lore-server-tests --test unit <name>` for one test. `cargo test -p lore-client` and `cargo test -p lore-server` run none of them. Each test package forwards `oodle` to its crate: `cargo test -p lore-server-tests --features oodle` runs the server's tests with Oodle, the tests of the Oodle ingress among them, and `cargo test -p lore-client-tests --features oodle` tests the client built with Oodle. A test that needs a feature of its crate is declared through a macro the crate exports with `test-util`, which expands as the crate was built, not under a `cfg` of the test package: the tests of the Oodle ingress are declared in `lore_server::cfg_oodle!`, so they compile whenever the server they link has Oodle, whichever package turned it on, `--features lore-server/oodle` included. A `cfg` of the test package would drop them without failing. A test's working directory and `CARGO_MANIFEST_DIR` are its package's, one level below its crate's.
 
-`lore-server` has no dev-dependencies, so that building an example of it, such as the `uds-bench` the container tests run, builds it without `test-util`. An example that needs a test hook turns it on through a feature of its own that it requires: `lore-server`'s `quic-peer-bench` takes its certificates from `test-util`, and builds with `python3 scripts/lore-crate-flags/cargo.py build --release -p lore-server --features quic-peer-bench --example quic-peer-bench`. `lore-server-tests` turns that feature on, so that a test or clippy run of the workspace still builds the example.
+`lore-server` has no dev-dependencies, so that building an example of it, such as the `uds-bench` the container tests run, builds it without `test-util`. An example that needs a test hook turns it on through a feature of its own that it requires: `lore-server`'s `quic-peer-bench` takes its certificates from `test-util`, and builds with `python3 scripts/lore-crate-flags/cargo.py build -p lore-server --features quic-peer-bench --example quic-peer-bench`. `lore-server-tests` turns that feature on, so that a test or clippy run of the workspace still builds the example.
 
 `lore-server-tests` splits `tests/unit/` into two binaries that compile in parallel: `unit_grpc` (`unit/main_grpc.rs`) holds the tests of `grpc`, and `unit` (`unit/main.rs`) those of every other module. A fixture that the other binary's tests also use goes in a `fixture` child module of the module that holds it, which re-exports it, and the other binary's root declares it alone. A helper module that both binaries declare allows dead code, since each binary uses only some of its items: it starts with `#![allow(dead_code)]`, or `main_grpc.rs` declares it under `#[allow(dead_code, unused_imports)]`. Run a test of `grpc` from `--test unit_grpc`. The `#[ctor::ctor]` both binaries run is in `server_policies.rs`, which both roots declare.
 
@@ -319,11 +323,11 @@ A crate may stop or fail its own code at a test point, so that its race tests ru
 
 ### One feature set for every command
 
-Cargo picks features per command, over the packages the command selects, and a dependency built with other features gives every crate above it another identity hash (`-C metadata`): the next command compiles them all again. So each crate's `Cargo.toml` ends with a generated dev-dependency section that turns on, for every dependency of its own test build, the features the workspace's `cargo test --release` turns on, the workspace crates' `test-util` among them. `lore-client` and `lore-server` get none, since they keep no dev-dependencies (see *A crate that holds a smoke binary keeps its tests in a package of their own*); `lore-client-tests` and `lore-server-tests` get it. `cargo test --release -p <crate>` then reuses what the full suite built, and the other way round. The section changes no normal build: dev-dependencies reach only builds that include them. The generator leaves off each feature that a crate's tests need off, which `TESTS_KEPT_OFF` in `scripts/workspace-hack/generate.py` lists, with the reason for each. The generator reads each crate's test build without features, so no generated section aligns the suite of `lore-integration-tests`, which is behind `integration_tests`: `cargo test --release -p lore-integration-tests --features integration_tests` compiles its dependencies separately from the full suite's build.
+Cargo picks features per command, over the packages the command selects, and a dependency built with other features gives every crate above it another identity hash (`-C metadata`): the next command compiles them all again. So each crate's `Cargo.toml` ends with a generated dev-dependency section that turns on, for every dependency of its own test build, the features the workspace's `cargo test` turns on, the workspace crates' `test-util` among them. `lore-client` and `lore-server` get none, since they keep no dev-dependencies (see *A crate that holds a smoke binary keeps its tests in a package of their own*); `lore-client-tests` and `lore-server-tests` get it. `cargo test -p <crate>` then reuses what the full suite built, and the other way round. The section changes no normal build: dev-dependencies reach only builds that include them. The generator leaves off each feature that a crate's tests need off, which `TESTS_KEPT_OFF` in `scripts/workspace-hack/generate.py` lists, with the reason for each. The generator reads each crate's test build without features, so no generated section aligns the suite of `lore-integration-tests`, which is behind `integration_tests`: `cargo test -p lore-integration-tests --features integration_tests` compiles its dependencies separately from the full suite's build.
 
-`lore-workspace-hack` does the same for the dependencies compiled for the host (build scripts, procedural macros and what they use), which a dev-dependency can't reach: its build-dependencies list each of them with the union of the features the commands turn on. `lore-client` and `lore-server` depend on it, and every other crate's generated section names it, so the smoke binaries, `cargo build --release` and every test build compile the host dependencies with one feature set. A host library's features change what a build script or procedural macro can call, not the code it emits. A procedural macro's own features can change the code it emits, so the generator aligns them only where `PROC_MACRO_ALLOWED` names the feature and why the emitted code behaves the same. The crate's dependencies also turn on, in the smoke binaries' build, a target feature that `cargo build --release` turns on and that changes no code, as `TARGET_ALLOWED` says for each. A feature the generator leaves alone, it lists. [ADR-00068](../decisions/00068-one-feature-set-per-dependency-through-a-workspace-hack-crate.md) records the decision and its cost.
+`lore-workspace-hack` does the same for the dependencies compiled for the host (build scripts, procedural macros and what they use), which a dev-dependency can't reach: its build-dependencies list each of them with the union of the features the commands turn on. `lore-client` and `lore-server` depend on it, and every other crate's generated section names it, so the smoke binaries, `cargo build` and every test build compile the host dependencies with one feature set. A host library's features change what a build script or procedural macro can call, not the code it emits. A procedural macro's own features can change the code it emits, so the generator aligns them only where `PROC_MACRO_ALLOWED` names the feature and why the emitted code behaves the same. The crate's dependencies also turn on, in the smoke binaries' build, a target feature that `cargo build` turns on and that changes no code, as `TARGET_ALLOWED` says for each. A feature the generator leaves alone, it lists. [ADR-00068](../decisions/00068-one-feature-set-per-dependency-through-a-workspace-hack-crate.md) records the decision and its cost.
 
-So `cargo build --release` builds the same `lore` and `loreserver` as the smoke binaries' command, where both run through the compiler wrapper's script, as [The fastest `release` builds](#the-fastest-release-builds) describes, or both without it. Where no test build shares the target directory, as on a CI runner that builds only the binaries, a plain `cargo build --release` followed by the smoke suite with its default binary options runs the smoke tests against those binaries.
+So `cargo build` builds the same `lore` and `loreserver` as the smoke binaries' command, where both run through the compiler wrapper's script, as [The fastest `dev` builds](#the-fastest-dev-builds) describes, or both without it. Where no test build shares the target directory, a plain `cargo build` followed by the smoke suite with its default binary options runs the smoke tests against those binaries.
 
 A generated section isn't a declaration: it holds for x86-64 Linux only and changes when the generator runs again. A test names every crate it uses in its crate's `[dev-dependencies]`, even one the generated section lists.
 
@@ -571,14 +575,14 @@ uv run pytest scripts/test/ -n auto
 uv run pytest scripts/test/ --disable-local-server --lore-remote-url=lore://host:port
 ```
 
-A command that names no binary runs `lore` and `loreserver` from `release` in the target directory, which a plain `cargo build --release` writes. Pass `--lore-client-binary=smoke --lore-server-binary=smoke` to run the smoke binaries that [Build profile](#build-profile) describes.
+A command that names no binary runs `lore` and `loreserver` from `debug` in the target directory, which a plain `cargo build` writes. Pass `--lore-client-binary=smoke --lore-server-binary=smoke` to run the smoke binaries that [Build profile](#build-profile) describes.
 
 ### Command-line options
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--lore-client-binary` | `release` | Path, or `release`, `debug` or `smoke`: `release`, `debug` or `smoke/release` in the target directory, `target` by default |
-| `--lore-server-binary` | `release` | Path, or `release`, `debug` or `smoke`: `release`, `debug` or `smoke/release` in the target directory, `target` by default |
+| `--lore-client-binary` | `debug` | Path, or `debug`, `release` or `smoke`: `debug`, `release` or `smoke/debug` in the target directory, `target` by default |
+| `--lore-server-binary` | `debug` | Path, or `debug`, `release` or `smoke`: `debug`, `release` or `smoke/debug` in the target directory, `target` by default |
 | `--lore-remote-url` | `lore://127.0.0.1:41338` | Server address |
 | `--disable-local-server` | `false` | Use external server |
 | `--disable-auto-server` | `false` | Don't auto start the server |
@@ -624,7 +628,7 @@ The filter `needs_fuse::` then selects every test that mounts, so CI runs them
 alone in a container that has `/dev/fuse`:
 
 ```bash
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore-fuse -p lore-revision -- needs_fuse::
+python3 scripts/lore-crate-flags/cargo.py test -p lore-fuse -p lore-revision -- needs_fuse::
 ```
 
 The FUSE tests of `lore-integration-tests` also need its `integration_tests`
@@ -659,10 +663,9 @@ by default and at least 2. One more container mounts a socket without the
 variable.
 
 ```bash
-python3 scripts/lore-crate-flags/cargo.py build --release -p lore-client -p lore-server --bin lore --bin loreserver
-python3 scripts/lore-crate-flags/cargo.py build --release -p lore-server --features uds-bench --example uds-bench
-LORE_UDS_CONTAINER_IMAGE=ubuntu:26.04 uv run pytest scripts/test/test_uds_containers.py \
-    --lore-client-binary=release --lore-server-binary=release
+python3 scripts/lore-crate-flags/cargo.py build -p lore-client -p lore-server --bin lore --bin loreserver
+python3 scripts/lore-crate-flags/cargo.py build -p lore-server --features uds-bench --example uds-bench
+LORE_UDS_CONTAINER_IMAGE=ubuntu:26.04 uv run pytest scripts/test/test_uds_containers.py
 ```
 
 The tests carry the `slow` marker and share one rig of servers and containers,
@@ -699,7 +702,7 @@ which the run then uses in place of starting one:
 service_dir=$(mktemp -d)
 LORE_SERVICE_SOCKET=lore_service-smoke LORE_GLOBAL_PATH=$service_dir \
     LORE_AUTH_PATH=$service_dir LORE_AUTH_STORE=fallback LORE_LOG_FILE=0 \
-    target/release/lore service run &
+    target/debug/lore service run &
 LORE_TEST_SERVICE_SOCKET=lore_service-smoke uv run pytest scripts/test/ -m smoke -n 4
 ```
 
@@ -805,4 +808,4 @@ Wall-clock benchmarks on a shared machine vary by more than the regressions wort
 9. **Use `offline=True`** for operations that don't need the server.
 10. **Feature-gate integration tests** that require external dependencies.
 11. **Put Rust unit tests in `tests/unit/`**, with `[lib] test = false`. Put a test in `tests/standalone/`, starting with `lore_base::own_process!()`, only when it needs its own process, and reach private items only through the `test-util` feature, usually with `#[lore_macro::test_pub]`.
-12. **Build and run tests on a release build**, one test or a full suite, unit and smoke alike (see [Build profile](#build-profile)).
+12. **Build and run tests on the `dev` profile**, one test or a full suite, unit and smoke alike (see [Build profile](#build-profile)).

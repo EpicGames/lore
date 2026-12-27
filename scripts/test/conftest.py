@@ -63,18 +63,20 @@ def pytest_addoption(parser):
     parser.addoption(
         "--lore-client-binary",
         action="store",
-        default="release",
-        help="Which lore client binary to use: release or debug (the binary in that directory "
-        "of the target directory cargo reports, target/ by default), smoke (the binary in "
-        "smoke/release there, where scripts/build-both.py builds it), or a path.",
+        default="debug",
+        help="Which lore client binary to use: debug or release (the binary in that directory "
+        "of the target directory cargo reports, target/ by default, where cargo build and "
+        "cargo build --release write it), smoke (the binary in smoke/debug there, where "
+        "scripts/build-both.py builds it), or a path.",
     )
     parser.addoption(
         "--lore-server-binary",
         action="store",
-        default="release",
-        help="Which lore server binary to use: release or debug (the binary in that directory "
-        "of the target directory cargo reports, target/ by default), smoke (the binary in "
-        "smoke/release there, where scripts/build-both.py builds it), or a path.",
+        default="debug",
+        help="Which lore server binary to use: debug or release (the binary in that directory "
+        "of the target directory cargo reports, target/ by default, where cargo build and "
+        "cargo build --release write it), smoke (the binary in smoke/debug there, where "
+        "scripts/build-both.py builds it), or a path.",
     )
     parser.addoption(
         "--test-base-directory",
@@ -735,13 +737,14 @@ def lore_executable_path(request):
 
 def _build_dir(choice: str) -> Path | None:
     """The directory that `choice`, a value of `--lore-client-binary` or `--lore-server-binary`,
-    names in the target directory (`_cargo_target_dir`): `release` and `debug` name that
-    profile's directory, and `smoke` names `smoke/release`, where `scripts/build-both.py` builds
-    the smoke binaries. None for any other value, which is a path."""
-    if choice in ("release", "debug"):
+    names in the target directory (`_cargo_target_dir`): `debug` and `release` name that
+    directory, where the `dev` and `release` profiles build, and `smoke` names `smoke/debug`,
+    where `scripts/build-both.py` builds the smoke binaries. None for any other value, which is a
+    path."""
+    if choice in ("debug", "release"):
         return _cargo_target_dir() / choice
     if choice == "smoke":
-        return _cargo_target_dir() / "smoke" / "release"
+        return _cargo_target_dir() / "smoke" / "debug"
     return None
 
 
@@ -786,7 +789,7 @@ def _lore_executable_path(config) -> str:
     if not os.path.exists(executable_path):
         pytest.exit(
             f"Lore executable at the given path: {executable_path} does not exist."
-            "If you're not intending to test against locally built release binaries, "
+            "If you're not intending to test against locally built binaries, "
             "set either LORE_EXECUTABLE_PATH to your Lore executable path,"
             " or pass the path via --lore-client-binary when invoking tests."
         )
@@ -809,7 +812,7 @@ def lore_server_executable_path(request):
         if not os.path.exists(executable_path):
             pytest.exit(
                 f"Lore server executable at the given path: {executable_path} does not exist."
-                "If you're not intending to test against locally built release binaries, "
+                "If you're not intending to test against locally built binaries, "
                 "set either LORE_SERVER_EXECUTABLE_PATH to your Lore executable path,"
                 " or pass the path via --lore-server-binary when invoking tests."
             )
@@ -817,23 +820,28 @@ def lore_server_executable_path(request):
     return executable_path
 
 
+def _library_path(config) -> str:
+    """The path of `liblore` the C API tests load: the one `LORE_LIBRARY_PATH`
+    names, else the one beside the client binary the run uses
+    (`_lore_executable_path`), which is where a build of the client and of
+    `lore-capi` puts both."""
+    from lore_ffi import library_filename
+
+    library_path = os.getenv("LORE_LIBRARY_PATH") or str(
+        Path(_lore_executable_path(config)).parent / library_filename()
+    )
+    return str(Path(library_path).resolve())
+
+
 @pytest.fixture(scope="session")
 def lore_library_path(request):
     """
     Locates the public Lore C API library (`liblore`) for tests that need to
-    observe API-level behavior the CLI does not surface. Skips if the library
-    was not built alongside the client binary. Returns the path rather than a
-    loaded library: tests drive it out of process via `auth_user_info_capi`.
+    observe API-level behavior the CLI does not surface (`_library_path`). Skips
+    if there is none. Returns the path rather than a loaded library: tests drive
+    it out of process via `auth_user_info_capi`.
     """
-    from lore_ffi import library_filename
-
-    library_path = os.getenv("LORE_LIBRARY_PATH")
-    if not library_path:
-        build_dir = _build_dir(request.config.getoption("--lore-client-binary"))
-        library_path = str(
-            (build_dir or _cargo_target_dir() / "release") / library_filename()
-        )
-    library_path = str(Path(library_path).resolve())
+    library_path = _library_path(request.config)
     if not os.path.exists(library_path):
         pytest.skip(
             f"Lore library not found at {library_path}; "

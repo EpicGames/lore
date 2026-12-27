@@ -19,7 +19,6 @@ use lore_test_launcher::args::split_at_separator;
 use lore_test_launcher::args::targets;
 use lore_test_launcher::args::test_threads;
 use lore_test_launcher::args::with_test_threads;
-use lore_test_launcher::args::without_conflicting_release;
 
 fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
@@ -321,38 +320,6 @@ fn only_a_run_without_selecting_options_runs_every_test() {
 }
 
 #[test]
-fn a_repeated_release_and_one_beside_a_profile_are_dropped_from_cargo_arguments_only() {
-    assert_eq!(
-        without_conflicting_release(&os(&[
-            "--release",
-            "-p",
-            "x",
-            "--release",
-            "-r",
-            "--",
-            "-r"
-        ])),
-        os(&["--release", "-p", "x", "--", "-r"])
-    );
-    assert_eq!(
-        without_conflicting_release(&os(&["--release", "name"])),
-        os(&["--release", "name"])
-    );
-    assert_eq!(
-        without_conflicting_release(&os(&["--release", "--"])),
-        os(&["--release", "--"])
-    );
-    assert_eq!(
-        without_conflicting_release(&os(&["--release", "--profile", "release-lto", "--", "-r"])),
-        os(&["--profile", "release-lto", "--", "-r"])
-    );
-    assert_eq!(
-        without_conflicting_release(&os(&["-r", "--profile=custom", "--release"])),
-        os(&["--profile=custom"])
-    );
-}
-
-#[test]
 fn the_variables_cargo_run_sets_for_the_launcher_are_recognized_and_no_others() {
     use lore_test_launcher::args::is_cargo_run_variable;
     for name in [
@@ -397,6 +364,7 @@ fn rerun_options_drop_the_filter_and_the_selection_and_keep_the_rest() {
             &os(&["--nocapture", "--ignored"]),
         ),
         [
+            "--release",
             "--features",
             "state-stress",
             "--target-dir=/tmp/t",
@@ -406,7 +374,15 @@ fn rerun_options_drop_the_filter_and_the_selection_and_keep_the_rest() {
             "--ignored"
         ]
     );
-    assert!(rerun_options(&os(&["--release", "name"]), &os(&["--exact"])).is_empty());
+    assert_eq!(
+        rerun_options(&os(&["-r", "name"]), &os(&["--exact"])),
+        ["-r"]
+    );
+    assert_eq!(
+        rerun_options(&os(&["--profile", "custom", "name"]), &os(&["--exact"])),
+        ["--profile", "custom"]
+    );
+    assert!(rerun_options(&os(&["-p", "x", "name"]), &os(&["--exact"])).is_empty());
 }
 
 /// Libtest takes every argument after its own `--` for a test name filter, so the launcher's

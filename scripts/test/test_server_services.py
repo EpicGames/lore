@@ -135,8 +135,8 @@ def require_thin_services(thin_target: str) -> None:
         pytest.fail(
             f"the server at {thin_target} registered StorageService, so it did "
             "not honour server.grpc_public_services.storage_service.enabled. Its "
-            "binary most likely predates the flag. Rebuild it, or pass "
-            "--lore-server-binary debug (the default is release).",
+            "binary most likely predates the flag. Rebuild it, or pass a newer "
+            "binary with --lore-server-binary.",
             pytrace=False,
         )
 

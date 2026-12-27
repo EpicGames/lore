@@ -196,13 +196,12 @@ fn cargo_command(cargo: &OsString) -> Command {
 fn launch(forwarded: &[OsString]) -> Result<ExitCode, String> {
     let started = Instant::now();
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let forwarded = args::without_conflicting_release(forwarded);
-    let (cargo_args, libtest_args) = args::split_at_separator(&forwarded);
+    let (cargo_args, libtest_args) = args::split_at_separator(forwarded);
     let triples = target_triples(cargo_args)?;
     if args::passes_through(cargo_args, libtest_args) || builds_for_another_target(&triples)? {
         let status = cargo_command(&cargo)
             .arg("test")
-            .args(&forwarded)
+            .args(forwarded)
             .status()
             .map_err(|err| format!("cannot run cargo: {err}"))?;
         return Ok(exit_code(status));
@@ -220,7 +219,7 @@ fn launch(forwarded: &[OsString]) -> Result<ExitCode, String> {
     if !args::has_flag(cargo_args, "--no-fail-fast") {
         test_command.arg("--no-fail-fast");
     }
-    test_command.args(&forwarded);
+    test_command.args(forwarded);
     let spool = create_spool()?;
     let result = Launcher::new(config, spool.clone(), files_dir, started).run(test_command);
     let _ = fs::remove_dir_all(&spool);

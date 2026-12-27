@@ -572,13 +572,13 @@ fn a_run_for_a_named_target_keeps_its_files_in_the_targets_directory() {
     assert_eq!(find_files_dir(&target), None, "{}", ran.output);
 }
 
-/// A run with a profile of its own builds with that profile, though `cargo unit` passes
-/// `--release` before it, and keeps its files in the profile's directory.
+/// A run with a profile of its own builds with that profile, and keeps its files in the profile's
+/// directory.
 #[test]
 fn a_run_with_a_profile_builds_with_it_and_keeps_its_files_in_its_directory() {
     let (package, target) = package_of(LIBRARY, &[("tests/passing.rs", PASSING)]);
     let ran = launch(
-        &["--release", "--profile", "custom", "--test", "passing"],
+        &["--profile", "custom", "--test", "passing"],
         &package,
         &target,
         "processes",

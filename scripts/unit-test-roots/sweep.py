@@ -5,11 +5,11 @@
 
     sweep.py <crate dir> <table.json>... [--jobs 44,12] [--edit <file in tests/unit/>]
 
-Run it in a target directory where the workspace's tests are built (`cargo test --release
---no-run`). For each table, a table of `generate.py` with the binary count to measure, it writes the
+Run it in a target directory where the workspace's tests are built (`cargo test --no-run`). For
+each table, a table of `generate.py` with the binary count to measure, it writes the
 crate's roots from the table and, for each job count of `--jobs`, removes the artifacts of the
 crate's unit test binaries (`unit` and `unit_*`: their fingerprints, executables and incremental
-directories) and times `cargo test --release --no-run`, which then compiles those binaries and
+directories) and times `cargo test --no-run`, which then compiles those binaries and
 nothing else. With `--edit`, it then appends a comment line to that file and times the rebuild at
 the same job count, which compiles the binary that holds it, and takes the line out again. Last,
 it writes the roots from the crate's own table again and builds them.
@@ -120,26 +120,26 @@ def unit_test_binary(fingerprint: Path) -> str | None:
     return None
 
 
-def remove_unit_test_binaries(release: Path, package: str) -> list[str]:
+def remove_unit_test_binaries(profile_dir: Path, package: str) -> list[str]:
     """Removes the fingerprints, executables and incremental directories of `package`'s unit test
     binaries, so that the next build compiles them from nothing, and answers their names. It reads
     both of cargo's layouts of a build directory: `build/<package>/<hash>/` for each unit, and
     `.fingerprint/` beside `deps/`. Every incremental directory of a crate named `unit` goes too:
     another package's `unit` binary keeps its fingerprint, so it isn't compiled again."""
     removed = []
-    for unit in (release / "build" / package).glob("*"):
+    for unit in (profile_dir / "build" / package).glob("*"):
         if (unit / "fingerprint").is_dir() and (name := unit_test_binary(unit / "fingerprint")):
             shutil.rmtree(unit)
             removed.append(name)
-    for fingerprint in (release / ".fingerprint").glob(f"{package}-*"):
+    for fingerprint in (profile_dir / ".fingerprint").glob(f"{package}-*"):
         stem, hash_ = fingerprint.name.rsplit("-", 1)
         if stem != package or not (name := unit_test_binary(fingerprint)):
             continue
         shutil.rmtree(fingerprint)
-        for executable in (release / "deps").glob(f"{name}-{hash_}*"):
+        for executable in (profile_dir / "deps").glob(f"{name}-{hash_}*"):
             executable.unlink()
         removed.append(name)
-    for incremental in (release / "incremental").glob("unit*-*"):
+    for incremental in (profile_dir / "incremental").glob("unit*-*"):
         if incremental.name.rsplit("-", 1)[0] in set(removed) | {"unit"}:
             shutil.rmtree(incremental, ignore_errors=True)
     return sorted(set(removed))
@@ -160,7 +160,7 @@ def main() -> int:
     parser.add_argument("--edit", type=Path, help="a file in the crate's tests/unit/ to time the rebuild after an edit of")
     args = parser.parse_args()
     crate = args.crate.resolve()
-    release = build_dir(crate) / "release"
+    profile_dir = build_dir(crate) / "debug"
     edit = args.edit.resolve() if args.edit else None
     results = []
     try:
@@ -168,11 +168,11 @@ def main() -> int:
             binaries = len(json.loads(table.read_text(encoding="utf-8"))["binaries"])
             write_roots(crate, table)
             for jobs in [int(jobs) for jobs in args.jobs.split(",")]:
-                removed = remove_unit_test_binaries(release, crate.name)
+                removed = remove_unit_test_binaries(profile_dir, crate.name)
                 if not removed:
-                    sys.exit(f"no unit test binary of {crate.name} found in {release} to remove")
+                    sys.exit(f"no unit test binary of {crate.name} found in {profile_dir} to remove")
                 env = dict(os.environ, CARGO_BUILD_JOBS=str(jobs))
-                cold = timed(["cargo", "test", "--release", "--no-run"], crate, env)
+                cold = timed(["cargo", "test", "--no-run"], crate, env)
                 results.append({"binaries": binaries, "jobs": jobs, "step": "cold", "removed": removed, **cold})
                 print(json.dumps(results[-1]), flush=True)
                 if edit is not None:
@@ -180,14 +180,14 @@ def main() -> int:
                     try:
                         with edit.open("a", encoding="utf-8", newline="\n") as file:
                             file.write("// An edit that sweep.py takes out again.\n")
-                        rebuild = timed(["cargo", "test", "--release", "--no-run"], crate, env)
+                        rebuild = timed(["cargo", "test", "--no-run"], crate, env)
                     finally:
                         edit.write_bytes(original)
                     results.append({"binaries": binaries, "jobs": jobs, "step": "edit", "file": str(edit), **rebuild})
                     print(json.dumps(results[-1]), flush=True)
     finally:
         write_roots(crate, None)
-        subprocess.run(["cargo", "test", "--release", "--no-run"], cwd=crate, check=False,
+        subprocess.run(["cargo", "test", "--no-run"], cwd=crate, check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(f"\n{'binaries':>8} {'step':>6} {'jobs':>4} {'wall s':>8} {'CPU s':>8} {'peak GiB':>8}")
     for result in results:

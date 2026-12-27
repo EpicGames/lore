@@ -281,7 +281,7 @@ def test_config_options_after_the_subcommand_replace_those_before_it(
     )
     assert (
         script.inner_wrapper(
-            {}, wrappers, ["--config", option, "-C", "elsewhere", "build", "--release"]
+            {}, wrappers, ["--config", option, "-C", "elsewhere", "build"]
         )
         == "sccache"
     )
@@ -655,11 +655,11 @@ def test_the_script_runs_the_cargo_command_in_the_root_through_the_wrapper(
     monkeypatch.delenv("CARGO_BUILD_RUSTC_WRAPPER", raising=False)
     monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
     status = subprocess.run(
-        [sys.executable, str(SCRIPT), "build", "--release"], check=False, cwd=directory
+        [sys.executable, str(SCRIPT), "build", "-p", "lore-io"], check=False, cwd=directory
     ).returncode
     assert status == 7
     ran = json.loads(record.read_text())
-    assert ran["arguments"] == ["build", "--release"]
+    assert ran["arguments"] == ["build", "-p", "lore-io"]
     assert Path(ran["directory"]) == conftest.REPOSITORY_ROOT
     wrapper = Path(ran["environment"]["RUSTC_WRAPPER"])
     assert ran["environment"]["RUSTC_WORKSPACE_WRAPPER"] == str(wrapper)
@@ -737,7 +737,7 @@ def test_the_toolchain_and_target_directory_of_the_command_set_up_the_wrapper(
     monkeypatch.delenv("CARGO_BUILD_RUSTC_WRAPPER", raising=False)
     monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
     chosen = directory / "chosen-target"
-    command = ["+stable", "build", "--release", "--target-dir", str(chosen)]
+    command = ["+stable", "build", "-p", "lore-io", "--target-dir", str(chosen)]
     status = subprocess.run(
         [sys.executable, str(SCRIPT), *command], check=False, cwd=directory
     ).returncode

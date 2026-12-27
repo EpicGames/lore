@@ -3,12 +3,12 @@
 //! Runs the test binaries of `cargo test` in parallel, within one budget of test threads.
 //!
 //! `cargo unit [cargo test options] [TESTNAME] [-- libtest options]`, an alias in
-//! `.cargo/config.toml`, runs the launcher with `--release` and those arguments, and the
-//! launcher passes them all to `cargo test` unchanged, but for a second `--release` or `-r`, and
-//! for `--release` and `-r` beside a `--profile`, which cargo refuses. It reads only `--target`,
-//! `--no-fail-fast`, `--release`, `--profile`, the options that decide which workspace and target
-//! directory cargo uses, the `--test-threads` of libtest's options, the options that select which
-//! tests run, and the options it leaves to plain `cargo test`.
+//! `.cargo/config.toml`, runs the launcher with those arguments, and the launcher passes them all
+//! to `cargo test` unchanged, so the tests build on the `dev` profile unless they name another,
+//! such as `cargo unit --release`. It reads only `--target`, `--no-fail-fast`, `--release`,
+//! `--profile`, the options that decide which workspace and target directory cargo uses, the
+//! `--test-threads` of libtest's options, the options that select which tests run, and the options
+//! it leaves to plain `cargo test`.
 //!
 //! Cargo's `--locked`, `--frozen` and `--offline` after `unit` reach the `cargo test` the launcher
 //! runs, but not the `cargo run` with which `cargo unit` first builds the launcher, and that build
@@ -63,7 +63,7 @@
 //! So does a build for another target than the host's, with `--target` or `CARGO_BUILD_TARGET`,
 //! whose test binaries may need the runner configured for that target. `CARGO_BUILD_TARGET` also
 //! applies to the `cargo run` with which `cargo unit` starts the launcher, which then cannot run on
-//! the host where it names another target: run `cargo test --release` for such a build. So does
+//! the host where it names another target: run `cargo test` for such a build. So does
 //! `build.target` in a configuration file, which the launcher doesn't read: where the launcher runs
 //! for such a target, cargo runs the test binaries without it, and the run fails as one whose test
 //! binaries the launcher did not record. A runner configured for the host's target is not used.
@@ -88,14 +88,14 @@
 //!
 //! In `<target dir>/<profile>/test-launcher/`, with the target directory `cargo metadata` reports,
 //! `<triple>/` before the profile where `--target` or `CARGO_BUILD_TARGET` names one, and the
-//! profile's directory, such as `release` for `--release`: `out/`, the output the
-//! launcher captured of each binary of the last run as `<package>__<target>.out`; `durations.tsv`,
-//! the wall time of each binary, which orders the next run; `work.tsv`, its wall time times its
-//! threads, which shares out the next run's budget; `report.tsv`, each binary's threads, wall
-//! time, exit status and counts; `lock`, which a run holds from its first record until it has
-//! written these files, so a second run in the same target directory waits for it. A binary run
-//! with a name filter, `--skip`, `--exact`, `--ignored` or `--include-ignored` keeps the times of
-//! its last run without them in `durations.tsv` and `work.tsv`.
+//! profile's directory, such as `debug` for `dev` and `release` for `--release`: `out/`, the
+//! output the launcher captured of each binary of the last run as `<package>__<target>.out`;
+//! `durations.tsv`, the wall time of each binary, which orders the next run; `work.tsv`, its wall
+//! time times its threads, which shares out the next run's budget; `report.tsv`, each binary's
+//! threads, wall time, exit status and counts; `lock`, which a run holds from its first record
+//! until it has written these files, so a second run in the same target directory waits for it.
+//! A binary run with a name filter, `--skip`, `--exact`, `--ignored` or `--include-ignored` keeps
+//! the times of its last run without them in `durations.tsv` and `work.tsv`.
 //! The records of a run, the list of the test binaries cargo built and the standard error of each
 //! binary's listing go to a directory of its own in the system's temporary directory, which the
 //! launcher removes at the end.

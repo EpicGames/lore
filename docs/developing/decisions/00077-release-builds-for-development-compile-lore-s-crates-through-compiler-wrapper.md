@@ -1,9 +1,10 @@
 ---
 status: accepted
 date: 2026-12-25
+amended: 2026-12-27
 ---
 
-# ADR-00077: Release builds for development compile Lore's crates through a compiler wrapper
+# ADR-00077: Dev builds for development compile Lore's crates through a compiler wrapper
 
 ## Context and Problem Statement
 
@@ -50,7 +51,7 @@ follow give the script's commands. Local builds keep the profile's settings: 8 c
 units for `lore-revision` and `lore` made incremental rebuilds slower.
 
 The options stay listed in the wrapper's doc comment alone. A change to them is measured again as
-below, and the measurements in [testing](../code-standards/testing.md#the-fastest-release-builds)
+below, and the measurements in [testing](../code-standards/testing.md#the-fastest-dev-builds)
 change with it.
 
 ### Consequences
@@ -66,6 +67,13 @@ change with it.
   need, run from the repository's root.
 - Neutral, because the unstable options rest on `RUSTC_BOOTSTRAP`, which the wrapper sets to each
   Lore crate's name alone.
+- Amended 2026-12-27: development builds and test runs, `cargo unit`, `scripts/build-both.py` and
+  the smoke suite's default binaries among them, use the `dev` profile, whose settings `release`
+  shares, so the decision and its measurements below apply to `dev` builds, and the `release`
+  commands of ADR-00067, ADR-00068 and ADR-00069 run on `dev`. A `release` build stays a valid
+  explicit choice and builds through the wrapper the same way. `cargo check`, `cargo clippy` and an
+  editor's rust-analyzer build in the same `debug` directory and wait for a build there, and a
+  build waits for them, unless they are given a target directory of their own.
 
 ## Pros and Cons of the Options
 

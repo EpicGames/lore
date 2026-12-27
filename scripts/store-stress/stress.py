@@ -1411,7 +1411,7 @@ def shared_round(campaign, store, run_dir):
 def build(args):
     shim = Path(args.shim)
     subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(shim), str(HERE / "crashpoint.c"), "-ldl"], check=True)
-    subprocess.run(["cargo", "build", "--release", "--example", "store_stress", "-p", "lore-storage", "--features", "store-stress"], cwd=REPO, check=True)
+    subprocess.run(["cargo", "build", "--example", "store_stress", "-p", "lore-storage", "--features", "store-stress"], cwd=REPO, check=True)
     env = dict(os.environ, CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS="false", CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS="false")
     subprocess.run(["cargo", "build", "--release", "--example", "store_stress", "-p", "lore-storage", "--features", "store-stress",
                     "--target-dir", str(REPO / "target" / "stress-production")], cwd=REPO, check=True, env=env)
@@ -1440,7 +1440,7 @@ def main():
     parser.add_argument("--binary", default=str(REPO / "target" / "stress-production" / "release" / "examples" / "store_stress"),
                         help="harness for workloads: by default the production build, without debug assertions or overflow checks")
     parser.add_argument("--binary-na", default=None, help="production build for scenarios, when --binary has assertions")
-    parser.add_argument("--assertions-binary", default=str(REPO / "target" / "release" / "examples" / "store_stress"))
+    parser.add_argument("--assertions-binary", default=str(REPO / "target" / "debug" / "examples" / "store_stress"))
     parser.add_argument("--shim", default=str(REPO / "target" / "store-stress" / "crashpoint.so"))
     parser.add_argument("--image", default="ubuntu:26.04", help="container image for disk-full, with the host's libc")
     parser.add_argument("--seed", type=int, default=int(time.time()))

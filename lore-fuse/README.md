@@ -31,9 +31,9 @@ the service's. Other paths are from the repository root.
 ## Trying it
 
 ```sh
-cargo build --release -p lore-client          # builds the `lore` binary
-export PATH=$PWD/target/release:$PATH
-export LORE_SERVICE_EXECUTABLE=$PWD/target/release/lore   # this build serves, over [service] executable
+cargo build -p lore-client                    # builds the `lore` binary
+export PATH=$PWD/target/debug:$PATH
+export LORE_SERVICE_EXECUTABLE=$PWD/target/debug/lore     # this build serves, over [service] executable
 export LORE_SERVICE_SOCKET=lore-fuse-try       # a service of its own, apart from any other
 
 # Clone into a FUSE mount. Cloning runs in the service, and with none running on this socket
@@ -1357,7 +1357,7 @@ LORE_BENCH_DISK_STORE=1 LORE_BENCH_NATIVE=ext4=/mnt/ext4bench:zfs=<zfs dir> \
 
 cargo test --release -p lore-revision --test unit_fuse \
   -- --ignored --nocapture bench_readdir_policy_find_and_ls_long
-cargo test --release -p lore-revision --test unit_fuse -- --nocapture fs::fuse::counts::
+cargo test -p lore-revision --test unit_fuse -- --nocapture fs::fuse::counts::
 cargo test --release -p lore-fuse --test unit \
   -- --ignored --nocapture --test-threads=1 protocol_bench::
 ```

@@ -29,7 +29,7 @@ cargo build
 
 `cargo build -p lore-capi` builds the C library, `liblore.so` and `liblore.a`, and its header `lore.h`. Building only the `lore` crate, the CLI or the server doesn't build it.
 
-`--release` builds with the `release` profile, which tests and local builds use. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. Published releases are built with the `release-lto` profile, which optimizes across the whole program. An integer overflow panics in a `--release` build, as in a plain `cargo build`, and wraps in a published release.
+`cargo build` builds with the `dev` profile, which tests and local builds use. It optimizes the code and keeps debug assertions, and compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. Published releases are built with the `release-lto` profile, which optimizes across the whole program. An integer overflow panics in a `dev` build and wraps in a published release.
 
 Where a build keeps its debug information depends on the platform and the profile. `cargo build` and `cargo test` use the `dev` profile, and `--release` the `release` profile:
 
@@ -52,21 +52,21 @@ Each binary and library then reports `<package version>+<name>`. `lore-stamp` wr
 
 ## Run the tests
 
-Build and run the tests on the `release` profile. The unit tests and the smoke tests need two builds: the unit tests, and the `lore` and `loreserver` binaries without test hooks that the smoke tests run. `scripts/build-both.py` runs both builds at once, the smoke binaries into a target directory of their own, `target/smoke`, then runs the unit suite and the smoke suite:
+Build and run the tests on the `dev` profile. The unit tests and the smoke tests need two builds: the unit tests, and the `lore` and `loreserver` binaries without test hooks that the smoke tests run. `scripts/build-both.py` runs both builds at once, the smoke binaries into a target directory of their own, `target/smoke`, then runs the unit suite and the smoke suite:
 
 ```sh
 python3 scripts/build-both.py --unit --smoke
 ```
 
-Each suite also builds and runs on its own. `--lore-client-binary=smoke` and `--lore-server-binary=smoke` name the binaries in `target/smoke/release`. Where `CARGO_TARGET_DIR` names another target directory, they name the binaries in `smoke/release` inside it, so build them with `--target-dir "$CARGO_TARGET_DIR/smoke"`:
+Each suite also builds and runs on its own. `--lore-client-binary=smoke` and `--lore-server-binary=smoke` name the binaries in `target/smoke/debug`. Where `CARGO_TARGET_DIR` names another target directory, they name the binaries in `smoke/debug` inside it, so build them with `--target-dir "$CARGO_TARGET_DIR/smoke"`:
 
 ```sh
 python3 scripts/lore-crate-flags/cargo.py unit
-python3 scripts/lore-crate-flags/cargo.py build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
+python3 scripts/lore-crate-flags/cargo.py build --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
 uv run pytest scripts/test/ --lore-client-binary=smoke --lore-server-binary=smoke
 ```
 
-`cargo unit` builds the tests as `cargo test --release` does and runs the test binaries in parallel. `cargo test --release` runs the same tests, one binary after another. `python3 scripts/lore-crate-flags/cargo.py` runs the cargo command after it with the workspace's crates compiled through a compiler wrapper, the fastest way to build them, as `scripts/build-both.py` builds them; [The fastest `release` builds](code-standards/testing.md#the-fastest-release-builds) in `testing.md` describes it.
+`cargo unit` builds the tests as `cargo test` does and runs the test binaries in parallel. `cargo test` runs the same tests, one binary after another. `python3 scripts/lore-crate-flags/cargo.py` runs the cargo command after it with the workspace's crates compiled through a compiler wrapper, the fastest way to build them, as `scripts/build-both.py` builds them; [The fastest `dev` builds](code-standards/testing.md#the-fastest-dev-builds) in `testing.md` describes it.
 
 The SWFS smoke tests run on Windows and need the EpicVFS driver, which isn't publicly available. Without it, skip them:
 
@@ -74,9 +74,9 @@ The SWFS smoke tests run on Windows and need the EpicVFS driver, which isn't pub
 uv run pytest scripts/test/ -m "smoke and not swfs" --lore-client-binary=smoke --lore-server-binary=smoke
 ```
 
-Where no test build shares the target directory, as in CI, the binaries of a plain `cargo build --release` serve too: the smoke tests run them from `target/release` by default.
+Where no test build shares the target directory, the binaries of a plain `cargo build` serve too: the smoke tests run them from `target/debug` by default.
 
-The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`: run them with `python3 scripts/lore-crate-flags/cargo.py test --release -p lore-client-tests` or `-p lore-server-tests`.
+The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`: run them with `python3 scripts/lore-crate-flags/cargo.py test -p lore-client-tests` or `-p lore-server-tests`.
 
 [Build profile](code-standards/testing.md#build-profile) in `testing.md` describes the two builds and how to run one test. [`testing.md`](code-standards/testing.md) also describes what a change must test and the other ways to run the tests.
 

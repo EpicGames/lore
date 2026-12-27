@@ -295,7 +295,7 @@ split-debuginfo = "unpacked"
 # generates about half of its units again or more. See ADR-00066.
 lto = "off"
 
-# Tests and local builds. It builds faster than the shipped `release-lto`, and its code runs slower.
+# Builds that name it, with `--release`. Tests and local builds use `dev`, which has its settings.
 [profile.release]
 debug = "line-tables-only"
 # Where this keeps the debug information on each platform: see `split-debuginfo` in `dev`.

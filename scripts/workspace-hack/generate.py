@@ -7,13 +7,12 @@
     python3 scripts/workspace-hack/generate.py --check    # fail if a section is not what the
                                                           # generator writes
 
-Cargo resolves features per command, over the packages the command selects. So
-`cargo build --release -p lore-client -p lore-server` (the smoke binaries), `cargo build
---release` (the workspace), `cargo test --release` (the unit suite) and `cargo test --release
--p <crate>` (one crate's tests) each build some dependencies with other features than the
-others, and every crate above such a dependency then has another identity: the next command
-compiles it again instead of reusing it. This script writes generated sections that make the
-features the same wherever that changes no shipped code:
+Cargo resolves features per command, over the packages the command selects. So `cargo build -p
+lore-client -p lore-server` (the smoke binaries), `cargo build` (the workspace), `cargo test` (the
+unit suite) and `cargo test -p <crate>` (one crate's tests) each build some dependencies with
+other features than the others, and every crate above such a dependency then has another
+identity: the next command compiles it again instead of reusing it. This script writes generated
+sections that make the features the same wherever that changes no shipped code:
 
 1. host: `lore-workspace-hack/Cargo.toml`, build-dependencies. Every dependency compiled for
    the host (build scripts, procedural macros and what they use) whose features differ between
@@ -25,11 +24,11 @@ features the same wherever that changes no shipped code:
    on the crate, and every other crate's generated tests section names it, so every command
    that builds either, and every test build, has the whole host set.
 2. target: `lore-workspace-hack/Cargo.toml`, dependencies. A dependency of the smoke binaries
-   whose features differ from `cargo build --release`, only where `TARGET_ALLOWED` lists the
+   whose features differ from `cargo build`, only where `TARGET_ALLOWED` lists the
    extra features with the reason they change no code. Every other target feature of a normal
    build is left alone: it decides shipped code. The script lists them.
 3. tests: in each workspace crate's `Cargo.toml`, dev-dependencies. Every dependency of the
-   crate's own test build whose features differ from the workspace's `cargo test --release`,
+   crate's own test build whose features differ from the workspace's `cargo test`,
    with that build's features (the workspace crates' `test-util` among them), and the hack
    crate where the crate doesn't depend on it already. Dev-dependencies reach no normal build.
    The packages of the smoke binaries (`SMOKE_PACKAGES`) get no section: they keep no
@@ -116,10 +115,10 @@ ROUNDS = 8
 SMOKE_PACKAGES = ("lore-client", "lore-server")
 
 NORMAL = {
-    "bins": ["build", "--release", *(arg for p in SMOKE_PACKAGES for arg in ("-p", p)),
+    "bins": ["build", *(arg for p in SMOKE_PACKAGES for arg in ("-p", p)),
              "--bin", "lore", "--bin", "loreserver"],
-    "workspace": ["build", "--release"],
-    "tests": ["test", "--release", "--no-run"],
+    "workspace": ["build"],
+    "tests": ["test", "--no-run"],
 }
 
 
@@ -129,7 +128,7 @@ class Differences:
 
     `host`: the union of a host package's features, where the commands differ. `tests`: per
     crate, the features of the workspace's test build for each package the crate's test build
-    builds otherwise. `target`: the features of `cargo build --release` for each package the
+    builds otherwise. `target`: the features of `cargo build` for each package the
     smoke binaries build otherwise, where `TARGET_ALLOWED` allows the difference; `refused`: the
     features that differ elsewhere. `host_refused`: the features that differ on a host package
     the script leaves alone: a procedural macro's features `PROC_MACRO_ALLOWED` doesn't allow, or
@@ -421,7 +420,7 @@ def test_differences(per_crate: dict[str, list[dict]], tests: list[dict], d: Dif
 
 def target_differences(bins: list[dict], workspace: list[dict], d: Differences) -> None:
     """Fill `d.target` and `d.refused`: the packages the smoke binaries build with other features
-    than `cargo build --release`, split by whether `TARGET_ALLOWED` allows the difference."""
+    than `cargo build`, split by whether `TARGET_ALLOWED` allows the difference."""
     _, bins_t = lib_features(bins)
     _, ws_t = lib_features(workspace)
     for pid, fs in bins_t.items():
@@ -439,7 +438,7 @@ def target_differences(bins: list[dict], workspace: list[dict], d: Differences) 
 
 def differences(target_dir: Path, crates: list[str]) -> Differences:
     commands = dict(NORMAL)
-    commands.update({f"crate:{c}": ["test", "--release", "--no-run", "-p", c] for c in crates})
+    commands.update({f"crate:{c}": ["test", "--no-run", "-p", c] for c in crates})
     graphs = unit_graphs(commands, target_dir)
     per_crate = {c: graphs[f"crate:{c}"] for c in crates}
     versions = defaultdict(set)

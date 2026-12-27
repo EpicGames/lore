@@ -127,4 +127,4 @@ ML = "-Brepro"
 [alias]
 # Runs the unit test suite with its test binaries in parallel, within one thread budget:
 # `cargo unit [cargo test options] [TESTNAME] [-- libtest options]`. See lore-test-launcher.
-unit = ["run", "--release", "--quiet", "--package", "lore-test-launcher", "--", "--release"]
+unit = ["run", "--quiet", "--package", "lore-test-launcher", "--"]

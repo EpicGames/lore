@@ -109,7 +109,7 @@ Useful options:
 - `--hang-seconds` is how long a chaos process may go with no run ending before it counts itself
   hung; `--suite-timeout` how long a deterministic suite may run.
 
-The harness builds in the `release` profile, which unwinds on a panic, as `store_stress` does. A
+The harness builds in the `dev` profile, which unwinds on a panic, as `store_stress` does. A
 panic inside a run is a finding, whatever panicked: the driver counts each `panicked at` line as a
 violation of class `panic: <where it panicked>`, as store-stress's driver does, an abort with no
 such line, as a stack overflow leaves, as `<mix>-abort`, and a hang as `<mix>-hang`, each noting the run it ended from the last
@@ -159,7 +159,7 @@ ending for `--hang-seconds`. A panic fails its run, not the process.
 A single run by hand:
 
 ```sh
-B=target/release/examples/state_stress
+B=target/debug/examples/state_stress
 $B list --ops
 $B chaos --seconds 60
 $B chaos --mix served-settle,listing --runs 20 --workers 8 --every 2 --seed 7

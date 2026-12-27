@@ -32,11 +32,11 @@ KNOWN = {}
 # The deterministic suites: lore-revision's scenarios and the C API's, and lore-revision's unit tests,
 # every one of its unit test binaries, with the scheduling points built in.
 SUITES = {
-    "lore-revision-scenarios": ["cargo", "test", "--release", "-p", "lore-revision", "--features", "state-stress",
+    "lore-revision-scenarios": ["cargo", "test", "-p", "lore-revision", "--features", "state-stress",
                                 "--test", "state_scenarios"],
-    "lore-scenarios": ["cargo", "test", "--release", "-p", "lore", "--features", "state-stress",
+    "lore-scenarios": ["cargo", "test", "-p", "lore", "--features", "state-stress",
                        "--test", "state_scenarios"],
-    "lore-revision": ["cargo", "test", "--release", "-p", "lore-revision", "--features", "state-stress",
+    "lore-revision": ["cargo", "test", "-p", "lore-revision", "--features", "state-stress",
                       "--no-fail-fast", "--test", "unit*"],
 }
 
@@ -304,8 +304,8 @@ def soak(campaign):
 
 
 def build(args):
-    """The harness in the release build, and the suites' tests."""
-    subprocess.run(["cargo", "build", "--release", "--example", "state_stress", "-p", "lore-revision",
+    """The harness in the `dev` build, and the suites' tests."""
+    subprocess.run(["cargo", "build", "--example", "state_stress", "-p", "lore-revision",
                     "--features", "state-stress"], cwd=REPO, check=True)
     for command in SUITES.values():
         subprocess.run([*command, "--no-run"], cwd=REPO, check=True)
@@ -362,7 +362,7 @@ def main():
     parser.add_argument("dir", nargs="?", help="for report: the results directory to merge")
     parser.add_argument("--minutes", type=float, default=10, help="time budget per mode")
     parser.add_argument("--results", default=str(REPO / "target" / "state-stress" / "results"))
-    parser.add_argument("--binary", default=str(REPO / "target" / "release" / "examples" / "state_stress"))
+    parser.add_argument("--binary", default=str(REPO / "target" / "debug" / "examples" / "state_stress"))
     parser.add_argument("--seed", type=int, default=int(time.time()))
     parser.add_argument("--jobs", type=positive, default=max(1, (os.cpu_count() or 8) // 8),
                         help="chaos processes at once; each runs up to twice the cores' workers")

@@ -6,7 +6,7 @@
 //! scheduled job, with:
 //!
 //! ```text
-//! cargo test --release -p lore-revision --features race-orders --test race_orders
+//! cargo test -p lore-revision --features race-orders --test race_orders
 //! ```
 //!
 //! The unit tests keep the targeted races, which run one chosen order each.

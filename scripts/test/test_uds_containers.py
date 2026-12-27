@@ -318,8 +318,8 @@ def rig(request, tmp_path_factory, lore_executable_path, lore_server_executable_
     if not bench.is_file():
         pytest.fail(
             f"no uds-bench at {bench}: build the example beside the client "
-            "(`cargo build --release -p lore-server --features uds-bench "
-            "--example uds-bench` for a release client), "
+            "(`cargo build -p lore-server --features uds-bench "
+            "--example uds-bench` for a client in target/debug), "
             "or name it with LORE_UDS_BENCH_BINARY"
         )
     for source, target in (

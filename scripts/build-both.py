@@ -4,15 +4,16 @@
 """Build the smoke binaries and the unit tests at once, within one job limit.
 
 The smoke tests run the `lore` and `loreserver` binaries without test hooks; the unit tests
-need the crates' test hooks. Cargo locks the `release` directory of a target directory for
-the whole of a build, so in one target directory a second release build starts only when the first
-has finished. This script runs the two builds side by side, in two target directories:
+need the crates' test hooks. Cargo locks the profile's directory of a target directory, `debug`
+for the `dev` profile both builds use, for the whole of a build, so in one target directory a
+second build starts only when the first has finished. This script runs the two builds side by
+side, in two target directories:
 
-- the smoke binaries, `cargo build --release -p lore-client -p lore-server --bin lore --bin
-  loreserver`, in `<target dir>/smoke`, so they are `target/smoke/release/lore` and
-  `target/smoke/release/loreserver` (`.exe` on Windows);
-- the unit tests, `cargo test --release --no-run`, in the target directory itself, from where
-  `cargo unit`, which builds what `cargo test --release` builds, runs them.
+- the smoke binaries, `cargo build -p lore-client -p lore-server --bin lore --bin loreserver`, in
+  `<target dir>/smoke`, so they are `target/smoke/debug/lore` and `target/smoke/debug/loreserver`
+  (`.exe` on Windows);
+- the unit tests, `cargo test --no-run`, in the target directory itself, from where `cargo unit`,
+  which builds what `cargo test` builds, runs them.
 
 Both builds, and the `cargo unit` of `--unit`, compile the workspace's crates through the compiler
 wrapper `scripts/lore-crate-flags/lore-crate-flags.rs`, with the environment
@@ -97,7 +98,6 @@ CRATE_FLAGS = _crate_flags()
 EXE = ".exe" if sys.platform == "win32" else ""
 SMOKE_BUILD = [
     "build",
-    "--release",
     "-p",
     "lore-client",
     "-p",
@@ -107,7 +107,7 @@ SMOKE_BUILD = [
     "--bin",
     "loreserver",
 ]
-TEST_BUILD = ["test", "--release", "--no-run"]
+TEST_BUILD = ["test", "--no-run"]
 SMOKE_SUITE = [
     "uv",
     "run",
@@ -609,8 +609,8 @@ def build_both(
     code = build_at_once(builds, jobs)
     say(
         sys.stdout,
-        f"smoke binaries: {smoke_dir / 'release' / ('lore' + EXE)}, "
-        f"{smoke_dir / 'release' / ('loreserver' + EXE)}",
+        f"smoke binaries: {smoke_dir / 'debug' / ('lore' + EXE)}, "
+        f"{smoke_dir / 'debug' / ('loreserver' + EXE)}",
     )
     return code
 

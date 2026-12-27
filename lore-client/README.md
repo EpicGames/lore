@@ -6,7 +6,7 @@ from.
 ## Building
 
 ```bash
-python3 scripts/lore-crate-flags/cargo.py build --release -p lore-client --bin lore
+python3 scripts/lore-crate-flags/cargo.py build -p lore-client --bin lore
 ```
 
 ## Running Tests
@@ -18,13 +18,13 @@ compiler wrapper, as [testing.md](../docs/developing/code-standards/testing.md) 
 
 ```bash
 # All tests
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore-client-tests
+python3 scripts/lore-crate-flags/cargo.py test -p lore-client-tests
 
 # One test binary, or the tests a name matches
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore-client-tests --test unit commands::
+python3 scripts/lore-crate-flags/cargo.py test -p lore-client-tests --test unit commands::
 
 # The tests against the client built with Oodle
-python3 scripts/lore-crate-flags/cargo.py test --release -p lore-client-tests --features oodle
+python3 scripts/lore-crate-flags/cargo.py test -p lore-client-tests --features oodle
 ```
 
 The smoke tests in `scripts/test/` run the `lore` binary; see
