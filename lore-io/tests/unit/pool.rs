@@ -555,18 +555,13 @@ mod take_queue_high_water {
     }
 }
 
-/// Rounds of the races between taking a peak and the event that raises it.
-const PEAK_RACE_ROUNDS: usize = 100_000;
+/// Events in each race between taking a peak and the event that raises it.
+const PEAK_RACE_EVENTS: usize = 100_000;
 
-/// The most peaks a round of a peak race takes back to back, which bounds how long the takes can
-/// hold the peak's cache line from the round's event. The longest [`pause`] must end well within
-/// that many takes, or the event falls after them.
-const PEAK_RACE_TAKES_BACK_TO_BACK: usize = 1024;
-
-/// Spins for a while that varies with `round`, so the events of a peak race fall at different
-/// points of the takes.
-fn pause(round: usize) {
-    for _ in 0..(round * 7) % 256 {
+/// Spins for a while that varies with `event`, the index of an event, so the events of a peak race
+/// fall at different points of the takes.
+fn pause(event: usize) {
+    for _ in 0..(event * 7) % 256 {
         std::hint::spin_loop();
     }
 }
@@ -574,44 +569,34 @@ fn pause(round: usize) {
 /// Races `raise`, an event that raises a peak, against `take`, which takes the peak, and returns
 /// the peaks taken short of the events raised before the previous take.
 ///
-/// A second thread runs one event per round, [`PEAK_RACE_ROUNDS`] in all, after a [`pause`] from
-/// the round's start. This thread starts each round, then takes peaks until that event has
-/// returned: the first [`PEAK_RACE_TAKES_BACK_TO_BACK`] back to back, and each later one after a
-/// yield, which gives the second thread a chance to run while the takes go on. The varied pauses
-/// and the yields sample many interleavings of an event with the takes; none of them guarantees
-/// that an event overlaps a take. The second thread yields while it waits for a round, so the
-/// rounds go on when both threads share a processor, where each round takes the back-to-back
-/// peaks first.
+/// A second thread runs [`PEAK_RACE_EVENTS`] events, each after a [`pause`] that varies with the
+/// event's index, while this thread takes peaks back to back until every event has returned, so the
+/// events fall at many points of the takes. Neither thread waits for the other between events, so
+/// the race lasts as long as its events do, however few processors the threads share: where they
+/// share one, an event falls where the scheduler preempts a take. The takes also end once the
+/// second thread has ended, so a panic there fails the test rather than leaving the takes to spin,
+/// and a last take counts every event raised, however early the second thread ended.
 fn short_peaks_in_race(raise: impl Fn() + Sync, mut take: impl FnMut() -> usize) -> usize {
-    let rounds_started = AtomicUsize::new(0);
     let raised = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for round in 0..PEAK_RACE_ROUNDS {
-                while rounds_started.load(Ordering::SeqCst) <= round {
-                    std::thread::yield_now();
-                }
-                pause(round);
+        let raising = scope.spawn(|| {
+            for event in 0..PEAK_RACE_EVENTS {
+                pause(event);
                 raise();
                 raised.fetch_add(1, Ordering::SeqCst);
             }
         });
         let mut floor = 0;
         let mut short = 0;
-        for round in 0..PEAK_RACE_ROUNDS {
-            rounds_started.store(round + 1, Ordering::SeqCst);
-            for takes in 1.. {
-                if take() < floor {
-                    short += 1;
-                }
-                floor = raised.load(Ordering::SeqCst);
-                if floor > round {
-                    break;
-                }
-                if takes >= PEAK_RACE_TAKES_BACK_TO_BACK {
-                    std::thread::yield_now();
-                }
+        while floor < PEAK_RACE_EVENTS && !raising.is_finished() {
+            if take() < floor {
+                short += 1;
             }
+            floor = raised.load(Ordering::SeqCst);
+        }
+        floor = raised.load(Ordering::SeqCst);
+        if take() < floor {
+            short += 1;
         }
         short
     })

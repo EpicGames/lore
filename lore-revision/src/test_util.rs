@@ -463,13 +463,14 @@ pub enum MoveStep {
     /// A move's final switch has failed and let go of the store locks, and its recovery has not
     /// yet begun.
     SwitchFailed,
-    /// Recovery in the background has waited between two attempts and not yet made the next one,
-    /// which it makes however the test answers.
+    /// Recovery in the background is about to wait before its next attempt. It waits where the test
+    /// answers `true`, and makes the attempt at once where it answers `false`.
     Retry,
 }
 
 /// Where a task run under [`step_moves`] reports each step it reaches, with the sender a test
-/// answers on: `true` to go on, `false` to fail the step. A dropped sender goes on.
+/// answers on: `true` to go on, `false` to fail the step, unless the step's documentation says
+/// otherwise. A dropped sender goes on.
 pub type MoveStepped =
     tokio::sync::mpsc::UnboundedSender<(MoveStep, tokio::sync::oneshot::Sender<bool>)>;
 

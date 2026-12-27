@@ -482,8 +482,9 @@ fn collect_held_store_logs(_level: lore_base::log::LoreLogLevel, _location: &str
 }
 
 /// Recovery in the background that finds a store held across several attempts logs the wait
-/// once, and recovers the move once the holder lets go. The holder lets go as the attempt after
-/// the last held one begins, so each held attempt finds the store held however long it takes. The
+/// once, and recovers the move once the holder lets go. The holder lets go before the attempt
+/// after the last held one, so each held attempt finds the store held however long it takes. Each
+/// attempt is made without the wait between attempts, which this test doesn't check. The
 /// log capture is held from before the start until the messages are read, since another test's
 /// collector would otherwise take the wait message the start logs, and another test clears the
 /// messages. The messages are told from other tests' by the name of this
@@ -509,11 +510,12 @@ async fn a_store_held_across_retries_logs_the_wait_once() {
         for _ in 0..attempts {
             let (step, answer) = steps.recv().await.expect("a held attempt");
             assert_eq!(step, MoveStep::Retry);
-            let _ = answer.send(true);
+            let _ = answer.send(false);
         }
-        let (step, _answer) = steps.recv().await.expect("the attempt after the held ones");
+        let (step, answer) = steps.recv().await.expect("the attempt after the held ones");
         assert_eq!(step, MoveStep::Retry);
         drop(other);
+        let _ = answer.send(false);
     };
     let level = lore_base::log::log_level();
     lore_base::log::set_log_level(lore_base::log::LoreLogLevel::Info);

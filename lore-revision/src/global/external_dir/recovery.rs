@@ -670,9 +670,13 @@ pub async fn recover_in_background(global: PathBuf, mount: impl Future<Output = 
     };
     let mut reported = None;
     while at == AtStart::Retry {
-        tokio::time::sleep(RETRY_INTERVAL).await;
         #[cfg(feature = "test-util")]
-        crate::test_util::move_step(crate::test_util::MoveStep::Retry).await;
+        let waits = crate::test_util::move_step(crate::test_util::MoveStep::Retry).await;
+        #[cfg(not(feature = "test-util"))]
+        let waits = true;
+        if waits {
+            tokio::time::sleep(RETRY_INTERVAL).await;
+        }
         let report;
         (at, report) = attempt_at_start(&global, LOCK_POLL).await;
         if report.is_some() {
