@@ -247,8 +247,10 @@ async fn staging_a_directorys_dirty_files_searches_its_chain_for_none_of_them() 
         .await;
 }
 
-/// How many files the committed directory of the new directories tests holds.
-const ENTRIES: usize = 4096;
+/// How many files the committed directory of the new directories tests holds. The marked test's
+/// walks take three steps for each entry and nine for each new directory against a bound of four
+/// for each, so its steps fit the bound only while this is more than five times [`FOLDERS`].
+const ENTRIES: usize = 2048;
 
 /// How many new directories, each holding two new files, the new directories tests make in
 /// their committed directory.
