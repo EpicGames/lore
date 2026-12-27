@@ -39,6 +39,24 @@ fn submit_at<T: Send + 'static>(
     }
 }
 
+/// How many checks [`back_off`] spins through before it yields, so a wait that another processor
+/// answers promptly never yields and keeps the timing of a plain spin.
+const SPINS_BEFORE_YIELD: u32 = 1_000;
+
+/// Backs off one check of a wait on another thread, counted in `checks`: spins for the first
+/// [`SPINS_BEFORE_YIELD`], then yields the processor, so a wait on a thread that shares its
+/// processor lets that thread run rather than spinning out a time slice, as it would where a
+/// woken thread doesn't preempt a running one. One `spin_loop` per check, unlike
+/// `crossbeam_utils::Backoff`, so a wait answered promptly is noticed as soon as it is answered.
+fn back_off(checks: &mut u32) {
+    if *checks < SPINS_BEFORE_YIELD {
+        *checks += 1;
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
+
 /// The output of `future`, which is ready at its first poll.
 fn polled_once<T>(future: impl Future<Output = T>) -> T {
     let mut future = std::pin::pin!(future);
@@ -946,12 +964,13 @@ fn polls_racing_the_completion_end_with_the_result() {
                 break;
             }
             let deadline = std::time::Instant::now() + limit;
+            let mut checks = 0;
             while wake.0.load(Ordering::SeqCst) == wakes {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "round {round} was left pending without a wake for {limit:?}"
                 );
-                std::hint::spin_loop();
+                back_off(&mut checks);
             }
         }
     }
@@ -1076,11 +1095,13 @@ fn a_claim_racing_the_keep_alive_restarts_the_keep_alive() {
     let stale = std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut delay = 0_u32;
+            let mut checks = 0;
             while !stop.load(Ordering::Relaxed) {
                 if !pool.shared.is_idle(0) {
-                    std::hint::spin_loop();
+                    back_off(&mut checks);
                     continue;
                 }
+                checks = 0;
                 for _ in 0..delay {
                     std::hint::spin_loop();
                 }
@@ -1160,12 +1181,13 @@ fn no_wake_is_lost_as_threads_park_and_work_arrives() {
         };
         drop(submit_at(&pool, Priority::ALL[round % 3], work));
         let deadline = std::time::Instant::now() + limit;
+        let mut checks = 0;
         while finished.load(Ordering::SeqCst) != round {
             assert!(
                 std::time::Instant::now() < deadline,
                 "round {round} was not run within {limit:?}"
             );
-            std::hint::spin_loop();
+            back_off(&mut checks);
         }
     }
 }
