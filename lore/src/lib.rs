@@ -42,9 +42,46 @@ pub use lore_revision::global::AuthSettings;
 pub use lore_revision::global::load_auth_settings;
 
 /// Time allowed for each wait shutdown drives from a synchronous caller: the wait for the calls
-/// still running, the drains before the runtime shutdown, whose timeout in
+/// still running ([`calls_wait`]), the drains before the runtime shutdown, whose timeout in
 /// `lore_revision::interface::shutdown` it matches, and the reads of calls cut short after it.
+#[lore_macro::test_pub]
 const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long shutdown waits for the calls still running: [`SHUTDOWN_WAIT`], or the wait a test set.
+fn calls_wait() -> std::time::Duration {
+    #[cfg(feature = "test-util")]
+    if let Some(wait) = test_util::calls_wait() {
+        return wait;
+    }
+    SHUTDOWN_WAIT
+}
+
+/// A test point of shutdown: how long it waits for the calls still running, where a test set it.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    /// The wait a test set, in milliseconds, or 0 where none set one.
+    static CALLS_WAIT_MILLIS: AtomicU64 = AtomicU64::new(0);
+
+    /// Makes shutdown wait `wait`, at least a millisecond, for the calls still running, in place
+    /// of [`super::SHUTDOWN_WAIT`], in the whole process from then on: for a test in a process of
+    /// its own.
+    pub fn set_calls_wait(wait: Duration) {
+        let millis = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1);
+        CALLS_WAIT_MILLIS.store(millis, Ordering::Release);
+    }
+
+    /// The wait a test set; `None` where none set one.
+    pub(crate) fn calls_wait() -> Option<Duration> {
+        match CALLS_WAIT_MILLIS.load(Ordering::Acquire) {
+            0 => None,
+            millis => Some(Duration::from_millis(millis)),
+        }
+    }
+}
 
 /// What [`shutdown`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,13 +120,11 @@ pub fn shutdown() -> ShutdownOutcome {
     lore_base::runtime::claim_runtime_shutdown();
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     cancel::library_cancellation().cancel();
-    if !lore_base::runtime::shutdown_block_on(
-        lore_base::runtime::running_calls().quiet(),
-        SHUTDOWN_WAIT,
-    ) {
+    let wait = calls_wait();
+    if !lore_base::runtime::shutdown_block_on(lore_base::runtime::running_calls().quiet(), wait) {
         lore_base::lore_warn!(
             "Calls are still running after {} s, so the library was not shut down",
-            SHUTDOWN_WAIT.as_secs()
+            wait.as_secs_f32()
         );
         return ShutdownOutcome::CallsStillRunning;
     }

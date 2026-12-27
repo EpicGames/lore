@@ -80,9 +80,13 @@ fn status_args() -> LoreRepositoryStatusArgs {
     }
 }
 
+/// How long shutdown waits for the calls still running in this test.
+const CALLS_WAIT: Duration = Duration::from_millis(200);
+
 #[test]
 fn shutdown_reports_a_call_still_running_and_ends_once_it_has_ended() {
     lore_base::own_process!();
+    lore::test_util::set_calls_wait(CALLS_WAIT);
     let (reported, shutdown_from_callback) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let (ended, end) = mpsc::channel();
@@ -130,7 +134,11 @@ fn shutdown_reports_a_call_still_running_and_ends_once_it_has_ended() {
         CallsStillRunning.ffi_code(),
         "the held call outlasts the wait"
     );
-    assert!(started.elapsed() >= Duration::from_secs(9));
+    let waited = started.elapsed();
+    assert!(
+        (CALLS_WAIT..lore::SHUTDOWN_WAIT).contains(&waited),
+        "{waited:?}"
+    );
     assert_eq!(
         refused.join().expect("the refused call returns"),
         ShutDown.ffi_code(),
@@ -148,6 +156,11 @@ fn shutdown_reports_a_call_still_running_and_ends_once_it_has_ended() {
     release.send(()).expect("release the held call");
     end.recv_timeout(Duration::from_secs(30))
         .expect("the held call delivers its end");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while lore_base::runtime::running_calls().count() != 0 {
+        assert!(Instant::now() < deadline, "the held call ends");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(
         lore::interface::lore_shutdown(),
         0,

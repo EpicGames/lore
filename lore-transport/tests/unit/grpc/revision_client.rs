@@ -327,6 +327,11 @@ async fn a_cancel_stops_a_request_waiting_for_another_reconnect() {
         .expect("the next request");
 }
 
+/// The bound on the connect attempt a cancel lands in: long enough that the cancel lands while the
+/// attempt is in flight, on a loaded machine too, so the request stops in the wait before a second
+/// attempt.
+const CANCELLED_CONNECT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A cancel of a request whose reconnect has a connect attempt in flight, to a remote that accepts
 /// the connection and never answers its TLS handshake, waits for the attempt to end at its limit
 /// and stops the request in the wait before the next attempt, with `Cancelled`. It leaves the
@@ -337,11 +342,16 @@ async fn a_cancel_during_a_connect_attempt_stops_the_request_once_the_attempt_en
     use lore_base::cancellation::test_util;
 
     let (unanswering, accepted) = super::unanswering_listener().await;
+    let _bound = lore_transport::grpc::test_util::set_connect_attempt_timeout(
+        unanswering.port(),
+        CANCELLED_CONNECT_ATTEMPT_TIMEOUT,
+    );
     let reconnect_to = format!("https://{unanswering}");
     let (revision, connection, _) = disconnecting_revision(1, Some(reconnect_to)).await;
     let epoch = connection.reconnect_epoch();
     let call = lore_base::cancellation::Cancellation::new();
     let sweep = test_util::start_sweep_with(&call, 1, |_| {});
+    let started = std::time::Instant::now();
     let queried = lore_base::lore_spawn!({
         let (call, revision) = (call.clone(), revision.clone());
         async move {
@@ -363,6 +373,11 @@ async fn a_cancel_during_a_connect_attempt_stops_the_request_once_the_attempt_en
         .await
         .expect("the cancel ends the request once the attempt ends")
         .expect("joins");
+    assert!(
+        started.elapsed() < CONNECT_ATTEMPT_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
     test_util::end_sweep(&sweep);
     assert!(matches!(queried, Err(ProtocolError::Cancelled(_))));
     assert!(

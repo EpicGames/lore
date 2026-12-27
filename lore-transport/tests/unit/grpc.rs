@@ -135,11 +135,16 @@ pub(crate) async fn unanswering_listener() -> (SocketAddr, Arc<AtomicUsize>) {
     (address, accepted)
 }
 
+/// A short bound on a connect attempt, for a test that waits one out.
+const SHORT_CONNECT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// A connect to a remote that accepts the connection and never answers its TLS handshake ends
-/// as `Disconnected` once [`CONNECT_ATTEMPT_TIMEOUT`] has passed.
+/// as `Disconnected` once the bound on its attempt has passed.
 #[tokio::test]
 async fn a_connect_to_a_remote_that_never_answers_ends_as_disconnected() {
     let (address, accepted) = unanswering_listener().await;
+    let _bound =
+        test_util::set_connect_attempt_timeout(address.port(), SHORT_CONNECT_ATTEMPT_TIMEOUT);
 
     let started = std::time::Instant::now();
     let connected = tokio::time::timeout(
@@ -148,6 +153,7 @@ async fn a_connect_to_a_remote_that_never_answers_ends_as_disconnected() {
     )
     .await
     .expect("the connect ends within its limit");
+    let waited = started.elapsed();
 
     assert!(
         matches!(connected, Err(ProtocolError::Disconnected(_))),
@@ -155,10 +161,14 @@ async fn a_connect_to_a_remote_that_never_answers_ends_as_disconnected() {
         connected.err()
     );
     assert!(
-        started.elapsed() >= CONNECT_ATTEMPT_TIMEOUT,
-        "{:?}",
-        started.elapsed()
+        (SHORT_CONNECT_ATTEMPT_TIMEOUT..CONNECT_ATTEMPT_TIMEOUT).contains(&waited),
+        "{waited:?}"
     );
+    crate::quic::storage_service::test_server::wait_until(
+        || accepted.load(Ordering::SeqCst) >= 1,
+        "the connect attempt reaches the remote",
+    )
+    .await;
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }
 
