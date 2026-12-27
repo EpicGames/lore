@@ -31,7 +31,6 @@ use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
 use lore_revision::relay::EventDispatcher;
-use lore_revision::revision::SOURCE_FILTER_THRESHOLD;
 use lore_revision::revision::cherry_pick::cherry_pick_resolve_mine_boxed;
 use lore_revision::revision::cherry_pick::cherry_pick_resolve_theirs_boxed;
 use lore_revision::revision::cherry_pick::cherry_pick_restart_boxed;
@@ -48,6 +47,7 @@ use super::fast_forward_merge::fast_forward_merge;
 use super::fast_forward_merge::recorded_outside_wide;
 use super::instance::Edit;
 use super::instance::Instance;
+use super::instance::WIDE;
 use super::instance::cherry_pick;
 use super::instance::commit;
 use super::instance::commit_edits;
@@ -989,7 +989,7 @@ async fn a_wide_merge_of_an_add_and_an_edit_against_a_renumbered_rename_merges_a
         &["Dir/a.txt", "Dir/z.txt"],
         RENAME_TO_THE_ADDED_PATH,
         true,
-        |instance| write_wide(instance, SOURCE_FILTER_THRESHOLD),
+        |instance| write_wide(instance, WIDE),
     )
     .await;
 }
@@ -1726,9 +1726,9 @@ async fn a_change_against_a_renumbered_move_onto_a_deleted_files_path_merges_as_
 
 /// A delete of a file merged into a branch that moved the file onto the path of a file of the same
 /// content, which it deleted, and renumbered it, conflicts as it does where the file kept its node
-/// ID, in a merge of a branch that adds [`SOURCE_FILTER_THRESHOLD`] files beside it in directories
-/// of their own: with those directories, the merged branch's changes number more than the
-/// threshold, so the target's walk is not narrowed to their paths. That walk reports the path the
+/// ID, in a merge of a branch that adds [`WIDE`] files beside it in directories of their own: the
+/// merged branch's changes number more than the threshold, so the target's walk is not narrowed to
+/// their paths. That walk reports the path the
 /// file moved onto as kept with only its file ID changed, which the join leaves out, and the extra
 /// walk pairs it with the delete by the file's ID.
 #[tokio::test(flavor = "multi_thread")]
@@ -1748,7 +1748,7 @@ async fn a_delete_against_a_renumbered_move_onto_a_like_files_path_conflicts_in_
             )
             .await;
             create_branch(&instance, "feature").await;
-            write_wide(&instance, SOURCE_FILTER_THRESHOLD);
+            write_wide(&instance, WIDE);
             commit_edits(&instance, &[Edit::Delete("Dir/a.txt")], "Feature").await;
             switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
             let before = commit_renumbered(
@@ -1778,7 +1778,7 @@ async fn a_delete_against_a_renumbered_move_onto_a_like_files_path_conflicts_in_
 
 /// An edit merged into a branch that renamed the file to a path the merged branch doesn't change,
 /// and renumbered it, follows the rename with no conflict, in a merge of the edit alone and in one
-/// of [`SOURCE_FILTER_THRESHOLD`] more files, whose 3-way diff walks the target unscoped and drops
+/// of [`WIDE`] more files, whose 3-way diff walks the target unscoped and drops
 /// the add at the new path, outside the merged branch's paths. In both, the extra walk covers the
 /// diff's whole scope and finds the add by the file's ID, and both merges record the same outside
 /// `Wide/`.
@@ -1793,7 +1793,7 @@ async fn an_edit_follows_a_renumbered_rename_out_of_the_merged_branchs_paths_in_
             move |instance| async move {
                 create_branch(&instance, "feature").await;
                 if wide {
-                    write_wide(&instance, SOURCE_FILTER_THRESHOLD);
+                    write_wide(&instance, WIDE);
                 }
                 commit_edits(&instance, &[Edit::Write("Dir/a.txt", "edited")], "Feature").await;
                 switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;

@@ -23,6 +23,7 @@ use lore_revision::state::diff_collect;
 
 use super::instance::Edit;
 use super::instance::Instance;
+use super::instance::WIDE;
 use super::instance::commit;
 use super::instance::commit_edits;
 use super::instance::create_branch;
@@ -677,7 +678,7 @@ async fn merge_beside(instance: &Instance, wide: usize) -> (Vec<(String, u16, u1
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wide_merge_records_no_change_of_a_file_the_current_branch_alone_edited() {
     let mut outcomes = Vec::new();
-    for wide in [10, lore_revision::revision::SOURCE_FILTER_THRESHOLD] {
+    for wide in [10, WIDE] {
         outcomes.push(
             run(
                 "a_wide_merge_records_no_change_of_a_file_the_current_branch_alone_edited",

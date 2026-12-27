@@ -171,11 +171,21 @@ pub(super) fn write(instance: &Instance, path: &str, content: &str) {
     std::fs::write(&absolute, content).expect("Failed to write the file");
 }
 
-/// Writes `count` files below `Wide/`, 500 to a directory, each holding its index. A branch
-/// committing [`SOURCE_FILTER_THRESHOLD`](lore_revision::revision::SOURCE_FILTER_THRESHOLD) of them
-/// changes more paths than the threshold, so a 3-way diff of it walks the target's changes
-/// unscoped.
+/// How many files make a merge wide in these tests. [`write_wide`] sets it as the number of source
+/// changes from which the instance's 3-way diffs walk the target unscoped, in place of
+/// [`SOURCE_FILTER_THRESHOLD`](lore_revision::revision::SOURCE_FILTER_THRESHOLD), above the few
+/// changes of a narrow merge. It is also more than a node block holds (`BLOCK_NODE_COUNT`, 512),
+/// so the files a branch adds reach into the block a renumbering into a new block takes on another
+/// branch, and a lookup by node ID there finds an unrelated file.
+pub(super) const WIDE: usize = 600;
+
+/// Writes `count` files below `Wide/`, 500 to a directory, each holding its index, and makes the
+/// 3-way diffs of `instance` walk the target unscoped from [`WIDE`] source changes. A branch
+/// committing [`WIDE`] of them changes at least as many paths as the threshold, so a 3-way diff of
+/// it walks the target's changes unscoped, as one of a branch committing
+/// [`SOURCE_FILTER_THRESHOLD`](lore_revision::revision::SOURCE_FILTER_THRESHOLD) files does.
 pub(super) fn write_wide(instance: &Instance, count: usize) {
+    lore_revision::revision::test_util::set_source_filter_threshold(instance.repository.id, WIDE);
     for index in 0..count {
         write(
             instance,

@@ -390,6 +390,17 @@ impl<'a> SourceScope<'a> {
 #[lore_macro::test_pub]
 const SOURCE_FILTER_THRESHOLD: usize = 10_000;
 
+/// The number of source changes from which the 3-way diffs of `repository` walk the target
+/// unscoped: [`SOURCE_FILTER_THRESHOLD`], or the threshold a test set for the repository.
+fn source_filter_threshold(repository: RepositoryId) -> usize {
+    #[cfg(feature = "test-util")]
+    if let Some(threshold) = test_util::source_filter_threshold(repository) {
+        return threshold;
+    }
+    let _ = repository;
+    SOURCE_FILTER_THRESHOLD
+}
+
 #[allow(clippy::doc_overindented_list_items)]
 /// Streaming 3-way diff. Drains source's `state::diff` into a sorted
 /// `Vec`, then walks target streaming, joining each target change
@@ -636,7 +647,7 @@ pub async fn diff3_with_source_cap(
     let mut target_mounts: Vec<RelativePath> = Vec::new();
     let mut conflicting_mounts: Vec<RelativePath> = Vec::new();
 
-    let scoped = source_changes.len() < SOURCE_FILTER_THRESHOLD;
+    let scoped = source_changes.len() < source_filter_threshold(repository.id);
     let target_filter = if scoped {
         Arc::new(filter_from_source_changes(&source_changes, repository.id))
     } else {
@@ -1704,8 +1715,9 @@ async fn target_halves(
     Ok(found)
 }
 
-/// A test point in the extra walk of a 3-way diff ([`target_halves`]): the count of the changes it
-/// takes, for each repository a test armed.
+/// Test points of the 3-way diff: the count of the changes its extra walk ([`target_halves`]) takes,
+/// for each repository a test armed, and the number of source changes from which it walks the
+/// target unscoped, for each repository a test set one.
 #[cfg(feature = "test-util")]
 pub mod test_util {
     use std::collections::HashMap;
@@ -1749,6 +1761,31 @@ pub mod test_util {
         if let Some(taken) = TAKEN.lock().get_mut(&repository) {
             *taken += 1;
         }
+    }
+
+    /// For each repository a test set one, the number of source changes from which its 3-way
+    /// diffs walk the target unscoped, in place of [`super::SOURCE_FILTER_THRESHOLD`].
+    static THRESHOLDS: LazyLock<parking_lot::Mutex<HashMap<RepositoryId, usize>>> =
+        LazyLock::new(Default::default);
+
+    /// How many repositories [`THRESHOLDS`] holds, read without its lock.
+    static THRESHOLDS_SET: AtomicUsize = AtomicUsize::new(0);
+
+    /// Makes the 3-way diffs of `repository` walk the target unscoped from `threshold` source
+    /// changes, in place of [`super::SOURCE_FILTER_THRESHOLD`], so a test makes a diff that wide
+    /// with fewer changes.
+    pub fn set_source_filter_threshold(repository: RepositoryId, threshold: usize) {
+        if THRESHOLDS.lock().insert(repository, threshold).is_none() {
+            THRESHOLDS_SET.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The threshold a test set for `repository`; `None` at once where no test set one.
+    pub(crate) fn source_filter_threshold(repository: RepositoryId) -> Option<usize> {
+        if THRESHOLDS_SET.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        THRESHOLDS.lock().get(&repository).copied()
     }
 }
 
