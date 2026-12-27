@@ -63,7 +63,7 @@ fn write_request(connection: &mut UdsStream, size: usize) {
 /// which only the service may run, then fails with `ServiceUnavailable`.
 #[test]
 fn a_relayed_call_gets_service_unavailable() {
-    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.blocking_lock();
+    let _socket = lore::runtime().block_on(crate::service_socket::hold_service_socket());
     let occupied = OccupiedSocket::claim(lore::remote::service_socket_name(), READ_TIMEOUT)
         .expect("the claim is made")
         .expect("no service holds the process's socket");

@@ -212,14 +212,43 @@ impl Replier {
     }
 }
 
+/// How long a [`Replier`] dropped is given to stop listening: far longer than it takes to answer
+/// a connection, so one that hasn't stopped by then is stuck rather than slow.
+const REPLIER_STOPS_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Stops the listening thread: connects every 100 ms until one connect succeeds, which wakes the
+/// thread's accept once it is back there, and joins the thread once it has finished. A thread
+/// still running after [`REPLIER_STOPS_WITHIN`] is left running, and fails the test unless the
+/// test already fails; it goes on holding the socket name, so later tests on that name may fail
+/// too.
 impl Drop for Replier {
     fn drop(&mut self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = lore::remote::network::UdsStream::connect(&self.name);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + REPLIER_STOPS_WITHIN;
+        let mut connect_at = Some(std::time::Instant::now());
+        while !thread.is_finished() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                assert!(
+                    std::thread::panicking(),
+                    "the replier on {} stops listening",
+                    self.name
+                );
+                return;
+            }
+            if connect_at.is_some_and(|at| now >= at) {
+                connect_at = match lore::remote::network::UdsStream::connect(&self.name) {
+                    Ok(_) => None,
+                    Err(_) => Some(now + std::time::Duration::from_millis(100)),
+                };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        let _ = thread.join();
     }
 }
 
