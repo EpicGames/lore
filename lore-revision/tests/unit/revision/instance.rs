@@ -47,7 +47,6 @@ use lore_revision::state::StateError;
 
 use crate::helper::create_branch_on_instance;
 use crate::helper::in_place;
-use crate::helper::test_file_write;
 use crate::helper::test_store_create;
 
 /// A repository on a working tree of its own, its stores in memory or in the tree's `.lore`
@@ -160,12 +159,16 @@ impl Drop for ReleasedOnDrop {
     }
 }
 
-/// Writes `content` to the file at `path` in the working tree, creating its directory.
+/// Writes `content` to the file at `path` in the working tree, creating its directory where a
+/// first write fails.
 pub(super) fn write(instance: &Instance, path: &str, content: &str) {
     let absolute = instance.path.join(path);
+    if std::fs::write(&absolute, content).is_ok() {
+        return;
+    }
     std::fs::create_dir_all(absolute.parent().expect("A parent directory"))
         .expect("Failed to create the directory");
-    test_file_write(&absolute, content.as_bytes());
+    std::fs::write(&absolute, content).expect("Failed to write the file");
 }
 
 /// Writes `count` files below `Wide/`, 500 to a directory, each holding its index. A branch
