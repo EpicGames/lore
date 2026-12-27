@@ -213,7 +213,9 @@ impl DeletionList {
         let slot = &self.appending[previous & 1];
         #[cfg(feature = "test-util")]
         if slot.load(Ordering::SeqCst) != 0 {
-            test_util::DRAINS_WAITED.with(|drains| drains.set(drains.get() + 1));
+            crate::test_util::count_where_made(|points| {
+                points.drains_waited.set(points.drains_waited.get() + 1);
+            });
         }
         let mut spins = 0;
         while slot.load(Ordering::SeqCst) != 0 {
@@ -290,14 +292,9 @@ fn exact_path(line: &str) -> RelativePath {
 /// hold the list by value, and a field would grow them in test builds.
 #[cfg(feature = "test-util")]
 pub mod test_util {
-    use std::cell::Cell;
-
-    thread_local! {
-        pub(super) static DRAINS_WAITED: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// Rewrites on this thread whose drain found an append of the previous epoch under way.
+    /// Rewrites on this thread whose drain found an append of the previous epoch under way,
+    /// counted from the thread's first call on.
     pub fn drains_waited() -> usize {
-        DRAINS_WAITED.with(Cell::get)
+        crate::test_util::thread_points(|points| points.drains_waited.get())
     }
 }

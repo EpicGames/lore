@@ -628,6 +628,7 @@ async fn a_start_skips_an_unknown_virtual_instance_and_removes_nothing() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_start_resolves_the_external_root_once_and_once_under_shared_access() {
+    use lore_revision::global::external_dir::resolve::test_util::count_in;
     use lore_revision::global::external_dir::resolve::test_util::reads_in;
 
     let global = TempDir::new("lore-mount-manager-once-global-");
@@ -647,6 +648,7 @@ async fn a_start_resolves_the_external_root_once_and_once_under_shared_access() 
             }
             let data =
                 lore_revision::global::get_global_data_dir().expect("the global data directory");
+            count_in(&data);
             let before = reads_in(&data);
 
             let (_, pending, _, _) = MountManager::mounts_of_entries(

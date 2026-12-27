@@ -102,7 +102,7 @@ fn store_recording_into(
     dynamodb: MockDynamoDb,
     metrics: CausalLockMetrics,
 ) -> DynamoDbCausalLockStore {
-    DynamoDbCausalLockStore::new(dynamodb, TABLE, LEASE, Clock::manual(NOW), metrics)
+    DynamoDbCausalLockStore::new(dynamodb.into(), TABLE, LEASE, Clock::manual(NOW), metrics)
 }
 
 /// An instrument provider whose instruments a test reads back.

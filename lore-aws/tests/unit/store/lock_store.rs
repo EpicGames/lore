@@ -135,7 +135,7 @@ async fn test_lock_resources() {
         .return_once(move |_, _, _| Ok(vec![WriteOutput::default()]));
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -184,7 +184,7 @@ async fn test_lock_exists() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -221,7 +221,7 @@ async fn test_storage_failure() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -274,7 +274,7 @@ async fn test_unlock_resources() {
         .return_once(move |_, _, _| Ok(vec![WriteOutput::default()]));
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -307,7 +307,7 @@ async fn test_unlock_resources_not_locked() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -386,7 +386,7 @@ async fn test_hash_query() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -471,7 +471,7 @@ async fn test_hash_repo_query() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -538,7 +538,7 @@ async fn test_hash_repo_branch_query() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -620,7 +620,7 @@ async fn test_owner_query() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -709,7 +709,7 @@ async fn test_owner_repo_query() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -776,7 +776,7 @@ async fn test_owner_repo_branch_query() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -858,7 +858,7 @@ async fn test_repo_query() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -947,7 +947,7 @@ async fn test_repo_branch_query() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1014,7 +1014,7 @@ async fn test_repo_branch_desc_query() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1044,7 +1044,7 @@ async fn test_query_failure() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1096,7 +1096,7 @@ async fn unlock_fails_for_other_owner() {
     );
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1133,7 +1133,7 @@ async fn unlock_returns_storage_error_for_unhandled_service_error() {
     );
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1174,7 +1174,7 @@ async fn unlock_returns_slow_down_for_batch_statement_error_code() {
     );
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1218,7 +1218,7 @@ async fn a_shed_lock_acquisition_backs_off() {
     );
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1265,7 +1265,7 @@ async fn a_cancellation_naming_nothing_is_not_sent_again() {
         );
 
         let lock_store = DynamoDbLockStore {
-            dynamodb: dynamodb_mock,
+            dynamodb: dynamodb_mock.into(),
             table_name: Arc::from(TABLE_NAME),
         };
 
@@ -1303,7 +1303,7 @@ async fn a_cancelled_release_naming_nothing_is_not_reported_as_missing() {
         );
 
         let lock_store = DynamoDbLockStore {
-            dynamodb: dynamodb_mock,
+            dynamodb: dynamodb_mock.into(),
             table_name: Arc::from(TABLE_NAME),
         };
 
@@ -1335,7 +1335,7 @@ async fn a_lock_entry_lost_to_a_transaction_conflict_backs_off() {
     );
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1361,7 +1361,7 @@ async fn a_shed_lock_release_backs_off() {
     );
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1416,7 +1416,7 @@ async fn an_unreachable_table_is_unavailable() {
             .expect_query_paginated::<LockQuery>()
             .returning(move |_, _| Err(failure()));
         let lock_store = DynamoDbLockStore {
-            dynamodb: dynamodb_mock,
+            dynamodb: dynamodb_mock.into(),
             table_name: Arc::from(TABLE_NAME),
         };
 
@@ -1443,7 +1443,7 @@ async fn an_unreachable_table_is_unavailable() {
         .expect_query_paginated::<LockQuery>()
         .returning(|_, _| Err(service_failure(DynamoErrorCode::ValidationException)));
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
     let declined = lock_store
@@ -1476,7 +1476,7 @@ async fn a_shed_lock_query_backs_off() {
         });
 
     let lock_store = DynamoDbLockStore {
-        dynamodb: dynamodb_mock,
+        dynamodb: dynamodb_mock.into(),
         table_name: Arc::from(TABLE_NAME),
     };
 
@@ -1506,7 +1506,7 @@ async fn a_shed_lock_status_check_backs_off() {
                 });
 
             let lock_store = DynamoDbLockStore {
-                dynamodb: dynamodb_mock,
+                dynamodb: dynamodb_mock.into(),
                 table_name: Arc::from(TABLE_NAME),
             };
 
@@ -1545,7 +1545,7 @@ async fn a_lock_status_check_left_unprocessed_is_retried_until_it_succeeds() {
                 });
 
             let lock_store = DynamoDbLockStore {
-                dynamodb: dynamodb_mock,
+                dynamodb: dynamodb_mock.into(),
                 table_name: Arc::from(TABLE_NAME),
             };
 
@@ -1582,7 +1582,7 @@ async fn a_shed_lock_acquisition_is_retried_until_it_succeeds() {
             );
 
             let lock_store = DynamoDbLockStore {
-                dynamodb: dynamodb_mock,
+                dynamodb: dynamodb_mock.into(),
                 table_name: Arc::from(TABLE_NAME),
             };
 
@@ -1626,7 +1626,7 @@ async fn an_unlock_sent_again_reuses_its_request_token() {
             );
 
             let lock_store = DynamoDbLockStore {
-                dynamodb: dynamodb_mock,
+                dynamodb: dynamodb_mock.into(),
                 table_name: Arc::from(TABLE_NAME),
             };
 
@@ -1697,7 +1697,7 @@ async fn an_acquisition_drops_locks_the_caller_holds_and_retries_the_rest() {
             );
 
             let lock_store = DynamoDbLockStore {
-                dynamodb: dynamodb_mock,
+                dynamodb: dynamodb_mock.into(),
                 table_name: Arc::from(TABLE_NAME),
             };
 
@@ -1739,7 +1739,7 @@ async fn an_acquisition_cancelled_over_a_lock_it_did_not_request_is_internal() {
                 });
 
             let lock_store = DynamoDbLockStore {
-                dynamodb: dynamodb_mock,
+                dynamodb: dynamodb_mock.into(),
                 table_name: Arc::from(TABLE_NAME),
             };
 

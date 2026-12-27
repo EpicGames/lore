@@ -243,13 +243,13 @@ pub(in crate::repository::clone) struct WalkTree {
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     blocks: Box<[OnceCell<Arc<NodeBlock>>]>,
-    /// Loads of a block the tree held as the walk began.
+    /// Loads of a block the tree held as the walk began, counted where `watches_loads` is set.
     #[cfg(feature = "test-util")]
     pub loads: AtomicUsize,
-    /// A test point: each load of a block the tree held as the walk began yields once before it
-    /// reads the block.
+    /// A test point: each load of a block the tree held as the walk began is counted in `loads`
+    /// and yields once before it reads the block.
     #[cfg(feature = "test-util")]
-    pub loads_yield: AtomicBool,
+    pub watches_loads: AtomicBool,
 }
 
 impl WalkTree {
@@ -267,7 +267,7 @@ impl WalkTree {
             #[cfg(feature = "test-util")]
             loads: AtomicUsize::new(0),
             #[cfg(feature = "test-util")]
-            loads_yield: AtomicBool::new(false),
+            watches_loads: AtomicBool::new(false),
         })
     }
 
@@ -288,11 +288,9 @@ impl WalkTree {
         }
         slot.get_or_try_init(|| async {
             #[cfg(feature = "test-util")]
-            {
+            if self.watches_loads.load(Ordering::Relaxed) {
                 self.loads.fetch_add(1, Ordering::Relaxed);
-                if self.loads_yield.load(Ordering::Relaxed) {
-                    tokio::task::yield_now().await;
-                }
+                tokio::task::yield_now().await;
             }
             self.load(index).await
         })
@@ -419,6 +417,14 @@ fn raise(most: &AtomicUsize, value: usize) {
     }
 }
 
+/// Records the path `path` gives among those the walk handed out, where the walk records them.
+#[cfg(feature = "test-util")]
+fn note_handed_out(walk: &TreeWalk, path: impl FnOnce() -> String) {
+    if walk.recording.load(Ordering::Relaxed) {
+        walk.handed_out.lock().push(path());
+    }
+}
+
 /// Adds one to a count written by one task alone.
 fn bump(count: &AtomicU64) {
     count.store(count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
@@ -451,9 +457,13 @@ pub(in crate::repository::clone) struct TreeWalk {
     /// collector-writer check.
     cancellation: CancellationCheck,
     counts: WalkCounts,
-    /// The paths handed out, in order, a create's ending in `/`.
+    /// The paths handed out, in order, a create's ending in `/`, where `recording` is set.
     #[cfg(feature = "test-util")]
     handed_out: parking_lot::Mutex<Vec<String>>,
+    /// Whether the walk records the paths it hands out and counts the links it resolves
+    /// ([`TreeWalk::recording`]).
+    #[cfg(feature = "test-util")]
+    recording: AtomicBool,
     /// A test point: after a write slot is refused, the collector-writer waits until every write
     /// task ended before it reaps them.
     #[cfg(feature = "test-util")]
@@ -465,7 +475,7 @@ pub(in crate::repository::clone) struct TreeWalk {
     /// A test point: each link task waits until the walk stopped before it goes on.
     #[cfg(feature = "test-util")]
     pub links_wait_for_stop: AtomicBool,
-    /// Links the link tasks began to resolve.
+    /// Links the link tasks began to resolve, counted where `recording` is set.
     #[cfg(feature = "test-util")]
     pub links_resolved: AtomicUsize,
     /// A test point: the root's load fails with an internal error.
@@ -501,6 +511,8 @@ impl TreeWalk {
             #[cfg(feature = "test-util")]
             handed_out: parking_lot::Mutex::new(Vec::new()),
             #[cfg(feature = "test-util")]
+            recording: AtomicBool::new(false),
+            #[cfg(feature = "test-util")]
             reaps_after_refusal: AtomicBool::new(false),
             #[cfg(feature = "test-util")]
             writes_end_before_each_hand_out: AtomicBool::new(false),
@@ -519,7 +531,16 @@ impl TreeWalk {
         &self.counts
     }
 
-    /// The paths handed out so far, in order, a create's ending in `/`.
+    /// The walk of `ctx.state` within `limits` that records the paths it hands out and counts
+    /// the links it resolves (`links_resolved`).
+    #[cfg(feature = "test-util")]
+    pub fn recording(ctx: CloneContext, limits: WalkerLimits) -> Arc<Self> {
+        let walk = Self::new(ctx, limits);
+        walk.recording.store(true, Ordering::Relaxed);
+        walk
+    }
+
+    /// The paths a [`TreeWalk::recording`] handed out so far, in order, a create's ending in `/`.
     #[cfg(feature = "test-util")]
     pub fn handed_out(&self) -> Vec<String> {
         self.handed_out.lock().clone()
@@ -1105,7 +1126,9 @@ async fn enter_link(
         mount_states,
     } = found;
     #[cfg(feature = "test-util")]
-    walk.links_resolved.fetch_add(1, Ordering::Relaxed);
+    if walk.recording.load(Ordering::Relaxed) {
+        walk.links_resolved.fetch_add(1, Ordering::Relaxed);
+    }
     let link = node.linked_node();
     let Some((linked_repository, _session)) = connect_link(repository, &link).await else {
         return Ok(None);
@@ -1525,15 +1548,13 @@ fn spawn_item(
     match item {
         Walked::File(file) => {
             #[cfg(feature = "test-util")]
-            walk.handed_out
-                .lock()
-                .push(file.repository_path.to_string());
+            note_handed_out(walk, || file.repository_path.to_string());
             lore_spawn!(tasks, write_file(walk, file, slot))
         }
         Walked::Create(directory) => {
             bump(&walk.counts.creates);
             #[cfg(feature = "test-util")]
-            walk.handed_out.lock().push(format!("{directory}/"));
+            note_handed_out(walk, || format!("{directory}/"));
             lore_spawn!(
                 tasks,
                 create_walked_directory(walk.clone(), directory, slot)
@@ -1553,9 +1574,7 @@ fn spawn_large(
 ) -> tokio::task::AbortHandle {
     let charge = LargeCharge::take(walk, kib);
     #[cfg(feature = "test-util")]
-    walk.handed_out
-        .lock()
-        .push(file.repository_path.to_string());
+    note_handed_out(walk, || file.repository_path.to_string());
     lore_spawn!(
         tasks,
         write_file(walk, file, slot).map(move |written| {

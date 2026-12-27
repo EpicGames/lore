@@ -1,15 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::Mutex;
 
 use lore_aws::aws::creds::Credentials;
 use lore_aws::aws::s3::S3Client;
 use lore_aws::clients::AwsClientBuilder;
 use lore_aws::clients::HttpClientSettings;
 use lore_aws::clients::StoreKind;
+use lore_aws::dynamodb::DynamoDb;
 use lore_aws::s3::S3;
 use lore_base::runtime::LORE_CONTEXT;
 use opentelemetry::KeyValue;
@@ -120,28 +119,12 @@ fn max_connections(labels: &[KeyValue]) -> Option<u64> {
 
 /// The S3 client a store's builder makes, sending to `server` with at most `max_connections`
 /// connections in use.
-///
-/// The `S3` facade is a mock in test builds, so the client is taken from the facade's constructor.
-/// Its expectation is process-wide, so one client is built at a time.
 async fn store_s3_client(
     server: &StubServer,
     store: StoreKind,
     max_connections: Option<usize>,
 ) -> S3Client {
-    static BUILDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _building = BUILDING.lock().await;
-
-    let built = Arc::new(Mutex::new(None::<S3Client>));
-    let new = S3::new_context();
-    new.expect().returning({
-        let built = Arc::clone(&built);
-        move |client, _| {
-            *built.lock().expect("the slot locks") = Some(client);
-            S3::default()
-        }
-    });
-
-    AwsClientBuilder::builder()
+    let built = AwsClientBuilder::builder()
         .with_http_settings(&HttpClientSettings {
             pool_idle_timeout_seconds: 5,
             nodelay: true,
@@ -158,11 +141,11 @@ async fn store_s3_client(
         .await
         .expect("the client builds");
 
-    built
-        .lock()
-        .expect("the slot locks")
-        .take()
-        .expect("the builder made an S3 client")
+    let S3::Service(s3) = built else {
+        panic!("the builder made a mock S3 client");
+    };
+
+    s3.client().clone()
 }
 
 /// Wait until the requests in flight under `labels` read `expected`, or fail after two seconds.
@@ -257,6 +240,41 @@ async fn a_store_client_labels_its_connection_waits_with_the_store_and_service()
                 ]),
                 1
             );
+        })
+        .await;
+}
+
+/// The builders make the service clients in a build with `test-util`, and send no request when
+/// they are asked to check no bucket and no table.
+#[tokio::test]
+async fn the_builders_make_the_service_clients() {
+    LORE_CONTEXT
+        .scope(crate::store::setup_execution("test".to_string()), async {
+            let server = StubServer::silent().await;
+            let builder = || {
+                AwsClientBuilder::builder()
+                    .with_http_settings(&HttpClientSettings::default())
+                    .with_static_credentials(Credentials::new(
+                        "AKIDTEST",
+                        "secret-for-tests",
+                        None,
+                        None,
+                    ))
+                    .region("us-east-1")
+                    .endpoint(server.endpoint().as_str())
+                    .build_config()
+            };
+
+            let s3 = builder().s3().build().await.expect("the S3 client builds");
+            let dynamodb = builder()
+                .dynamodb()
+                .build()
+                .await
+                .expect("the DynamoDB client builds");
+
+            assert!(matches!(s3, S3::Service(_)));
+            assert!(matches!(dynamodb, DynamoDb::Service(_)));
+            assert_eq!(server.request_count(), 0);
         })
         .await;
 }

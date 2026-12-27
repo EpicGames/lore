@@ -28,15 +28,37 @@
 //!   repository's `.lore` directory, so their tests run on the on-disk store path.
 //!   No CI run sets it: run `LORE_TEST_STORES_ON_DISK=1 cargo unit` by hand.
 //!
+//! A process that asks for scratch space through either arms the checks only tests run
+//! ([`arm_test_checks`], [`test_checks_armed`]), so that they stay off in a process no test runs
+//! in.
+//!
 //! Behind the `test-util` feature, which the crates whose tests need it enable
 //! from their dev-dependencies, so none of this reaches a normal build.
 
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 pub mod child;
 pub mod own_process;
+
+/// Whether [`arm_test_checks`] has run in this process.
+static TEST_CHECKS_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Arms, for the rest of the process, the checks only tests run, such as the store lock's count
+/// of the operations a span covers. Making a [`TempDir`] or a [`TempFile`] arms them, and so must
+/// a process a test starts that makes neither. No shipped binary calls it.
+pub fn arm_test_checks() {
+    TEST_CHECKS_ARMED.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`arm_test_checks`] has run in this process. One relaxed load.
+#[inline]
+pub fn test_checks_armed() -> bool {
+    TEST_CHECKS_ARMED.load(Ordering::Relaxed)
+}
 
 /// The environment variable that keeps test directories on disk.
 pub const KEEP_TEST_DATA_VAR: &str = "LORE_KEEP_TEST_DATA";
@@ -136,6 +158,7 @@ impl TempDir {
     fn created(made: std::io::Result<tempfile::TempDir>) -> Self {
         let inner =
             made.unwrap_or_else(|error| panic!("Failed to create a temp directory: {error}"));
+        arm_test_checks();
         // The guard still removes the directory by its own path; both name the
         // same directory.
         let path = canonical_without_verbatim(inner.path());
@@ -217,6 +240,7 @@ impl TempFile {
             .as_file_mut()
             .write_all(contents)
             .unwrap_or_else(|error| panic!("Failed to write {:?}: {error}", inner.path()));
+        arm_test_checks();
         let path = canonical_without_verbatim(inner.path());
         Self {
             inner: Some(inner),

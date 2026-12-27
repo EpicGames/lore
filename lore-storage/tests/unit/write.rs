@@ -127,6 +127,42 @@ fn make_address(seed: u8) -> (Partition, Address) {
     )
 }
 
+/// Makes one write of `address` in `partition` of `store` wait in `stored_in_flight` for a write of
+/// it in flight, then lands that write.
+async fn follow_one_write(store: &Arc<dyn ImmutableStore>, partition: Partition, address: Address) {
+    let leader = try_acquire_in_flight(store, partition, address).expect("fresh address");
+    let mut follower = std::pin::pin!(stored_in_flight(store, partition, address));
+    assert!(
+        futures::poll!(&mut follower).is_pending(),
+        "the write waits for the one in flight"
+    );
+    drop(leader);
+    assert!(
+        follower.await.is_none(),
+        "the write followed the one in flight"
+    );
+}
+
+/// The writes that wait for a write of an address in flight count from when a test names the
+/// address, so an address no test names keeps no count.
+#[tokio::test]
+async fn write_followers_count_from_when_the_address_is_named() {
+    use lore_storage::test_util::count_write_followers_of;
+    use lore_storage::test_util::write_followers;
+
+    let (_dir, store) = make_test_store().await;
+    let (_, named) = make_address(0xD1);
+    let (partition, address) = make_address(0xD2);
+    count_write_followers_of(named);
+
+    follow_one_write(&store, partition, address).await;
+    count_write_followers_of(address);
+    assert_eq!(write_followers(address), 0);
+
+    follow_one_write(&store, partition, address).await;
+    assert_eq!(write_followers(address), 1);
+}
+
 #[tokio::test]
 async fn follower_returns_ok_when_leader_wrote_terminal_entry() {
     let (_dir, store) = make_test_store().await;

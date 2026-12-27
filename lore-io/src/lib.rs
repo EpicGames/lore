@@ -82,6 +82,8 @@ mod stat;
 pub mod stat;
 #[cfg(feature = "test-util")]
 pub mod test_util;
+#[cfg(feature = "test-util")]
+mod thread_points;
 #[cfg(not(feature = "test-util"))]
 mod unbuffered;
 #[cfg(feature = "test-util")]

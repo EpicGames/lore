@@ -14,11 +14,13 @@
 //! record the call.
 
 use std::cell::Cell;
+use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -53,37 +55,84 @@ use crate::types::Hash;
 use crate::types::HealResult;
 use crate::types::Partition;
 
+/// The test points of one thread: what its tests armed and what it counted since they did.
+#[derive(Default)]
+struct ThreadPoints {
+    decodes: Cell<usize>,
+    hashes: Cell<usize>,
+    fetches: Cell<usize>,
+    remote: RefCell<Vec<(Address, Fragment, Bytes)>>,
+    resolved: RefCell<Vec<(Hash, Hash, Fragment, Bytes)>>,
+    gate: RefCell<Option<Arc<Notify>>>,
+    followers: Cell<usize>,
+    midpoint: RefCell<Option<Midpoint>>,
+    upload_midpoint: RefCell<Option<UploadMidpoint>>,
+    pauses: RefCell<Vec<(PausePoint, Arc<Pause>)>>,
+    failed_writes: Cell<usize>,
+    failed_syncs: Cell<usize>,
+    failed_stats: Cell<usize>,
+    failed_opens: Cell<usize>,
+    transiently_failed_opens: Cell<usize>,
+    transient_open_failure_hook: RefCell<Option<Box<dyn FnOnce()>>>,
+    failed_directory_stats: Cell<usize>,
+    packfile_in_flight: RefCell<Option<Arc<InFlight>>>,
+    store_write_in_flight: RefCell<Option<Arc<InFlight>>>,
+    hold_interrupt: RefCell<Option<Box<dyn FnOnce()>>>,
+    packfile_size_limit: Cell<u64>,
+}
+
 thread_local! {
-    static DECODES: Cell<usize> = const { Cell::new(0) };
-    static HASHES: Cell<usize> = const { Cell::new(0) };
-    static FETCHES: Cell<usize> = const { Cell::new(0) };
-    static REMOTE: RefCell<Vec<(Address, Fragment, Bytes)>> = const { RefCell::new(Vec::new()) };
-    static RESOLVED: RefCell<Vec<(Hash, Hash, Fragment, Bytes)>> =
-        const { RefCell::new(Vec::new()) };
-    static GATE: RefCell<Option<Arc<Notify>>> = const { RefCell::new(None) };
-    static FOLLOWERS: Cell<usize> = const { Cell::new(0) };
-    static MIDPOINT: RefCell<Option<Midpoint>> = const { RefCell::new(None) };
-    static UPLOAD_MIDPOINT: RefCell<Option<UploadMidpoint>> = const { RefCell::new(None) };
-    static PAUSES: RefCell<Vec<(PausePoint, Arc<Pause>)>> = const { RefCell::new(Vec::new()) };
-    static FAILED_WRITES: Cell<usize> = const { Cell::new(0) };
-    static FAILED_SYNCS: Cell<usize> = const { Cell::new(0) };
-    static FAILED_STATS: Cell<usize> = const { Cell::new(0) };
-    static FAILED_OPENS: Cell<usize> = const { Cell::new(0) };
-    static TRANSIENTLY_FAILED_OPENS: Cell<usize> = const { Cell::new(0) };
-    static TRANSIENT_OPEN_FAILURE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
-        const { RefCell::new(None) };
-    static FAILED_DIRECTORY_STATS: Cell<usize> = const { Cell::new(0) };
-    static PACKFILE_IN_FLIGHT: RefCell<Option<Arc<InFlight>>> = const { RefCell::new(None) };
-    static STORE_WRITE_IN_FLIGHT: RefCell<Option<Arc<InFlight>>> = const { RefCell::new(None) };
-    static HOLD_INTERRUPT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    static PACKFILE_SIZE_LIMIT: Cell<u64> = const { Cell::new(0) };
+    /// This thread's test points, created by the first test call on the thread that arms or reads
+    /// one, so that a thread no test armed holds an empty cell of thread-local storage for them
+    /// all. The first check of the cell on a thread registers the cell's destructor, which in glibc
+    /// allocates and takes a lock, once for the thread; a check after that allocates nothing and
+    /// takes no lock.
+    static POINTS: OnceCell<Box<ThreadPoints>> = const { OnceCell::new() };
+}
+
+/// Runs `read` on this thread's test points where a test created them, and answers `None` without
+/// creating them where none did.
+fn armed<R>(read: impl FnOnce(&ThreadPoints) -> R) -> Option<R> {
+    POINTS
+        .try_with(|points| points.get().map(|points| read(points)))
+        .ok()
+        .flatten()
+}
+
+/// Runs `arm` on this thread's test points, creating them first where no test has yet.
+fn points<R>(arm: impl FnOnce(&ThreadPoints) -> R) -> R {
+    POINTS.with(|points| arm(points.get_or_init(Box::default)))
+}
+
+/// What the running task's scopes armed: [`accepting_unvalidated_puts`], [`refusing_locks`],
+/// [`noting_lock_waits`] and [`moving_temporary_files`].
+#[derive(Clone, Default)]
+struct TaskPoints {
+    unvalidated_puts: bool,
+    locks_refused: bool,
+    lock_waits: Option<Arc<Notify>>,
+    temporary_files_moved: bool,
 }
 
 tokio::task_local! {
-    static UNVALIDATED_PUTS: ();
-    static LOCKS_REFUSED: ();
-    static LOCK_WAITS: Arc<Notify>;
-    static TEMPORARY_FILES_MOVED: ();
+    static TASK_POINTS: Arc<TaskPoints>;
+}
+
+/// Runs `future` with the running task's test points as they are, changed by `arm`, so that a
+/// scope inside another keeps what the outer one armed.
+async fn with_task_points<F: Future>(arm: impl FnOnce(&mut TaskPoints), future: F) -> F::Output {
+    let mut task_points = TASK_POINTS
+        .try_with(|task_points| TaskPoints::clone(task_points))
+        .unwrap_or_default();
+    arm(&mut task_points);
+    TASK_POINTS.scope(Arc::new(task_points), future).await
+}
+
+/// Whether the running task's scopes armed what `armed` reads.
+fn task_armed(armed: impl FnOnce(&TaskPoints) -> bool) -> bool {
+    TASK_POINTS
+        .try_with(|task_points| armed(task_points))
+        .unwrap_or(false)
 }
 
 /// A point where [`pause_at`] holds a store, a store lock acquisition, a read, a list, a flush, a
@@ -217,17 +266,18 @@ pub struct Pause {
 /// Only that one task is held. Pauses armed at one point are taken in the order they were armed.
 pub fn pause_at(point: PausePoint) -> Arc<Pause> {
     let pause = Arc::new(Pause::default());
-    PAUSES.with(|pauses| pauses.borrow_mut().push((point, pause.clone())));
+    points(|points| points.pauses.borrow_mut().push((point, pause.clone())));
     pause
 }
 
 /// Holds this task at `point` if [`pause_at`] armed it on this thread.
 pub(crate) async fn pause_point(point: PausePoint) {
-    let pause = PAUSES.with(|pauses| {
-        let mut pauses = pauses.borrow_mut();
+    let pause = armed(|points| {
+        let mut pauses = points.pauses.borrow_mut();
         let position = pauses.iter().position(|(armed, _)| *armed == point)?;
         Some(pauses.remove(position).1)
-    });
+    })
+    .flatten();
     if let Some(pause) = pause {
         pause.reached.notify_one();
         pause.resume.notified().await;
@@ -236,28 +286,28 @@ pub(crate) async fn pause_point(point: PausePoint) {
 
 /// Makes the next `count` packfile writes on this thread fail.
 pub fn fail_packfile_writes(count: usize) {
-    FAILED_WRITES.with(|failed| failed.set(count));
+    points(|points| points.failed_writes.set(count));
 }
 
 /// Whether this packfile write fails, as [`fail_packfile_writes`] asked.
 pub(crate) fn take_packfile_write_failure() -> bool {
-    take_failure(&FAILED_WRITES)
+    take_failure(|points| &points.failed_writes)
 }
 
 /// Makes the next `count` packfile syncs on this thread fail, each once it has synced.
 pub fn fail_packfile_syncs(count: usize) {
-    FAILED_SYNCS.with(|failed| failed.set(count));
+    points(|points| points.failed_syncs.set(count));
 }
 
 /// How many of the packfile syncs [`fail_packfile_syncs`] asked to fail on this thread have not
 /// failed yet.
 pub fn packfile_sync_failures_left() -> usize {
-    FAILED_SYNCS.with(Cell::get)
+    points(|points| points.failed_syncs.get())
 }
 
 /// The result of this packfile sync, a failure if [`fail_packfile_syncs`] asked for one.
 pub(crate) fn packfile_sync_result() -> std::io::Result<()> {
-    if take_failure(&FAILED_SYNCS) {
+    if take_failure(|points| &points.failed_syncs) {
         return Err(std::io::Error::other("packfile sync failed as asked"));
     }
     Ok(())
@@ -266,45 +316,45 @@ pub(crate) fn packfile_sync_result() -> std::io::Result<()> {
 /// Makes the next `count` reads of a packfile's metadata on this thread fail, as when the packfiles
 /// load.
 pub fn fail_packfile_stats(count: usize) {
-    FAILED_STATS.with(|failed| failed.set(count));
+    points(|points| points.failed_stats.set(count));
 }
 
 /// Whether this read of a packfile's metadata fails, as [`fail_packfile_stats`] asked.
 pub(crate) fn take_packfile_stat_failure() -> bool {
-    take_failure(&FAILED_STATS)
+    take_failure(|points| &points.failed_stats)
 }
 
 /// Makes the next `count` packfile opens on this thread fail, as when no descriptor is left.
 pub fn fail_packfile_opens(count: usize) {
-    FAILED_OPENS.with(|failed| failed.set(count));
+    points(|points| points.failed_opens.set(count));
 }
 
 /// Whether this packfile open fails, as [`fail_packfile_opens`] asked.
 pub(crate) fn take_packfile_open_failure() -> bool {
-    take_failure(&FAILED_OPENS)
+    take_failure(|points| &points.failed_opens)
 }
 
 /// Makes the next `count` attempts on this thread at opening a packfile fail transiently, as on
 /// Windows while another handle holds the file without sharing writes.
 pub fn fail_packfile_opens_transiently(count: usize) {
-    TRANSIENTLY_FAILED_OPENS.with(|failed| failed.set(count));
+    points(|points| points.transiently_failed_opens.set(count));
 }
 
 /// Whether this attempt at opening a packfile fails transiently, as
 /// [`fail_packfile_opens_transiently`] asked.
 pub(crate) fn take_transient_packfile_open_failure() -> bool {
-    take_failure(&TRANSIENTLY_FAILED_OPENS)
+    take_failure(|points| &points.transiently_failed_opens)
 }
 
 /// Runs `hook` once, after the first attempt at the next packfile open on this thread fails
 /// transiently and before the open is tried again.
 pub fn on_transient_packfile_open_failure(hook: impl FnOnce() + 'static) {
-    TRANSIENT_OPEN_FAILURE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    points(|points| *points.transient_open_failure_hook.borrow_mut() = Some(Box::new(hook)));
 }
 
 /// Runs the hook [`on_transient_packfile_open_failure`] set on this thread, if any.
 pub(crate) fn packfile_open_failed_transiently() {
-    let hook = TRANSIENT_OPEN_FAILURE_HOOK.with(|slot| slot.borrow_mut().take());
+    let hook = armed(|points| points.transient_open_failure_hook.borrow_mut().take()).flatten();
     if let Some(hook) = hook {
         hook();
     }
@@ -313,32 +363,34 @@ pub(crate) fn packfile_open_failed_transiently() {
 /// Makes the next `count` checks on this thread of whether a store directory exists fail, as
 /// when a stat meets a transient I/O error.
 pub fn fail_directory_stats(count: usize) {
-    FAILED_DIRECTORY_STATS.with(|failed| failed.set(count));
+    points(|points| points.failed_directory_stats.set(count));
 }
 
 /// Whether this check of a store directory fails, as [`fail_directory_stats`] asked.
 pub(crate) fn take_directory_stat_failure() -> bool {
-    take_failure(&FAILED_DIRECTORY_STATS)
+    take_failure(|points| &points.failed_directory_stats)
 }
 
 /// Whether this operation fails, taking one of the failures `failures` counts.
-fn take_failure(failures: &'static std::thread::LocalKey<Cell<usize>>) -> bool {
-    failures.with(|failed| {
+fn take_failure(failures: impl FnOnce(&ThreadPoints) -> &Cell<usize>) -> bool {
+    armed(|points| {
+        let failed = failures(points);
         let count = failed.get();
         failed.set(count.saturating_sub(1));
         count > 0
     })
+    .unwrap_or(false)
 }
 
 /// Makes packfile writes on this thread treat `limit` bytes as the size limit, so that a test
 /// reaches the limit without writing gigabytes. 0 restores the real limit.
 pub fn limit_packfile_size(limit: u64) {
-    PACKFILE_SIZE_LIMIT.with(|size| size.set(limit));
+    points(|points| points.packfile_size_limit.set(limit));
 }
 
 /// The size limit [`limit_packfile_size`] set on this thread, if any.
 pub(crate) fn packfile_size_limit() -> Option<u64> {
-    PACKFILE_SIZE_LIMIT.with(|size| Some(size.get()).filter(|limit| *limit != 0))
+    armed(|points| points.packfile_size_limit.get()).filter(|limit| *limit != 0)
 }
 
 /// A write [`hold_packfile_write`] or [`hold_store_write`] keeps in flight: it lands only at
@@ -410,28 +462,29 @@ impl InFlight {
 
 /// Keeps the next packfile write on this thread in flight, see [`InFlight`].
 pub fn hold_packfile_write() -> Arc<InFlight> {
-    hold_write(&PACKFILE_IN_FLIGHT)
+    hold_write(|points| &points.packfile_in_flight)
 }
 
 /// Keeps the next bucket, level file, truncate or epoch write on this thread in flight, see
 /// [`InFlight`].
 pub fn hold_store_write() -> Arc<InFlight> {
-    hold_write(&STORE_WRITE_IN_FLIGHT)
+    hold_write(|points| &points.store_write_in_flight)
 }
 
 /// Arms `held` on this thread with a new [`InFlight`].
 fn hold_write(
-    held: &'static std::thread::LocalKey<RefCell<Option<Arc<InFlight>>>>,
+    held: impl FnOnce(&ThreadPoints) -> &RefCell<Option<Arc<InFlight>>>,
 ) -> Arc<InFlight> {
     let in_flight = Arc::new(InFlight::default());
-    held.with(|held| *held.borrow_mut() = Some(in_flight.clone()));
+    points(|points| *held(points).borrow_mut() = Some(in_flight.clone()));
     in_flight
 }
 
 /// Parks this packfile write until it lands, keeping a copy of `buffer` in the [`InFlight`] that
 /// [`hold_packfile_write`] armed on this thread, if any.
 pub(crate) async fn park_packfile_write<B: Clone + Send + 'static>(buffer: &B) {
-    if let Some(in_flight) = PACKFILE_IN_FLIGHT.with(|held| held.borrow_mut().take()) {
+    if let Some(in_flight) = armed(|points| points.packfile_in_flight.borrow_mut().take()).flatten()
+    {
         in_flight.park::<()>(Box::new(buffer.clone())).await;
     }
 }
@@ -439,7 +492,7 @@ pub(crate) async fn park_packfile_write<B: Clone + Send + 'static>(buffer: &B) {
 /// Parks this write until it lands, keeping `completion` in the [`InFlight`] that
 /// [`hold_store_write`] armed on this thread, if any, and hands it back.
 pub(crate) async fn park_store_write<C: Send + 'static>(completion: C) -> C {
-    match STORE_WRITE_IN_FLIGHT.with(|held| held.borrow_mut().take()) {
+    match armed(|points| points.store_write_in_flight.borrow_mut().take()).flatten() {
         Some(in_flight) => in_flight
             .park(Box::new(completion))
             .await
@@ -452,45 +505,49 @@ pub(crate) async fn park_store_write<C: Send + 'static>(completion: C) -> C {
 /// tests of the paths that read such data. The allowance is the future's, whichever thread polls
 /// it, and ends with it.
 pub async fn accepting_unvalidated_puts<F: Future>(puts: F) -> F::Output {
-    UNVALIDATED_PUTS.scope((), puts).await
+    with_task_points(|armed| armed.unvalidated_puts = true, puts).await
 }
 
 /// Whether the running task is inside [`accepting_unvalidated_puts`].
 pub(crate) fn unvalidated_puts_accepted() -> bool {
-    UNVALIDATED_PUTS.try_with(|()| ()).is_ok()
+    task_armed(|armed| armed.unvalidated_puts)
 }
 
 /// Runs `read`, each attempt it makes to lock its temporary file failing as on a file system that
 /// refuses advisory locks. The refusal is the future's, whichever thread polls it.
 pub async fn refusing_locks<F: Future>(read: F) -> F::Output {
-    LOCKS_REFUSED.scope((), read).await
+    with_task_points(|armed| armed.locks_refused = true, read).await
 }
 
 /// Whether the running task is inside [`refusing_locks`].
 pub(crate) fn locks_refused() -> bool {
-    LOCKS_REFUSED.try_with(|()| ()).is_ok()
+    task_armed(|armed| armed.locks_refused)
 }
 
 /// Runs `read`, notifying `waiting` each time it finds the lock of its temporary file held by
 /// another read and waits to try again.
 pub async fn noting_lock_waits<F: Future>(waiting: Arc<Notify>, read: F) -> F::Output {
-    LOCK_WAITS.scope(waiting, read).await
+    with_task_points(|armed| armed.lock_waits = Some(waiting), read).await
 }
 
 /// Notifies the waiter [`noting_lock_waits`] runs the task with, if any, that it waits for a lock.
 pub(crate) fn note_lock_wait() {
-    let _ = LOCK_WAITS.try_with(|waiting| waiting.notify_one());
+    let _ = TASK_POINTS.try_with(|armed| {
+        if let Some(waiting) = &armed.lock_waits {
+            waiting.notify_one();
+        }
+    });
 }
 
 /// Runs `read`, each temporary file it locks found moved from its path once locked, as where other
 /// reads keep renaming the files they wrote into place.
 pub async fn moving_temporary_files<F: Future>(read: F) -> F::Output {
-    TEMPORARY_FILES_MOVED.scope((), read).await
+    with_task_points(|armed| armed.temporary_files_moved = true, read).await
 }
 
 /// Whether the running task is inside [`moving_temporary_files`].
 pub(crate) fn temporary_files_moved() -> bool {
-    TEMPORARY_FILES_MOVED.try_with(|()| ()).is_ok()
+    task_armed(|armed| armed.temporary_files_moved)
 }
 
 /// The renames [`hold_rename_of`] holds, by the temporary file each moves. The process's rather
@@ -498,24 +555,35 @@ pub(crate) fn temporary_files_moved() -> bool {
 static RENAME_HOLDS: parking_lot::Mutex<Vec<(PathBuf, Arc<Pause>)>> =
     parking_lot::Mutex::new(Vec::new());
 
+/// How many renames [`RENAME_HOLDS`] holds, read without its lock.
+static RENAME_HOLD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 /// Holds the next resuming read to finish the temporary file `temporary` before it renames the
 /// file into place, until the returned pause is resumed. `reached` is notified once the task
 /// finishing the file has removed its resume record, still holding the file's lock. The hold is the
 /// process's, so `temporary` must be a path of the test's own.
 pub fn hold_rename_of(temporary: PathBuf) -> Arc<Pause> {
     let pause = Arc::new(Pause::default());
-    RENAME_HOLDS.lock().push((temporary, pause.clone()));
+    let mut holds = RENAME_HOLDS.lock();
+    holds.push((temporary, pause.clone()));
+    RENAME_HOLD_COUNT.fetch_add(1, Ordering::Release);
+    drop(holds);
     pause
 }
 
-/// Holds the task finishing `temporary` before its rename if [`hold_rename_of`] armed it.
+/// Holds the task finishing `temporary` before its rename if [`hold_rename_of`] armed it; returns
+/// at once where no rename is held.
 pub(crate) async fn rename_point(temporary: &Path) {
+    if RENAME_HOLD_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let pause = {
         let mut holds = RENAME_HOLDS.lock();
-        holds
-            .iter()
-            .position(|(armed, _)| armed == temporary)
-            .map(|position| holds.remove(position).1)
+        let position = holds.iter().position(|(armed, _)| armed == temporary);
+        position.map(|position| {
+            RENAME_HOLD_COUNT.fetch_sub(1, Ordering::Release);
+            holds.remove(position).1
+        })
     };
     if let Some(pause) = pause {
         pause.reached.notify_one();
@@ -526,12 +594,12 @@ pub(crate) async fn rename_point(temporary: &Path) {
 /// Runs `hook` once, in the next payload gate hold taken on this thread, after the hold reads the
 /// epoch and before it counts itself.
 pub fn interrupt_next_hold(hook: impl FnOnce() + 'static) {
-    HOLD_INTERRUPT.with(|interrupt| *interrupt.borrow_mut() = Some(Box::new(hook)));
+    points(|points| *points.hold_interrupt.borrow_mut() = Some(Box::new(hook)));
 }
 
 /// Runs the hook [`interrupt_next_hold`] set on this thread, if any.
 pub(crate) fn hold_interrupted() {
-    let hook = HOLD_INTERRUPT.with(|interrupt| interrupt.borrow_mut().take());
+    let hook = armed(|points| points.hold_interrupt.borrow_mut().take()).flatten();
     if let Some(hook) = hook {
         hook();
     }
@@ -541,97 +609,132 @@ type Midpoint = Box<dyn Fn(Address, bool)>;
 
 type UploadMidpoint = Box<dyn Fn(bool)>;
 
-/// Records one payload decode on this thread.
+/// Records one payload decode on this thread, once a test there has armed or read a test point.
 pub fn count_decode() {
-    DECODES.with(|count| count.set(count.get() + 1));
+    armed(|points| points.decodes.set(points.decodes.get() + 1));
 }
 
-/// Records one content hash on this thread.
+/// Records one content hash on this thread, once a test there has armed or read a test point.
 pub fn count_hash() {
-    HASHES.with(|count| count.set(count.get() + 1));
+    armed(|points| points.hashes.set(points.hashes.get() + 1));
 }
 
-/// Remote fetches, decodes, and hashes recorded on this thread since the last [`reset_counts`].
+/// Remote fetches, decodes, and hashes recorded on this thread since the last [`reset_counts`], or
+/// since a test there first armed or read a test point. A test that reads them calls
+/// [`reset_counts`] before the work it counts.
 pub fn counts() -> (usize, usize, usize) {
-    (
-        FETCHES.with(Cell::get),
-        DECODES.with(Cell::get),
-        HASHES.with(Cell::get),
-    )
+    points(|points| {
+        (
+            points.fetches.get(),
+            points.decodes.get(),
+            points.hashes.get(),
+        )
+    })
 }
 
 /// Zeroes the counts [`counts`] reports on this thread.
 pub fn reset_counts() {
-    FETCHES.with(|count| count.set(0));
-    DECODES.with(|count| count.set(0));
-    HASHES.with(|count| count.set(0));
+    points(|points| {
+        points.fetches.set(0);
+        points.decodes.set(0);
+        points.hashes.set(0);
+    });
 }
 
 /// Makes a remote fetch of `address` on this thread answer with `fragment` and `payload`.
 pub fn serve_remote(address: Address, fragment: Fragment, payload: Bytes) {
-    REMOTE.with(|remote| remote.borrow_mut().push((address, fragment, payload)));
+    points(|points| {
+        points
+            .remote
+            .borrow_mut()
+            .push((address, fragment, payload));
+    });
 }
 
-/// What [`serve_remote`] last set up for `address` on this thread, counted as one remote fetch.
+/// What [`serve_remote`] last set up for `address` on this thread, counted as one remote fetch
+/// once a test there has armed or read a test point.
 pub fn remote_payload(address: Address) -> Option<(Fragment, Bytes)> {
-    FETCHES.with(|count| count.set(count.get() + 1));
-    REMOTE.with(|remote| {
-        remote
+    armed(|points| {
+        points.fetches.set(points.fetches.get() + 1);
+        points
+            .remote
             .borrow()
             .iter()
             .rfind(|(served, _, _)| *served == address)
             .map(|(_, fragment, payload)| (*fragment, payload.clone()))
     })
+    .flatten()
 }
 
 /// The fragment [`serve_remote`] last set up for `address` on this thread, as a metadata read
 /// answers it: not a fetch, so not counted as one.
 pub fn remote_metadata(address: Address) -> Option<Fragment> {
-    REMOTE.with(|remote| {
-        remote
+    armed(|points| {
+        points
+            .remote
             .borrow()
             .iter()
             .rfind(|(served, _, _)| *served == address)
             .map(|(_, fragment, _)| *fragment)
     })
+    .flatten()
 }
 
 /// Makes every served remote fetch on this thread wait for one notification of `gate` before it
 /// answers.
 pub fn hold_remote_fetches(gate: Arc<Notify>) {
-    GATE.with(|held| *held.borrow_mut() = Some(gate));
+    points(|points| *points.gate.borrow_mut() = Some(gate));
 }
 
 /// Waits for the gate [`hold_remote_fetches`] set on this thread, if any.
 pub(crate) async fn remote_gate() {
-    let gate = GATE.with(|held| held.borrow().clone());
+    let gate = armed(|points| points.gate.borrow().clone()).flatten();
     if let Some(gate) = gate {
         gate.notified().await;
     }
 }
 
-/// Records one caller joining a read flight as a follower on this thread.
+/// Records one caller joining a read flight as a follower on this thread, once a test there has
+/// armed or read a test point.
 pub(crate) fn count_follower() {
-    FOLLOWERS.with(|count| count.set(count.get() + 1));
+    armed(|points| points.followers.set(points.followers.get() + 1));
 }
 
-/// Callers that joined a read flight as followers on this thread.
+/// Callers that joined a read flight as followers on this thread since a test there first armed or
+/// read a test point. A test that reads them reads them, or calls [`reset_counts`], before the work
+/// it counts.
 pub fn followers() -> usize {
-    FOLLOWERS.with(Cell::get)
+    points(|points| points.followers.get())
 }
 
 /// How many writes waited in `stored_in_flight` for a store write of an address in flight, by
-/// address, in the whole process.
+/// address, in the whole process, for each address [`count_write_followers_of`] names.
 static WRITE_FOLLOWERS: parking_lot::Mutex<std::collections::BTreeMap<Address, usize>> =
     parking_lot::Mutex::new(std::collections::BTreeMap::new());
+/// Whether [`count_write_followers_of`] has named an address, so that a process that names none
+/// counts nothing.
+static COUNTING_WRITE_FOLLOWERS: AtomicBool = AtomicBool::new(false);
 
-/// Records one write of `address` waiting in `stored_in_flight` for a store write of it in flight.
+/// Counts the writes of `address` that wait for a store write of it in flight from now on.
+pub fn count_write_followers_of(address: Address) {
+    WRITE_FOLLOWERS.lock().entry(address).or_default();
+    COUNTING_WRITE_FOLLOWERS.store(true, Ordering::Release);
+}
+
+/// Records one write of `address` waiting in `stored_in_flight` for a store write of it in flight,
+/// where [`count_write_followers_of`] named `address`.
 pub(crate) fn count_write_follower(address: Address) {
-    *WRITE_FOLLOWERS.lock().entry(address).or_default() += 1;
+    if !COUNTING_WRITE_FOLLOWERS.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(count) = WRITE_FOLLOWERS.lock().get_mut(&address) {
+        *count += 1;
+    }
 }
 
 /// The writes of `address` that waited in `stored_in_flight` for a store write of it in flight,
-/// counted as they start waiting, in the whole process.
+/// counted as they start waiting, in the whole process, since [`count_write_followers_of`] named
+/// it.
 pub fn write_followers(address: Address) -> usize {
     WRITE_FOLLOWERS.lock().get(&address).copied().unwrap_or(0)
 }
@@ -640,19 +743,19 @@ pub fn write_followers(address: Address) -> usize {
 /// the removal of its entry, with the guard's address and whether its entry is still in flight,
 /// until [`clear_guard_midpoint`].
 pub fn set_guard_midpoint(hook: impl Fn(Address, bool) + 'static) {
-    MIDPOINT.with(|midpoint| *midpoint.borrow_mut() = Some(Box::new(hook)));
+    points(|points| *points.midpoint.borrow_mut() = Some(Box::new(hook)));
 }
 
 /// Stops running the hook [`set_guard_midpoint`] set on this thread.
 pub fn clear_guard_midpoint() {
-    MIDPOINT.with(|midpoint| *midpoint.borrow_mut() = None);
+    points(|points| *points.midpoint.borrow_mut() = None);
 }
 
 /// Runs the hook [`set_guard_midpoint`] set on this thread for a guard of `address`, telling it
 /// whether the entry is still in flight as `in_flight` answers.
 pub(crate) fn guard_midpoint(address: Address, in_flight: impl FnOnce() -> bool) {
-    MIDPOINT.with(|midpoint| {
-        if let Some(hook) = midpoint.borrow().as_ref() {
+    armed(|points| {
+        if let Some(hook) = points.midpoint.borrow().as_ref() {
             hook(address, in_flight());
         }
     });
@@ -662,19 +765,19 @@ pub(crate) fn guard_midpoint(address: Address, in_flight: impl FnOnce() -> bool)
 /// its outcome going out, with whether its entry is still in flight, until
 /// [`clear_upload_midpoint`].
 pub fn set_upload_midpoint(hook: impl Fn(bool) + 'static) {
-    UPLOAD_MIDPOINT.with(|midpoint| *midpoint.borrow_mut() = Some(Box::new(hook)));
+    points(|points| *points.upload_midpoint.borrow_mut() = Some(Box::new(hook)));
 }
 
 /// Stops running the hook [`set_upload_midpoint`] set on this thread.
 pub fn clear_upload_midpoint() {
-    UPLOAD_MIDPOINT.with(|midpoint| *midpoint.borrow_mut() = None);
+    points(|points| *points.upload_midpoint.borrow_mut() = None);
 }
 
 /// Runs the hook [`set_upload_midpoint`] set on this thread, telling it whether the upload's entry
 /// is still in flight as `in_flight` answers.
 pub(crate) fn upload_midpoint(in_flight: impl FnOnce() -> bool) {
-    UPLOAD_MIDPOINT.with(|midpoint| {
-        if let Some(hook) = midpoint.borrow().as_ref() {
+    armed(|points| {
+        if let Some(hook) = points.upload_midpoint.borrow().as_ref() {
             hook(in_flight());
         }
     });
@@ -682,22 +785,27 @@ pub(crate) fn upload_midpoint(in_flight: impl FnOnce() -> bool) {
 
 /// Makes a remote resolve of `key` on this thread answer with `resolved` and its root.
 pub fn serve_remote_resolved(key: Hash, resolved: Hash, fragment: Fragment, payload: Bytes) {
-    RESOLVED.with(|remote| {
-        remote.borrow_mut().push((key, resolved, fragment, payload));
+    points(|points| {
+        points
+            .resolved
+            .borrow_mut()
+            .push((key, resolved, fragment, payload));
     });
 }
 
 /// What [`serve_remote_resolved`] last set up for `key` on this thread, counted as one remote
-/// fetch.
+/// fetch once a test there has armed or read a test point.
 pub fn remote_resolved(key: Hash) -> Option<(Hash, Fragment, Bytes)> {
-    FETCHES.with(|count| count.set(count.get() + 1));
-    RESOLVED.with(|remote| {
-        remote
+    armed(|points| {
+        points.fetches.set(points.fetches.get() + 1);
+        points
+            .resolved
             .borrow()
             .iter()
             .rfind(|(served, ..)| *served == key)
             .map(|(_, resolved, fragment, payload)| (*resolved, *fragment, payload.clone()))
     })
+    .flatten()
 }
 
 /// How a [`HoldingStore`] answers a `get_into` whose memory it holds.

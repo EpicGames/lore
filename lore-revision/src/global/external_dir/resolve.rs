@@ -415,13 +415,16 @@ pub(super) fn is_private(owner: u32, mode: u32, acl_lets_others_write: bool, use
     owner == user && mode & 0o022 == 0 && !acl_lets_others_write
 }
 
-/// The count of the reads one resolution makes, per global data directory.
+/// The count of the reads one resolution makes, and of the lookups of instances' external
+/// directories, per global data directory a test counts them in ([`test_util::count_in`]).
 #[cfg(feature = "test-util")]
 pub mod test_util {
     use std::collections::HashMap;
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use parking_lot::Mutex;
 
@@ -433,7 +436,8 @@ pub mod test_util {
         Record,
     }
 
-    /// The reads of each file of a global data directory's external root so far.
+    /// The reads of each file of a global data directory's external root since [`count_in`] named
+    /// the directory.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Reads {
         /// Reads of `external-root`.
@@ -444,32 +448,56 @@ pub mod test_util {
         pub record: usize,
     }
 
-    static READS: LazyLock<Mutex<HashMap<PathBuf, Reads>>> = LazyLock::new(Default::default);
+    /// The reads and lookups counted in each global data directory [`count_in`] names.
+    static COUNTS: LazyLock<Mutex<HashMap<PathBuf, (Reads, usize)>>> =
+        LazyLock::new(Default::default);
+    /// Whether [`count_in`] has named a directory, so that a process that names none counts
+    /// nothing.
+    static COUNTING: AtomicBool = AtomicBool::new(false);
 
-    pub(super) fn count(global: &Path, file: RootFile) {
-        let mut reads = READS.lock();
-        let reads = reads.entry(global.to_path_buf()).or_default();
-        match file {
-            RootFile::Setting => reads.setting += 1,
-            RootFile::Marker => reads.marker += 1,
-            RootFile::Record => reads.record += 1,
+    /// Counts the reads and lookups in the global data directory `global` from now on.
+    pub fn count_in(global: &Path) {
+        COUNTS.lock().entry(global.to_path_buf()).or_default();
+        COUNTING.store(true, Ordering::Release);
+    }
+
+    /// Applies `add` to the counts of `global`, where [`count_in`] named it.
+    fn counted(global: &Path, add: impl FnOnce(&mut (Reads, usize))) {
+        if !COUNTING.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(counts) = COUNTS.lock().get_mut(global) {
+            add(counts);
         }
     }
 
-    /// The reads resolutions of the global data directory `global` have made.
-    pub fn reads_in(global: &Path) -> Reads {
-        READS.lock().get(global).copied().unwrap_or_default()
+    pub(super) fn count(global: &Path, file: RootFile) {
+        counted(global, |(reads, _)| match file {
+            RootFile::Setting => reads.setting += 1,
+            RootFile::Marker => reads.marker += 1,
+            RootFile::Record => reads.record += 1,
+        });
     }
 
-    static LOOKUPS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+    /// The reads resolutions of the global data directory `global` have made since [`count_in`]
+    /// named it.
+    pub fn reads_in(global: &Path) -> Reads {
+        COUNTS
+            .lock()
+            .get(global)
+            .map_or_default(|(reads, _)| *reads)
+    }
 
     pub(super) fn count_lookup(global: &Path) {
-        *LOOKUPS.lock().entry(global.to_path_buf()).or_default() += 1;
+        counted(global, |(_, lookups)| *lookups += 1);
     }
 
-    /// The lookups of instances' external directories made so far in the external root of the
-    /// global data directory `global`.
+    /// The lookups of instances' external directories made in the external root of the global
+    /// data directory `global` since [`count_in`] named it.
     pub fn lookups_in(global: &Path) -> usize {
-        LOOKUPS.lock().get(global).copied().unwrap_or_default()
+        COUNTS
+            .lock()
+            .get(global)
+            .map_or_default(|(_, lookups)| *lookups)
     }
 }

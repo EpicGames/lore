@@ -1,53 +1,47 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
-"""Build the smoke binaries and the unit tests at once, within one job limit.
+"""Build the unit tests and the smoke binaries in one target directory, then run the suites.
 
-The smoke tests run the `lore` and `loreserver` binaries without test hooks; the unit tests
-need the crates' test hooks. Cargo locks the profile's directory of a target directory, `debug`
-for the `dev` profile both builds use, for the whole of a build, so in one target directory a
-second build starts only when the first has finished. This script runs the two builds side by
-side, in two target directories:
+The script runs two builds, one after the other, in the target directory that `cargo metadata`
+reports from the repository's root (`target`, unless `CARGO_TARGET_DIR`,
+`CARGO_BUILD_TARGET_DIR` or `build.target-dir` names another):
 
-- the smoke binaries, `cargo build -p lore-client -p lore-server --bin lore --bin loreserver`, in
-  `<target dir>/smoke`, so they are `target/smoke/debug/lore` and `target/smoke/debug/loreserver`
-  (`.exe` on Windows);
-- the unit tests, `cargo test --no-run`, in the target directory itself, from where `cargo unit`,
-  which builds what `cargo test` builds, runs them.
+- the unit tests' build, `cargo test --no-run`, from which `cargo unit` runs the unit tests;
+- the binaries' build, `cargo smoke-binaries`, an alias in `.cargo/config.toml` that builds the
+  binaries `lore` and `loreserver` and the library `liblore` with the features of the unit tests'
+  build, `test-util` among them, into `<target dir>/debug` (`.exe` on Windows). Cargo reuses
+  what the unit tests' build compiled, so this build compiles the binaries and `liblore` alone,
+  and a `cargo test --no-run` or `cargo unit` after it compiles nothing.
+
+A plain `cargo build` writes the same paths without `test-util`, and `liblore`, and on Windows each
+executable, has one file in `<target dir>/debug/deps` for both builds, whose name carries no hash.
+So before the binaries' build the script removes each of those files that wasn't built with
+`test-util`, which that build then writes again however fresh cargo takes it to be, and after it
+checks that the binaries and `liblore` in `<target dir>/debug` were built with `test-util`, from
+the version slot each holds (`scripts/test/artifact_variant.py`). A file it can't remove, as
+Windows refuses for an executable that runs, ends the script with exit status 1.
 
 Both builds, and the `cargo unit` of `--unit`, compile the workspace's crates through the compiler
 wrapper `scripts/lore-crate-flags/lore-crate-flags.rs`, with the environment
 `scripts/lore-crate-flags/cargo.py` gives them, as `python3 scripts/lore-crate-flags/cargo.py`
-runs a cargo command: the smoke build with the wrapper compiled into its own target directory, as
-`cargo.py` compiles it for a command with that `--target-dir`, so that cargo reuses one build
-for the other. Where the wrapper isn't compiled yet, the script compiles it first, as a process it
-started, which a signal stops as it stops a build.
+runs a cargo command. Where the wrapper isn't compiled yet, the script compiles it first, as a
+process it started, which a signal stops as it stops a build. `--jobs` passes `-j` to both builds.
 
-Both cargo processes take their jobs from one job server, which this script creates with the job
-limit: `--jobs`, else `CARGO_BUILD_JOBS`, else `build.jobs` in the cargo configuration files cargo
-reads in the repository's root and the files they include, each read as cargo reads it (a
-negative number leaves that many processors free), else the processors available to the process
-(its CPU affinity, and on Linux the CPU quotas of its cgroup and of those above it), at most
-4096. Cargo joins a job server it inherits through `CARGO_MAKEFLAGS` (the GNU make protocol), and
-so does every rustc process it starts, for its code generation threads: the two builds together
-run as many jobs as one build would. A process started by the job server's owner holds one job
-without a token, so the server holds two tokens less than the limit, and gets one more when the
-first build ends. On Linux and macOS the server is a pipe whose two ends both processes inherit;
-on Windows, a named semaphore. With a limit of one job, the builds run one after the other. The
-builds run without a job server the script inherits (`CARGO_MAKEFLAGS`, `MAKEFLAGS`, `MFLAGS`),
-as when `make` runs it, so that cargo keeps to the script's job limit.
-Where the builds run at once, the script relays each build's output, every line with the build's
-name, and once both builds have ended it waits up to 10 seconds for the end of that output, which
-a process a build started can hold open, then goes on while the relays copy what that process
-still writes.
-
-`--unit` then runs the unit suite (`cargo unit`), and `--smoke` the smoke suite against
-the binaries just built (`uv run pytest scripts/test/ --lore-client-binary=smoke
---lore-server-binary=smoke`, and the options after `--`), without `LORE_EXECUTABLE_PATH` and
-`LORE_SERVER_EXECUTABLE_PATH`, which would name other binaries. Where the options after `--` name
-a test file or node ID in `scripts/test/`, the suite runs those in place of the whole directory.
-The exit status is the smoke build's where it failed, else the unit tests' build's, else the unit
-suite's, else the smoke suite's, else 0; a process a signal ended counts as 128 plus the signal.
+`--unit` then runs the unit suite (`cargo unit`), and `--smoke` the smoke suite (`uv run pytest
+scripts/test/` and the options after `--`), whose default `--lore-client-binary` and
+`--lore-server-binary`, `debug`, name the binaries and `liblore` the binaries' build wrote. The
+smoke suite runs without `LORE_EXECUTABLE_PATH`, `LORE_SERVER_EXECUTABLE_PATH` and
+`LORE_LIBRARY_PATH`, which would name other binaries and another `liblore`, and with
+`LORE_SMOKE_EXPECTS_TEST_UTIL` set, so that the smoke session ends before its tests unless the
+`lore`, `loreserver` and `liblore` it resolves, whichever option or variable names them, were built
+with `test-util`, the C API's tests fail without `liblore` rather than skip, and
+`test_liblore_tls.py` checks that it was built with `test-util`. Where the options after
+`--` name a test file or node ID in `scripts/test/`, the suite runs those in place of the whole
+directory. The exit status is the unit tests' build's where it failed, else 1 where a file built
+without `test-util` can't be removed, else the binaries' build's, else 1 where an artifact the
+smoke suite runs wasn't built with `test-util`, else the unit suite's, else the smoke suite's,
+else 0; a process a signal ended counts as 128 plus the signal.
 
 Ctrl+C, and Ctrl+Break on Windows, stops the running cargo or pytest, and each ends as it sees fit
 (the smoke suite stops its servers first). On Linux and macOS the terminal's SIGINT reaches them as
@@ -59,13 +53,10 @@ they get it twice. If Ctrl+C or Ctrl+Break stops the script while the script sta
 the script kills that process at once, since the interrupt can miss it. The script starts nothing
 more, waits up to 30 seconds for every process it started to end, kills those left, and exits with
 130. On SIGTERM, also one that comes while the script starts a process, it terminates every
-process it started, waits and kills in the same way, and exits with 143. Output whose reader has stopped reading doesn't hold up a stop: the script writes its
-messages, and relays the builds' output, from threads that hold no lock its exit needs, waits for
-them only where it also looks for a stop, and signals and kills before it says so.
-
-A dependency that the two builds compile with the same features and flags is compiled in each
-directory: the first build from empty target directories does more work than one build would, and
-`target/smoke` takes the disk space of a build of the smoke binaries.
+process it started, waits and kills in the same way, and exits with 143. Output whose reader has
+stopped reading doesn't hold up a stop: the script writes its messages from threads that hold no
+lock its exit needs, waits for them only where it also looks for a stop, and signals and kills
+before it says so.
 """
 
 from __future__ import annotations
@@ -73,7 +64,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import math
 import os
 import signal
 import subprocess
@@ -95,43 +85,37 @@ def _crate_flags():
 
 
 CRATE_FLAGS = _crate_flags()
+
+
+def _artifact_variant():
+    """`scripts/test/artifact_variant.py` as a module, which runs nothing on import."""
+    path = ROOT / "scripts" / "test" / "artifact_variant.py"
+    spec = importlib.util.spec_from_file_location("lore_artifact_variant", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ARTIFACT_VARIANT = _artifact_variant()
 EXE = ".exe" if sys.platform == "win32" else ""
-SMOKE_BUILD = [
-    "build",
-    "-p",
-    "lore-client",
-    "-p",
-    "lore-server",
-    "--bin",
-    "lore",
-    "--bin",
-    "loreserver",
-]
+LIBRARY = {"win32": "lore.dll", "darwin": "liblore.dylib"}.get(sys.platform, "liblore.so")
+# What the smoke suite runs and loads from `<target dir>/debug`.
+SMOKE_ARTIFACTS = ("lore" + EXE, "loreserver" + EXE, LIBRARY)
 TEST_BUILD = ["test", "--no-run"]
-SMOKE_SUITE = [
-    "uv",
-    "run",
-    "pytest",
-    "--lore-client-binary=smoke",
-    "--lore-server-binary=smoke",
-]
+BINARY_BUILD = ["smoke-binaries"]
+SMOKE_SUITE = ["uv", "run", "pytest"]
 SMOKE_TESTS = ROOT / "scripts" / "test"
 # The variables that name the binaries the smoke suite runs ahead of `--lore-client-binary` and
-# `--lore-server-binary`. The smoke suite runs without them, so that it runs the smoke binaries.
-BINARY_VARIABLES = ("LORE_EXECUTABLE_PATH", "LORE_SERVER_EXECUTABLE_PATH")
-# The variables through which cargo joins a job server it inherits, in place of keeping to its own
-# job limit. The builds run without those the script inherits, as when `make` runs it.
-JOBSERVER_VARIABLES = ("CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS")
+# `--lore-server-binary`, and the `liblore` its tests use ahead of the one beside the client
+# binary. The smoke suite runs without them, so that it runs the binaries and `liblore` the
+# binaries' build wrote.
+BINARY_VARIABLES = (
+    "LORE_EXECUTABLE_PATH",
+    "LORE_SERVER_EXECUTABLE_PATH",
+    "LORE_LIBRARY_PATH",
+)
 # The command that runs cargo.
 CARGO = ["cargo"]
-# The file that names the cgroup of this process on Linux, and where the cgroups are mounted.
-PROC_CGROUP = Path("/proc/self/cgroup")
-CGROUP_ROOT = Path("/sys/fs/cgroup")
-# The largest job limit: a pipe holds at least a page, 4096 bytes, on Linux and macOS, so the job
-# server's pipe has room for every token it hands out, two fewer than the limit and one more when
-# the first build ends, and no write to it waits.
-MAX_JOBS = 4096
-
 # The signals that stop the script: Ctrl+C (and Ctrl+Break on Windows), which a terminal sends to
 # every process in its foreground process group, on Linux and macOS the processes the script
 # started among them, and SIGTERM, which is sent to the script alone.
@@ -148,91 +132,19 @@ OWN_PROCESS_GROUP = (
 # before it kills them, and how long it then waits for each to go.
 GRACE_SECONDS = 30.0
 KILL_WAIT_SECONDS = 10.0
-# How long the script waits for the end of the builds' output once both builds have ended: a
-# process a build started can hold it open, and the relays go on copying what that process writes.
-OUTPUT_WAIT_SECONDS = 10.0
 # How often the script looks whether a process has ended or a signal has stopped it.
 POLL_SECONDS = 0.1
 # The exit status of a Windows process that a console's Ctrl+C or Ctrl+Break ended.
 STATUS_CONTROL_C_EXIT = 0xC000013A
 
-# Every process the script started, so that a signal that stops the script stops them too, and
-# every thread relaying a build's output.
+# Every process the script started, so that a signal that stops the script stops them too.
 CHILDREN: list[subprocess.Popen] = []
-RELAYS: list[threading.Thread] = []
 # The thread that writes the script's last message, once the thread of the message before it has
 # written its own (`say`), so that it ends last.
 LAST_MESSAGE: threading.Thread | None = None
-# Held by a relay while it writes a line, so that the builds' lines stay whole.
-RELAYING = threading.Lock()
 
 # The first signal that stopped the script, once one has.
 STOPPED_BY: int | None = None
-
-
-def cpu_quota() -> int | None:
-    """The processors the CPU quotas of this process's cgroup (version 2) and of the cgroups
-    above it allow, the least of them, or None where none sets one. A container's processes, and
-    those of a systemd service or scope, run under such quotas. The process's cgroup is the path
-    `PROC_CGROUP` names below `CGROUP_ROOT`, and a quota is the `cpu.max` file of a cgroup."""
-    try:
-        lines = PROC_CGROUP.read_text().splitlines()
-    except OSError:
-        return None
-    path = next((line[3:] for line in lines if line.startswith("0::")), None)
-    if path is None:
-        return None
-    group = CGROUP_ROOT / path.lstrip("/")
-    quotas = []
-    for directory in (group, *group.parents):
-        try:
-            quota, period = (directory / "cpu.max").read_text().split()
-            if quota != "max":
-                quotas.append(max(1, int(quota) // int(period)))
-        except (OSError, ValueError):
-            pass
-        if directory == CGROUP_ROOT:
-            break
-    return min(quotas, default=None)
-
-
-def available_processors() -> int:
-    """The processors this process may use: its CPU affinity and, on Linux, its `cpu_quota`."""
-    if hasattr(os, "process_cpu_count"):
-        n = os.process_cpu_count() or 1
-    elif hasattr(os, "sched_getaffinity"):
-        n = len(os.sched_getaffinity(0))
-    else:
-        n = os.cpu_count() or 1
-    quota = cpu_quota()
-    return n if quota is None else min(n, quota)
-
-
-def configured_jobs() -> str | None:
-    """`build.jobs` in the cargo configuration files that cargo reads in the repository's root
-    and the files they include, or None where none sets it, as `configured` in
-    `scripts/lore-crate-flags/cargo.py` reads it."""
-    setting = CRATE_FLAGS.configured("jobs")
-    return None if setting is None else str(setting[0])
-
-
-def job_limit(value: str | None) -> int:
-    """The job limit `value` (else `CARGO_BUILD_JOBS`, else `configured_jobs`) names, as cargo
-    reads `-j`: a count up to `MAX_JOBS`, a negative number of processors to leave free, or
-    `default`. One that counts processors is at most `MAX_JOBS`."""
-    if value is None:
-        value = os.environ.get("CARGO_BUILD_JOBS") or configured_jobs() or "default"
-    if value == "default":
-        return min(available_processors(), MAX_JOBS)
-    try:
-        n = int(value)
-    except ValueError:
-        n = 0
-    if n == 0 or n > MAX_JOBS:
-        raise SystemExit(
-            f"build-both.py: {value!r} is not a valid job limit, which is at most {MAX_JOBS}"
-        )
-    return min(max(1, available_processors() + n), MAX_JOBS) if n < 0 else n
 
 
 def target_dir() -> Path:
@@ -258,45 +170,24 @@ def target_dir() -> Path:
     return Path(json.loads(out)["target_directory"])
 
 
-class JobServer:
-    """A GNU make job server with `tokens` tokens. A process joins it through the environment
-    `env` returns and, on Linux and macOS, by inheriting the descriptors in `fds`."""
+def without_test_util(binaries: Path) -> list[Path]:
+    """The artifacts of `SMOKE_ARTIFACTS` in `binaries` that are missing or weren't built with
+    `test-util`."""
+    return [
+        path
+        for name in SMOKE_ARTIFACTS
+        if ARTIFACT_VARIANT.lacks_test_util_mark(path := binaries / name)
+    ]
 
-    def __init__(self, tokens: int):
-        if sys.platform == "win32":
-            import ctypes
 
-            self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            self._kernel32.CreateSemaphoreW.restype = ctypes.c_void_p
-            self._kernel32.ReleaseSemaphore.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_long,
-                ctypes.c_void_p,
-            ]
-            name = f"lore_build_both_{os.getpid()}"
-            # Room for every token the server can hand out: the initial ones and the one added
-            # when the first build ends.
-            self._sem = self._kernel32.CreateSemaphoreW(None, tokens, tokens + 1, name)
-            if not self._sem:
-                raise OSError(ctypes.get_last_error(), "CreateSemaphoreW failed")
-            self.auth = name
-            self.fds: tuple[int, ...] = ()
-        else:
-            self._r, self._w = os.pipe()
-            os.write(self._w, b"+" * tokens)
-            self.auth = f"{self._r},{self._w}"
-            self.fds = (self._r, self._w)
-
-    def env(self, jobs: int) -> dict[str, str]:
-        auth = f"--jobserver-auth={self.auth}"
-        fds = "" if sys.platform == "win32" else f" --jobserver-fds={self.auth}"
-        return {"CARGO_MAKEFLAGS": f"-j{jobs}{fds} {auth}"}
-
-    def add_token(self) -> None:
-        if sys.platform == "win32":
-            self._kernel32.ReleaseSemaphore(self._sem, 1, None)
-        else:
-            os.write(self._w, b"+")
+def remove_from_deps(binaries: Path) -> None:
+    """Removes the file of each artifact of `SMOKE_ARTIFACTS` in `<binaries>/deps`, where its
+    name carries no hash, that is empty or wasn't built with `test-util`, so that the next build writes it
+    however fresh cargo takes it to be. Raises `OSError` where one can't be removed."""
+    for name in SMOKE_ARTIFACTS:
+        path = binaries / "deps" / name
+        if path.exists() and ARTIFACT_VARIANT.lacks_test_util_mark(path):
+            path.unlink()
 
 
 def smoke_suite(pytest_args: list[str]) -> list[str]:
@@ -433,19 +324,12 @@ def say(stream, line: str) -> None:
     LAST_MESSAGE = t
 
 
-def wait_for_thread(thread: threading.Thread, deadline: float = math.inf) -> None:
-    """Waits for `thread` to end, at most until `deadline` (a `time.monotonic` time), or raises
-    `Stopped` as soon as a signal stops the script."""
-    while thread.is_alive() and time.monotonic() < deadline:
-        check_stopped()
-        thread.join(POLL_SECONDS)
-
-
 def wait_for_messages() -> None:
     """Waits until the script's messages are written, the last of them after the others (`say`),
     or raises `Stopped` as soon as a signal stops the script."""
-    if LAST_MESSAGE is not None:
-        wait_for_thread(LAST_MESSAGE)
+    while LAST_MESSAGE is not None and LAST_MESSAGE.is_alive():
+        check_stopped()
+        LAST_MESSAGE.join(POLL_SECONDS)
 
 
 def tell(message: str) -> None:
@@ -468,8 +352,8 @@ def stop_children(signum: int) -> None:
     SIGTERM the script sends on. Ctrl+C reached them from the terminal on Linux and macOS, and on
     Windows the script sends Ctrl+Break on (`pass_on_interrupt`). It waits up to `GRACE_SECONDS`
     for them to end, kills those left, and waits for those in turn, for a bounded time. It signals
-    and kills before it says so, and waits for its messages and the builds' output for a bounded
-    time, so that output whose reader has stopped reading doesn't hold up the stop."""
+    and kills before it says so, and waits for its messages for a bounded time, so that output
+    whose reader has stopped reading doesn't hold up the stop."""
     running = [proc for proc in CHILDREN if proc.poll() is None]
     for proc in running:
         if signum not in INTERRUPTS:
@@ -491,24 +375,8 @@ def stop_children(signum: int) -> None:
         tell("killed " + ", ".join(" ".join(proc.args) for proc in left))
     for proc in left:
         reap(proc)
-    for thread in RELAYS + ([LAST_MESSAGE] if LAST_MESSAGE is not None else []):
-        thread.join(timeout=POLL_SECONDS)
-
-
-def relay(proc: subprocess.Popen, prefix: bytes) -> None:
-    """Writes each line of the process's output to stdout with its prefix (`write_all`), so the
-    two builds' lines stay apart. Where stdout can't be written, as when its reader has gone, it
-    reads on and drops the lines, so the process never blocks on a full pipe."""
-
-    def run() -> None:
-        fd = sys.stdout.fileno()
-        for line in iter(proc.stdout.readline, b""):
-            with RELAYING:
-                write_all(fd, prefix + line)
-
-    t = threading.Thread(target=run, daemon=True)
-    t.start()
-    RELAYS.append(t)
+    if LAST_MESSAGE is not None:
+        LAST_MESSAGE.join(timeout=POLL_SECONDS)
 
 
 def run_compiler(cmd: list[str]) -> None:
@@ -520,99 +388,15 @@ def run_compiler(cmd: list[str]) -> None:
         raise subprocess.CalledProcessError(code, cmd)
 
 
-def build_in_turn(builds: dict[str, tuple[list[str], dict[str, str]]]) -> int:
-    """Runs `builds`, each a command and its environment, one after the other, each with one job,
-    and returns the exit status of the first that fails, which ends the run, else 0."""
-    for name, (cmd, env) in builds.items():
-        cmd = cmd + ["-j", "1"]
+def build_in_turn(builds: dict[str, list[str]], env: dict[str, str]) -> int:
+    """Runs `builds`, each a name and its command, one after the other with `env`, and returns the
+    exit status of the first that fails, which ends the run, else 0."""
+    for name, cmd in builds.items():
         say(sys.stdout, f"[{name}] {' '.join(cmd)}")
         code = wait(start(cmd, env=env))
         if code:
             return code
     return 0
-
-
-def build_at_once(
-    builds: dict[str, tuple[list[str], dict[str, str]]], jobs: int
-) -> int:
-    """Runs `builds`, each a command and its environment, at once, taking their jobs from one job
-    server with `jobs` jobs, relays their
-    output, and returns the exit status of the first in `builds` that failed, else 0. Each build
-    holds one job without a token, so the server starts with one token fewer per build than
-    `jobs`, and gets the job of each build that ends while another runs as a token. Once the
-    builds have ended it waits up to `OUTPUT_WAIT_SECONDS` for the end of their output, which a
-    process a build started can hold open after the build has ended, and then goes on while the
-    relays copy what such a process still writes."""
-    server = JobServer(jobs - len(builds))
-    procs, started, ended = {}, {}, {}
-    for name, (cmd, env) in builds.items():
-        say(sys.stdout, f"[{name}] {' '.join(cmd)}")
-        started[name] = time.monotonic()
-        procs[name] = start(
-            cmd,
-            env=env | server.env(jobs),
-            pass_fds=server.fds,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        relay(procs[name], f"[{name}] ".encode())
-    while len(ended) < len(procs):
-        check_stopped()
-        time.sleep(POLL_SECONDS)
-        for name, p in procs.items():
-            if name not in ended and p.poll() is not None:
-                note_end(p)
-                ended[name] = time.monotonic()
-                if len(ended) < len(procs):
-                    server.add_token()
-    check_stopped()
-    deadline = time.monotonic() + OUTPUT_WAIT_SECONDS
-    for r in RELAYS:
-        wait_for_thread(r, deadline)
-    codes = {name: status(p.returncode) for name, p in procs.items()}
-    for name in builds:
-        say(
-            sys.stdout,
-            f"[{name}] exit {codes[name]} after {ended[name] - started[name]:.1f} s",
-        )
-    return next((codes[n] for n in builds if codes[n]), 0)
-
-
-def build_environment(environment: dict[str, str]) -> dict[str, str]:
-    """`environment` for a build: without a job server it inherits, and with cargo's colours
-    where the script writes to a terminal."""
-    env = {k: v for k, v in environment.items() if k not in JOBSERVER_VARIABLES}
-    if sys.stdout.isatty() and "CARGO_TERM_COLOR" not in env:
-        env["CARGO_TERM_COLOR"] = "always"
-    return env
-
-
-def build_both(
-    jobs: int,
-    smoke_dir: Path,
-    cargo_args: list[str],
-    smoke_environment: dict[str, str],
-    test_environment: dict[str, str],
-) -> int:
-    """Runs the smoke build into `smoke_dir` with `smoke_environment` and the unit tests' build
-    with `test_environment` within `jobs` jobs: at once from two jobs, else one after the other.
-    Returns the smoke build's exit status where it failed, else the unit tests' build's."""
-    builds = {
-        "smoke": (
-            CARGO + SMOKE_BUILD + ["--target-dir", str(smoke_dir)] + cargo_args,
-            build_environment(smoke_environment),
-        ),
-        "tests": (CARGO + TEST_BUILD + cargo_args, build_environment(test_environment)),
-    }
-    if jobs < 2:
-        return build_in_turn(builds)
-    code = build_at_once(builds, jobs)
-    say(
-        sys.stdout,
-        f"smoke binaries: {smoke_dir / 'debug' / ('lore' + EXE)}, "
-        f"{smoke_dir / 'debug' / ('loreserver' + EXE)}",
-    )
-    return code
 
 
 def main() -> int:
@@ -625,11 +409,7 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument(
-        "--jobs",
-        "-j",
-        help="the job limit of both builds together, as cargo reads -j (default: "
-        "CARGO_BUILD_JOBS, else build.jobs in a cargo configuration file, else the "
-        "processors available)",
+        "--jobs", "-j", help="pass -j with this value to both builds, as cargo reads it"
     )
     ap.add_argument(
         "--verbose", "-v", action="store_true", help="pass -v to both builds"
@@ -645,8 +425,8 @@ def main() -> int:
     ap.add_argument(
         "--smoke",
         action="store_true",
-        help="then run the smoke suite against the smoke binaries, with the options "
-        "after --",
+        help="then run the smoke suite against the binaries the binaries' build wrote, "
+        "with the options after --",
     )
     ap.add_argument("pytest_args", nargs="*", help=argparse.SUPPRESS)
     a = ap.parse_args()
@@ -655,25 +435,43 @@ def main() -> int:
             f"options for the smoke suite without --smoke: {' '.join(a.pytest_args)}"
         )
     target = target_dir()
-    smoke_dir = (target / "smoke").resolve()
     try:
         wrapped = CRATE_FLAGS.wrapped_environment(
             dict(os.environ), target / CRATE_FLAGS.NAME, [], run_compiler
         )
-        smoke_wrapped = CRATE_FLAGS.wrapped_environment(
-            dict(os.environ), target / "smoke" / CRATE_FLAGS.NAME, [], run_compiler
-        )
     except subprocess.CalledProcessError as error:
         tell(f"compiling the compiler wrapper failed: exit {error.returncode}")
         return status(error.returncode)
-    cargo_args = (["-v"] if a.verbose else []) + (["--timings"] if a.timings else [])
-    code = build_both(job_limit(a.jobs), smoke_dir, cargo_args, smoke_wrapped, wrapped)
+    cargo_args = (
+        (["-j", a.jobs] if a.jobs is not None else [])
+        + (["-v"] if a.verbose else [])
+        + (["--timings"] if a.timings else [])
+    )
+    binaries = target / "debug"
+    code = build_in_turn({"tests": CARGO + TEST_BUILD + cargo_args}, wrapped)
     if code:
         return code
+    try:
+        remove_from_deps(binaries)
+    except OSError as error:
+        tell(f"can't remove a file built without test-util: {error}")
+        return 1
+    code = build_in_turn({"binaries": CARGO + BINARY_BUILD + cargo_args}, wrapped)
+    if code:
+        return code
+    stale = without_test_util(binaries)
+    if stale:
+        tell("built without test-util: " + ", ".join(map(str, stale)))
+        return 1
+    say(
+        sys.stdout,
+        f"binaries: {binaries / ('lore' + EXE)}, {binaries / ('loreserver' + EXE)}",
+    )
     if a.unit:
         code = wait(start(CARGO + ["unit"], env=wrapped))
     if a.smoke:
         env = {k: v for k, v in os.environ.items() if k not in BINARY_VARIABLES}
+        env[ARTIFACT_VARIANT.EXPECTS_TEST_UTIL] = "1"
         smoke = wait(start(smoke_suite(a.pytest_args), env=env))
         code = code or smoke
     return code

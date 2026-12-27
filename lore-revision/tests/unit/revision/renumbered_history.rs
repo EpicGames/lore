@@ -16,9 +16,11 @@ use lore_revision::change::FileAction;
 use lore_revision::commit::test_util::RenumberTarget;
 use lore_revision::commit::test_util::Renumbering;
 use lore_revision::commit::test_util::arm_renumbering;
+use lore_revision::commit::test_util::count_second_parent_diffs_in;
 use lore_revision::commit::test_util::second_parent_diffs;
 use lore_revision::commit::test_util::second_parent_diffs_stopped;
 use lore_revision::interface::LoreFileAction;
+use lore_revision::lore::RepositoryId;
 
 use super::instance::Edit;
 use super::instance::Instance;
@@ -907,7 +909,13 @@ async fn the_second_parent_weave_records_a_file_match_over_an_earlier_path_match
                     .await
                     .expect("the moved file");
                 assert_ne!(renamed, edited, "the move gave the file another node ID");
+                weave_as_merge(&instance.repository, merged, (moved, feature), &[]).await;
+                count_second_parent_diffs_in(instance.repository.id);
                 let before = second_parent_diffs(instance.repository.id);
+                assert_eq!(
+                    before, 0,
+                    "a weave before the repository was named is not counted"
+                );
                 let stopped = second_parent_diffs_stopped(instance.repository.id);
 
                 let state =
@@ -1177,6 +1185,7 @@ async fn the_weave_of_a_merge_built_on_its_second_parent_runs_no_diff_for_an_add
                 let added = node_id_at(&instance, merged, "Dir/new.txt")
                     .await
                     .expect("new.txt");
+                count_second_parent_diffs_in(instance.repository.id);
                 let before = second_parent_diffs(instance.repository.id);
 
                 let state = weave_as_divergent_merge_changing(
@@ -1355,6 +1364,7 @@ async fn the_second_parent_weave_finds_a_renumbered_add_at_its_path_running_no_d
                 .expect("new.txt");
             switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
             commit_edits(&instance, &[Edit::Write("Dir/other.txt", "main")], "Main").await;
+            count_second_parent_diffs_in(instance.repository.id);
             let before = second_parent_diffs(instance.repository.id);
             assert!(
                 merge_branch(&instance, "feature").await,
@@ -1378,6 +1388,23 @@ async fn the_second_parent_weave_finds_a_renumbered_add_at_its_path_running_no_d
     .await;
 }
 
+/// A revision to weave as a merge, its parents and the node ID of `Dir/local.txt`, a file the
+/// revision added that the second parent lacks at its node ID, its path and its file ID: the first
+/// parent is the repository's first revision, and the second edits `Top.txt` on a branch of it.
+async fn a_merge_of_a_file_the_second_parent_lacks(
+    instance: &Instance,
+) -> (Hash, (Hash, Hash), lore_revision::node::NodeID) {
+    let first = current(instance).await;
+    create_branch(instance, "feature").await;
+    let feature = commit_edits(instance, &[Edit::Write("Top.txt", "feature")], "Feature").await;
+    switch_to(instance, branch::DEFAULT_DEFAULT_NAME).await;
+    let merged = commit_edits(instance, &[Edit::Write("Dir/local.txt", "local")], "Merge").await;
+    let local = node_id_at(instance, merged, "Dir/local.txt")
+        .await
+        .expect("local.txt");
+    (merged, (first, feature), local)
+}
+
 /// The weave of a merge's second parent, where the merge changed a file the second parent holds
 /// at none of its node ID, its path and its file ID, diffs the merge against the second parent to
 /// its end, leaves the file's second-parent history as it was, and succeeds.
@@ -1387,16 +1414,8 @@ async fn the_second_parent_weave_leaves_a_merged_file_the_second_parent_lacks_un
         "the_second_parent_weave_leaves_a_merged_file_the_second_parent_lacks_unset",
         &TREE,
         |instance| async move {
-            let first = current(&instance).await;
-            create_branch(&instance, "feature").await;
-            let feature =
-                commit_edits(&instance, &[Edit::Write("Top.txt", "feature")], "Feature").await;
-            switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
-            let merged =
-                commit_edits(&instance, &[Edit::Write("Dir/local.txt", "local")], "Merge").await;
-            let local = node_id_at(&instance, merged, "Dir/local.txt")
-                .await
-                .expect("local.txt");
+            let (merged, (first, feature), local) =
+                a_merge_of_a_file_the_second_parent_lacks(&instance).await;
             let unset = node_history(
                 &instance,
                 &*revision_state(&instance, merged).await,
@@ -1408,6 +1427,7 @@ async fn the_second_parent_weave_leaves_a_merged_file_the_second_parent_lacks_un
                 unset.0.is_zero(),
                 "the revision records no second-parent history"
             );
+            count_second_parent_diffs_in(instance.repository.id);
             let before = second_parent_diffs(instance.repository.id);
             let stopped = second_parent_diffs_stopped(instance.repository.id);
 
@@ -1420,6 +1440,29 @@ async fn the_second_parent_weave_leaves_a_merged_file_the_second_parent_lacks_un
                 "the diff runs to its end, as the second parent lacks the file"
             );
             assert_eq!(node_history(&instance, &state, local, 1).await, unset);
+        },
+    )
+    .await;
+}
+
+/// The diffs of a merge against its second parent count from when a test names the repository, so
+/// a repository no test names keeps no count.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_parent_diffs_count_from_when_the_repository_is_named() {
+    run(
+        "second_parent_diffs_count_from_when_the_repository_is_named",
+        &TREE,
+        |instance| async move {
+            let (merged, (first, feature), local) =
+                a_merge_of_a_file_the_second_parent_lacks(&instance).await;
+            count_second_parent_diffs_in(RepositoryId::from(uuid::Uuid::now_v7()));
+
+            weave_as_merge(&instance.repository, merged, (first, feature), &[local]).await;
+            count_second_parent_diffs_in(instance.repository.id);
+            assert_eq!(second_parent_diffs(instance.repository.id), 0);
+
+            weave_as_merge(&instance.repository, merged, (first, feature), &[local]).await;
+            assert_eq!(second_parent_diffs(instance.repository.id), 1);
         },
     )
     .await;
@@ -1470,6 +1513,7 @@ async fn the_second_parent_weave_pairs_an_add_against_an_add_by_path() {
                 );
                 let merging: &[lore_revision::node::NodeID] =
                     if through_delta { &[] } else { &[kept] };
+                count_second_parent_diffs_in(instance.repository.id);
                 let before = second_parent_diffs(instance.repository.id);
 
                 let state =
@@ -1531,6 +1575,7 @@ async fn the_second_parent_weave_records_an_edit_on_a_moved_file_the_merge_left_
                     1,
                 )
                 .await;
+                count_second_parent_diffs_in(instance.repository.id);
                 let before = second_parent_diffs(instance.repository.id);
 
                 let state =
@@ -1594,6 +1639,7 @@ async fn the_second_parent_weave_records_an_edit_on_a_moved_file_whose_old_path_
                     .is_err_and(|err| err.is_node_not_found()),
                 "the merge holds nothing at the path the file left"
             );
+            count_second_parent_diffs_in(instance.repository.id);
             let before = second_parent_diffs(instance.repository.id);
             let stopped = second_parent_diffs_stopped(instance.repository.id);
 
@@ -1647,6 +1693,7 @@ async fn the_second_parent_weave_runs_no_diff_for_a_merged_directory_the_second_
                 1,
             )
             .await;
+            count_second_parent_diffs_in(instance.repository.id);
             let before = second_parent_diffs(instance.repository.id);
 
             let state =
@@ -1707,6 +1754,7 @@ async fn the_second_parent_weave_gives_a_merged_directory_the_second_parents_his
                     renumbered,
                     "renumbered {renumbered}: the directory's node ID"
                 );
+                count_second_parent_diffs_in(instance.repository.id);
                 let before = second_parent_diffs(instance.repository.id);
 
                 let state = weave_as_merge(
@@ -1771,6 +1819,7 @@ async fn the_second_parent_weave_runs_one_diff_for_a_merged_file_and_a_delta_cha
                 1,
             )
             .await;
+            count_second_parent_diffs_in(instance.repository.id);
             let before = second_parent_diffs(instance.repository.id);
             let stopped = second_parent_diffs_stopped(instance.repository.id);
 
@@ -1869,6 +1918,7 @@ async fn the_weave_of_a_merge_that_runs_its_diff_stops_at_a_cancel_before_each_c
             let local = node_id_at(&instance, merged, "Dir/local.txt")
                 .await
                 .expect("local.txt");
+            count_second_parent_diffs_in(instance.repository.id);
             let before = second_parent_diffs(instance.repository.id);
 
             assert_weave_stops_at_each_check(

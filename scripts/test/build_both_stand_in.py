@@ -3,30 +3,37 @@
 """Runs `scripts/build-both.py` against stand-ins for cargo and the smoke suite, so that
 `test_build_both.py` can send it a signal at a known point, with no build.
 
-    python build_both_stand_in.py <dir> <blocks> <on-signal> <grace> <output-wait> <sigint>
-        <fails> <interrupted-start> <interrupted-alone> <options>
+    python build_both_stand_in.py <dir> <blocks> <on-signal> <grace> <sigint> <fails>
+        <interrupted-start> <interrupted-alone> <options>
 
-runs the script with its options `<options>`, `GRACE_SECONDS` set to `<grace>` and
-`OUTPUT_WAIT_SECONDS` to `<output-wait>`, with SIGINT as a terminal gives a command, or with
-`<sigint>` `ignored`, ignored as a shell gives a command it starts in the background, and with:
+runs the script with its options `<options>` and `GRACE_SECONDS` set to `<grace>`, with SIGINT as
+a terminal gives a command, or with `<sigint>` `ignored`, ignored as a shell gives a command it
+starts in the background, and with:
 
 - a cargo that runs each command as a process that writes its process ID to `<dir>/<step>-started`
   and ends at once, `metadata` answering with the target directory `<dir>/target` and every other
-  step writing the variables of the script's `JOBSERVER_VARIABLES` it was given to
-  `<dir>/<step>-environment`, and those of `CRATE_FLAGS_VARIABLES` to
-  `<dir>/<step>-crate-flags-environment`, as JSON, first, and the line `<step> ends` to its output as it
-  ends. The steps are `metadata`, `smoke-build` (`build`), `test-build` (`test --no-run`) and
-  `unit-suite` (`unit`), and any other command fails. The steps `<blocks>` names, a list
-  `<step>,...`, instead wait to be ended once they have written their files: by the signal, or
-  with `<on-signal>` `ignores`, which ignores Ctrl+C, Ctrl+Break and SIGTERM, by a kill alone,
-  or with `<on-signal>` `cleans-up` ending on SIGTERM once it has written its process ID to
-  `<dir>/<step>-cleaned-up`.
+  step writing its cargo arguments to `<dir>/<step>-arguments`, and the variables of
+  `BUILD_VARIABLES` it was given to `<dir>/<step>-environment`, as JSON, first, and the line
+  `<step> ends` to its output as it ends. The steps are `metadata`, `test-build` (`test
+  --no-run`), `binary-build` (`smoke-binaries`) and `unit-suite` (`unit`), and any other command
+  fails. A `binary-build` that ends with exit status 0 writes the binaries and `liblore` the
+  script checks into `<dir>/target/debug` and their files in `deps` (`write_artifacts`). The
+  steps `<blocks>` names, a list `<step>,...` that may be empty, instead wait to be ended once
+  they have written their files: by the signal, or with `<on-signal>` `ignores`, which ignores
+  Ctrl+C, Ctrl+Break and SIGTERM, by a kill alone, or with `<on-signal>` `cleans-up` ending on
+  SIGTERM once it has written its process ID to `<dir>/<step>-cleaned-up`.
   Each ends itself after ten minutes, so that a test that fails leaves no process behind for
-  longer. With `<blocks>` `output-held`, the smoke build starts such a process, which holds the
-  build's output open, and ends; the process writes its file a second after the build has ended;
-- a smoke suite that writes the variables of the script's `BINARY_VARIABLES` it was given to
+  longer;
+- a smoke suite that writes the variables of `SMOKE_VARIABLES`, and `EXPECTS_TEST_UTIL`, it was given to
   `<dir>/smoke-suite-environment`, as JSON, then writes `<dir>/smoke-suite-started` the same way
-  and ends.
+  and ends. Where `<dir>/<REPLACED_BEFORE_THE_SUITE>` exists, it first writes each artifact that
+  file names, a line each, into `<dir>/target/debug` without the mark of `test-util`, as a build in
+  another terminal would, then runs a session of the smoke suite (`run_session`), with
+  `<dir>/target` its target directory, in place of the step, and ends with its exit status: it
+  writes no `<dir>/smoke-suite-started` and takes no status from `<fails>`.
+
+Each step, the smoke suite among them, appends the lines `<step> started` and `<step> ended` to
+`<dir>/steps` as it starts and ends, so that a test can read the order the steps ran in.
 
 A step ends with exit status 0, or with the status `<fails>` gives it, a list
 `<step>=<status>,...` that may be empty. The status `unstartable` makes the script fail to start
@@ -55,13 +62,55 @@ import threading
 import time
 from pathlib import Path
 
+from artifact_variant import EXPECTS_TEST_UTIL, STAMP_MARKER, TEST_UTIL_BUILD_MARK
+
 BUILD_BOTH = Path(__file__).resolve().parent.parent / "build-both.py"
 SIGNALS_TO_IGNORE = ("SIGINT", "SIGBREAK", "SIGTERM")
-CRATE_FLAGS_VARIABLES = (
+# The variables of a build's environment that name the compiler wrapper and the target directory.
+BUILD_VARIABLES = (
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "LORE_CRATE_FLAGS_ROOT",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
 )
+# The variables that name the binaries the smoke suite runs and the `liblore` its tests use. The
+# list is kept apart from `build-both.py`'s `BINARY_VARIABLES`, so that a test checks the script's.
+SMOKE_VARIABLES = (
+    "LORE_EXECUTABLE_PATH",
+    "LORE_SERVER_EXECUTABLE_PATH",
+    "LORE_LIBRARY_PATH",
+)
+
+
+# The file of `<dir>` that names, a line each, the artifacts the binaries' build writes without the
+# mark of `test-util` whatever `deps` holds.
+WITHOUT_TEST_UTIL = "writes-without-test-util"
+# The file of `<dir>` that names, a line each, the artifacts the smoke suite writes again without
+# the mark of `test-util` before it runs a session of the smoke suite.
+REPLACED_BEFORE_THE_SUITE = "replaced-before-the-suite"
+# The contents `write_artifacts` gives an artifact built with `test-util`, and one built without it.
+BUILT_WITH_TEST_UTIL = STAMP_MARKER + b"\0" + TEST_UTIL_BUILD_MARK + bytes(79)
+BUILT_WITHOUT_TEST_UTIL = STAMP_MARKER + bytes(96)
+
+
+def write_artifacts(directory: Path) -> None:
+    """Writes each artifact of `build-both.py`'s `SMOKE_ARTIFACTS` into `<directory>/target/debug`
+    and its file in `deps`, as a binaries' build with `test-util` writes them, with the mark of
+    `test-util` in the version slot, but as a build that keeps a file it takes as fresh would:
+    where the file in `deps` exists, it copies that file. Where `<directory>/<WITHOUT_TEST_UTIL>` names the artifact,
+    it writes it without the mark."""
+    without = directory / WITHOUT_TEST_UTIL
+    plain = set(without.read_text().split()) if without.exists() else set()
+    debug = directory / "target" / "debug"
+    (debug / "deps").mkdir(parents=True, exist_ok=True)
+    for name in build_both_module().SMOKE_ARTIFACTS:
+        deps = debug / "deps" / name
+        if name in plain:
+            deps.write_bytes(BUILT_WITHOUT_TEST_UTIL)
+        elif not deps.exists():
+            deps.write_bytes(BUILT_WITH_TEST_UTIL)
+        (debug / name).write_bytes(deps.read_bytes())
 
 
 def build_both_module():
@@ -77,6 +126,12 @@ def record_environment(directory: Path, name: str, variables: tuple[str, ...]) -
     `<directory>/<name>-environment`, as JSON."""
     given = {v: os.environ[v] for v in variables if v in os.environ}
     (directory / f"{name}-environment").write_text(json.dumps(given))
+
+
+def log_step(directory: Path, name: str, event: str) -> None:
+    """Appends the line `<name> <event>` to `<directory>/steps`."""
+    with (directory / "steps").open("a") as steps:
+        steps.write(f"{name} {event}\n")
 
 
 def mark(path: Path) -> None:
@@ -100,10 +155,12 @@ def step(directory: Path, blocks: str, on_signal: str, fails: str, name: str) ->
                 signal.SIGTERM,
                 lambda signum, _frame: clean_up(directory, name, signum),
             )
+    log_step(directory, name, "started")
     mark(directory / f"{name}-started")
     if blocking:
         time.sleep(600)
     statuses = dict(item.split("=") for item in fails.split(",") if item)
+    log_step(directory, name, "ended")
     return int(statuses.get(name, 0))
 
 
@@ -111,14 +168,6 @@ def clean_up(directory: Path, name: str, signum: int) -> None:
     """Marks `<directory>/<name>-cleaned-up` and ends the step as SIGTERM's default would."""
     mark(directory / f"{name}-cleaned-up")
     raise SystemExit(128 + signum)
-
-
-def hold_output(directory: Path, build: int) -> int:
-    """Waits for the build `build` to end, then marks and waits as a step that blocks."""
-    while os.getppid() == build:
-        time.sleep(0.05)
-    time.sleep(1)
-    return step(directory, "output-held", "ends", "", "output-held")
 
 
 def cannot_start_thread(thread: threading.Thread) -> None:
@@ -130,10 +179,10 @@ def step_name(args: list[str]) -> str | None:
     """The step the cargo command `args` stands for, or None where it stands for none."""
     if args[0] == "metadata":
         return "metadata"
-    if args[0] == "build":
-        return "smoke-build"
     if args[0] == "test" and "--no-run" in args:
         return "test-build"
+    if args[0] == "smoke-binaries":
+        return "binary-build"
     if args[0] == "unit":
         return "unit-suite"
     return None
@@ -149,26 +198,49 @@ def cargo(
         code = step(directory, blocks, on_signal, fails, "metadata")
         print(json.dumps({"target_directory": str(directory / "target")}))
         return code
-    if name == "smoke-build" and blocks == "output-held":
-        subprocess.Popen(
-            [sys.executable, __file__, "hold", str(directory), str(os.getpid())]
-        )
-    record_environment(directory, name, build_both_module().JOBSERVER_VARIABLES)
-    record_environment(directory, f"{name}-crate-flags", CRATE_FLAGS_VARIABLES)
+    (directory / f"{name}-arguments").write_text(json.dumps(args))
+    record_environment(directory, name, BUILD_VARIABLES)
     code = step(directory, blocks, on_signal, fails, name)
+    if name == "binary-build" and code == 0:
+        write_artifacts(directory)
     print(f"{name} ends", flush=True)
     return code
 
 
+def run_session(options: list[str], env: dict[str, str], basetemp: Path) -> int:
+    """Runs a session of the smoke suite, with `options` and the environment `env`, that collects
+    the tests of `test_artifact_variant.py` and runs none, so that it starts no server, with
+    `basetemp` its base temporary directory, and returns its exit status."""
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p"]
+        + ["no:cacheprovider", f"--basetemp={basetemp}"]
+        + ["scripts/test/test_artifact_variant.py", *options],
+        check=False,
+        cwd=BUILD_BOTH.parent.parent,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode
+
+
 def smoke_suite(directory: Path, fails: str) -> int:
-    record_environment(directory, "smoke-suite", build_both_module().BINARY_VARIABLES)
-    return step(directory, "", "", fails, "smoke-suite")
+    record_environment(directory, "smoke-suite", (*SMOKE_VARIABLES, EXPECTS_TEST_UTIL))
+    replaced = directory / REPLACED_BEFORE_THE_SUITE
+    if not replaced.exists():
+        return step(directory, "", "", fails, "smoke-suite")
+    for name in replaced.read_text().split():
+        (directory / "target" / "debug" / name).write_bytes(BUILT_WITHOUT_TEST_UTIL)
+    env = dict(os.environ, CARGO_TARGET_DIR=str(directory / "target"))
+    log_step(directory, "smoke-suite", "started")
+    code = run_session([], env, directory / "basetemp")
+    log_step(directory, "smoke-suite", "ended")
+    return code
 
 
 def wait_until_started(directory: Path, steps: str) -> None:
-    """Waits, for at most a minute, until each step of the list `steps` (`<step>,...`) has
-    written its file `<directory>/<step>-started`."""
-    started = [directory / f"{name}-started" for name in steps.split(",")]
+    """Waits, for at most a minute, until each step of the list `steps` (`<step>,...`, which may
+    be empty) has written its file `<directory>/<step>-started`."""
+    started = [directory / f"{name}-started" for name in steps.split(",") if name]
     deadline = time.monotonic() + 60
     while not all(path.exists() for path in started) and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -179,7 +251,6 @@ def run_build_both(
     blocks: str,
     on_signal: str,
     grace: str,
-    output_wait: str,
     sigint: str,
     fails: str,
     interrupted_start: str,
@@ -191,7 +262,6 @@ def run_build_both(
     build_both.CARGO = stand_in + ["cargo", directory, blocks, on_signal, fails]
     build_both.SMOKE_SUITE = stand_in + ["smoke", directory, fails]
     build_both.GRACE_SECONDS = float(grace)
-    build_both.OUTPUT_WAIT_SECONDS = float(output_wait)
     unstartable = {
         item.split("=")[0] for item in fails.split(",") if item.endswith("=unstartable")
     }
@@ -250,6 +320,4 @@ if __name__ == "__main__":
         sys.exit(cargo(Path(directory), blocks, on_signal, fails, args))
     if sys.argv[1] == "smoke":
         sys.exit(smoke_suite(Path(sys.argv[2]), sys.argv[3]))
-    if sys.argv[1] == "hold":
-        sys.exit(hold_output(Path(sys.argv[2]), int(sys.argv[3])))
-    sys.exit(run_build_both(*sys.argv[1:10], sys.argv[10:]))
+    sys.exit(run_build_both(*sys.argv[1:9], sys.argv[9:]))

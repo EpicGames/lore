@@ -7,13 +7,9 @@
 //! so a test that reaches it with no region named fixes the region every later test in the same
 //! process would see.
 
-use std::sync::Arc;
-
 use lore_aws::aws::creds::Credentials;
-use lore_aws::aws::dynamodb::DynamoClient;
 use lore_aws::aws::error::AwsCallError;
 use lore_aws::aws::error::TransportError;
-use lore_aws::aws::s3::S3Client;
 use lore_aws::aws_error::AwsError;
 use lore_aws::clients::AwsClientBuilder;
 use lore_aws::clients::AwsClientError;
@@ -21,7 +17,6 @@ use lore_aws::clients::HttpClientSettings;
 use lore_aws::clients::WantsService;
 use lore_aws::dynamodb::DynamoDb;
 use lore_aws::s3::S3;
-use parking_lot::Mutex;
 use test_server::StubResponse;
 use test_server::StubServer;
 
@@ -62,44 +57,25 @@ async fn clients_with_no_region_take_the_instance_region() {
     let imds = server.endpoint().as_str().trim_end_matches('/').to_owned();
 
     temp_env::async_with_vars(no_region_variables(Some(&imds)), async {
-        let s3_built = Arc::new(Mutex::new(None::<S3Client>));
-        let s3_new = S3::new_context();
-        s3_new.expect().returning({
-            let s3_built = Arc::clone(&s3_built);
-            move |client, _| {
-                *s3_built.lock() = Some(client);
-                S3::default()
-            }
-        });
-        let dynamo_built = Arc::new(Mutex::new(None::<DynamoClient>));
-        let dynamo_new = DynamoDb::new_context();
-        dynamo_new.expect().returning({
-            let dynamo_built = Arc::clone(&dynamo_built);
-            move |client, _, _, _| {
-                *dynamo_built.lock() = Some(client);
-                DynamoDb::default()
-            }
-        });
-
-        without_region()
+        let S3::Service(s3) = without_region()
             .s3()
             .build()
             .await
-            .expect("the S3 client builds");
-        without_region()
+            .expect("the S3 client builds")
+        else {
+            panic!("the builder made a mock S3 client");
+        };
+        let DynamoDb::Service(dynamo) = without_region()
             .dynamodb()
             .build()
             .await
-            .expect("the DynamoDB client builds");
+            .expect("the DynamoDB client builds")
+        else {
+            panic!("the builder made a mock DynamoDB client");
+        };
 
-        let s3 = s3_built
-            .lock()
-            .take()
-            .expect("the builder made an S3 client");
-        let dynamo = dynamo_built
-            .lock()
-            .take()
-            .expect("the builder made a DynamoDB client");
+        let s3 = s3.client();
+        let dynamo = dynamo.client();
         assert_eq!(
             s3.core().endpoint().as_str(),
             "https://s3.eu-west-3.amazonaws.com/"

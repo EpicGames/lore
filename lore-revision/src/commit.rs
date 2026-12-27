@@ -11023,6 +11023,9 @@ pub mod test_util {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use bytes::BytesMut;
     use lore_error_set::prelude::*;
@@ -11085,6 +11088,9 @@ pub mod test_util {
     static ARMED: LazyLock<parking_lot::Mutex<HashMap<RepositoryId, Vec<Renumbering>>>> =
         LazyLock::new(Default::default);
 
+    /// How many repositories [`ARMED`] holds, read without its lock.
+    static ARMED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
     /// What the last armed commit of each repository renumbered.
     static DONE: LazyLock<parking_lot::Mutex<HashMap<RepositoryId, Vec<Renumbered>>>> =
         LazyLock::new(Default::default);
@@ -11099,8 +11105,20 @@ pub mod test_util {
     /// woven it takes them, whether it renumbers them or fails. A link committed within its
     /// parent's commit takes none of them.
     pub fn arm_renumbering(repository: RepositoryId, renumberings: Vec<Renumbering>) {
-        ARMED.lock().insert(repository, renumberings);
+        let mut armed = ARMED.lock();
+        if armed.insert(repository, renumberings).is_none() {
+            ARMED_COUNT.fetch_add(1, Ordering::Release);
+        }
+        drop(armed);
         DONE.lock().remove(&repository);
+    }
+
+    /// The renumberings armed for `repository`, taken.
+    fn take_armed(repository: RepositoryId) -> Option<Vec<Renumbering>> {
+        let mut armed = ARMED.lock();
+        let renumberings = armed.remove(&repository)?;
+        ARMED_COUNT.fetch_sub(1, Ordering::Release);
+        Some(renumberings)
     }
 
     /// What the commit armed last for `repository` renumbered, taken: nothing until its renumbering
@@ -11112,39 +11130,65 @@ pub mod test_util {
 
     /// The diffs of a merge against its second parent the history weave of each repository's
     /// merges ran to find files by their file ID, and of those the diffs that stopped once they
-    /// found every file.
+    /// found every file, for each repository [`count_second_parent_diffs_in`] names.
     static SECOND_PARENT_DIFFS: LazyLock<
         parking_lot::Mutex<HashMap<RepositoryId, (usize, usize)>>,
     > = LazyLock::new(Default::default);
+    /// Whether [`count_second_parent_diffs_in`] has named a repository, so that a process that
+    /// names none counts nothing.
+    static COUNTING_SECOND_PARENT_DIFFS: AtomicBool = AtomicBool::new(false);
+
+    /// Applies `add` to the counts of `repository`, where [`count_second_parent_diffs_in`] named
+    /// it.
+    fn count_in_second_parent_diffs(
+        repository: RepositoryId,
+        add: impl FnOnce(&mut (usize, usize)),
+    ) {
+        if !COUNTING_SECOND_PARENT_DIFFS.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(diffs) = SECOND_PARENT_DIFFS.lock().get_mut(&repository) {
+            add(diffs);
+        }
+    }
+
+    /// Counts the diffs of a merge against its second parent in `repository` from now on.
+    pub fn count_second_parent_diffs_in(repository: RepositoryId) {
+        SECOND_PARENT_DIFFS.lock().entry(repository).or_default();
+        COUNTING_SECOND_PARENT_DIFFS.store(true, Ordering::Release);
+    }
+
+    /// The counts of `repository` since [`count_second_parent_diffs_in`] named it.
+    fn second_parent_diff_counts(repository: RepositoryId) -> (usize, usize) {
+        SECOND_PARENT_DIFFS
+            .lock()
+            .get(&repository)
+            .copied()
+            .unwrap_or_default()
+    }
 
     /// Counts a diff of a merge against its second parent the history weave of a merge in
     /// `repository` ran.
     pub(crate) fn count_second_parent_diff(repository: RepositoryId) {
-        SECOND_PARENT_DIFFS.lock().entry(repository).or_default().0 += 1;
+        count_in_second_parent_diffs(repository, |diffs| diffs.0 += 1);
     }
 
     /// Counts a diff of a merge against its second parent, of the history weave of a merge in
     /// `repository`, that stopped once it found every file it looked for.
     pub(crate) fn count_second_parent_diff_stop(repository: RepositoryId) {
-        SECOND_PARENT_DIFFS.lock().entry(repository).or_default().1 += 1;
+        count_in_second_parent_diffs(repository, |diffs| diffs.1 += 1);
     }
 
     /// The diffs of a merge against its second parent the history weave of `repository`'s merges
-    /// ran to find files by their file ID.
+    /// ran to find files by their file ID, since [`count_second_parent_diffs_in`] named it.
     pub fn second_parent_diffs(repository: RepositoryId) -> usize {
-        SECOND_PARENT_DIFFS
-            .lock()
-            .get(&repository)
-            .map_or(0, |diffs| diffs.0)
+        second_parent_diff_counts(repository).0
     }
 
     /// The diffs of [`second_parent_diffs`] that stopped once they found every file they looked
     /// for, reading no further change of the diff.
     pub fn second_parent_diffs_stopped(repository: RepositoryId) -> usize {
-        SECOND_PARENT_DIFFS
-            .lock()
-            .get(&repository)
-            .map_or(0, |diffs| diffs.1)
+        second_parent_diff_counts(repository).1
     }
 
     impl FirstParentRead {
@@ -11177,7 +11221,10 @@ pub mod test_util {
         operation: &InstanceWriteOperationImpl,
         delta: &[NodeDelta],
     ) -> Result<(), CommitError> {
-        let Some(renumberings) = ARMED.lock().remove(&repository.id) else {
+        if ARMED_COUNT.load(Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        let Some(renumberings) = take_armed(repository.id) else {
             return Ok(());
         };
         if based_on != BasedOn::FirstParent {

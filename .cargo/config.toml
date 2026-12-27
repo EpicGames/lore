@@ -128,3 +128,15 @@ ML = "-Brepro"
 # Runs the unit test suite with its test binaries in parallel, within one thread budget:
 # `cargo unit [cargo test options] [TESTNAME] [-- libtest options]`. See lore-test-launcher.
 unit = ["run", "--quiet", "--package", "lore-test-launcher", "--"]
+# Builds `lore`, `loreserver` and `liblore` with the unit tests' features, `test-util` among them,
+# for the smoke suite: `cargo smoke-binaries`. After the unit tests' build it compiles nothing
+# else, and it builds no test target. `--features` turns on the features the unit tests' build
+# turns on for each crate it builds, `test-util` and `lore-server`'s `quic-peer-bench`, and a
+# member's `test-util` turns on the features of its dependencies that their test builds turn on;
+# `scripts/workspace-hack/generate.py --check` fails where the alias builds a crate otherwise than
+# `cargo test` does. The crates it leaves out link into none of the three.
+smoke-binaries = [
+    "build", "--workspace", "--lib", "--bin", "lore", "--bin", "loreserver",
+    "--exclude", "lore-chaos-client", "--exclude", "lore-error-set-macro", "--exclude", "lore-macro",
+    "--features", "lore/test-util,lore-aws/test-util,lore-base/test-util,lore-client/test-util,lore-credential/test-util,lore-fuse/test-util,lore-io/test-util,lore-notification/test-util,lore-revision/test-util,lore-server/quic-peer-bench,lore-server/test-util,lore-storage/test-util,lore-transport/test-util",
+]

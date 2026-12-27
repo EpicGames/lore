@@ -8,7 +8,7 @@
                                                           # generator writes
 
 Cargo resolves features per command, over the packages the command selects. So `cargo build -p
-lore-client -p lore-server` (the smoke binaries), `cargo build` (the workspace), `cargo test` (the
+lore-client -p lore-server` (the binaries alone), `cargo build` (the workspace), `cargo test` (the
 unit suite) and `cargo test -p <crate>` (one crate's tests) each build some dependencies with
 other features than the others, and every crate above such a dependency then has another
 identity: the next command compiles it again instead of reusing it. This script writes generated
@@ -23,7 +23,7 @@ sections that make the features the same wherever that changes no shipped code:
    same. A workspace crate built for the host is left alone. lore-client and lore-server depend
    on the crate, and every other crate's generated tests section names it, so every command
    that builds either, and every test build, has the whole host set.
-2. target: `lore-workspace-hack/Cargo.toml`, dependencies. A dependency of the smoke binaries
+2. target: `lore-workspace-hack/Cargo.toml`, dependencies. A dependency of the binaries alone
    whose features differ from `cargo build`, only where `TARGET_ALLOWED` lists the
    extra features with the reason they change no code. Every other target feature of a normal
    build is left alone: it decides shipped code. The script lists them.
@@ -41,12 +41,27 @@ sections that make the features the same wherever that changes no shipped code:
 
 Every section is for x86-64 Linux only (`CFG`): the unit graph is the host's, and another
 platform needs its own run and section. On another host the script refuses to generate, and
-`--check` passes without checking.
+`--check` checks the manifests alone (below), not the sections.
+
+On every host, before anything else, the script copies the workspace with its manifests
+stripped of the generated sections, as the generation below starts from them, reads the
+members' manifests in that copy and fails where a normal or build dependency, for any target,
+turns on a test feature (`TEST_FEATURES`), directly or through the features of a member it
+names, or where a member's `default` feature does: the unit graphs below are read for x86-64
+Linux alone, and a dependency for another target would reach a build that ships there unseen.
+Reading the copy keeps a stale generated entry, which cargo rejects, from stopping the
+generation that removes it. On x86-64 Linux the check runs again on the sections the generation
+wrote in the copy, before anything is written back.
 
 It asks cargo for each command's unit graph (`--unit-graph`, unstable: cargo is told it is
 nightly for these calls only with `__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS`; nothing is
 compiled), starts from the manifests without the generated sections, and adds entries until no
-command differs. It fails where a difference remains that an entry cannot remove. It generates in
+command differs. It fails where a difference remains that an entry cannot remove, and where the
+binaries' build alone (`cargo build -p lore-client -p lore-server --bin lore --bin loreserver`)
+or the workspace's `cargo build` turns on a test hook feature (`TEST_HOOKS`), which only test
+builds may turn on: the builds that ship build the same packages with the same features. It also
+fails where `cargo smoke-binaries` (`SMOKE_ALIAS` in `.cargo/config.toml`) builds a crate
+otherwise than the unit tests' build, or misses the binaries or `liblore`. It generates in
 a copy of the workspace in a temporary directory, and only once that succeeds writes back the
 manifests and the lock file whose text the generation changed, each through a temporary file
 renamed over it, so a generation that fails or is stopped while it generates leaves the working
@@ -58,6 +73,7 @@ fails where a manifest differs, and writes nothing.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import json
 import os
@@ -68,8 +84,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -113,6 +130,21 @@ ROUNDS = 8
 # builds them without `test-util` (testing.md, "A crate that holds a smoke binary keeps its tests
 # in a package of their own"). The tests layer writes no section into their manifests.
 SMOKE_PACKAGES = ("lore-client", "lore-server")
+# The features that give a package its test hooks: the workspace crates' and tokio's. A test
+# build turns them on through dev-dependencies; a normal build, and so a build that ships, never.
+TEST_HOOKS = {"test-util"}
+# The features no normal or build dependency in a member's manifest may name: the test hooks, and
+# `testing`, the test feature of opentelemetry and opentelemetry_sdk, which the test hooks turn on.
+TEST_FEATURES = TEST_HOOKS | {"testing"}
+# The tables of a manifest, or of one of its `[target.<cfg>]` tables, whose dependencies reach a
+# normal build.
+NORMAL_DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "build_dependencies")
+# The cargo alias in `.cargo/config.toml` that builds the smoke binaries and `liblore` with the
+# unit tests' features, and the target kinds of what it builds that the unit tests' build doesn't.
+SMOKE_ALIAS = "smoke-binaries"
+SMOKE_ONLY_KINDS = {"bin", "cdylib", "staticlib"}
+# What the smoke suite runs and loads, each a target name and kind the alias must build.
+SMOKE_TARGETS = {("lore", "bin"), ("loreserver", "bin"), ("lore", "cdylib")}
 
 NORMAL = {
     "bins": ["build", *(arg for p in SMOKE_PACKAGES for arg in ("-p", p)),
@@ -129,12 +161,15 @@ class Differences:
     `host`: the union of a host package's features, where the commands differ. `tests`: per
     crate, the features of the workspace's test build for each package the crate's test build
     builds otherwise. `target`: the features of `cargo build` for each package the
-    smoke binaries build otherwise, where `TARGET_ALLOWED` allows the difference; `refused`: the
+    binaries' build alone builds otherwise, where `TARGET_ALLOWED` allows the difference; `refused`: the
     features that differ elsewhere. `host_refused`: the features that differ on a host package
     the script leaves alone: a procedural macro's features `PROC_MACRO_ALLOWED` doesn't allow, or
     a workspace crate's. `versions`: the versions of each package name in any of the
     commands. `kept_off`: the `TESTS_KEPT_OFF` features that apply, by crate and package name.
-    `kept_on`: a line for each kept-off feature a crate's test build turns on."""
+    `kept_on`: a line for each kept-off feature a crate's test build turns on. `test_hooks`: a
+    line for each package that a normal build, the binaries' alone (`bins`) or the workspace's,
+    builds with a `TEST_HOOKS` feature. `smoke`: a line for each crate build of the `SMOKE_ALIAS` command that
+    the workspace's test build doesn't make the same."""
 
     host: dict[str, set[str]] = field(default_factory=dict)
     tests: dict[str, dict[str, set[str]]] = field(default_factory=dict)
@@ -144,6 +179,8 @@ class Differences:
     versions: dict[str, set[str]] = field(default_factory=dict)
     kept_off: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     kept_on: list[str] = field(default_factory=list)
+    test_hooks: list[str] = field(default_factory=list)
+    smoke: list[str] = field(default_factory=list)
 
     def remaining(self) -> list[str]:
         """A line for each package whose features still differ."""
@@ -419,8 +456,8 @@ def test_differences(per_crate: dict[str, list[dict]], tests: list[dict], d: Dif
 
 
 def target_differences(bins: list[dict], workspace: list[dict], d: Differences) -> None:
-    """Fill `d.target` and `d.refused`: the packages the smoke binaries build with other features
-    than `cargo build`, split by whether `TARGET_ALLOWED` allows the difference."""
+    """Fill `d.target` and `d.refused`: the packages the binaries' build alone builds with other
+    features than `cargo build`, split by whether `TARGET_ALLOWED` allows the difference."""
     _, bins_t = lib_features(bins)
     _, ws_t = lib_features(workspace)
     for pid, fs in bins_t.items():
@@ -439,7 +476,9 @@ def target_differences(bins: list[dict], workspace: list[dict], d: Differences) 
 def differences(target_dir: Path, crates: list[str]) -> Differences:
     commands = dict(NORMAL)
     commands.update({f"crate:{c}": ["test", "--no-run", "-p", c] for c in crates})
+    commands[SMOKE_ALIAS] = smoke_alias()
     graphs = unit_graphs(commands, target_dir)
+    smoke = graphs.pop(SMOKE_ALIAS)
     per_crate = {c: graphs[f"crate:{c}"] for c in crates}
     versions = defaultdict(set)
     for g in graphs.values():
@@ -450,7 +489,45 @@ def differences(target_dir: Path, crates: list[str]) -> Differences:
     host_differences(list(graphs.values()), d)
     test_differences(per_crate, graphs["tests"], d)
     target_differences(graphs["bins"], graphs["workspace"], d)
+    d.test_hooks = [line for command in NORMAL if command != "tests"
+                    for line in test_hooks_in(command, graphs[command])]
+    d.smoke = smoke_differences(smoke, graphs["tests"])
     return d
+
+
+def test_hooks_in(command: str, units: list[dict]) -> list[str]:
+    """A line for each package that the units of the normal build `command` build with a
+    `TEST_HOOKS` feature, which no build that ships may turn on."""
+    return sorted({f"{command}: {pkg_label(u['pkg_id'])} {sorted(hooks)}"
+                   for u in units if (hooks := TEST_HOOKS & set(u["features"]))})
+
+
+def smoke_alias() -> list[str]:
+    """The cargo arguments of `SMOKE_ALIAS` in the workspace's `.cargo/config.toml`."""
+    with (ROOT / ".cargo" / "config.toml").open("rb") as f:
+        return tomllib.load(f)["alias"][SMOKE_ALIAS]
+
+
+def unit_key(u: dict) -> tuple:
+    """What decides a unit's build, and so its `-C metadata`, apart from its dependencies:
+    its package, target, mode, features and profile settings, without the profile's name."""
+    profile = {k: v for k, v in u["profile"].items() if k != "name"}
+    return (u["pkg_id"], u["target"]["name"], tuple(u["target"]["kind"]), u["mode"],
+            tuple(u["features"]), json.dumps(profile, sort_keys=True))
+
+
+def smoke_differences(smoke: list[dict], tests: list[dict]) -> list[str]:
+    """A line for each crate build of the smoke alias's units `smoke` that the unit tests'
+    build's units `tests` don't hold, leaving out the binaries and `liblore` it adds
+    (`SMOKE_ONLY_KINDS`), and for each of `SMOKE_TARGETS` it doesn't build."""
+    built = {unit_key(u) for u in tests}
+    targets = {(u["target"]["name"], kind) for u in smoke for kind in u["target"]["kind"]}
+    return sorted({f"{pkg_label(u['pkg_id'])} {u['target']['name']} {u['mode']} "
+                   f"{sorted(u['features'])}"
+                   for u in smoke
+                   if not SMOKE_ONLY_KINDS & set(u["target"]["kind"])
+                   and unit_key(u) not in built}
+                  | {f"no {kind} {name}" for name, kind in SMOKE_TARGETS - targets})
 
 
 def kept_off_failures(d: Differences) -> list[str]:
@@ -527,6 +604,10 @@ def generate(target_dir: Path, crates: list[str]) -> Differences:
                              "feature TESTS_KEPT_OFF keeps off it: remove the dependency or "
                              "feature that turns it on, and remove each entry that keeps off a "
                              "feature that is not on.")
+        if d.test_hooks:
+            raise SystemExit("\n".join(d.test_hooks) + "\nA normal build turns on a feature "
+                             "that only test builds may turn on: find the dependency or feature "
+                             "that turns it on outside the dev-dependencies.")
         grew = False
         for found, acc in [(d.target, target_all), (d.host, host_all)] + [
                 (d.tests[c], crate_all[c]) for c in crates]:
@@ -541,6 +622,12 @@ def generate(target_dir: Path, crates: list[str]) -> Differences:
             if d.remaining():
                 raise SystemExit("features still differ between commands where an entry "
                                  "cannot align them:\n" + "\n".join(d.remaining()))
+            if d.smoke:
+                raise SystemExit("\n".join(d.smoke) + f"\nThe `{SMOKE_ALIAS}` alias builds "
+                                 "these crates otherwise than the unit tests' build, or misses "
+                                 "a target the smoke suite runs: add the package's feature to "
+                                 "its `--features`, the dependency's feature to a member's "
+                                 "`test-util`, or the target to its selection.")
             return d
     raise SystemExit(f"still growing after {ROUNDS} rounds")
 
@@ -597,14 +684,13 @@ def generated_files(crates: list[str], held: list[Path]) -> list[Path]:
                                Path("Cargo.lock")]))
 
 
-def regenerate(scratch: Path) -> tuple[Differences, dict[Path, str], dict[Path, str]]:
-    """Generate the sections in a copy of the workspace under `scratch`, whose manifests hold
-    none when cargo first reads them. Returns the differences left, the text of each file a
-    generation rewrites and of the root manifest as copied from the working tree, and the new
-    text of each file whose text the generation changed, by path relative to the workspace root.
-    Nothing in the working tree is written: fails before generating where a file it rewrites is
-    a symbolic link out of the copy. The copy's path has its symbolic links resolved, as the
-    paths cargo reports for its members have."""
+@contextlib.contextmanager
+def copy_of_workspace(scratch: Path) -> Iterator[dict[Path, str]]:
+    """Copy the workspace to `scratch / "workspace"`, each manifest without its generated
+    section (`copy_without_sections`), and point `ROOT` and `member_dirs` at the copy until the
+    block ends. Yields the text of each manifest that held a section, by path relative to the
+    workspace root. The copy's path has its symbolic links resolved, as the paths cargo reports
+    for its members have."""
     global ROOT
     source = ROOT
     scratch = scratch.resolve()
@@ -614,6 +700,23 @@ def regenerate(scratch: Path) -> tuple[Differences, dict[Path, str], dict[Path, 
         originals: dict[Path, str] = {}
         shutil.copytree(source, ROOT, ignore=left_out_of_copy(scratch), symlinks=True,
                         copy_function=copy_without_sections(source, originals))
+        yield originals
+    finally:
+        ROOT = source
+        member_dirs.cache_clear()
+
+
+def regenerate(scratch: Path) -> tuple[Differences, dict[Path, str], dict[Path, str]]:
+    """Generate the sections in a copy of the workspace under `scratch` (`copy_of_workspace`),
+    whose manifests hold none when cargo first reads them. Returns the differences left, the
+    text of each file a generation rewrites and of the root manifest as copied from the working
+    tree, and the new text of each file whose text the generation changed, by path relative to
+    the workspace root. Nothing in the working tree is written: fails where
+    `refuse_manifest_test_features` fails, before generating and again on the sections the
+    generation wrote, and before generating where a file it rewrites is a symbolic link out of
+    the copy."""
+    with copy_of_workspace(scratch) as originals:
+        refuse_manifest_test_features()
         crates = members()
         files = generated_files(crates, list(originals))
         linked_out = sorted(rel.as_posix() for rel in files
@@ -624,11 +727,9 @@ def regenerate(scratch: Path) -> tuple[Differences, dict[Path, str], dict[Path, 
         before = {rel: originals[rel] if rel in originals else (ROOT / rel).read_text()
                   for rel in [Path("Cargo.toml"), *files]}
         d = generate(scratch / "target", crates)
+        refuse_manifest_test_features()
         after = {rel: (ROOT / rel).read_text() for rel in files}
         return d, before, {rel: text for rel, text in after.items() if text != before[rel]}
-    finally:
-        ROOT = source
-        member_dirs.cache_clear()
 
 
 def replace_text(path: Path, text: str) -> None:
@@ -678,6 +779,110 @@ def check_sections(scratch: Path) -> None:
                          + "\n".join(stale))
 
 
+def manifest(path: Path) -> dict:
+    """The manifest at `path`, parsed."""
+    with path.open("rb") as f:
+        return tomllib.load(f)
+
+
+def normal_dependencies(data: dict) -> list[tuple[str, str, dict]]:
+    """Each normal or build dependency the manifest `data` declares, for any target: the table
+    that holds it, its key and its entry as a table."""
+    tables = [(name, data.get(name, {})) for name in NORMAL_DEPENDENCY_TABLES]
+    tables += [(f"target.'{cfg}'.{name}", platform_tables.get(name, {}))
+               for cfg, platform_tables in data.get("target", {}).items()
+               for name in NORMAL_DEPENDENCY_TABLES]
+    return [(table, key, entry if isinstance(entry, dict) else {"version": entry})
+            for table, deps in tables for key, entry in deps.items()]
+
+
+def inherited_entry(key: str, entry: dict, workspace_deps: dict) -> dict:
+    """The `[workspace.dependencies]` entry the dependency `key` with `entry` inherits, as a
+    table, or an empty one where it inherits none."""
+    inherited = workspace_deps.get(key, {}) if entry.get("workspace") else {}
+    return inherited if isinstance(inherited, dict) else {"version": inherited}
+
+
+def dependency_package(key: str, entry: dict, workspace_deps: dict) -> str:
+    """The name of the package the dependency `key` with `entry` names."""
+    return (entry.get("package") or inherited_entry(key, entry, workspace_deps).get("package")
+            or key)
+
+
+def dependency_features(key: str, entry: dict, workspace_deps: dict) -> set[str]:
+    """The features the dependency `key` with `entry` turns on: those it names, those of the
+    entry it inherits, and `default` unless either sets `default-features = false`."""
+    inherited = inherited_entry(key, entry, workspace_deps)
+    features = set(entry.get("features", [])) | set(inherited.get("features", []))
+    defaults = all(e.get("default-features", e.get("default_features", True))
+                   for e in (entry, inherited))
+    return features | ({"default"} if defaults else set())
+
+
+def test_features_turned_on(package: str, requested: set[str], manifests_of: dict[str, dict],
+                            workspace_deps: dict) -> list[str]:
+    """The test features (`TEST_FEATURES`) that `requested`, features of `package`, turn on,
+    each as the chain of features that reaches it: those it names, and those the features it
+    names turn on, in `package` and in the members it depends on, whose manifests
+    `manifests_of` holds by package name. A package that isn't a member is read by its
+    features' names alone."""
+    found = []
+    seen = set()
+    pending = [(package, feature, f"{package}/{feature}") for feature in requested]
+    while pending:
+        package, feature, chain = pending.pop()
+        if (package, feature) in seen:
+            continue
+        seen.add((package, feature))
+        if feature in TEST_FEATURES:
+            found.append(chain)
+        data = manifests_of.get(package)
+        if data is None:
+            continue
+        dependencies = {key: entry for _, key, entry in normal_dependencies(data)}
+        for value in data.get("features", {}).get(feature, []):
+            if value.startswith("dep:"):
+                continue
+            if "/" not in value:
+                pending.append((package, value, f"{chain} -> {package}/{value}"))
+                continue
+            key, dep_feature = value.split("/", 1)
+            key = key.removesuffix("?")
+            dep = (dependency_package(key, dependencies[key], workspace_deps)
+                   if key in dependencies else key)
+            pending.append((dep, dep_feature, f"{chain} -> {dep}/{dep_feature}"))
+    return found
+
+
+def manifest_test_features() -> list[str]:
+    """A line for each normal or build dependency in a member's manifest, for any target, that
+    turns on a test feature (`TEST_FEATURES`), directly or through a member's features, and for
+    each member whose `default` feature does, among the members `cargo metadata` reports at
+    `ROOT`. Reads the manifests alone, so it holds on every host."""
+    manifests_of = {name: manifest(d / "Cargo.toml") for name, d in member_dirs().items()}
+    workspace_deps = manifest(ROOT / "Cargo.toml").get("workspace", {}).get("dependencies", {})
+    lines = []
+    for name, data in manifests_of.items():
+        lines += [f"{name}: {chain}" for chain in test_features_turned_on(
+            name, {"default"}, manifests_of, workspace_deps)]
+        for table, key, entry in normal_dependencies(data):
+            dep = dependency_package(key, entry, workspace_deps)
+            features = dependency_features(key, entry, workspace_deps)
+            lines += [f"{name}: [{table}] {key}: {chain}" for chain in test_features_turned_on(
+                dep, features, manifests_of, workspace_deps)]
+    return sorted(set(lines))
+
+
+def refuse_manifest_test_features() -> None:
+    """Fail where `manifest_test_features` finds a dependency or a member's `default` that turns
+    on a test feature."""
+    found = manifest_test_features()
+    if found:
+        raise SystemExit("\n".join(found) + "\nA normal or build dependency turns on a test "
+                         "feature, which only dev-dependencies may: move the feature to the "
+                         "dev-dependencies.")
+
+
 def host_is_linux_x86_64() -> bool:
     return platform.system() == "Linux" and platform.machine() == "x86_64"
 
@@ -689,15 +894,18 @@ def main() -> None:
                     help="fail if a generated section is not what the generator writes, and "
                          "write nothing")
     a = ap.parse_args()
-    if not host_is_linux_x86_64():
-        if a.check:
-            print("the generated sections are for x86-64 Linux: not checked on this host")
-            return
-        raise SystemExit("the generated sections are for x86-64 Linux: generate them there")
-    run = check_sections if a.check else write_sections
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     with tempfile.TemporaryDirectory(prefix="workspace-hack-") as scratch:
-        run(Path(scratch))
+        if host_is_linux_x86_64():
+            run = check_sections if a.check else write_sections
+            run(Path(scratch))
+            return
+        with copy_of_workspace(Path(scratch)):
+            refuse_manifest_test_features()
+    if a.check:
+        print("the generated sections are for x86-64 Linux: not checked on this host")
+        return
+    raise SystemExit("the generated sections are for x86-64 Linux: generate them there")
 
 
 if __name__ == "__main__":

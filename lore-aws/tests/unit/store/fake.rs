@@ -862,7 +862,11 @@ async fn store_from(
     let execution = crate::store::setup_execution("test".to_string());
     LORE_CONTEXT
         .scope(execution, async move {
-            Arc::new(AwsImmutableStore::new(s3, dynamodb, &settings))
+            Arc::new(AwsImmutableStore::new(
+                s3.into(),
+                dynamodb.into(),
+                &settings,
+            ))
         })
         .await
 }
@@ -904,7 +908,11 @@ pub(crate) async fn store_with_separate_metadata_table(fake: &Fake) -> Arc<AwsIm
     let execution = crate::store::setup_execution("test".to_string());
     LORE_CONTEXT
         .scope(execution, async move {
-            Arc::new(AwsImmutableStore::new(s3, dynamodb, &settings))
+            Arc::new(AwsImmutableStore::new(
+                s3.into(),
+                dynamodb.into(),
+                &settings,
+            ))
         })
         .await
 }

@@ -269,7 +269,7 @@ fn walkers(walkers: usize) -> WalkerLimits {
 /// Clones what `ctx` holds with the walk within `limits`, failing the test where it takes longer
 /// than [`FINISHES_WITHIN`].
 async fn walked(ctx: CloneContext, limits: WalkerLimits) -> Result<(), CloneError> {
-    walked_with(TreeWalk::new(ctx, limits)).await
+    walked_with(TreeWalk::recording(ctx, limits)).await
 }
 
 /// Runs `walk`, failing the test where it takes longer than [`FINISHES_WITHIN`].
@@ -358,7 +358,7 @@ async fn one_walker_hands_out_the_files_in_depth_first_chain_order() {
             let state = ordered_tree_filled(&repository, empty_file()).await;
             let expected = tree_order(&repository, &state).await;
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(1, 1, 1, 512));
+            let walk = TreeWalk::recording(ctx, limits(1, 1, 1, 512));
 
             walked_with(walk.clone())
                 .await
@@ -392,7 +392,7 @@ async fn several_walkers_hand_out_held_files_in_tree_order() {
             let expected = tree_order(&repository, &state).await;
             let ctx = clone_context(repository, state).await;
             let stats = ctx.stats.clone();
-            let walk = TreeWalk::new(ctx, limits(4, WalkerLimits::default().held, 1, 8));
+            let walk = TreeWalk::recording(ctx, limits(4, WalkerLimits::default().held, 1, 8));
             let running = lore_spawn!({
                 let walk = walk.clone();
                 async move { walk.run().await }
@@ -434,7 +434,7 @@ async fn a_slot_freed_before_its_write_is_reaped_is_taken() {
                 stage(&repository, &state, &format!("d/f{file:02}"), empty_file()).await;
             }
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(1, 2, 1, 512));
+            let walk = TreeWalk::recording(ctx, limits(1, 2, 1, 512));
             walk.reaps_after_refusal.store(true, Ordering::Relaxed);
 
             walked_with(walk.clone())
@@ -573,7 +573,7 @@ async fn the_walk_holds_at_most_its_limit_of_files() {
                 hooked_repository(temp.path(), crate::helper::test_filter(&[], &[]), hook).await;
             let state = ordered_tree_filled(&repository, empty_file()).await;
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(4, 8, 1, 512));
+            let walk = TreeWalk::recording(ctx, limits(4, 8, 1, 512));
             let running = lore_spawn!({
                 let walk = walk.clone();
                 async move { walk.run().await }
@@ -626,7 +626,7 @@ async fn a_stop_while_walkers_wait_for_permits_ends_the_clone() {
                 }
             }
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(4, 8, 1, 512));
+            let walk = TreeWalk::recording(ctx, limits(4, 8, 1, 512));
             let running = lore_spawn!({
                 let walk = walk.clone();
                 async move { walk.run().await }
@@ -992,7 +992,7 @@ async fn the_files_below_full_positions_are_all_written() {
                 }
             }
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, walkers(4));
+            let walk = TreeWalk::recording(ctx, walkers(4));
 
             walked_with(walk.clone()).await.expect("cloning succeeds");
 
@@ -1018,7 +1018,7 @@ async fn a_walk_whose_root_fails_to_load_marks_discovery_complete() {
             let state = ordered_tree_filled(&repository, empty_file()).await;
             let ctx = clone_context(repository, state).await;
             let stats = ctx.stats.clone();
-            let walk = TreeWalk::new(ctx, walkers(4));
+            let walk = TreeWalk::recording(ctx, walkers(4));
             walk.root_load_fails.store(true, Ordering::Relaxed);
 
             let error = walked_with(walk.clone())
@@ -1071,7 +1071,7 @@ async fn creates_are_handed_out_in_tree_order_among_the_files() {
                 }
             }
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(1, 1, 1, 512));
+            let walk = TreeWalk::recording(ctx, limits(1, 1, 1, 512));
 
             walked_with(walk.clone())
                 .await
@@ -1150,7 +1150,7 @@ async fn a_walker_posting_only_creates_takes_their_permits() {
                 .await;
             }
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(1, 2, 1, 512));
+            let walk = TreeWalk::recording(ctx, limits(1, 2, 1, 512));
             let running = lore_spawn!({
                 let walk = walk.clone();
                 async move { walk.run().await }
@@ -1190,7 +1190,7 @@ async fn the_collector_holds_at_most_its_slots_and_a_batch_of_write_tasks() {
                 stage(&repository, &state, &format!("d/f{file:03}"), empty_file()).await;
             }
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(1, 1_000, 4, 16));
+            let walk = TreeWalk::recording(ctx, limits(1, 1_000, 4, 16));
             walk.writes_end_before_each_hand_out
                 .store(true, Ordering::Relaxed);
 
@@ -1257,7 +1257,7 @@ async fn the_totals_hold_the_files_done_while_a_directory_is_walked() {
             let state = directory_of_files(&repository, 64, 100).await;
             let ctx = clone_context(repository, state).await;
             let stats = ctx.stats.clone();
-            let walk = TreeWalk::new(ctx, limits(1, 8, 8, 8));
+            let walk = TreeWalk::recording(ctx, limits(1, 8, 8, 8));
             let running = lore_spawn!({
                 let walk = walk.clone();
                 async move { walk.run().await }
@@ -1299,13 +1299,32 @@ async fn two_loads_of_one_block_at_once_read_it_once() {
                     .await;
             let state = directory_of_files(&repository, 4, 0).await;
             let tree = WalkTree::new(repository, state);
-            tree.loads_yield.store(true, Ordering::Relaxed);
+            tree.watches_loads.store(true, Ordering::Relaxed);
 
             let (first, second) = tokio::join!(tree.block(0), tree.block(0));
 
             let (first, second) = (first.expect("a load"), second.expect("a load"));
             assert!(Arc::ptr_eq(&first, &second));
             assert_eq!(tree.loads.load(Ordering::Relaxed), 1);
+        })
+        .await;
+}
+
+/// A tree no test watches counts none of the loads of its blocks.
+#[tokio::test]
+async fn a_tree_no_test_watches_counts_no_load() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let temp = TempDir::new("lore-clone-walkers-unwatched-loads-");
+            let repository =
+                working_tree_repository_filtered(temp.path(), crate::helper::test_filter(&[], &[]))
+                    .await;
+            let state = directory_of_files(&repository, 4, 0).await;
+            let tree = WalkTree::new(repository, state);
+
+            tree.block(0).await.expect("a load");
+
+            assert_eq!(tree.loads.load(Ordering::Relaxed), 0);
         })
         .await;
 }
@@ -1341,7 +1360,7 @@ async fn a_stop_during_a_hand_out_hands_nothing_more_out() {
                 hooked_repository(temp.path(), crate::helper::test_filter(&[], &[]), hook).await;
             let state = directory_of_files(&repository, 64, 0).await;
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(1, 1_000, 4, 512));
+            let walk = TreeWalk::recording(ctx, limits(1, 1_000, 4, 512));
             walk.writes_end_before_each_hand_out
                 .store(true, Ordering::Relaxed);
             stopped
@@ -1356,6 +1375,45 @@ async fn a_stop_during_a_hand_out_hands_nothing_more_out() {
             assert_eq!(files_of(walk.handed_out()).len(), 1);
         })
         .await;
+}
+
+/// A walk made as a clone makes it keeps none of the paths it hands out; a recording walk of the
+/// same tree keeps each.
+#[tokio::test]
+async fn only_a_recording_walk_keeps_the_paths_it_hands_out() {
+    for recording in [false, true] {
+        LORE_CONTEXT
+            .scope(dry_run(), async {
+                let temp = TempDir::new("lore-clone-walkers-recording-");
+                let repository =
+                    crate::repository::test_helpers::working_tree_repository(temp.path()).await;
+                let state = State::new();
+                stage(&repository, &state, "d", Node::new_zeroed()).await;
+                for file in 0..3u8 {
+                    let content: Vec<u8> = (0..1024u32).map(|index| index as u8 ^ file).collect();
+                    let node =
+                        crate::repository::test_helpers::stored_as_list(&repository, &content, 256)
+                            .await;
+                    stage(&repository, &state, &format!("d/f{file}"), node).await;
+                }
+                let ctx = clone_context(repository, state).await;
+                let walk = if recording {
+                    TreeWalk::recording(ctx, WalkerLimits::default())
+                } else {
+                    TreeWalk::new(ctx, WalkerLimits::default())
+                };
+
+                walked_with(walk.clone()).await.expect("the walk succeeds");
+
+                let expected = if recording { 3 } else { 0 };
+                assert_eq!(
+                    files_of(walk.handed_out()).len(),
+                    expected,
+                    "recording: {recording}"
+                );
+            })
+            .await;
+    }
 }
 
 /// A write that fails with `Cancelled` stops the walk: with one write slot, the collector-writer
@@ -1377,7 +1435,7 @@ async fn a_write_that_fails_as_cancelled_stops_the_walk() {
             stage(&repository, &state, &format!("d/f{file}"), node).await;
         }
         let ctx = clone_context(repository, state).await;
-        let walk = TreeWalk::new(ctx, limits(1, 1_000, 1, 512));
+        let walk = TreeWalk::recording(ctx, limits(1, 1_000, 1, 512));
         (walked_with(walk.clone()).await, walk.handed_out())
     })
     .await;
@@ -1465,7 +1523,7 @@ async fn a_link_task_of_a_cancelled_walk_resolves_nothing() {
             let state = State::new();
             stage(&repository, &state, "link", unreachable_link()).await;
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, walkers(1));
+            let walk = TreeWalk::recording(ctx, walkers(1));
             let sweep = lore_base::cancellation::test_util::start_sweep(&cancellation, 2);
 
             let walked = walked_with(walk.clone()).await;
@@ -1506,7 +1564,7 @@ async fn a_link_task_of_a_stopped_walk_resolves_nothing() {
             let a = node_at(&repository, &state, "a").await;
             rewire(&repository, &state, x2, false, Some(a)).await;
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, walkers(4));
+            let walk = TreeWalk::recording(ctx, walkers(4));
             walk.links_wait_for_stop.store(true, Ordering::Relaxed);
 
             let error = walked_with(walk.clone())
@@ -1517,6 +1575,40 @@ async fn a_link_task_of_a_stopped_walk_resolves_nothing() {
             assert_eq!(walk.links_resolved.load(Ordering::Relaxed), 0);
         })
         .await;
+}
+
+/// A recording walk counts each link it begins to resolve, a link whose remote it can't reach
+/// among them, and a walk made as a clone makes it counts none.
+#[tokio::test]
+async fn only_a_recording_walk_counts_the_links_it_resolves() {
+    for recording in [false, true] {
+        LORE_CONTEXT
+            .scope(dry_run(), async {
+                let temp = TempDir::new("lore-clone-walkers-counted-links-");
+                let repository = working_tree_repository_filtered(
+                    temp.path(),
+                    crate::helper::test_filter(&[], &[]),
+                )
+                .await;
+                let state = State::new();
+                stage(&repository, &state, "link", unreachable_link()).await;
+                let ctx = clone_context(repository, state).await;
+                let walk = if recording {
+                    TreeWalk::recording(ctx, walkers(1))
+                } else {
+                    TreeWalk::new(ctx, walkers(1))
+                };
+
+                walked_with(walk.clone()).await.expect("the walk succeeds");
+
+                assert_eq!(
+                    walk.links_resolved.load(Ordering::Relaxed),
+                    usize::from(recording),
+                    "recording: {recording}"
+                );
+            })
+            .await;
+    }
 }
 
 /// Dropping a walk's run part way, while its writes are held back, ends every task of the walk:
@@ -1531,7 +1623,7 @@ async fn dropping_a_walks_run_ends_every_task_and_hands_nothing_more_out() {
                 hooked_repository(temp.path(), crate::helper::test_filter(&[], &[]), hook).await;
             let state = ordered_tree_filled(&repository, empty_file()).await;
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(4, 8, 1, 512));
+            let walk = TreeWalk::recording(ctx, limits(4, 8, 1, 512));
 
             tokio::select! {
                 _ = walk.run() => panic!("the walk ended with its writes held"),
@@ -1606,7 +1698,7 @@ async fn large_files_go_out_with_their_directory_whatever_the_large_file_limits(
                 .await;
             }
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(
+            let walk = TreeWalk::recording(
                 ctx,
                 WalkerLimits {
                     large_kib: 2 * size.div_ceil(1024) as usize,
@@ -1675,7 +1767,7 @@ async fn the_large_files_past_the_last_group_go_out_once_the_walk_posted_everyth
                 .await;
             }
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(
+            let walk = TreeWalk::recording(
                 ctx,
                 WalkerLimits {
                     large_slots: 1,
@@ -1726,7 +1818,7 @@ async fn each_ending_large_write_lets_the_next_large_file_go_out_while_the_walke
                 .await;
             }
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(
+            let walk = TreeWalk::recording(
                 ctx,
                 WalkerLimits {
                     large_slots: 1,
@@ -1790,7 +1882,7 @@ async fn only_a_file_past_the_large_file_size_goes_out_apart_from_its_directory(
                 .filter(|path| path != "d/past")
                 .collect();
             let ctx = clone_context(repository, state).await;
-            let walk = TreeWalk::new(ctx, limits(1, 1_000, 8, 512));
+            let walk = TreeWalk::recording(ctx, limits(1, 1_000, 8, 512));
 
             walked_with(walk.clone())
                 .await

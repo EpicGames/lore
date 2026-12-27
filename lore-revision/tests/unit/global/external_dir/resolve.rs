@@ -13,6 +13,7 @@ use lore_revision::global::external_dir::record::MoveKind;
 use lore_revision::global::external_dir::record::MovePhase;
 use lore_revision::global::external_dir::record::MoveRecord;
 use lore_revision::global::external_dir::resolve::test_util::Reads;
+use lore_revision::global::external_dir::resolve::test_util::count_in;
 use lore_revision::global::external_dir::resolve::test_util::reads_in;
 use lore_revision::global::external_dir::resolve::*;
 use lore_revision::global::external_dir::setting::RootId;
@@ -30,10 +31,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        Fixture {
+        let fixture = Fixture {
             global: TempDir::new("lore-external-resolve-global-"),
             volume: TempDir::new("lore-external-resolve-volume-"),
-        }
+        };
+        count_in(fixture.global.path());
+        fixture
     }
 
     fn default_location(&self) -> PathBuf {
@@ -162,6 +165,20 @@ async fn a_configured_root_with_its_marker_is_available_after_one_read_of_each_f
             record: 1,
         }
     );
+}
+
+/// A resolution's reads count from when a test names the global data directory, so a directory no
+/// test names keeps no count.
+#[test]
+fn reads_count_from_when_the_directory_is_named() {
+    let global = TempDir::new("lore-external-resolve-unnamed-");
+
+    resolve_in(global.path().to_path_buf());
+    count_in(global.path());
+    assert_eq!(reads_in(global.path()), Reads::default());
+
+    resolve_in(global.path().to_path_buf());
+    assert_eq!(reads_in(global.path()).setting, 1);
 }
 
 /// With no setting, a resolution reads no marker.

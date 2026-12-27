@@ -9,3 +9,4 @@
 
 mod auth_mode_sources;
 mod log_level_gate;
+mod pager;

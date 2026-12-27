@@ -16,6 +16,7 @@ use lore_revision::global::external_dir::access::release_exclusive;
 use lore_revision::global::external_dir::access::require_shared;
 use lore_revision::global::external_dir::access::resolve_shared;
 use lore_revision::global::external_dir::access::try_exclusive;
+use lore_revision::global::external_dir::resolve::test_util::count_in;
 use lore_revision::global::external_dir::resolve::test_util::reads_in;
 
 use crate::helper::execution_in;
@@ -50,6 +51,7 @@ async fn shared_access_is_taken_before_the_root_is_resolved() {
         .expect("the lock is free");
     LORE_CONTEXT
         .scope(execution_in(global.path()), async {
+            count_in(&data);
             let before = reads_in(&data);
             let refused = resolve_shared().expect_err("a move holds exclusive access");
             assert!(refused.is_internal());

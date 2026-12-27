@@ -5907,6 +5907,7 @@ async fn a_metadata_read_the_session_fails_maps_the_failure_and_writes_nothing()
             StorageError::is_not_connected,
         ),
     ];
+    lore_storage::test_util::reset_counts();
     for (error, expected) in cases {
         let (session, resolutions) = failing_session(error);
 

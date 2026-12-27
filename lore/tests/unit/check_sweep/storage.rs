@@ -2243,11 +2243,12 @@ async fn a_put_sharing_a_write_with_a_cancelled_put_succeeds() {
         .await
         .expect("the remote holds the first upload");
     lore::cancel::cancel(token);
-    let (following, following_events) = spawn_remote_put(root.path(), handle, content, 0);
     let address = Address {
         hash: lore_storage::hash_slice(content),
         context: Context::default(),
     };
+    lore_storage::test_util::count_write_followers_of(address);
+    let (following, following_events) = spawn_remote_put(root.path(), handle, content, 0);
     let joined = until(|| lore_storage::test_util::write_followers(address) > 0).await;
     assert!(joined, "the second put waits on the write in flight");
     peer.released.add_permits(1);

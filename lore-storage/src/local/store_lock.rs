@@ -1007,36 +1007,42 @@ impl StoreLock {
         intent == Intent::Read || live & ADVANCED != 0
     }
 
-    /// The claim of an operation with `intent` that [`Self::covers`] covers: nothing, or in
-    /// test builds a claim that counts the operation on the directory until it ends.
-    ///
-    /// A test build counts the operation, then fails it if the flock was released between the
-    /// check and the count: the release read the count before the operation counted itself,
-    /// so did not see it. The release publishes the flock as not held before it reads the
-    /// count, and a fence on each side orders the two, so one of them sees the other. A span
-    /// that ended while a guard keeps the flock, as one of work spawned to outlive an
-    /// operation does, fails nothing. The re-check is [`Self::still_covers`].
+    /// The claim of an operation with `intent` that [`Self::covers`] covers: nothing, or, in a
+    /// test build whose process armed the checks only tests run
+    /// ([`lore_base::test_util::test_checks_armed`]), a claim that counts the operation on the
+    /// directory until it ends ([`Self::counted`]). In a test build's other processes it costs one
+    /// relaxed load, and without `test-util` nothing.
     #[inline]
     #[must_use]
     pub fn covered(&self, intent: Intent) -> Option<Claim> {
         #[cfg(feature = "test-util")]
-        {
-            self.shared.covered.fetch_add(1, Ordering::Relaxed);
-            let claim = Claim::Covered(Covered {
-                shared: Arc::clone(&self.shared),
-            });
-            std::sync::atomic::fence(Ordering::SeqCst);
-            assert!(
-                self.still_covers(intent),
-                "an operation was counted as covered after the flock it relied on was released"
-            );
-            Some(claim)
+        if lore_base::test_util::test_checks_armed() {
+            return Some(self.counted(intent));
         }
-        #[cfg(not(feature = "test-util"))]
-        {
-            let _ = intent;
-            None
-        }
+        let _ = intent;
+        None
+    }
+
+    /// Counts an operation with `intent` that [`Self::covers`] covers on the directory until the
+    /// claim it returns is dropped, and fails it if the flock was released between the check
+    /// and the count: the release read the count before the operation counted itself, so did
+    /// not see it. The release publishes the flock as not held before it reads the count, and a
+    /// fence on each side orders the two, so one of them sees the other. A span that ended while
+    /// a guard keeps the flock, as one of work spawned to outlive an operation does, fails
+    /// nothing. The re-check is [`Self::still_covers`]. Test builds only.
+    #[cfg(feature = "test-util")]
+    #[cold]
+    fn counted(&self, intent: Intent) -> Claim {
+        self.shared.covered.fetch_add(1, Ordering::Relaxed);
+        let claim = Claim::Covered(Covered {
+            shared: Arc::clone(&self.shared),
+        });
+        std::sync::atomic::fence(Ordering::SeqCst);
+        assert!(
+            self.still_covers(intent),
+            "an operation was counted as covered after the flock it relied on was released"
+        );
+        claim
     }
 
     /// Whether the flock a span admitted an operation with `intent` on through [`Self::covers`]
@@ -1346,7 +1352,9 @@ impl PathLock {
                 done = false;
             } else {
                 #[cfg(feature = "test-util")]
-                self.assert_uncovered(state);
+                if lore_base::test_util::test_checks_armed() {
+                    self.assert_uncovered(state);
+                }
                 *released = state.held.take();
                 if let Some(flock) = released.as_mut().and_then(Arc::get_mut) {
                     drop(flock.lock.take());
@@ -1359,12 +1367,13 @@ impl PathLock {
     }
 
     /// Fails a release of the flock while an operation a span covered is still running: the
-    /// span ended under work that took no guard of its own, which goes on with no flock.
+    /// span ended under work that took no guard of its own, which goes on with no flock. Run
+    /// where [`StoreLock::covered`] counts operations.
     ///
     /// A panic rather than a record, so that the test ending the span fails where it ends it.
     /// Not while unwinding, where a second panic would abort the process. The flock is
     /// published as not held in [`Self::held_live`] before the count is read, for the reason
-    /// [`StoreLock::covered`] gives. Test builds only.
+    /// [`StoreLock::counted`] gives. Test builds only.
     #[cfg(feature = "test-util")]
     fn assert_uncovered(&self, state: &LockState) {
         self.held_live.store(NOT_HELD, Ordering::Release);
@@ -1457,6 +1466,8 @@ pub mod epoch_write_barrier {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::OnceLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use parking_lot::Condvar;
     use parking_lot::Mutex;
@@ -1470,6 +1481,9 @@ pub mod epoch_write_barrier {
 
     static INSTALLED: OnceLock<Mutex<HashMap<PathBuf, Arc<Barrier>>>> = OnceLock::new();
 
+    /// How many [`Installed`] guards are alive, read without the lock of [`INSTALLED`].
+    static ALIVE: AtomicUsize = AtomicUsize::new(0);
+
     fn installed() -> &'static Mutex<HashMap<PathBuf, Arc<Barrier>>> {
         INSTALLED.get_or_init(Mutex::default)
     }
@@ -1477,6 +1491,9 @@ pub mod epoch_write_barrier {
     /// Blocks an advance of the epoch at `path` while a barrier installed there is not
     /// released. Returns at once where none is installed.
     pub fn wait_if_installed(path: &Path) {
+        if ALIVE.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let Some(barrier) = installed().lock().get(path).cloned() else {
             return;
         };
@@ -1499,6 +1516,7 @@ pub mod epoch_write_barrier {
         installed()
             .lock()
             .insert(path.to_path_buf(), Arc::clone(&barrier));
+        ALIVE.fetch_add(1, Ordering::Release);
         Installed {
             path: path.to_path_buf(),
             barrier,
@@ -1522,6 +1540,7 @@ pub mod epoch_write_barrier {
         fn drop(&mut self) {
             self.release();
             installed().lock().remove(&self.path);
+            ALIVE.fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -1754,9 +1773,10 @@ impl Drop for StoreGuard {
 /// What an operation holds of its store's lock while it runs.
 ///
 /// A guard of its own outside any span. Inside one the span's guard keeps the flock and the
-/// operation holds nothing, or in test builds a claim that counts it on its directory until it
-/// ends, so that releasing the flock while it runs fails. The covered case fits in the guard's
-/// niche, so an `Option<Claim>` is no larger than an `Option<StoreGuard>` in either build.
+/// operation holds nothing, or in a test's process a claim that counts it on its directory until
+/// it ends, so that releasing the flock while it runs fails ([`StoreLock::covered`]). The covered
+/// case fits in the guard's niche, so an `Option<Claim>` is no larger than an
+/// `Option<StoreGuard>` in either build.
 #[must_use]
 pub enum Claim {
     /// A guard of the operation's own.
@@ -1775,7 +1795,7 @@ impl Claim {
     }
 }
 
-/// An operation a span covers, counted on its directory from [`StoreLock::covered`] until it is
+/// An operation a span covers, counted on its directory from [`StoreLock::counted`] until it is
 /// dropped. Test builds only.
 #[cfg(feature = "test-util")]
 pub struct Covered {

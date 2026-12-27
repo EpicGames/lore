@@ -19,7 +19,6 @@ use lore_aws::aws::item::Item;
 use lore_aws::aws::item::to_item;
 use lore_aws::aws_error::AwsError;
 use lore_aws::dynamodb::ConditionParts;
-use lore_aws::dynamodb::DynamoDb;
 use lore_aws::dynamodb::DynamoDbCondition;
 use lore_aws::dynamodb::DynamoDbQuery;
 use lore_aws::dynamodb::DynamoError;
@@ -81,12 +80,12 @@ fn conditional_check_failed(item: Option<Item>) -> DynamoError {
     }))
 }
 
-fn initialize_mutable_store(dynamodb: DynamoDb) -> AwsMutableStore {
+fn initialize_mutable_store(dynamodb: MockDynamoDb) -> AwsMutableStore {
     let settings = AwsMutableStoreSettings::new(DynamoDbMutableStoreSettings::new(
         MUTABLE_STORE_TABLE_NAME.to_string(),
     ));
 
-    AwsMutableStore::new(dynamodb, &settings)
+    AwsMutableStore::new(dynamodb.into(), &settings)
 }
 
 /// The pairs `stream` lists, and how it ended: `Ok` where it listed every pair. Checks that an
@@ -1296,7 +1295,7 @@ fn swap_item(repository: Context, hash: Hash, value: Hash) -> Item {
 
 /// What a swap of `hash` in `repository` from `expected` to `value` answers through `dynamodb`.
 async fn swap(
-    dynamodb: DynamoDb,
+    dynamodb: MockDynamoDb,
     repository: Context,
     hash: Hash,
     expected: Hash,

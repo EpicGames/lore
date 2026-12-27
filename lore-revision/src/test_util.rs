@@ -3,6 +3,8 @@
 //! Probes a test reads and arms inside the library, points where it stops a branch write, and
 //! fixtures tests build on, built with the `test-util` feature.
 
+use std::cell::Cell;
+use std::cell::OnceCell;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -226,9 +228,12 @@ impl TaskProbe {
         self.released.notify_waiters();
     }
 
-    /// Waits while a hold is on. The wakeup is registered before the flag is read, so a release
-    /// between the two is not missed.
+    /// Waits while a hold is on; returns at once where none is. While one is, the wakeup is
+    /// registered before the flag is read again, so a release between the two is not missed.
     pub(crate) async fn wait_if_held(&self) {
+        if !self.held.load(Ordering::Acquire) {
+            return;
+        }
         loop {
             let released = self.released.notified();
             tokio::pin!(released);
@@ -299,7 +304,7 @@ impl PermitHold {
 
     /// Takes and holds every permit `semaphore` has free, where armed, which disarms it.
     pub(crate) fn take_free(&self, semaphore: &Arc<Semaphore>) {
-        if !self.armed.swap(false, Ordering::AcqRel) {
+        if !self.armed.load(Ordering::Acquire) || !self.armed.swap(false, Ordering::AcqRel) {
             return;
         }
         let free = u32::try_from(semaphore.available_permits()).expect("a semaphore's permits");
@@ -376,6 +381,46 @@ pub enum BranchStep {
     ReleaseChecked,
 }
 
+/// The counts a thread keeps for tests, made on the thread when a test first arms or reads one
+/// of them there. A count's point on a thread without them counts nothing.
+#[derive(Default)]
+pub(crate) struct ThreadPoints {
+    /// The reads of each kind [`read_counting`](crate::state::read_counting) counts.
+    pub(crate) reads: [Cell<u64>; crate::state::read_counting::KINDS],
+    /// The chain steps finds by name took.
+    pub(crate) chain_steps: Cell<u64>,
+    /// The steps children walks took.
+    pub(crate) walk_steps: Cell<u64>,
+    /// The rewrites of a FUSE deletion list whose drain waited for an append.
+    #[cfg(target_os = "linux")]
+    pub(crate) drains_waited: Cell<usize>,
+    /// The mounts probed for whether they answer.
+    #[cfg(target_os = "linux")]
+    pub(crate) probes: Cell<usize>,
+}
+
+thread_local! {
+    static THREAD_POINTS: OnceCell<Box<ThreadPoints>> = const { OnceCell::new() };
+}
+
+/// Runs `count` on this thread's points where they are made. Otherwise, and while the thread's
+/// storage is torn down, it does nothing, and allocates nothing once the thread's first check has
+/// registered the cell's destructor, which in glibc allocates and takes a lock, once for the
+/// thread.
+#[inline]
+pub(crate) fn count_where_made(count: impl FnOnce(&ThreadPoints)) {
+    let _ = THREAD_POINTS.try_with(|points| {
+        if let Some(points) = points.get() {
+            count(points);
+        }
+    });
+}
+
+/// Runs `with` on this thread's points, made first where they are not.
+pub(crate) fn thread_points<R>(with: impl FnOnce(&ThreadPoints) -> R) -> R {
+    THREAD_POINTS.with(|points| with(points.get_or_init(Box::default)))
+}
+
 /// Where a held task reports each point it reaches, and what it waits for to go on.
 #[derive(Clone)]
 struct Hold<T> {
@@ -383,19 +428,52 @@ struct Hold<T> {
     resume: Arc<Notify>,
 }
 
-/// Stops this task at `point`, where it runs held by `hold`: `point` is sent on the hold's
-/// `reached`, and the task waits for a notification of its `resume` before it goes on.
-async fn stop_where_held<T: Clone>(hold: &'static tokio::task::LocalKey<Hold<T>>, point: T) {
-    let Ok(hold) = hold.try_with(Hold::clone) else {
+/// The test points a task runs under, all in one task-local. Each helper that runs a future
+/// under a point copies the points of the task that calls it and sets its own, so a future run
+/// under one point inside another's runs under both.
+#[derive(Clone, Default)]
+struct TaskPoints {
+    branch_writes: Option<Hold<BranchStep>>,
+    discovery: Option<Hold<DiscoveryStep>>,
+    moves: Option<MoveStepped>,
+    #[cfg(target_os = "linux")]
+    unmount_drains: Option<Hold<()>>,
+    in_memory_store_misses: Option<Hold<()>>,
+    identity_lookups: Option<Hold<()>>,
+    connected_opens: bool,
+}
+
+tokio::task_local! {
+    static TASK_POINTS: Box<TaskPoints>;
+}
+
+/// Runs `future` under the points of the task that first polls it, with the change `set` makes.
+async fn run_under<F: Future>(set: impl FnOnce(&mut TaskPoints), future: F) -> F::Output {
+    let mut points = TASK_POINTS
+        .try_with(|points| TaskPoints::clone(points))
+        .unwrap_or_default();
+    set(&mut points);
+    TASK_POINTS.scope(Box::new(points), future).await
+}
+
+/// The point `point` picks of this task's points, where the task runs under it.
+fn task_point<P: Clone>(point: fn(&TaskPoints) -> &Option<P>) -> Option<P> {
+    TASK_POINTS
+        .try_with(|points| point(points).clone())
+        .ok()
+        .flatten()
+}
+
+/// Stops this task at `point`, where it runs held by the hold `hold` picks of its points: `point`
+/// is sent on the hold's `reached`, and the task waits for a notification of its `resume` before
+/// it goes on.
+async fn stop_where_held<T: Clone>(hold: fn(&TaskPoints) -> &Option<Hold<T>>, point: T) {
+    let Some(hold) = task_point(hold) else {
         return;
     };
     if hold.reached.send(point).is_ok() {
         hold.resume.notified().await;
     }
-}
-
-tokio::task_local! {
-    static STEPPED: Hold<BranchStep>;
 }
 
 /// Runs `future`, stopping at each [`BranchStep`] it reaches: the step is sent on `reached`, and
@@ -406,12 +484,15 @@ pub fn step_branch_writes<F: Future>(
     resume: Arc<Notify>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    STEPPED.scope(Hold { reached, resume }, future)
+    run_under(
+        |points| points.branch_writes = Some(Hold { reached, resume }),
+        future,
+    )
 }
 
 /// Stops this task at `step`, where it runs under [`step_branch_writes`].
 pub(crate) async fn branch_step(step: BranchStep) {
-    stop_where_held(&STEPPED, step).await;
+    stop_where_held(|points| &points.branch_writes, step).await;
 }
 
 /// A point of a clone's discovery where a task run under [`step_discovery`] stops.
@@ -419,10 +500,6 @@ pub(crate) async fn branch_step(step: BranchStep) {
 pub enum DiscoveryStep {
     /// The walk has ended and discovery is not yet marked complete.
     Walked,
-}
-
-tokio::task_local! {
-    static DISCOVERY_STEPPED: Hold<DiscoveryStep>;
 }
 
 /// Runs `future`, stopping at each [`DiscoveryStep`] it reaches: the step is sent on `reached`,
@@ -433,12 +510,15 @@ pub fn step_discovery<F: Future>(
     resume: Arc<Notify>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    DISCOVERY_STEPPED.scope(Hold { reached, resume }, future)
+    run_under(
+        |points| points.discovery = Some(Hold { reached, resume }),
+        future,
+    )
 }
 
 /// Stops this task at `step`, where it runs under [`step_discovery`].
 pub(crate) async fn discovery_step(step: DiscoveryStep) {
-    stop_where_held(&DISCOVERY_STEPPED, step).await;
+    stop_where_held(|points| &points.discovery, step).await;
 }
 
 /// A point of a move of the external root where a task run under [`step_moves`] stops.
@@ -474,20 +554,16 @@ pub enum MoveStep {
 pub type MoveStepped =
     tokio::sync::mpsc::UnboundedSender<(MoveStep, tokio::sync::oneshot::Sender<bool>)>;
 
-tokio::task_local! {
-    static MOVE_STEPPED: MoveStepped;
-}
-
 /// Runs `future`, stopping at each [`MoveStep`] it reaches until the test answers it on the
 /// sender sent with the step on `reached`. Tasks `future` spawns don't stop.
 pub fn step_moves<F: Future>(reached: MoveStepped, future: F) -> impl Future<Output = F::Output> {
-    MOVE_STEPPED.scope(reached, future)
+    run_under(|points| points.moves = Some(reached), future)
 }
 
 /// Stops this task at `step`, where it runs under [`step_moves`], and answers whether the step
 /// goes on.
 pub(crate) async fn move_step(step: MoveStep) -> bool {
-    let Ok(reached) = MOVE_STEPPED.try_with(MoveStepped::clone) else {
+    let Some(reached) = task_point(|points| &points.moves) else {
         return true;
     };
     let (answer, answered) = tokio::sync::oneshot::channel();
@@ -512,6 +588,9 @@ pub enum MoveOverride {
 static MOVE_OVERRIDES: std::sync::Mutex<Vec<(std::path::PathBuf, MoveOverride)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// How many [`MoveOverridden`] guards are alive, read without the lock of [`MOVE_OVERRIDES`].
+static MOVE_OVERRIDES_ALIVE: AtomicUsize = AtomicUsize::new(0);
+
 /// Makes the moves of the external root of `global` read as `how` says until the guard drops.
 /// Keyed by the global data directory, so tests with directories of their own don't see each
 /// other's.
@@ -522,6 +601,7 @@ pub fn override_moves(global: &Path, how: MoveOverride) -> MoveOverridden {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((global.clone(), how));
+    MOVE_OVERRIDES_ALIVE.fetch_add(1, Ordering::Release);
     MoveOverridden(global)
 }
 
@@ -534,11 +614,16 @@ impl Drop for MoveOverridden {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(global, _)| *global != self.0);
+        MOVE_OVERRIDES_ALIVE.fetch_sub(1, Ordering::Release);
     }
 }
 
-/// How a test overrides the moves of the external root of `global`, if it does.
+/// How a test overrides the moves of the external root of `global`, if it does; `None` at once
+/// where no test overrides any.
 pub(crate) fn move_override(global: &Path) -> Option<MoveOverride> {
+    if MOVE_OVERRIDES_ALIVE.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
     MOVE_OVERRIDES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -581,9 +666,9 @@ impl ArmedPause {
         ArmedPauseGuard(self)
     }
 
-    /// Stops here where the pause is armed.
+    /// Stops here where the pause is armed. Unarmed, it reads the flag and writes nothing.
     pub async fn pass(&self) {
-        if !self.armed.swap(false, Ordering::SeqCst) {
+        if !self.armed.load(Ordering::Acquire) || !self.armed.swap(false, Ordering::SeqCst) {
             return;
         }
         self.paused.store(true, Ordering::SeqCst);
@@ -609,19 +694,11 @@ impl Drop for ArmedPauseGuard<'_> {
     }
 }
 
-tokio::task_local! {
-    #[cfg(target_os = "linux")]
-    static DRAIN_HOLD: Hold<()>;
-    static IN_MEMORY_STORES_HOLD: Hold<()>;
-    static IDENTITY_LOOKUP_HOLD: Hold<()>;
-    static CONNECTED_OPENS: ();
-}
-
 /// Runs `future`, each open of an instance it makes waiting for its connect to the remote, and for
 /// the revision service of the connection, before it goes on, so the call's later waits for either
 /// are ready when first polled. Tasks `future` spawns don't wait.
 pub fn open_connected<F: Future>(future: F) -> impl Future<Output = F::Output> {
-    CONNECTED_OPENS.scope((), future)
+    run_under(|points| points.connected_opens = true, future)
 }
 
 /// Waits for `remote`, an open's connect, and for its connection's revision service, where the open
@@ -629,7 +706,10 @@ pub fn open_connected<F: Future>(future: F) -> impl Future<Output = F::Output> {
 pub(crate) async fn opening_connected(
     remote: &Result<crate::protocol::RemoteFuture, ProtocolError>,
 ) {
-    if CONNECTED_OPENS.try_with(|()| ()).is_err() {
+    if !TASK_POINTS
+        .try_with(|points| points.connected_opens)
+        .unwrap_or(false)
+    {
         return;
     }
     if let Ok(connect) = remote
@@ -649,14 +729,17 @@ pub fn hold_unmount_drains<F: Future>(
     resume: Arc<Notify>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    DRAIN_HOLD.scope(Hold { reached, resume }, future)
+    run_under(
+        |points| points.unmount_drains = Some(Hold { reached, resume }),
+        future,
+    )
 }
 
 /// Stops this task where a FUSE unmount's drain has found the inode table counting no lookups,
 /// where it runs under [`hold_unmount_drains`].
 #[cfg(target_os = "linux")]
 pub(crate) async fn unmount_drain_emptied() {
-    stop_where_held(&DRAIN_HOLD, ()).await;
+    stop_where_held(|points| &points.unmount_drains, ()).await;
 }
 
 /// Runs `future`, stopping each open of an instance with in-memory stores it makes that finds none
@@ -668,13 +751,16 @@ pub fn hold_in_memory_store_misses<F: Future>(
     resume: Arc<Notify>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    IN_MEMORY_STORES_HOLD.scope(Hold { reached, resume }, future)
+    run_under(
+        |points| points.in_memory_store_misses = Some(Hold { reached, resume }),
+        future,
+    )
 }
 
 /// Stops this task where an open of an instance with in-memory stores has found none of its stores
 /// cached, where it runs under [`hold_in_memory_store_misses`].
 pub(crate) async fn in_memory_stores_missed() {
-    stop_where_held(&IN_MEMORY_STORES_HOLD, ()).await;
+    stop_where_held(|points| &points.in_memory_store_misses, ()).await;
 }
 
 /// Runs `future`, stopping each open of an instance it makes where the open looks up the identity
@@ -685,13 +771,16 @@ pub fn hold_identity_lookups<F: Future>(
     resume: Arc<Notify>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    IDENTITY_LOOKUP_HOLD.scope(Hold { reached, resume }, future)
+    run_under(
+        |points| points.identity_lookups = Some(Hold { reached, resume }),
+        future,
+    )
 }
 
 /// Stops this task where an open of an instance looks up its identity, where it runs under
 /// [`hold_identity_lookups`].
 pub(crate) async fn looking_up_identity() {
-    stop_where_held(&IDENTITY_LOOKUP_HOLD, ()).await;
+    stop_where_held(|points| &points.identity_lookups, ()).await;
 }
 
 /// A point of a read of a repository's files where a read held by [`hold_reads`] stops.
@@ -754,7 +843,7 @@ impl Drop for ReadsHeld {
 /// holds its reads with [`hold_reads`], until the test answers. The step is built only for a held
 /// repository.
 pub(crate) async fn read_step(repository: RepositoryId, step: impl FnOnce() -> ReadStep) {
-    if READ_HOLDS_LIVE.load(Ordering::Acquire) == 0 {
+    if READ_HOLDS_LIVE.load(Ordering::Relaxed) == 0 {
         return;
     }
     let reached = READ_HOLDS

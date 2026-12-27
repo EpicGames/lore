@@ -28,8 +28,8 @@ mod replication_service_tests {
     use lore_revision::util;
     use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
     use lore_server::grpc::GrpcInternalServerBuilder;
-    use lore_server::store::grpc_replica::ReplicationClient;
     use lore_server::store::grpc_replica::ReplicationClientError;
+    use lore_server::store::grpc_replica::ReplicationClientImpl;
     use tokio::sync::mpsc;
     use tokio::task::JoinSet;
     use tokio_stream::wrappers::ReceiverStream;
@@ -311,7 +311,7 @@ mod replication_service_tests {
         let execution = setup_execution("test".to_string());
         LORE_CONTEXT
             .scope(execution, async move {
-                let client = ReplicationClient::new(
+                let client = ReplicationClientImpl::new(
                     get_channel(&server).await.unwrap(),
                     500, /* buffer */
                     util::time::RetryPolicy::builder()
@@ -370,7 +370,7 @@ mod replication_service_tests {
         let execution = setup_execution("test".to_string());
         LORE_CONTEXT
             .scope(execution, async move {
-                let client = ReplicationClient::new(
+                let client = ReplicationClientImpl::new(
                     get_channel(&server).await.unwrap(),
                     1, /* buffer, to ensure that we get a slow-down limit to 1 message at a time */
                     util::time::RetryPolicy::builder()

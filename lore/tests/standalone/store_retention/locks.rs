@@ -692,12 +692,15 @@ async fn set_up(dir: &Path, backing: Backing) {
 /// Runs the test named `test` across processes: one copy of this binary sets up `backing`, then
 /// [`CALLERS`] copies run calls on it at once for [`CALLS_FOR`], every other one retaining its
 /// stores. Each copy commits to a repository of its own over a shared store; over one repository
-/// none commits, since all share one working tree. Fails unless every copy finishes and passes.
+/// none commits, since all share one working tree. Fails unless every copy finishes and passes. A
+/// copy arms the checks only tests run (`arm_test_checks`), since it makes no scratch space of its
+/// own.
 async fn across_processes(test: &str, backing: Backing) {
     if let (Some(done), Ok(part)) = (
         std::env::var_os(super::CHILD_DONE),
         std::env::var(CHILD_PART),
     ) {
+        lore_base::test_util::arm_test_checks();
         let dir =
             PathBuf::from(std::env::var_os(CHILD_DIR).expect("a copy is given its directory"));
         if part == "setup" {

@@ -280,6 +280,8 @@ pub mod test_util {
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     /// The step of an unbuffered write a test refuses.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,6 +293,9 @@ pub mod test_util {
     }
 
     static REFUSED: Mutex<Vec<(PathBuf, Refusal)>> = Mutex::new(Vec::new());
+    /// Whether [`refuse_unbuffered`] has refused anything, so that a process that refuses nothing
+    /// takes no lock.
+    static ANY_REFUSED: AtomicBool = AtomicBool::new(false);
 
     /// Refuses `refusal` for every file at or below `path` from now on, in this process, with
     /// `ERROR_INVALID_PARAMETER` on Windows.
@@ -299,16 +304,25 @@ pub mod test_util {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((path.to_path_buf(), refusal));
+        ANY_REFUSED.store(true, Ordering::Relaxed);
     }
 
-    /// Whether `refusal` of `path` is refused.
+    /// Whether `refusal` of `path` is refused; `false` at once where nothing is.
     #[cfg(target_family = "windows")]
     fn refuses(path: &Path, refusal: Refusal) -> bool {
+        ANY_REFUSED.load(Ordering::Relaxed)
+            && REFUSED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(refused, step)| *step == refusal && path.starts_with(refused))
+    }
+
+    /// Holds the list of refusals until the guard it returns is dropped.
+    pub fn hold_refusals() -> std::sync::MutexGuard<'static, Vec<(PathBuf, Refusal)>> {
         REFUSED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|(refused, step)| *step == refusal && path.starts_with(refused))
     }
 
     /// The error a volume that refuses an unbuffered call answers: `ERROR_INVALID_PARAMETER`.

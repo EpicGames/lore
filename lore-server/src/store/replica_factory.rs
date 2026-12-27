@@ -39,6 +39,7 @@ use crate::quic::replication_store_service::client_container::client_slot_label;
 use crate::quic::replication_store_service::peer_responses::PeerResponseObserver;
 use crate::store::grpc_replica::GrpcReplica;
 use crate::store::grpc_replica::ReplicationClient;
+use crate::store::grpc_replica::ReplicationClientImpl;
 use crate::store::replica::Replica;
 use crate::tls::CertificateSettings;
 
@@ -207,7 +208,7 @@ impl ReplicationStoreTargetFactory {
         let channel = lore_spawn_net!(async move { endpoint.connect().await }).await??;
         let grpc_client = ReplicationServiceClient::new(channel);
 
-        let replication_client = ReplicationClient::new(
+        let replication_client = ReplicationClient::Service(ReplicationClientImpl::new(
             grpc_client,
             self.client_message_buffer,
             RetryPolicy::builder()
@@ -216,7 +217,7 @@ impl ReplicationStoreTargetFactory {
                 // do not retry
                 .with_limit(0)
                 .build(),
-        );
+        ));
         let store = GrpcReplica::new(replication_client);
         Ok(ReplicationTarget::new(peer_info.clone(), Arc::new(store)))
     }

@@ -21,6 +21,7 @@ Run as a script, this module is the driver a test invokes as a subprocess:
     python lore_ffi.py file-audit <library-path> <repository-path> <path>
                                   [--stop-after <n>]
     python lore_ffi.py file-metadata-set <library-path> <repository-path> <key> <value-file> <path>...
+    python lore_ffi.py cancelled-service-status <library-path>
 
 exiting with the call's FFI code. Tests go through `Lore`'s `*_capi` methods
 rather than importing `LoreLibrary` directly:
@@ -806,6 +807,22 @@ class LoreLibrary:
         )
 
 
+def cancelled_service_status(library: LoreLibrary) -> dict[str, int]:
+    """What `lore_service_status` answers with a token created and cancelled before the call:
+    the token, the code twice, and the code once the token is destroyed."""
+    token = library.cancel_token_create()
+    library.cancel(token)
+    first = library.service_status(token)
+    second = library.service_status(token)
+    library.cancel_token_destroy(token)
+    return {
+        "token": token,
+        "cancelled": first,
+        "cancelled_again": second,
+        "destroyed": library.service_status(token),
+    }
+
+
 USAGE = """usage:
   lore_ffi.py auth-user-info <library-path> <repository-path> [user-id...]
   lore_ffi.py branch-latest-list <library-path> <repository-path> <keep-store-alive-seconds>
@@ -819,7 +836,8 @@ USAGE = """usage:
   lore_ffi.py revision-bisect <library-path> <repository-path> <start> <end> <keep-store-alive-seconds>
   lore_ffi.py file-audit <library-path> <repository-path> <path>
                          [--stop-after <n>]
-  lore_ffi.py file-metadata-set <library-path> <repository-path> <key> <value-file> <path>..."""
+  lore_ffi.py file-metadata-set <library-path> <repository-path> <key> <value-file> <path>...
+  lore_ffi.py cancelled-service-status <library-path>"""
 
 
 def main(argv: list[str]) -> int:
@@ -880,6 +898,9 @@ def main(argv: list[str]) -> int:
             return LoreLibrary(library_path).file_metadata_set(
                 repository_path, key, Path(value_file).read_text(), paths
             )
+        case ["cancelled-service-status", library_path]:
+            print(json.dumps(cancelled_service_status(LoreLibrary(library_path))))
+            return 0
         case _:
             print(USAGE, file=sys.stderr)
             return 2

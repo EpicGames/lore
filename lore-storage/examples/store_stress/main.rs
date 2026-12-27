@@ -53,7 +53,11 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Runs the command the arguments name, with the checks only tests run armed
+/// (`lore_base::test_util::arm_test_checks`), since the harness's processes make no scratch space
+/// through `lore_base::test_util::TempDir`.
 fn main() -> ExitCode {
+    lore_base::test_util::arm_test_checks();
     let args = args::Args::parse(std::env::args().skip(1));
     let Some(command) = args.positional.first().cloned() else {
         return usage();

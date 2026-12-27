@@ -1620,7 +1620,7 @@ pub(crate) fn sync_full(file: &File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
     #[cfg(feature = "test-util")]
-    test_util::FULL_SYNCS.with(|count| count.set(count.get() + 1));
+    crate::thread_points::count(|points| points.full_syncs.set(points.full_syncs.get() + 1));
     // SAFETY: the descriptor is open for the duration of the call.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
         return Err(std::io::Error::last_os_error());
@@ -1903,14 +1903,10 @@ fn write_vectored_impl<B: StableBufList>(
 /// The count of flushes [`sync_full`] makes through `F_FULLFSYNC`, per thread.
 #[cfg(all(target_os = "macos", feature = "test-util"))]
 pub mod test_util {
-    use std::cell::Cell;
-
-    thread_local! {
-        pub(super) static FULL_SYNCS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// How many `F_FULLFSYNC` flushes this thread has made.
+    /// How many `F_FULLFSYNC` flushes this thread has made since its first call of this. The first
+    /// call on a thread starts the count and returns zero, so a test calls it before the flushes it
+    /// counts.
     pub fn full_syncs_on_this_thread() -> usize {
-        FULL_SYNCS.with(Cell::get)
+        crate::thread_points::read(|points| points.full_syncs.get())
     }
 }

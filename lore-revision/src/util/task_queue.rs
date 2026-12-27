@@ -342,7 +342,7 @@ where
         #[cfg(feature = "test-util")]
         let permit_future = TaskQueue::<T>::permit(
             self.submission_limit.clone(),
-            "lore_submission",
+            "submission",
             self.otel.clone(),
             self.rate_limited_count.clone(),
         );

@@ -102,7 +102,6 @@ workspace = true
 lore-credential = { workspace = true, features = ["test-util"] }
 lore-fuse = { path = "../lore-fuse", features = ["test-util"] }
 lore-notification = { workspace = true, features = ["test-util"] }
-bitcode = { version = "0.6", features = ["derive", "serde", "std"] }
 hyper = { version = "1", features = ["client", "full", "http1", "http2", "server"] }
 log = { version = "0.4", default-features = false, features = ["alloc", "std"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["simd", "simd-adler32", "with-alloc"] }

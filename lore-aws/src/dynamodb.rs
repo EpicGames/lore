@@ -1189,13 +1189,6 @@ pub(crate) fn ensure_cursor_advanced(
 #[cfg(feature = "test-util")]
 mock! {
     pub DynamoDb {
-        pub fn new(
-            client: DynamoClient,
-            slow_operation_duration: Duration,
-            metrics_attributes: Vec<KeyValue>,
-            unprocessed_keys_retry: RetryPolicy,
-        ) -> Self;
-
         pub async fn table_exists(
             &self,
             table_name: &Arc<str>,
@@ -1321,7 +1314,233 @@ mock! {
     }
 }
 
-#[cfg(not(feature = "test-util"))]
-pub use DynamoDbImpl as DynamoDb;
+/// The `DynamoDB` client the stores call: the service client, or, built with `test-util`, a mock a
+/// test hands in.
+///
+/// Each method calls the same method of the client it holds and returns that call's future, or,
+/// built with `test-util`, an [`futures::future::Either`] of the service client's future and the
+/// mock's.
+#[derive(Clone)]
+#[cfg_attr(
+    feature = "test-util",
+    expect(
+        clippy::large_enum_variant,
+        reason = "the service client stays unboxed, and only tests build the boxed mock"
+    )
+)]
+pub enum DynamoDb {
+    Service(DynamoDbImpl),
+    #[cfg(feature = "test-util")]
+    Mock(Box<MockDynamoDb>),
+}
+
+impl DynamoDb {
+    /// A facade over the service client [`DynamoDbImpl::new`] makes.
+    pub fn new(
+        client: DynamoClient,
+        slow_operation_duration: Duration,
+        metrics_attributes: Vec<KeyValue>,
+        unprocessed_keys_retry: RetryPolicy,
+    ) -> Self {
+        Self::Service(DynamoDbImpl::new(
+            client,
+            slow_operation_duration,
+            metrics_attributes,
+            unprocessed_keys_retry,
+        ))
+    }
+
+    /// See [`DynamoDbImpl::table_exists`].
+    pub fn table_exists(
+        &self,
+        table_name: &Arc<str>,
+    ) -> impl Future<Output = Result<bool, DynamoError>> {
+        call_facade_client!(DynamoDb, self.table_exists(table_name))
+    }
+
+    /// See [`DynamoDbImpl::describe_table`].
+    pub fn describe_table(
+        &self,
+        table_name: &Arc<str>,
+    ) -> impl Future<Output = Result<Option<TableDescription>, DynamoError>> {
+        call_facade_client!(DynamoDb, self.describe_table(table_name))
+    }
+
+    /// See [`DynamoDbImpl::get_item`].
+    pub fn get_item(
+        &self,
+        table_name: &Arc<str>,
+        key: Item,
+        consistent: bool,
+    ) -> impl Future<Output = Result<GetItemOutput, DynamoError>> {
+        call_facade_client!(DynamoDb, self.get_item(table_name, key, consistent))
+    }
+
+    /// See [`DynamoDbImpl::item_exists`].
+    pub fn item_exists(
+        &self,
+        table_name: &Arc<str>,
+        key: Item,
+        consistent: bool,
+    ) -> impl Future<Output = Result<bool, DynamoError>> {
+        call_facade_client!(DynamoDb, self.item_exists(table_name, key, consistent))
+    }
+
+    /// See [`DynamoDbImpl::batch_get_item`].
+    pub fn batch_get_item(
+        &self,
+        table_name: &Arc<str>,
+        items: Vec<Item>,
+        consistent: bool,
+        projection: Option<&'static Projection>,
+    ) -> impl Future<Output = Result<Vec<Item>, DynamoError>> {
+        call_facade_client!(
+            DynamoDb,
+            self.batch_get_item(table_name, items, consistent, projection)
+        )
+    }
+
+    /// See [`DynamoDbImpl::put_item`].
+    pub fn put_item(
+        &self,
+        table_name: &Arc<str>,
+        item: Item,
+    ) -> impl Future<Output = Result<WriteOutput, DynamoError>> {
+        call_facade_client!(DynamoDb, self.put_item(table_name, item))
+    }
+
+    /// See [`DynamoDbImpl::put_item_conditional`].
+    pub fn put_item_conditional<T>(
+        &self,
+        table_name: &Arc<str>,
+        item: Item,
+        condition: T,
+    ) -> impl Future<Output = Result<WriteOutput, DynamoError>>
+    where
+        T: DynamoDbCondition + 'static,
+    {
+        call_facade_client!(
+            DynamoDb,
+            self.put_item_conditional(table_name, item, condition)
+        )
+    }
+
+    /// See [`DynamoDbImpl::delete_item`].
+    pub fn delete_item(
+        &self,
+        table_name: &Arc<str>,
+        key: Item,
+    ) -> impl Future<Output = Result<WriteOutput, DynamoError>> {
+        call_facade_client!(DynamoDb, self.delete_item(table_name, key))
+    }
+
+    /// See [`DynamoDbImpl::delete_item_conditional`].
+    pub fn delete_item_conditional(
+        &self,
+        table_name: &Arc<str>,
+        key: &Item,
+        condition: &ConditionParts,
+        returned: Option<ItemAttributes>,
+    ) -> impl Future<Output = Result<DeleteItemOutput, DynamoError>> {
+        call_facade_client!(
+            DynamoDb,
+            self.delete_item_conditional(table_name, key, condition, returned)
+        )
+    }
+
+    /// See [`DynamoDbImpl::update_item`].
+    pub fn update_item(
+        &self,
+        table_name: &Arc<str>,
+        key: &Item,
+        update: &Update,
+    ) -> impl Future<Output = Result<UpdateItemOutput, DynamoError>> {
+        call_facade_client!(DynamoDb, self.update_item(table_name, key, update))
+    }
+
+    /// See [`DynamoDbImpl::transact_write_items`].
+    pub fn transact_write_items(
+        &self,
+        table_name: &Arc<str>,
+        items: Vec<TransactWriteItem>,
+        token: Uuid,
+    ) -> impl Future<Output = Result<Vec<WriteOutput>, DynamoError>> {
+        call_facade_client!(
+            DynamoDb,
+            self.transact_write_items(table_name, items, token)
+        )
+    }
+
+    /// See [`DynamoDbImpl::query_single`].
+    pub fn query_single<T>(
+        &self,
+        table_name: &Arc<str>,
+        query: T,
+    ) -> impl Future<Output = Result<QueryOutput, DynamoError>>
+    where
+        T: DynamoDbQuery + 'static,
+    {
+        call_facade_client!(DynamoDb, self.query_single(table_name, query))
+    }
+
+    /// See [`DynamoDbImpl::query_paginated`].
+    pub fn query_paginated<T>(
+        &self,
+        table_name: &Arc<str>,
+        query: T,
+    ) -> impl Future<Output = Result<QueryOutputAccumulation, DynamoError>>
+    where
+        T: DynamoDbQuery + 'static,
+    {
+        call_facade_client!(DynamoDb, self.query_paginated(table_name, query))
+    }
+
+    /// See [`DynamoDbImpl::query_page`].
+    pub fn query_page<T>(
+        &self,
+        table_name: &Arc<str>,
+        query: T,
+        exclusive_start_key: &Option<Item>,
+    ) -> impl Future<Output = Result<QueryOutput, DynamoError>>
+    where
+        T: DynamoDbQuery + 'static,
+    {
+        call_facade_client!(
+            DynamoDb,
+            self.query_page(table_name, query, exclusive_start_key)
+        )
+    }
+
+    /// See [`DynamoDbImpl::scan_page`].
+    pub fn scan_page(
+        &self,
+        table_name: &Arc<str>,
+        exclusive_start_key: Option<Item>,
+        config: &ScanConfig,
+    ) -> impl Future<Output = Result<ScanPage, DynamoError>> {
+        call_facade_client!(
+            DynamoDb,
+            self.scan_page(table_name, exclusive_start_key, config)
+        )
+    }
+}
+
 #[cfg(feature = "test-util")]
-pub use MockDynamoDb as DynamoDb;
+impl From<MockDynamoDb> for DynamoDb {
+    fn from(mock: MockDynamoDb) -> Self {
+        Self::Mock(Box::new(mock))
+    }
+}
+
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use super::DynamoClient;
+    use super::DynamoDbImpl;
+
+    impl DynamoDbImpl {
+        /// The AWS SDK client this client sends its requests through.
+        pub fn client(&self) -> &DynamoClient {
+            &self.client
+        }
+    }
+}

@@ -382,11 +382,11 @@ pub const REATTACH_CHANGES: u32 = 1 << 16;
 
 /// Per-thread counts of the reads [`CountedRead`](read_counting::CountedRead) names, while a
 /// [`Counting`](read_counting::Counting) guard of the kind lives, so a test can show what a path
-/// reads. Built only for tests: a build without `test-util`, or a bench build (`bench`), counts
-/// nothing and pays nothing.
+/// reads. A thread counts once a test has made a guard or read a count on it. Built only for
+/// tests: a build without `test-util`, or a bench build (`bench`), counts nothing and pays
+/// nothing.
 #[cfg(feature = "test-util")]
 pub mod read_counting {
-    use std::cell::Cell;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -401,14 +401,10 @@ pub mod read_counting {
     }
 
     /// The number of [`CountedRead`] kinds, and the length of the tables they index.
-    const KINDS: usize = CountedRead::Name as usize + 1;
+    pub(crate) const KINDS: usize = CountedRead::Name as usize + 1;
 
     /// The [`Counting`] guards alive per kind.
     static COUNTING: [AtomicUsize; KINDS] = [const { AtomicUsize::new(0) }; KINDS];
-
-    thread_local! {
-        static THREAD: [Cell<u64>; KINDS] = const { [const { Cell::new(0) }; KINDS] };
-    }
 
     /// Counts the reads of its kind process-wide while any guard of the kind lives, so tests
     /// that count at once don't end each other's counting. Each test reads its own thread's
@@ -422,24 +418,28 @@ pub mod read_counting {
         }
     }
 
-    /// Counts the reads of the kind `read` until the guard is dropped.
+    /// Counts the reads of the kind `read` until the guard is dropped, on the calling thread among
+    /// others.
     pub fn count(read: CountedRead) -> Counting {
+        crate::test_util::thread_points(|_| ());
         COUNTING[read as usize].fetch_add(1, Ordering::Relaxed);
         Counting(read)
     }
 
-    /// The reads of the kind `read` counted on the calling thread.
+    /// The reads of the kind `read` counted on the calling thread, which counts from its first
+    /// call on.
     pub fn thread_count(read: CountedRead) -> u64 {
-        THREAD.with(|counts| counts[read as usize].get())
+        crate::test_util::thread_points(|points| points.reads[read as usize].get())
     }
 
-    /// Counts one read of the kind `read` on the calling thread, while a guard of the kind lives.
+    /// Counts one read of the kind `read` on the calling thread, while a guard of the kind lives
+    /// and where the thread counts.
     #[cfg(not(feature = "bench"))]
     #[inline]
     pub(crate) fn record(read: CountedRead) {
         if COUNTING[read as usize].load(Ordering::Relaxed) > 0 {
-            THREAD.with(|counts| {
-                let count = &counts[read as usize];
+            crate::test_util::count_where_made(|points| {
+                let count = &points.reads[read as usize];
                 count.set(count.get() + 1);
             });
         }
@@ -450,11 +450,11 @@ pub mod read_counting {
 /// [`State::find_subnode_resident`]) steps through, while enabled, per thread and process-wide,
 /// so a test can show what a path's finds cost, and apart from them those a children walk steps
 /// through (a listing, a search since a mark, a clear's check of a directory's children). A find
-/// or a walk counts its steps locally and adds them once as it ends, on the thread it ends on.
-/// Disabled, it costs one relaxed load of a flag nothing writes. Built with `test-util` only.
+/// or a walk counts its steps locally and adds them once as it ends, on the thread it ends on. A
+/// thread's counts count once a test has enabled counting or read a count on it. Disabled, it
+/// costs one relaxed load of a flag nothing writes. Built with `test-util` only.
 #[cfg(feature = "test-util")]
 pub mod step_counting {
-    use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
@@ -463,19 +463,18 @@ pub mod step_counting {
     static TOTAL: AtomicU64 = AtomicU64::new(0);
     static WALK_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-    thread_local! {
-        static THREAD: Cell<u64> = const { Cell::new(0) };
-        static WALK_THREAD: Cell<u64> = const { Cell::new(0) };
-    }
-
-    /// Enables or disables counting process-wide. Disabled by default.
+    /// Enables or disables counting process-wide, enabling it on the calling thread among
+    /// others. Disabled by default.
     pub fn set_chain_step_counting(enabled: bool) {
+        if enabled {
+            crate::test_util::thread_points(|_| ());
+        }
         COUNTING.store(enabled, Ordering::Relaxed);
     }
 
-    /// Chain steps counted on the calling thread.
+    /// Chain steps counted on the calling thread, which counts from its first call on.
     pub fn thread_chain_steps() -> u64 {
-        THREAD.with(Cell::get)
+        crate::test_util::thread_points(|points| points.chain_steps.get())
     }
 
     /// Chain steps counted on every thread.
@@ -483,9 +482,9 @@ pub mod step_counting {
         TOTAL.load(Ordering::Relaxed)
     }
 
-    /// Children walk steps counted on the calling thread.
+    /// Children walk steps counted on the calling thread, which counts from its first call on.
     pub fn thread_walk_steps() -> u64 {
-        WALK_THREAD.with(Cell::get)
+        crate::test_util::thread_points(|points| points.walk_steps.get())
     }
 
     /// Children walk steps counted on every thread.
@@ -526,13 +525,16 @@ pub mod step_counting {
             if self.count == 0 || !COUNTING.load(Ordering::Relaxed) {
                 return;
             }
-            if self.walk {
-                WALK_THREAD.with(|count| count.set(count.get() + self.count));
-                WALK_TOTAL.fetch_add(self.count, Ordering::Relaxed);
-            } else {
-                THREAD.with(|count| count.set(count.get() + self.count));
-                TOTAL.fetch_add(self.count, Ordering::Relaxed);
-            }
+            crate::test_util::count_where_made(|points| {
+                let thread = if self.walk {
+                    &points.walk_steps
+                } else {
+                    &points.chain_steps
+                };
+                thread.set(thread.get() + self.count);
+            });
+            let total = if self.walk { &WALK_TOTAL } else { &TOTAL };
+            total.fetch_add(self.count, Ordering::Relaxed);
         }
     }
 }

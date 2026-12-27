@@ -336,12 +336,14 @@ impl Client {
 }
 
 /// Serves the requests the test sends this process as a store client on the store directory
-/// `root`, keeping its stores between calls if `keeps`, until the requests end.
+/// `root`, keeping its stores between calls if `keeps`, until the requests end. Arms the checks
+/// only tests run (`arm_test_checks`), since the client makes no scratch space of its own.
 #[expect(
     clippy::exit,
     reason = "a hung client leaves at once, so the test waiting on its reply reads its end"
 )]
 fn serve(root: PathBuf, keeps: bool) {
+    lore_base::test_util::arm_test_checks();
     std::thread::spawn(|| {
         std::thread::sleep(super::HANG_GUARD);
         let _ = writeln!(std::io::stderr(), "a store client counts itself hung");

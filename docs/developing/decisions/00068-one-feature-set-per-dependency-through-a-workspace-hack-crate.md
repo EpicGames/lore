@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-19
+amended: 2026-12-27
 ---
 
 # ADR-00068: One feature set per dependency through a workspace-hack crate
@@ -19,10 +20,18 @@ the unit suite's build after the smoke binaries compiled 114 of their packages a
 `lore-storage`'s tests after the unit suite's build compiled 85 units again. How should every
 command reuse what another already compiled, without test code entering a normal build?
 
+**Amended 2026-12-27:** the smoke binaries of a local build are those of `cargo smoke-binaries`,
+an alias in `.cargo/config.toml`, which builds `lore`, `loreserver` and `liblore` with the unit
+tests' features, `test-util` among them. The command above, `cargo build -p lore-client -p lore-server
+--bin lore --bin loreserver`, is the binaries' build alone, which carries no `test-util`, and the
+statements below about the smoke binaries' build hold for it.
+
 ## Decision Drivers
 
 - Each library compiles once per kind of build: once for the normal builds, once for the test builds.
-- No test-only feature, such as `test-util`, enters a normal or shipped build.
+- No test-only feature, such as `test-util`, enters a normal or shipped build. **Amended
+  2026-12-27:** but `cargo smoke-binaries`, which builds the binaries for the smoke suite with the
+  unit tests' features; no build that ships turns a test feature on.
 - A feature that decides the code of a normal build changes only where it changes no code.
 - The compiler and linker settings of every profile stay as they are.
 - A stale configuration fails CI, and nothing new needs installing to build or check.
@@ -55,7 +64,9 @@ read on. Each manifest holds its generated sections in one block between generat
   alone.
 - **Target.** The dependencies of `lore-workspace-hack` turn on, in the smoke binaries' build, a
   target feature that `cargo build --release` turns on, only where `TARGET_ALLOWED` in the script
-  names the feature and why it changes no code. Every other target feature of a normal build is
+  names the feature and why it changes no code. **Amended 2026-12-27:** the section aligns the
+  binaries' build alone with `cargo build`; `cargo smoke-binaries` gets it too, through
+  `lore-client`'s and `lore-server`'s dependency on the hack crate. Every other target feature of a normal build is
   left alone, and the check lists it.
 - **Tests.** Each workspace crate's manifest ends with dev-dependencies that turn on, for every
   dependency of the crate's test build, the features of the workspace's `cargo test --release`,
@@ -76,7 +87,9 @@ crate's test build turns it on anyway or where an entry keeps off a feature that
 generator's test build of it, which turns on no feature, builds nothing, and no generated section
 turns on `lore-aws`'s `test-util`, whose mocks its suite refuses to compile against. No generated
 section aligns that suite's build either, so it compiles its dependencies separately from the
-workspace's test build.
+workspace's test build. **Amended 2026-12-27:** `lore-aws`'s S3 and DynamoDB clients are the
+service clients in every build, and a mock is a variant only a test builds, so the suite compiles
+with `lore-aws`'s `test-util` on and refuses nothing.
 
 A generated entry asks for the semver-compatible range of the locked version, so a compatible
 update of the lock file leaves the sections as they are. The generator works in a copy of the
@@ -96,11 +109,15 @@ script changes, and CI's lint job runs every hook.
   unit suite's build time is bound by its largest test binary, so it stayed within the noise.
 - Good, because `cargo build --release` builds the same `lore` and `loreserver` as the smoke
   binaries' command, so a plain workspace build serves the smoke suite where no test build shares
-  the target directory.
+  the target directory. **Amended 2026-12-27:** it builds the same as the binaries' build alone,
+  without `test-util`. The smoke suite of a local build runs the binaries of `cargo
+  smoke-binaries`, with `test-util`; a plain workspace build still serves it, with no test hook.
 - Good, because no test-only feature reaches a normal build: the unit graphs of the smoke binaries,
   of `cargo build --release` and of the `release-lto` binaries hold no unit with `test-util` or
   another test feature, and the `release-lto` `lore` and `loreserver` define no symbol of a
-  `test_util` module or of `mockall`.
+  `test_util` module or of `mockall`. **Amended 2026-12-27:** the unit graph of `cargo
+  smoke-binaries` holds `test-util` by design; the graphs that hold none are those of the binaries'
+  build alone, of `cargo build` and of the `release-lto` binaries.
 - Bad, because every crate above a dependency whose features change gets another identity hash, and
   that is most crates of the smoke and shipped builds, so their machine code is not byte for byte
   what it would be without the hack crate, as after any change to a procedural macro's features.
@@ -108,7 +125,8 @@ script changes, and CI's lint job runs every hook.
   (69,424,016 to 69,425,808) and that of `loreserver` by 832 bytes (34,881,639 to 34,882,471);
   `liblore.so`'s stayed the same size.
 - Bad, because a build of `lore` and `loreserver` alone, as the smoke binaries' command and the
-  same command on `release-lto` are, changes feature sets. On the target, `num-traits` gains
+  same command on `release-lto` are, changes feature sets. **Amended 2026-12-27:** as the
+  binaries' build alone and the same command on `release-lto` are. On the target, `num-traits` gains
   `libm`, which the workspace's `cargo build --release` already turns on through
   `lore-chaos-client`, and which changes no code while `std` is on. On the host, `regex` and
   `regex-automata` gain their `perf` and `unicode` features, `regex-syntax` its `unicode` features,
@@ -128,6 +146,10 @@ script changes, and CI's lint job runs every hook.
   reserves for its own tests (`__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS`), so that it reads
   the graphs of the cargo that builds. If a cargo release drops the variable, the check fails on
   every change until the script asks a nightly cargo instead.
+- **Amended 2026-12-27:** the generator also fails where the binaries' build alone or the
+  workspace's `cargo build` turns on a `test-util` feature, where a normal or build dependency in
+  a member's manifest, for any target, names a test feature, which it checks on every host, and
+  where `cargo smoke-binaries` builds a crate otherwise than the unit tests' build.
 
 ## Pros and Cons of the Options
 

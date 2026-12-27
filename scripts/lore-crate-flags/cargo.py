@@ -5,7 +5,7 @@
 
     python3 scripts/lore-crate-flags/cargo.py <cargo arguments>
 
-such as `build`, `unit` or `test -p lore-io`, runs `cargo <cargo arguments>` in
+such as `build`, `unit`, `smoke-binaries` or `test -p lore-io`, runs `cargo <cargo arguments>` in
 the repository's root with the compiler wrapper `lore-crate-flags.rs` beside this script as both
 `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`, and `LORE_CRATE_FLAGS_ROOT` set to the root. The
 wrapper's doc comment lists the options it gives the workspace's crates, and why. It exits with

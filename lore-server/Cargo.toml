@@ -87,8 +87,11 @@ lore-telemetry = { workspace = true }
 uuid = { workspace = true }
 x509-parser = { workspace = true }
 zerocopy = { workspace = true }
-# Stands in for the replication client in this crate's own tests, behind `test-util`.
+# Mocks the replication client, behind `test-util`.
 mockall = { workspace = true, optional = true }
+# `toml` 1, the version `config` uses, with the default features a test build turns on, behind
+# `test-util`, as a crate's `test-util` turns on its dependencies' (`testing.md`, *Build profile*).
+toml-1 = { package = "toml", version = "1", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { workspace = true }
@@ -98,7 +101,12 @@ tonic-prost-build = { workspace = true }
 
 [features]
 default = []
-test-util = ["dep:mockall"]
+test-util = [
+    "dep:mockall",
+    "dep:toml-1",
+    "opentelemetry/testing",
+    "opentelemetry_sdk/testing",
+]
 oodle = ["lore-revision/oodle"]
 integration_tests = []
 test_random = []
@@ -106,10 +114,10 @@ seeding = ["lore-revision/seeding"]
 # Builds the `uds-bench` example, which the container tests drive.
 uds-bench = []
 # Builds the `quic-peer-bench` example, which takes its certificates from `quic::tests` and
-# exports its metrics to `opentelemetry_sdk`'s in-memory exporter. This feature turns on
-# `test-util`: the crate has no dev-dependencies, so another example, such as `uds-bench`, builds
-# without it.
-quic-peer-bench = ["test-util", "opentelemetry_sdk/testing"]
+# exports its metrics to `opentelemetry_sdk`'s in-memory exporter, both of which `test-util` turns
+# on. This feature turns on `test-util`: the crate has no dev-dependencies, so another example,
+# such as `uds-bench`, builds without it.
+quic-peer-bench = ["test-util"]
 
 [[bin]]
 name = "loreserver"

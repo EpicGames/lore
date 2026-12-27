@@ -73,6 +73,9 @@ pub struct LocalCausalLockStore {
     visits: std::sync::atomic::AtomicU64,
     #[cfg(feature = "test-util")]
     after_held_keys: std::sync::Mutex<Option<test_util::HeldKeysHook>>,
+    /// Whether `after_held_keys` holds a hook, read without its lock.
+    #[cfg(feature = "test-util")]
+    after_held_keys_armed: std::sync::atomic::AtomicBool,
 }
 
 /// One map item. Nearly every item is an entry and a repository has one backfill marker, so the
@@ -254,6 +257,8 @@ impl LocalCausalLockStore {
             visits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "test-util")]
             after_held_keys: std::sync::Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            after_held_keys_armed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1443,19 +1448,33 @@ pub mod test_util {
             &self,
             hook: impl Fn(&LocalCausalLockStore) + Send + Sync + 'static,
         ) {
-            *self
+            let mut armed = self
                 .after_held_keys
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *armed = Some(Box::new(hook));
+            self.after_held_keys_armed
+                .store(true, std::sync::atomic::Ordering::Release);
         }
 
-        /// Runs the hook [`Self::after_held_keys`] armed, where one is armed, and disarms it.
+        /// Runs the hook [`Self::after_held_keys`] armed, where one is armed, and disarms it;
+        /// returns at once where none is.
         pub(super) fn held_keys_copied(&self) {
-            let hook = self
-                .after_held_keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            if !self
+                .after_held_keys_armed
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return;
+            }
+            let hook = {
+                let mut armed = self
+                    .after_held_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.after_held_keys_armed
+                    .store(false, std::sync::atomic::Ordering::Release);
+                armed.take()
+            };
             if let Some(hook) = hook {
                 hook(self);
             }

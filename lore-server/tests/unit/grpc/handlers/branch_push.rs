@@ -3148,6 +3148,7 @@ mod cancelled_push {
     use lore_base::cancellation::test_util::end_sweep;
     use lore_base::cancellation::test_util::start_sweep;
     use lore_base::cancellation::test_util::start_sweep_at;
+    use lore_revision::commit::test_util::count_second_parent_diffs_in;
     use lore_revision::commit::test_util::second_parent_diffs;
     use lore_revision::commit::test_util::second_parent_diffs_stopped;
     use lore_revision::runtime::Cancellation;
@@ -3462,6 +3463,7 @@ mod cancelled_push {
             };
 
             let counted = repository();
+            count_second_parent_diffs_in(counted.id);
             let (branch, pushed) = an_edit_of_a_file_the_latest_readded_elsewhere(&counted).await;
             let (result, counting, _) =
                 push_swept_once_merge_diffed(&counted, branch, pushed, |cancellation| {
@@ -3496,6 +3498,7 @@ mod cancelled_push {
                 .expect("the weave's diff checks for a cancel");
 
             let cancelled = repository();
+            count_second_parent_diffs_in(cancelled.id);
             let (branch, pushed) = an_edit_of_a_file_the_latest_readded_elsewhere(&cancelled).await;
             let latest = branch::load_latest(cancelled.clone(), branch)
                 .await
@@ -3546,6 +3549,7 @@ mod cancelled_push {
             };
 
             let counted = repository();
+            count_second_parent_diffs_in(counted.id);
             let (branch, pushed) = an_edit_beside_an_edit_of_the_latest(&counted).await;
             let (result, counting, _) =
                 push_swept_once_merge_diffed(&counted, branch, pushed, |cancellation| {
@@ -3569,6 +3573,7 @@ mod cancelled_push {
                 .unwrap_or_else(|| panic!("the weave checks for a cancel: {sites:?}"));
 
             let cancelled = repository();
+            count_second_parent_diffs_in(cancelled.id);
             let (branch, pushed) = an_edit_beside_an_edit_of_the_latest(&cancelled).await;
             let latest = branch::load_latest(cancelled.clone(), branch)
                 .await

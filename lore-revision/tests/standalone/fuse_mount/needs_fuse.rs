@@ -2455,6 +2455,7 @@ async fn initialize_child() {
         assert!(!is_mounted(&path));
 
         let data = lore_revision::global::get_global_data_dir().expect("the global data directory");
+        count_in(&data);
         let before = reads_in(&data);
         let restarted = lore_revision::fs::mount_manager::MountManager::initialize(
             lore_revision::global::SwfsSettings::default(),

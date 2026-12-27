@@ -2762,13 +2762,16 @@ pub fn exclusive_callers_waiting(dot_path: &Path) -> usize {
         .load(Ordering::Acquire)
 }
 
-/// The count of the stores opened past the store cache, per canonical store directory.
+/// The count of the stores opened past the store cache, per canonical store directory a test names
+/// ([`store_opens::count_opens_in`]).
 #[cfg(feature = "test-util")]
 pub mod store_opens {
     use std::collections::HashMap;
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use parking_lot::Mutex;
 
@@ -2779,7 +2782,7 @@ pub mod store_opens {
         Mutable,
     }
 
-    /// The opens of each store of one directory so far.
+    /// The opens of each store of one directory since [`count_opens_in`] named it.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Opens {
         /// Opens of the immutable store.
@@ -2788,21 +2791,44 @@ pub mod store_opens {
         pub mutable: usize,
     }
 
+    /// The opens counted in each directory [`count_opens_in`] names.
     static OPENS: LazyLock<Mutex<HashMap<PathBuf, Opens>>> = LazyLock::new(Default::default);
+    /// Whether [`count_opens_in`] has named a directory, so that a process that names none counts
+    /// nothing.
+    static WATCHED: AtomicBool = AtomicBool::new(false);
 
+    /// Counts an open of `store` in the directory `key`, where [`count_opens_in`] named it.
     pub(super) fn count(key: &Path, store: Store) {
-        let mut opens = OPENS.lock();
-        let opens = opens.entry(key.to_path_buf()).or_default();
-        match store {
-            Store::Immutable => opens.immutable += 1,
-            Store::Mutable => opens.mutable += 1,
+        if !WATCHED.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(opens) = OPENS.lock().get_mut(key) {
+            match store {
+                Store::Immutable => opens.immutable += 1,
+                Store::Mutable => opens.mutable += 1,
+            }
         }
     }
 
-    /// The opens of the stores in the directory `path` names.
+    /// Counts the opens of the stores in the directory `path` names from now on, creating the
+    /// directory where it is missing, as an open of a store there does: the key is the store's
+    /// ([`super::canonical_store_key`]).
+    pub fn count_opens_in(path: &Path) {
+        OPENS
+            .lock()
+            .entry(super::canonical_store_key(path))
+            .or_default();
+        WATCHED.store(true, Ordering::Release);
+    }
+
+    /// The opens of the stores in the directory `path` names since [`count_opens_in`] named it,
+    /// creating the directory where it is missing, as [`count_opens_in`] does.
     pub fn opens_in(path: &Path) -> Opens {
-        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        OPENS.lock().get(&key).copied().unwrap_or_default()
+        OPENS
+            .lock()
+            .get(&super::canonical_store_key(path))
+            .copied()
+            .unwrap_or_default()
     }
 }
 

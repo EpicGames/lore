@@ -29,6 +29,7 @@ use lore_revision::global::external_dir::resolve::Lookup;
 use lore_revision::global::external_dir::resolve::Unavailable;
 use lore_revision::global::external_dir::resolve::Unknown;
 use lore_revision::global::external_dir::resolve::resolve;
+use lore_revision::global::external_dir::resolve::test_util::count_in;
 use lore_revision::global::external_dir::resolve::test_util::lookups_in;
 use lore_revision::global::external_dir::resolve::test_util::reads_in;
 use lore_revision::global::external_dir::setting::RootId;
@@ -1304,6 +1305,7 @@ async fn prune_listing_and_records_keep_unknown_virtual_instances() {
             let data =
                 lore_revision::global::get_global_data_dir().expect("the global data directory");
 
+            count_in(&data);
             let before = reads_in(&data).setting;
             let records = records_on_branch(&pruner, branch)
                 .await
@@ -1623,6 +1625,7 @@ async fn listing_without_a_mount_manager_reports_the_vfs_and_an_unknown_mount() 
 
             let data =
                 lore_revision::global::get_global_data_dir().expect("the global data directory");
+            count_in(&data);
             let before = lookups_in(&data);
             instance_list(lister).await.expect("list the instances");
             assert_eq!(
@@ -1900,6 +1903,7 @@ async fn an_unclassified_registration_reports_its_vfs_from_one_lookup() {
             };
             let data =
                 lore_revision::global::get_global_data_dir().expect("the global data directory");
+            count_in(&data);
 
             let state = resolve().expect("resolve the external root");
             let sources = vfs_sources(&state);

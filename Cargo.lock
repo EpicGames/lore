@@ -1893,7 +1893,6 @@ version = "0.16.2-nightly"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "bitcode",
  "bytes",
  "crc32fast",
  "dashmap",
@@ -2090,7 +2089,6 @@ dependencies = [
 name = "lore-client-tests"
 version = "0.16.2-nightly"
 dependencies = [
- "bitcode",
  "clap",
  "clap_builder",
  "hyper",
@@ -2125,7 +2123,6 @@ version = "0.16.2-nightly"
 dependencies = [
  "apple-native-keyring-store",
  "base64 0.22.1",
- "bitcode",
  "ctor",
  "form_urlencoded",
  "futures-channel",
@@ -2193,7 +2190,6 @@ dependencies = [
 name = "lore-fuse"
 version = "0.16.2-nightly"
 dependencies = [
- "bitcode",
  "dashmap",
  "futures-channel",
  "futures-util",
@@ -2298,7 +2294,6 @@ name = "lore-io"
 version = "0.16.2-nightly"
 dependencies = [
  "arc-swap",
- "bitcode",
  "bytes",
  "crossbeam-queue",
  "crossbeam-utils",
@@ -2544,6 +2539,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
+ "toml 1.1.8+spec-1.1.0",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -2570,7 +2566,6 @@ dependencies = [
  "axum",
  "axum-test",
  "base64 0.22.1",
- "bitcode",
  "bytes",
  "config",
  "ctor",
@@ -2618,8 +2613,6 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
- "toml 1.1.8+spec-1.1.0",
- "toml_datetime 1.1.2+spec-1.1.0",
  "tonic",
  "tonic-types",
  "tower",
@@ -2728,7 +2721,6 @@ dependencies = [
 name = "lore-test-launcher"
 version = "0.16.2-nightly"
 dependencies = [
- "bitcode",
  "futures-channel",
  "futures-util",
  "getrandom 0.4.3",

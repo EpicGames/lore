@@ -81,7 +81,6 @@ workspace = true
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 lore-credential = { workspace = true, features = ["test-util"] }
 lore-io = { workspace = true, features = ["test-util"] }
-bitcode = { version = "0.6", features = ["derive", "serde", "std"] }
 futures-executor = { version = "0.3", features = ["std"] }
 hashbrown-0-17 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher"] }
 hyper = { version = "1", features = ["client", "full", "http1", "http2", "server"] }

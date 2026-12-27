@@ -17,6 +17,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
+from artifact_variant import EXPECTS_TEST_UTIL, lacks_test_util_mark
 from cleanup_util import release_swfs_instances, remove_tree
 from lore_server import (
     _get_shared_tmp_dir,
@@ -65,18 +66,16 @@ def pytest_addoption(parser):
         action="store",
         default="debug",
         help="Which lore client binary to use: debug or release (the binary in that directory "
-        "of the target directory cargo reports, target/ by default, where cargo build and "
-        "cargo build --release write it), smoke (the binary in smoke/debug there, where "
-        "scripts/build-both.py builds it), or a path.",
+        "of the target directory cargo reports, target/ by default, where cargo build, "
+        "cargo build --release and scripts/build-both.py write it), or a path.",
     )
     parser.addoption(
         "--lore-server-binary",
         action="store",
         default="debug",
         help="Which lore server binary to use: debug or release (the binary in that directory "
-        "of the target directory cargo reports, target/ by default, where cargo build and "
-        "cargo build --release write it), smoke (the binary in smoke/debug there, where "
-        "scripts/build-both.py builds it), or a path.",
+        "of the target directory cargo reports, target/ by default, where cargo build, "
+        "cargo build --release and scripts/build-both.py write it), or a path.",
     )
     parser.addoption(
         "--test-base-directory",
@@ -738,13 +737,10 @@ def lore_executable_path(request):
 def _build_dir(choice: str) -> Path | None:
     """The directory that `choice`, a value of `--lore-client-binary` or `--lore-server-binary`,
     names in the target directory (`_cargo_target_dir`): `debug` and `release` name that
-    directory, where the `dev` and `release` profiles build, and `smoke` names `smoke/debug`,
-    where `scripts/build-both.py` builds the smoke binaries. None for any other value, which is a
-    path."""
+    directory, where the `dev` and `release` profiles build, `scripts/build-both.py` on `dev`
+    among them. None for any other value, which is a path."""
     if choice in ("debug", "release"):
         return _cargo_target_dir() / choice
-    if choice == "smoke":
-        return _cargo_target_dir() / "smoke" / "debug"
     return None
 
 
@@ -779,12 +775,19 @@ def _cargo_target_dir() -> Path:
         return REPOSITORY_ROOT / (named or "target")
 
 
+def _resolved_client_path(config) -> str:
+    """The path of the Lore executable under test, whether or not a file is there: the one
+    `LORE_EXECUTABLE_PATH` names, else the one `--lore-client-binary` names, resolved."""
+    executable_path = os.getenv("LORE_EXECUTABLE_PATH") or _binary_path(
+        config.getoption("--lore-client-binary"), "lore"
+    )
+    return str(Path(executable_path).resolve())
+
+
 def _lore_executable_path(config) -> str:
-    """The Lore executable under test, exiting the run if there is none."""
-    executable_path = os.getenv("LORE_EXECUTABLE_PATH")
-    if not executable_path:
-        executable_path = _binary_path(config.getoption("--lore-client-binary"), "lore")
-    executable_path = str(Path(executable_path).resolve())
+    """The Lore executable under test (`_resolved_client_path`), exiting the run if there is
+    none."""
+    executable_path = _resolved_client_path(config)
     logger.debug("lore client executable path: %s", executable_path)
     if not os.path.exists(executable_path):
         pytest.exit(
@@ -802,12 +805,28 @@ def lore_server_executable_path(request):
     """
     Validates and returns the path of the Lore Server executable
     """
-    executable_path = os.getenv("LORE_SERVER_EXECUTABLE_PATH")
-    if not executable_path:
-        executable_path = _binary_path(
-            request.config.getoption("--lore-server-binary"), "loreserver"
-        )
-        executable_path = str(Path(executable_path).resolve())
+    return _lore_server_executable_path(request.config)
+
+
+def _resolved_server_path(config) -> str:
+    """The path of the Lore server executable under test, whether or not a file is there: the one
+    `LORE_SERVER_EXECUTABLE_PATH` names, as given, else the one `--lore-server-binary` names,
+    resolved."""
+    named = os.getenv("LORE_SERVER_EXECUTABLE_PATH")
+    if named:
+        return named
+    return str(
+        Path(
+            _binary_path(config.getoption("--lore-server-binary"), "loreserver")
+        ).resolve()
+    )
+
+
+def _lore_server_executable_path(config) -> str:
+    """The Lore server executable under test (`_resolved_server_path`), exiting the run if a
+    binary option names none."""
+    executable_path = _resolved_server_path(config)
+    if not os.getenv("LORE_SERVER_EXECUTABLE_PATH"):
         logger.debug("lore server executable path: %s", executable_path)
         if not os.path.exists(executable_path):
             pytest.exit(
@@ -823,12 +842,12 @@ def lore_server_executable_path(request):
 def _library_path(config) -> str:
     """The path of `liblore` the C API tests load: the one `LORE_LIBRARY_PATH`
     names, else the one beside the client binary the run uses
-    (`_lore_executable_path`), which is where a build of the client and of
+    (`_resolved_client_path`), which is where a build of the client and of
     `lore-capi` puts both."""
     from lore_ffi import library_filename
 
     library_path = os.getenv("LORE_LIBRARY_PATH") or str(
-        Path(_lore_executable_path(config)).parent / library_filename()
+        Path(_resolved_client_path(config)).parent / library_filename()
     )
     return str(Path(library_path).resolve())
 
@@ -837,11 +856,18 @@ def _library_path(config) -> str:
 def lore_library_path(request):
     """
     Locates the public Lore C API library (`liblore`) for tests that need to
-    observe API-level behavior the CLI does not surface (`_library_path`). Skips
-    if there is none. Returns the path rather than a loaded library: tests drive
-    it out of process via `auth_user_info_capi`.
+    observe API-level behavior the CLI does not surface (`_library_path`). Exits
+    the run where `liblore` is looked for beside a client binary that doesn't
+    exist (`_lore_executable_path`). Skips if there is none, or fails where the
+    run expects the one a build with `test-util` wrote (`artifact_variant.EXPECTS_TEST_UTIL`). Returns the path
+    rather than a loaded library: tests drive it out of process via
+    `auth_user_info_capi`.
     """
+    if not os.getenv("LORE_LIBRARY_PATH"):
+        _lore_executable_path(request.config)
     library_path = _library_path(request.config)
+    if not os.path.exists(library_path) and os.environ.get(EXPECTS_TEST_UTIL):
+        pytest.fail(f"Lore library not found at {library_path}")
     if not os.path.exists(library_path):
         pytest.skip(
             f"Lore library not found at {library_path}; "
@@ -849,6 +875,35 @@ def lore_library_path(request):
         )
 
     return library_path
+
+
+def _check_built_with_test_util(config):
+    """Where the run expects the artifacts a build with `test-util` wrote
+    (`artifact_variant.EXPECTS_TEST_UTIL`), as `scripts/build-both.py` runs
+    the smoke suite, ends the session unless the `lore`, `loreserver` and
+    `liblore` it resolved carry the mark of `test-util`, whichever option or
+    variable named them.
+
+    Once, by the process running the session, before it starts anything:
+    xdist starts its workers after this. It reads the three files as they are
+    then, and doesn't guard against a build that replaces one while the
+    session runs.
+    """
+    if not os.environ.get(EXPECTS_TEST_UTIL) or hasattr(config, "workerinput"):
+        return
+    resolved = (
+        _resolved_client_path(config),
+        _resolved_server_path(config),
+        _library_path(config),
+    )
+    unmarked = [path for path in resolved if lacks_test_util_mark(path)]
+    if unmarked:
+        pytest.exit(
+            f"{EXPECTS_TEST_UTIL} is set, but these are missing or weren't built with "
+            "test-util: "
+            + ", ".join(unmarked),
+            returncode=pytest.ExitCode.USAGE_ERROR,
+        )
 
 
 @pytest.fixture(scope="session")
@@ -1231,6 +1286,7 @@ def _start_shared_service(config):
 def pytest_configure(config):
     """Register the session cleanup plugin early so its pytest_sessionfinish
     hook fires on the controller process."""
+    _check_built_with_test_util(config)
     _sandbox_machine_settings(config)
     _interrupt_on_termination(config)
     _interrupt_on_ctrl_break()

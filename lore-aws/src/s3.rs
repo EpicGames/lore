@@ -1,12 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::future::Future;
 use std::ops::Range;
 use std::time::Duration;
 
-#[cfg(feature = "test-util")]
-pub use MockS3Impl as S3;
-#[cfg(not(feature = "test-util"))]
-pub use S3Impl as S3;
 use bytes::Bytes;
 use lore_telemetry::InstrumentProvider;
 use lore_telemetry::METRICS_OPERATION_LATENCY_METRIC_NAME;
@@ -61,6 +58,86 @@ impl S3Instruments {
 impl InstrumentProvider for S3Instruments {
     fn namespace(&self) -> &'static str {
         self.instrument_provider.namespace()
+    }
+}
+
+/// The S3 client the stores call: the service client, or, built with `test-util`, a mock a test
+/// hands in.
+///
+/// Each method calls the same method of the client it holds and returns that call's future, or,
+/// built with `test-util`, an [`futures::future::Either`] of the service client's future and the
+/// mock's.
+pub enum S3 {
+    Service(S3Impl),
+    #[cfg(feature = "test-util")]
+    Mock(MockS3Impl),
+}
+
+impl S3 {
+    /// A facade over the service client [`S3Impl::new`] makes.
+    pub fn new(client: S3Client, slow_operation_duration: Duration) -> Self {
+        Self::Service(S3Impl::new(client, slow_operation_duration))
+    }
+
+    /// See [`S3Impl::bucket_exists`].
+    pub fn bucket_exists(&self, bucket: &str) -> impl Future<Output = Result<bool, S3Error>> {
+        call_facade_client!(S3, self.bucket_exists(bucket))
+    }
+
+    /// See [`S3Impl::head_object`].
+    pub fn head_object(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> impl Future<Output = Result<HeadObjectOutput, S3Error>> {
+        call_facade_client!(S3, self.head_object(bucket, key))
+    }
+
+    /// See [`S3Impl::get_object`].
+    pub fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: Option<Range<usize>>,
+    ) -> impl Future<Output = Result<GetObjectOutput, S3Error>> {
+        call_facade_client!(S3, self.get_object(bucket, key, range))
+    }
+
+    /// See [`S3Impl::put_object`].
+    pub fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        body: Bytes,
+        metadata: Option<ObjectMetadata>,
+    ) -> impl Future<Output = Result<WriteOutput, S3Error>> {
+        call_facade_client!(S3, self.put_object(bucket, key, body, metadata))
+    }
+
+    /// See [`S3Impl::list_versions`].
+    pub fn list_versions(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> impl Future<Output = Result<ListObjectVersionsOutput, S3Error>> {
+        call_facade_client!(S3, self.list_versions(bucket, key))
+    }
+
+    /// See [`S3Impl::delete_object`].
+    pub fn delete_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        version: Option<&str>,
+    ) -> impl Future<Output = Result<WriteOutput, S3Error>> {
+        call_facade_client!(S3, self.delete_object(bucket, key, version))
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl From<MockS3Impl> for S3 {
+    fn from(mock: MockS3Impl) -> Self {
+        Self::Mock(mock)
     }
 }
 
@@ -226,5 +303,18 @@ impl S3Impl {
             .await
             .output
             .map_err(AwsError::Aws)
+    }
+}
+
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use super::S3Client;
+    use super::S3Impl;
+
+    impl S3Impl {
+        /// The AWS SDK client this client sends its requests through.
+        pub fn client(&self) -> &S3Client {
+            &self.client
+        }
     }
 }

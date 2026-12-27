@@ -107,6 +107,12 @@ pub fn set_finish_frame_timeout(timeout: Option<Duration>) {
 static PLAIN_STREAM_FRAME_REMOTES: parking_lot::Mutex<Vec<String>> =
     parking_lot::Mutex::new(Vec::new());
 
+/// How many [`PlainStreamFrames`] guards are alive, read without the lock of
+/// [`PLAIN_STREAM_FRAME_REMOTES`].
+#[cfg(feature = "test-util")]
+static PLAIN_STREAM_FRAME_GUARDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Makes every connection to `remote_url` made while the returned guard lives accept no marked
 /// stream frames, as a client that predates them, so that the server sends it plain stream frames
 /// and it sends plain ones too.
@@ -115,7 +121,19 @@ pub fn connect_without_marked_stream_frames(remote_url: &str) -> PlainStreamFram
     PLAIN_STREAM_FRAME_REMOTES
         .lock()
         .push(remote_url.to_string());
+    PLAIN_STREAM_FRAME_GUARDS.fetch_add(1, Ordering::Release);
     PlainStreamFrames(remote_url.to_string())
+}
+
+/// Whether a test made connections to `remote_url` accept no marked stream frames
+/// ([`connect_without_marked_stream_frames`]); `false` at once where no guard is alive.
+#[cfg(feature = "test-util")]
+fn connects_without_marked_stream_frames(remote_url: &str) -> bool {
+    PLAIN_STREAM_FRAME_GUARDS.load(Ordering::Relaxed) != 0
+        && PLAIN_STREAM_FRAME_REMOTES
+            .lock()
+            .iter()
+            .any(|remote| remote == remote_url)
 }
 
 /// Keeps the connections to its remote URL from accepting marked stream frames until dropped
@@ -131,6 +149,8 @@ impl Drop for PlainStreamFrames {
         if let Some(index) = remotes.iter().position(|remote| *remote == self.0) {
             remotes.swap_remove(index);
         }
+        drop(remotes);
+        PLAIN_STREAM_FRAME_GUARDS.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -1096,11 +1116,7 @@ pub async fn connect(
     #[cfg(not(feature = "test-util"))]
     transport_config.accept_marked_stream_frames();
     #[cfg(feature = "test-util")]
-    if !PLAIN_STREAM_FRAME_REMOTES
-        .lock()
-        .iter()
-        .any(|remote| remote == remote_url)
-    {
+    if !connects_without_marked_stream_frames(remote_url) {
         transport_config.accept_marked_stream_frames();
     }
 

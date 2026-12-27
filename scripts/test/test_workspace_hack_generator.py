@@ -129,6 +129,122 @@ def test_kept_off_features_fail_where_turned_on_or_not_on(monkeypatch):
     assert generate.kept_off_failures(turned_on) == ["crate-a turns on test-util"]
 
 
+@pytest.mark.smoke
+def test_a_normal_build_with_a_test_hook_feature_is_named():
+    member = "path+file:///w/lore-base#0.16.2-nightly"
+    units = [
+        {"pkg_id": f"{REGISTRY}#tokio@1.54.1", "features": ["rt", "test-util"]},
+        {"pkg_id": member, "features": ["default"]},
+        {"pkg_id": member, "features": ["test-util"]},
+    ]
+    assert generate.test_hooks_in("bins", units) == [
+        "bins: lore-base@0.16.2-nightly ['test-util']",
+        "bins: tokio@1.54.1 ['test-util']",
+    ]
+    assert generate.test_hooks_in("workspace", units[1:2]) == []
+
+
+@pytest.mark.smoke
+def test_a_crate_the_smoke_alias_builds_otherwise_than_the_test_build_is_named():
+    member = "path+file:///w/lore-base#0.16.2-nightly"
+    client = "path+file:///w/lore-client#0.16.2-nightly"
+
+    def unit(pkg_id, name, kind, features, profile="test"):
+        return {
+            "pkg_id": pkg_id,
+            "target": {"name": name, "kind": [kind]},
+            "mode": "build",
+            "features": features,
+            "profile": {"name": profile, "opt_level": "3"},
+        }
+
+    server = "path+file:///w/lore-server#0.16.2-nightly"
+    capi = "path+file:///w/lore-capi#0.16.2-nightly"
+    tests = [unit(member, "lore_base", "lib", ["test-util"])]
+    targets = [
+        unit(client, "lore", "bin", ["test-util"], profile="dev"),
+        unit(server, "loreserver", "bin", ["test-util"], profile="dev"),
+        unit(capi, "lore", "cdylib", ["default"], profile="dev"),
+    ]
+    same = [unit(member, "lore_base", "lib", ["test-util"], profile="dev"), *targets]
+    assert generate.smoke_differences(same, tests) == []
+    without = [unit(member, "lore_base", "lib", [], profile="dev"), *targets]
+    assert generate.smoke_differences(without, tests) == [
+        "lore-base@0.16.2-nightly lore_base build []"
+    ]
+    assert generate.smoke_differences(same[:-1], tests) == ["no cdylib lore"]
+
+
+@pytest.mark.smoke
+def test_a_normal_dependency_that_turns_on_a_test_feature_on_any_target_is_named(
+    monkeypatch, scratch_dir
+):
+    root = scratch_dir("workspace-hack-manifests", create=True)
+    manifests = {
+        "Cargo.toml": """
+[workspace.dependencies]
+tokio = { version = "1", features = ["test-util"] }
+member-b = { path = "member-b" }
+""",
+        "member-a/Cargo.toml": """
+[package]
+name = "member-a"
+
+[target.'cfg(windows)'.dependencies]
+tokio = { workspace = true }
+
+[build-dependencies]
+member-b = { workspace = true, features = ["bench"] }
+
+[dev-dependencies]
+member-b = { workspace = true, features = ["test-util"] }
+""",
+        "member-b/Cargo.toml": """
+[package]
+name = "member-b"
+
+[features]
+default = ["fast"]
+fast = []
+bench = ["test-util"]
+test-util = ["otel?/testing"]
+
+[dependencies]
+otel = { package = "opentelemetry", version = "0.31", optional = true }
+""",
+        "member-c/Cargo.toml": """
+[package]
+name = "member-c"
+
+[features]
+default = ["member-b/bench"]
+
+[dependencies]
+member-b = { workspace = true }
+""",
+    }
+    for rel, text in manifests.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    monkeypatch.setattr(generate, "ROOT", root)
+    monkeypatch.setattr(generate, "member_dirs", lambda: {
+        name: root / name for name in ("member-a", "member-b", "member-c")})
+    assert generate.manifest_test_features() == [
+        "member-a: [build-dependencies] member-b: member-b/bench -> member-b/test-util",
+        ("member-a: [build-dependencies] member-b: member-b/bench -> member-b/test-util"
+         " -> opentelemetry/testing"),
+        "member-a: [target.'cfg(windows)'.dependencies] tokio: tokio/test-util",
+        "member-c: member-c/default -> member-b/bench -> member-b/test-util",
+        ("member-c: member-c/default -> member-b/bench -> member-b/test-util"
+         " -> opentelemetry/testing"),
+    ]
+
+
+@pytest.mark.smoke
+def test_the_workspace_manifests_turn_on_no_test_feature_outside_the_dev_dependencies():
+    assert generate.manifest_test_features() == []
+
+
 def _member_dirs(path_of_root):
     """A stand-in for `member_dirs`, cached as it is, that places a crate and the hack crate
     under the path `path_of_root` gives for the workspace root."""
@@ -139,13 +255,14 @@ def _member_dirs(path_of_root):
 def _workspace(monkeypatch, scratch_dir) -> list[Path]:
     """A scratch workspace of the root manifest, a crate's manifest, the lock file and the hack
     crate's manifest, each with a known text and time, that the generator's file handling reads
-    in place of the repository's."""
+    in place of the repository's. Each text is a TOML comment, so the manifest check reads the
+    manifests as declaring nothing."""
     root = scratch_dir("workspace-hack-root", create=True)
     files = [root / "Cargo.toml", root / "crate" / "Cargo.toml", root / "Cargo.lock",
              root / generate.HACK / "Cargo.toml"]
     for p in files:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(f"original {p.name}\n")
+        p.write_text(f"# original {p.name}\n")
         os.utime(p, ns=(1_000_000_000, 1_000_000_000))
     monkeypatch.setattr(generate, "ROOT", root)
     monkeypatch.setattr(generate, "member_dirs", _member_dirs(lambda r: r))
@@ -176,7 +293,7 @@ def _failing_generation(rewrite: dict[str, str]):
 def _unchanged(files: list[Path], *changed: Path) -> None:
     for p in files:
         if p not in changed:
-            assert p.read_text() == f"original {p.name}\n"
+            assert p.read_text() == f"# original {p.name}\n"
             assert p.stat().st_mtime_ns == 1_000_000_000
 
 
@@ -195,7 +312,7 @@ def test_a_failed_generation_leaves_the_working_tree_as_it_was(monkeypatch, scra
 def test_the_check_names_a_stale_manifest_and_writes_nothing(monkeypatch, scratch_dir):
     files = _workspace(monkeypatch, scratch_dir)
     monkeypatch.setattr(generate, "generate", _generating(
-        {"crate/Cargo.toml": "regenerated\n", "Cargo.lock": "relocked\n"}))
+        {"crate/Cargo.toml": "# regenerated\n", "Cargo.lock": "relocked\n"}))
     _, stale = generate.stale_sections(scratch_dir("workspace-hack-scratch", create=True))
     assert stale == ["crate/Cargo.toml"]
     with pytest.raises(SystemExit):
@@ -207,10 +324,10 @@ def test_the_check_names_a_stale_manifest_and_writes_nothing(monkeypatch, scratc
 def test_writing_rewrites_only_the_files_whose_text_changed(monkeypatch, scratch_dir):
     files = _workspace(monkeypatch, scratch_dir)
     monkeypatch.setattr(generate, "generate", _generating(
-        {"crate/Cargo.toml": "regenerated\n",
-         f"{generate.HACK}/Cargo.toml": "original Cargo.toml\n"}))
+        {"crate/Cargo.toml": "# regenerated\n",
+         f"{generate.HACK}/Cargo.toml": "# original Cargo.toml\n"}))
     generate.write_sections(scratch_dir("workspace-hack-scratch", create=True))
-    assert files[1].read_text() == "regenerated\n"
+    assert files[1].read_text() == "# regenerated\n"
     _unchanged(files, files[1])
 
 
@@ -221,12 +338,12 @@ def test_writing_through_a_scratch_directory_behind_a_symbolic_link(monkeypatch,
     cargo does."""
     files = _workspace(monkeypatch, scratch_dir)
     monkeypatch.setattr(generate, "member_dirs", _member_dirs(Path.resolve))
-    monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "regenerated\n"}))
+    monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "# regenerated\n"}))
     scratch = scratch_dir("workspace-hack-scratch", create=True)
     (scratch / "real").mkdir()
     symlink_or_skip(scratch / "link", "real")
     generate.write_sections(scratch / "link")
-    assert files[1].read_text() == "regenerated\n"
+    assert files[1].read_text() == "# regenerated\n"
     _unchanged(files, files[1])
 
 
@@ -235,12 +352,12 @@ def test_writing_through_a_scratch_directory_inside_the_workspace(monkeypatch, s
     """A generation in a scratch directory inside the workspace leaves the scratch directory out
     of the copy and rewrites the changed file."""
     files = _workspace(monkeypatch, scratch_dir)
-    monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "regenerated\n"}))
+    monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "# regenerated\n"}))
     scratch = generate.ROOT / ".tmp" / "workspace-hack-scratch"
     scratch.mkdir(parents=True)
     generate.write_sections(scratch)
     assert not (scratch / "workspace" / ".tmp" / "workspace-hack-scratch").exists()
-    assert files[1].read_text() == "regenerated\n"
+    assert files[1].read_text() == "# regenerated\n"
     _unchanged(files, files[1])
 
 
@@ -253,7 +370,7 @@ def test_writing_keeps_an_edit_made_in_the_working_tree_while_generating(monkeyp
     crate's one it rewrites."""
     files = _workspace(monkeypatch, scratch_dir)
     path = generate.ROOT / edited
-    rewrite = _generating({"crate/Cargo.toml": "regenerated\n"})
+    rewrite = _generating({"crate/Cargo.toml": "# regenerated\n"})
 
     def edit_while_generating(target_dir, crates):
         path.write_text("edited\n")
@@ -266,28 +383,55 @@ def test_writing_keeps_an_edit_made_in_the_working_tree_while_generating(monkeyp
     _unchanged(files, path)
 
 
-@pytest.mark.smoke
-def test_generation_starts_from_manifests_without_a_stale_generated_section(monkeypatch,
-                                                                          scratch_dir):
-    """Cargo rejects a manifest whose generated section names a dependency the workspace no
-    longer has, so the copy's manifests lose their sections before cargo first reads them. The
-    stand-in for `member_dirs` fails, as cargo does, while a manifest still holds one."""
+def _stale_workspace(monkeypatch, scratch_dir) -> tuple[list[Path], str]:
+    """The workspace of `_workspace`, with a generated section in the crate's manifest that
+    names a dependency the workspace no longer has, and a stand-in for `member_dirs` that fails,
+    as cargo does, while a manifest still holds one. Returns the files and that manifest's
+    text."""
     files = _workspace(monkeypatch, scratch_dir)
-    files[1].write_text(f"original Cargo.toml\n\n{generate.BEGIN}\n[dev-dependencies]\n"
-                        f"gone = {{ workspace = true }}\n{generate.END}\n")
-    dirs = _member_dirs(lambda r: r)
+    stale = (f"# original Cargo.toml\n\n{generate.BEGIN}\n[dev-dependencies]\n"
+             f"gone = {{ workspace = true }}\n{generate.END}\n")
+    files[1].write_text(stale)
 
     @functools.cache
     def member_dirs_as_cargo_reads_them():
         if generate.BEGIN in (generate.ROOT / "crate" / "Cargo.toml").read_text():
             raise SystemExit("cargo metadata failed")
-        return dirs()
+        return {name: generate.ROOT / name for name in ("crate", generate.HACK)}
 
     monkeypatch.setattr(generate, "member_dirs", member_dirs_as_cargo_reads_them)
-    monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "regenerated\n"}))
-    generate.write_sections(scratch_dir("workspace-hack-scratch", create=True))
-    assert files[1].read_text() == "regenerated\n"
+    return files, stale
+
+
+@pytest.mark.smoke
+def test_generation_starts_from_manifests_without_a_stale_generated_section(monkeypatch,
+                                                                          scratch_dir):
+    """Cargo rejects a manifest whose generated section names a dependency the workspace no
+    longer has, so the copy's manifests lose their sections before cargo first reads them, the
+    manifest check's reading included. Through `main()` on x86-64 Linux: the check on the stale
+    tree reaches the generation, the writing run rewrites the manifest, and the check then
+    passes."""
+    files, stale = _stale_workspace(monkeypatch, scratch_dir)
+    generations = []
+
+    def generating(target_dir, crates):
+        generations.append(crates)
+        return _generating({"crate/Cargo.toml": "# regenerated\n"})(target_dir, crates)
+
+    monkeypatch.setattr(generate, "generate", generating)
+    monkeypatch.setattr(generate, "host_is_linux_x86_64", lambda: True)
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--check"])
+    with pytest.raises(SystemExit):
+        generate.main()
+    assert generations == [["crate"]]
+    assert files[1].read_text() == stale
     _unchanged(files, files[1])
+    monkeypatch.setattr(sys, "argv", ["generate.py"])
+    generate.main()
+    assert files[1].read_text() == "# regenerated\n"
+    _unchanged(files, files[1])
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--check"])
+    generate.main()
 
 
 @pytest.mark.smoke
@@ -313,11 +457,11 @@ def test_the_check_refuses_a_manifest_linked_out_of_the_workspace(monkeypatch, s
     and time."""
     files = _workspace(monkeypatch, scratch_dir)
     outside = scratch_dir("workspace-hack-outside", create=True) / "Cargo.toml"
-    outside.write_text("original Cargo.toml\n")
+    outside.write_text("# original Cargo.toml\n")
     os.utime(outside, ns=(1_000_000_000, 1_000_000_000))
     files[1].unlink()
     symlink_or_skip(files[1], outside)
-    monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "regenerated\n"}))
+    monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "# regenerated\n"}))
     with pytest.raises(SystemExit):
         generate.check_sections(scratch_dir("workspace-hack-scratch", create=True))
     _unchanged([*files, outside])
@@ -330,10 +474,10 @@ def test_writing_leaves_another_run_s_temporary_file_alone(monkeypatch, scratch_
     files = _workspace(monkeypatch, scratch_dir)
     other = files[1].with_name(".Cargo.toml.workspace-hack")
     other.write_text("another run's text\n")
-    monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "regenerated\n"}))
+    monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "# regenerated\n"}))
     generate.write_sections(scratch_dir("workspace-hack-scratch", create=True))
     assert other.read_text() == "another run's text\n"
-    assert files[1].read_text() == "regenerated\n"
+    assert files[1].read_text() == "# regenerated\n"
     _unchanged(files, files[1])
 
 
@@ -473,11 +617,26 @@ def test_generation_adds_no_hack_crate_entry_where_the_manifest_declares_it(monk
 
 
 def _never_called(*args):
-    raise AssertionError("called on a host the sections are not for")
+    raise AssertionError("called where the run must stop before it")
 
 
 @pytest.mark.smoke
-def test_the_check_passes_without_checking_on_another_host(monkeypatch):
+def test_the_check_reads_the_manifests_without_a_stale_section_on_another_host(monkeypatch,
+                                                                               scratch_dir):
+    """On another host the check reads the manifests in the copy without generated sections,
+    so it passes despite a stale section, which cargo rejects, and writes nothing."""
+    files, stale = _stale_workspace(monkeypatch, scratch_dir)
+    monkeypatch.setattr(generate, "host_is_linux_x86_64", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--check"])
+    generate.main()
+    assert files[1].read_text() == stale
+    _unchanged(files, files[1])
+
+
+@pytest.mark.smoke
+def test_the_check_passes_without_checking_on_another_host(monkeypatch, scratch_dir):
+    """On another host the check passes without generating the sections."""
+    _workspace(monkeypatch, scratch_dir)
     monkeypatch.setattr(generate, "host_is_linux_x86_64", lambda: False)
     monkeypatch.setattr(generate, "check_sections", _never_called)
     monkeypatch.setattr(sys, "argv", ["generate.py", "--check"])
@@ -485,7 +644,66 @@ def test_the_check_passes_without_checking_on_another_host(monkeypatch):
 
 
 @pytest.mark.smoke
-def test_generation_refuses_another_host(monkeypatch):
+@pytest.mark.parametrize("linux_x86_64", [True, False])
+@pytest.mark.parametrize("argv", [["generate.py"], ["generate.py", "--check"]])
+def test_a_manifest_that_turns_on_a_test_feature_fails_before_generating(
+    monkeypatch, scratch_dir, linux_x86_64, argv
+):
+    """On every host, writing or checking, `main()` runs the manifest check, which finds the
+    normal dependency that turns on a test feature, and fails before it generates anything,
+    writing nothing."""
+    files = _workspace(monkeypatch, scratch_dir)
+    declared = '[dependencies]\ntokio = { version = "1", features = ["test-util"] }\n'
+    files[1].write_text(declared)
+    os.utime(files[1], ns=(1_000_000_000, 1_000_000_000))
+    found = []
+    check = generate.manifest_test_features
+
+    def checking():
+        found.append(check())
+        return found[-1]
+
+    monkeypatch.setattr(generate, "manifest_test_features", checking)
+    monkeypatch.setattr(generate, "host_is_linux_x86_64", lambda: linux_x86_64)
+    monkeypatch.setattr(generate, "generate", _never_called)
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit):
+        generate.main()
+    assert len(found) == 1 and found[0]
+    assert files[1].read_text() == declared
+    assert files[1].stat().st_mtime_ns == 1_000_000_000
+    _unchanged(files, files[1])
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("argv", [["generate.py"], ["generate.py", "--check"]])
+def test_a_generated_section_that_turns_on_a_test_feature_fails_and_writes_nothing(
+    monkeypatch, scratch_dir, argv
+):
+    """The manifest check also reads the sections the generation wrote in the copy: a
+    generated normal dependency of the hack crate that turns on a test feature fails the run,
+    writing or checking, and the working tree keeps its text. The working tree already holds
+    that section, so neither run would otherwise fail."""
+    files = _workspace(monkeypatch, scratch_dir)
+    generated = (f"# original Cargo.toml\n\n{generate.BEGIN}\n[dependencies]\n"
+                 f'tokio = {{ version = "1", features = ["test-util"] }}\n{generate.END}\n')
+    files[3].write_text(generated)
+    os.utime(files[3], ns=(1_000_000_000, 1_000_000_000))
+    monkeypatch.setattr(generate, "host_is_linux_x86_64", lambda: True)
+    monkeypatch.setattr(generate, "generate",
+                        _generating({f"{generate.HACK}/Cargo.toml": generated}))
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit):
+        generate.main()
+    assert files[3].read_text() == generated
+    assert files[3].stat().st_mtime_ns == 1_000_000_000
+    _unchanged(files, files[3])
+
+
+@pytest.mark.smoke
+def test_generation_refuses_another_host(monkeypatch, scratch_dir):
+    """On another host the writing run fails without generating the sections."""
+    _workspace(monkeypatch, scratch_dir)
     monkeypatch.setattr(generate, "host_is_linux_x86_64", lambda: False)
     monkeypatch.setattr(generate, "write_sections", _never_called)
     monkeypatch.setattr(sys, "argv", ["generate.py"])

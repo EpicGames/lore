@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 """Tests of `scripts/build-both.py`, and of `--lore-client-binary` and `--lore-server-binary`, which
-name the binaries in the target directory the script builds into, wherever it is: `smoke` those it
-builds, `debug` those of a plain `cargo build` and `release` those of `cargo build --release`."""
+name the binaries in the target directory the script builds into, wherever it is: `debug` those it
+and a plain `cargo build` build, and `release` those of `cargo build --release`."""
 
 import functools
 import json
@@ -102,9 +102,6 @@ def test_the_binary_options_name_the_binaries_where_cargo_builds_them(
     target = _set_target_dir(monkeypatch, scratch_dir, setting)
     built_into = _build_both().target_dir()
     for name in ("lore", "loreserver"):
-        assert Path(conftest._binary_path("smoke", name)) == (
-            built_into / "smoke" / "debug" / f"{name}{EXE}"
-        )
         for profile_dir in ("debug", "release"):
             assert Path(conftest._binary_path(profile_dir, name)) == (
                 built_into / profile_dir / f"{name}{EXE}"
@@ -127,8 +124,8 @@ def test_without_cargo_the_binary_options_take_the_target_directory_from_the_env
     if variable is not None:
         target = scratch_dir("smoke-target")
         monkeypatch.setenv(variable, str(target))
-    assert Path(conftest._binary_path("smoke", "lore")) == (
-        target / "smoke" / "debug" / f"lore{EXE}"
+    assert (
+        Path(conftest._binary_path("debug", "lore")) == target / "debug" / f"lore{EXE}"
     )
 
 
@@ -152,7 +149,6 @@ def test_the_c_api_tests_load_the_library_beside_a_client_named_by_path(
 
     build = scratch_dir("elsewhere-build", create=True)
     client = build / f"lore{EXE}"
-    client.write_bytes(b"")
     monkeypatch.delenv("LORE_LIBRARY_PATH", raising=False)
     monkeypatch.delenv("LORE_EXECUTABLE_PATH", raising=False)
     if named_by == "option":
@@ -167,196 +163,6 @@ def test_the_c_api_tests_load_the_library_beside_a_client_named_by_path(
     named = build / "named-library"
     monkeypatch.setenv("LORE_LIBRARY_PATH", str(named))
     assert Path(conftest._library_path(options)) == named.resolve()
-
-
-@pytest.mark.smoke
-def test_the_job_limit_reads_a_count_as_cargo_reads_its_jobs(monkeypatch):
-    build_both = _build_both()
-    monkeypatch.setattr(build_both, "available_processors", lambda: 8)
-    monkeypatch.setattr(build_both, "configured_jobs", lambda: None)
-    assert build_both.job_limit("4") == 4
-    assert build_both.job_limit("-2") == 6
-    assert build_both.job_limit("-20") == 1
-    assert build_both.job_limit("default") == 8
-    monkeypatch.setenv("CARGO_BUILD_JOBS", "3")
-    assert build_both.job_limit(None) == 3
-    monkeypatch.delenv("CARGO_BUILD_JOBS")
-    assert build_both.job_limit(None) == 8
-    for invalid in ("0", "many", str(build_both.MAX_JOBS + 1)):
-        with pytest.raises(SystemExit):
-            build_both.job_limit(invalid)
-    assert build_both.job_limit(str(build_both.MAX_JOBS)) == build_both.MAX_JOBS
-    monkeypatch.setattr(
-        build_both, "available_processors", lambda: build_both.MAX_JOBS + 100
-    )
-    assert build_both.job_limit("default") == build_both.MAX_JOBS
-    assert build_both.job_limit("-2") == build_both.MAX_JOBS
-
-
-@pytest.mark.smoke
-def test_the_job_limit_reads_build_jobs_in_the_cargo_configuration(
-    monkeypatch, scratch_dir
-):
-    """Where neither `--jobs` nor `CARGO_BUILD_JOBS` sets the job limit, `build.jobs` does, as
-    for a cargo build: one job, with which the builds run one after the other, or a number of
-    processors to leave free, also from a file the configuration file includes. The configuration
-    file is UTF-8, as cargo reads it, whatever the locale's encoding, and one that is not TOML ends
-    the script."""
-    if _set_in_or_above_the_repository("jobs"):
-        pytest.skip(
-            "a cargo configuration file in or above the repository sets the job limit"
-        )
-    build_both = _build_both()
-    monkeypatch.setattr(build_both, "available_processors", lambda: 8)
-    monkeypatch.delenv("CARGO_BUILD_JOBS", raising=False)
-    cargo_home = scratch_dir("cargo-home", create=True)
-    monkeypatch.setenv("CARGO_HOME", str(cargo_home))
-    config = cargo_home / "config.toml"
-    config.write_text(
-        "# \u00e4\u00f6\u00fc \u0159\n[build]\njobs = 1\n", encoding="utf-8"
-    )
-    assert build_both.job_limit(None) == 1
-    config.write_text("[build]\njobs = -2\n")
-    assert build_both.job_limit(None) == 6
-    (cargo_home / "jobs.toml").write_text("[build]\njobs = 2\n")
-    config.write_text('include = ["jobs.toml"]\n')
-    assert build_both.job_limit(None) == 2
-    config.write_text("[build\njobs = 1\n")
-    with pytest.raises(SystemExit):
-        build_both.job_limit(None)
-    monkeypatch.setenv("CARGO_BUILD_JOBS", "3")
-    assert build_both.job_limit(None) == 3
-    assert build_both.job_limit("4") == 4
-
-
-@pytest.mark.smoke
-def test_the_job_limit_reads_build_jobs_in_a_cargo_home_relative_to_the_repository(
-    monkeypatch, scratch_dir
-):
-    """Cargo runs in the repository's root, so a relative `CARGO_HOME` is a path from there,
-    wherever the script was started."""
-    if _set_in_or_above_the_repository("jobs"):
-        pytest.skip(
-            "a cargo configuration file in or above the repository sets the job limit"
-        )
-    cargo_home = scratch_dir("cargo-home", create=True)
-    if cargo_home.drive.lower() != conftest.REPOSITORY_ROOT.drive.lower():
-        pytest.skip(
-            "no relative path leads from the repository to a scratch directory on another "
-            "drive"
-        )
-    build_both = _build_both()
-    monkeypatch.setattr(build_both, "available_processors", lambda: 8)
-    monkeypatch.delenv("CARGO_BUILD_JOBS", raising=False)
-    (cargo_home / "config.toml").write_text("[build]\njobs = 1\n")
-    relative = os.path.relpath(cargo_home, conftest.REPOSITORY_ROOT)
-    monkeypatch.setenv("CARGO_HOME", relative)
-    monkeypatch.chdir(scratch_dir("elsewhere", create=True))
-    assert build_both.job_limit(None) == 1
-
-
-@pytest.mark.smoke
-def test_the_processors_available_follow_the_cpu_quotas_of_the_cgroup_and_those_above_it(
-    monkeypatch, scratch_dir
-):
-    """The process's cgroup (version 2) is nested below the mount, as a systemd scope is, and the
-    cgroup above it may or may not set a quota of its own."""
-    build_both = _build_both()
-    root = scratch_dir("cgroup", create=True)
-    parent = root / "user.slice"
-    group = parent / "build.scope"
-    group.mkdir(parents=True)
-    proc_cgroup = scratch_dir("proc-self-cgroup")
-    proc_cgroup.write_text("0::/user.slice/build.scope\n")
-    monkeypatch.setattr(build_both, "CGROUP_ROOT", root)
-    monkeypatch.setattr(build_both, "PROC_CGROUP", proc_cgroup)
-    monkeypatch.setattr(os, "process_cpu_count", lambda: 32)
-    (parent / "cpu.max").write_text("max 100000\n")
-    (group / "cpu.max").write_text("200000 100000\n")
-    assert build_both.cpu_quota() == 2
-    assert build_both.available_processors() == 2
-    (parent / "cpu.max").write_text("100000 100000\n")
-    assert build_both.cpu_quota() == 1
-    (parent / "cpu.max").write_text("max 100000\n")
-    (group / "cpu.max").write_text("max 100000\n")
-    assert build_both.cpu_quota() is None
-    assert build_both.available_processors() == 32
-    (root / "cpu.max").write_text("400000 100000\n")
-    proc_cgroup.write_text("0::/\n")
-    assert build_both.cpu_quota() == 4
-
-
-@pytest.mark.smoke
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="the job server is a pipe on Linux and macOS"
-)
-def test_the_job_server_holds_the_tokens_it_is_given_and_one_more_when_a_build_ends():
-    build_both = _build_both()
-    server = build_both.JobServer(5)
-    read_end, write_end = server.fds
-    os.set_blocking(read_end, False)
-    try:
-        assert _held(read_end) == b"+" * 5
-        server.add_token()
-        assert _held(read_end) == b"+"
-    finally:
-        os.close(read_end)
-        os.close(write_end)
-    # At the largest job limit, every token fits in the pipe before any is read.
-    server = build_both.JobServer(build_both.MAX_JOBS - 2)
-    server.add_token()
-    read_end, write_end = server.fds
-    os.set_blocking(read_end, False)
-    try:
-        assert _held(read_end) == b"+" * (build_both.MAX_JOBS - 1)
-    finally:
-        os.close(read_end)
-        os.close(write_end)
-
-
-def _held(reader: int) -> bytes:
-    """What the pipe holds, read through `reader`, a read end that doesn't wait."""
-    held = b""
-    try:
-        while chunk := os.read(reader, 65536):
-            held += chunk
-    except BlockingIOError:
-        pass
-    return held
-
-
-@pytest.mark.smoke
-@pytest.mark.skipif(
-    sys.platform != "win32", reason="the job server is a named semaphore on Windows"
-)
-def test_the_job_server_semaphore_holds_the_tokens_it_is_given_and_one_more_when_a_build_ends():
-    import ctypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenSemaphoreW.restype = ctypes.c_void_p
-    kernel32.OpenSemaphoreW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
-    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
-    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    synchronize, wait_object_0 = 0x00100000, 0x00000000
-    server = _build_both().JobServer(5)
-    handle = kernel32.OpenSemaphoreW(synchronize, False, server.auth)
-    try:
-        assert handle
-
-        def taken() -> int:
-            count = 0
-            while kernel32.WaitForSingleObject(handle, 0) == wait_object_0:
-                count += 1
-            return count
-
-        assert taken() == 5
-        server.add_token()
-        assert taken() == 1
-    finally:
-        if handle:
-            kernel32.CloseHandle(handle)
-        kernel32.CloseHandle(server._sem)
 
 
 class _Ended:
@@ -402,10 +208,9 @@ NO_SIGINT_TO_A_GROUP_ON_WINDOWS = (
 )
 # The steps after each one, which must not start once a signal has stopped the script.
 LATER_STEPS = {
-    "metadata": ["smoke-build", "test-build", "unit-suite", "smoke-suite"],
-    "smoke-build": ["unit-suite", "smoke-suite"],
-    "test-build": ["unit-suite", "smoke-suite"],
-    "output-held": ["unit-suite", "smoke-suite"],
+    "metadata": ["test-build", "binary-build", "unit-suite", "smoke-suite"],
+    "test-build": ["binary-build", "unit-suite", "smoke-suite"],
+    "binary-build": ["unit-suite", "smoke-suite"],
     "unit-suite": ["smoke-suite"],
 }
 
@@ -456,15 +261,14 @@ def _start_build_both(
     blocks: str,
     on_signal: str,
     grace: float,
-    jobs: str,
-    output_wait: float = LONGER_THAN_THE_TEST,
     sigint: str = "default",
     fails: str = "",
     interrupted_start: str = "",
     interrupted_alone: str = "",
+    options: tuple[str, ...] = (),
     output=subprocess.DEVNULL,
 ) -> subprocess.Popen:
-    """Starts `build-both.py --jobs <jobs> --unit --smoke` against the stand-ins of
+    """Starts `build-both.py <options> --unit --smoke` against the stand-ins of
     `build_both_stand_in.py`, in a process group of its own, as a terminal runs a command."""
     if sys.platform == "win32":
         group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -472,8 +276,8 @@ def _start_build_both(
         group = {"start_new_session": True}
     return subprocess.Popen(
         [sys.executable, str(STAND_IN), str(directory), blocks, on_signal, str(grace)]
-        + [str(output_wait), sigint, fails, interrupted_start, interrupted_alone]
-        + ["--jobs", jobs, "--unit", "--smoke"],
+        + [sigint, fails, interrupted_start, interrupted_alone]
+        + [*options, "--unit", "--smoke"],
         stdout=output,
         stderr=subprocess.STDOUT,
         **group,
@@ -517,7 +321,6 @@ def _stop_build_both(
     blocks: str,
     on_signal: str,
     grace: float,
-    jobs: str,
     output_read: bool = True,
 ) -> None:
     """Runs the script, sends it Ctrl+C (`interrupt`) or SIGTERM once each step `blocks` names, a
@@ -531,14 +334,11 @@ def _stop_build_both(
         blocks=blocks,
         on_signal=on_signal,
         grace=grace,
-        jobs=jobs,
         output=subprocess.DEVNULL if output_read else subprocess.PIPE,
     )
     steps = blocks.split(",")
     blocked = [directory / f"{step}-started" for step in steps]
     later = LATER_STEPS[steps[-1]]
-    if blocks == "smoke-build" and jobs == "1":
-        later = ["test-build", *later]
     try:
         for started in blocked:
             _wait_for_step(script, started)
@@ -556,31 +356,23 @@ def _stop_build_both(
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("jobs", ["1", "4"])
-@pytest.mark.parametrize("blocks", ["metadata", "smoke-build", "unit-suite"])
-def test_ctrl_c_stops_the_script_before_the_next_step(scratch_dir, blocks, jobs):
-    """The interrupt reaches each running step, from the terminal on Linux and macOS and from the
-    script on Windows; the script waits for the steps to end, starts nothing more and exits. Where
-    the interrupt comes during the builds and they run at once, it comes while both run."""
-    if blocks == "smoke-build" and jobs != "1":
-        blocks = "smoke-build,test-build"
+@pytest.mark.parametrize("blocks", list(LATER_STEPS))
+def test_ctrl_c_stops_the_script_before_the_next_step(scratch_dir, blocks):
+    """The interrupt reaches the running step, from the terminal on Linux and macOS and from the
+    script on Windows; the script waits for the step to end, starts nothing more and exits."""
     _stop_build_both(
         scratch_dir,
         interrupt=True,
         blocks=blocks,
         on_signal="ends",
         grace=LONGER_THAN_THE_TEST,
-        jobs=jobs,
     )
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize(
-    "step, jobs",
-    [("metadata", "1"), ("smoke-build", "1"), ("test-build", "4"), ("unit-suite", "4")],
-)
+@pytest.mark.parametrize("step", list(LATER_STEPS))
 def test_ctrl_c_that_comes_as_the_script_starts_a_step_ends_that_step(
-    scratch_dir, step, jobs
+    scratch_dir, step
 ):
     """The interrupt comes after the script has looked for one and before the step's process
     exists, so it can't reach the step. The script kills the step at once, starts nothing more and
@@ -591,12 +383,9 @@ def test_ctrl_c_that_comes_as_the_script_starts_a_step_ends_that_step(
         blocks=step,
         on_signal="ends",
         grace=LONGER_THAN_THE_TEST,
-        jobs=jobs,
         interrupted_start=step,
     )
     later = LATER_STEPS[step]
-    if step == "smoke-build":
-        later = ["test-build", *later]
     try:
         _wait_for_step(script, directory / f"{step}-starting")
         _send(script, interrupt=True)
@@ -612,12 +401,9 @@ def test_ctrl_c_that_comes_as_the_script_starts_a_step_ends_that_step(
 
 @pytest.mark.smoke
 @pytest.mark.skipif(sys.platform == "win32", reason=NO_SIGTERM_ON_WINDOWS)
-@pytest.mark.parametrize(
-    "step, jobs",
-    [("metadata", "1"), ("smoke-build", "1"), ("test-build", "4"), ("unit-suite", "4")],
-)
+@pytest.mark.parametrize("step", list(LATER_STEPS))
 def test_sigterm_that_comes_as_the_script_starts_a_step_reaches_that_step(
-    scratch_dir, step, jobs
+    scratch_dir, step
 ):
     """SIGTERM reaches the script alone, after it has looked for a stop and before the step's
     process exists. The script sends it on to the step it started, which runs its cleanup before it
@@ -628,12 +414,9 @@ def test_sigterm_that_comes_as_the_script_starts_a_step_reaches_that_step(
         blocks=step,
         on_signal="cleans-up",
         grace=LONGER_THAN_THE_TEST,
-        jobs=jobs,
         interrupted_start=step,
     )
     later = LATER_STEPS[step]
-    if step == "smoke-build":
-        later = ["test-build", *later]
     try:
         _wait_for_step(script, directory / f"{step}-starting")
         _send(script, interrupt=False)
@@ -651,15 +434,10 @@ def test_sigterm_that_comes_as_the_script_starts_a_step_reaches_that_step(
     reason="on Linux and macOS the terminal's SIGINT reaches every process of the group, and "
     "the script passes none on",
 )
-@pytest.mark.parametrize(
-    "blocks, jobs",
-    [("metadata", "1"), ("smoke-build,test-build", "4"), ("unit-suite", "4")],
-)
-def test_ctrl_c_that_reaches_the_script_alone_stops_the_steps(
-    scratch_dir, blocks, jobs
-):
+@pytest.mark.parametrize("blocks", list(LATER_STEPS))
+def test_ctrl_c_that_reaches_the_script_alone_stops_the_step(scratch_dir, blocks):
     """The interrupt reaches the script alone, as a Ctrl+C that the console delivered to no step.
-    The script passes it on to each step as Ctrl+Break, waits for the steps to end, starts nothing
+    The script passes it on to the step as Ctrl+Break, waits for the step to end, starts nothing
     more and exits."""
     directory = scratch_dir("build-both-stand-in", create=True)
     script = _start_build_both(
@@ -667,7 +445,6 @@ def test_ctrl_c_that_reaches_the_script_alone_stops_the_steps(
         blocks=blocks,
         on_signal="ends",
         grace=LONGER_THAN_THE_TEST,
-        jobs=jobs,
         interrupted_alone=blocks,
     )
     steps = blocks.split(",")
@@ -686,9 +463,8 @@ def test_ctrl_c_that_reaches_the_script_alone_stops_the_steps(
 
 @pytest.mark.smoke
 @pytest.mark.skipif(sys.platform == "win32", reason=NO_SIGTERM_ON_WINDOWS)
-@pytest.mark.parametrize("jobs", ["1", "4"])
-@pytest.mark.parametrize("blocks", ["metadata", "smoke-build", "unit-suite"])
-def test_a_terminated_script_terminates_the_step_and_exits(scratch_dir, blocks, jobs):
+@pytest.mark.parametrize("blocks", list(LATER_STEPS))
+def test_a_terminated_script_terminates_the_step_and_exits(scratch_dir, blocks):
     """SIGTERM reaches the script alone, which terminates the step, starts nothing more and
     exits."""
     _stop_build_both(
@@ -697,7 +473,6 @@ def test_a_terminated_script_terminates_the_step_and_exits(scratch_dir, blocks, 
         blocks=blocks,
         on_signal="ends",
         grace=LONGER_THAN_THE_TEST,
-        jobs=jobs,
     )
 
 
@@ -727,7 +502,6 @@ def test_the_script_kills_a_step_that_outlasts_its_wait_and_exits(
         blocks="unit-suite",
         on_signal="ignores",
         grace=SHORT,
-        jobs="4",
         output_read=output_read,
     )
 
@@ -772,7 +546,7 @@ def _leave_room(reader: int, filler: int, room: int) -> None:
 
 @pytest.mark.smoke
 @pytest.mark.skipif(sys.platform == "win32", reason=NO_SIGTERM_ON_WINDOWS)
-@pytest.mark.parametrize("blocks", ["smoke-build", "unit-suite"])
+@pytest.mark.parametrize("blocks", ["test-build", "unit-suite"])
 def test_a_terminated_script_exits_while_its_output_is_full_and_unread(
     scratch_dir, blocks
 ):
@@ -787,7 +561,6 @@ def test_a_terminated_script_exits_while_its_output_is_full_and_unread(
             blocks=blocks,
             on_signal="ends",
             grace=LONGER_THAN_THE_TEST,
-            jobs="4",
             output=writer,
         )
         blocked = directory / f"{blocks}-started"
@@ -813,34 +586,32 @@ def test_a_terminated_script_exits_while_a_build_s_line_waits_for_its_output(
     scratch_dir,
 ):
     """The script's output is a pipe whose reader stays open and reads nothing, with room for the
-    line that names the smoke build, but not for the one that names the unit tests' build, which
-    the script writes once the smoke build has started. The unit tests' build doesn't start."""
+    line that names the unit tests' build, but not for the one that names the binaries' build,
+    which the script writes once the unit tests' build has ended. The binaries' build doesn't
+    start."""
     build_both = _build_both()
     directory = scratch_dir("build-both-stand-in", create=True)
-    stand_in = [sys.executable, str(STAND_IN), "cargo", str(directory)]
-    cargo = stand_in + ["smoke-build", "ends", ""]
-    smoke_dir = (directory / "target" / "smoke").resolve()
-    smoke_build = cargo + build_both.SMOKE_BUILD + ["--target-dir", str(smoke_dir)]
-    smoke_line = f"[smoke] {' '.join(smoke_build)}\n".encode()
+    cargo = [sys.executable, str(STAND_IN), "cargo", str(directory), "", "ends", ""]
     test_line = f"[tests] {' '.join(cargo + build_both.TEST_BUILD)}\n".encode()
+    binary_line = f"[binaries] {' '.join(cargo + build_both.BINARY_BUILD)}\n".encode()
     reader, writer, filler = _unread_pipe(directory)
     script = None
     try:
-        _leave_room(reader, filler, len(smoke_line) + len(test_line) // 2)
+        _leave_room(reader, filler, len(test_line) + len(binary_line) // 2)
         script = _start_build_both(
             directory,
-            blocks="smoke-build",
+            blocks="",
             on_signal="ends",
             grace=LONGER_THAN_THE_TEST,
-            jobs="4",
             output=writer,
         )
-        blocked = directory / "smoke-build-started"
-        _wait_for_step(script, blocked)
+        _wait_for_log(script, directory, "test-build ended")
+        # Once the unit tests' build has ended, the script is held on the binaries' line.
+        test_build = int((directory / "test-build-started").read_text())
+        assert _ends_within(test_build, STEP_ENDS_WITHIN_SECONDS)
         _send(script, interrupt=False)
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 128 + signal.SIGTERM
-        assert _ends_within(int(blocked.read_text()), STEP_ENDS_WITHIN_SECONDS)
-        assert not (directory / "test-build-started").exists()
+        assert not (directory / "binary-build-started").exists()
     finally:
         if script is not None:
             _end(script)
@@ -848,83 +619,21 @@ def test_a_terminated_script_exits_while_a_build_s_line_waits_for_its_output(
             os.close(fd)
 
 
-@pytest.mark.smoke
-@pytest.mark.skipif(sys.platform == "win32", reason=NO_SIGTERM_ON_WINDOWS)
-def test_a_terminated_script_exits_while_a_process_a_build_started_holds_its_output(
-    scratch_dir,
-):
-    """The script stops waiting for the builds' output, which a process the smoke build started
-    holds open after the build has ended. The process is not one the script started, so it stays,
-    and the test ends it."""
-    directory = scratch_dir("build-both-stand-in", create=True)
-    script = _start_build_both(
-        directory,
-        blocks="output-held",
-        on_signal="ends",
-        grace=LONGER_THAN_THE_TEST,
-        jobs="4",
-    )
-    holding = directory / "output-held-started"
+def _steps(directory: Path) -> list[str]:
+    """The lines the stand-in's steps appended to `<directory>/steps`, in order."""
     try:
-        _wait_for_step(script, holding)
-        _send(script, interrupt=False)
-        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 128 + signal.SIGTERM
-        for step in LATER_STEPS["output-held"]:
-            assert not (directory / f"{step}-started").exists()
-    finally:
-        _end(script)
-        _end_holder(holding)
+        return (directory / "steps").read_text().splitlines()
+    except FileNotFoundError:
+        return []
 
 
-def _end_holder(holding: Path) -> None:
-    """Ends the process that holds a build's output, once it has written its process ID to
-    `holding`, which it does a second after the build has ended."""
+def _wait_for_log(script: subprocess.Popen, directory: Path, line: str) -> None:
+    """Waits until a step of the stand-in has appended `line` to `<directory>/steps`."""
     deadline = time.monotonic() + STARTS_WITHIN_SECONDS
-    while not holding.exists() and time.monotonic() < deadline:
+    while line not in _steps(directory):
+        assert script.poll() is None, f"the script ended before {line!r}"
+        assert time.monotonic() < deadline, f"no {line!r}"
         time.sleep(0.05)
-    if holding.exists():
-        try:
-            os.kill(int(holding.read_text()), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-
-@pytest.mark.smoke
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="the stand-in's process that holds the output waits for the build to end by its "
-    "parent's process ID, which Windows keeps after the parent has ended",
-)
-def test_the_script_goes_on_after_its_wait_for_output_a_process_a_build_started_holds(
-    scratch_dir,
-):
-    """A process the smoke build started holds the build's output open after the build has
-    ended. The script waits for that output no longer than `OUTPUT_WAIT_SECONDS`, then goes on to
-    the unit and smoke suites, and each build's own last line comes before the line that gives
-    the build's exit status."""
-    directory = scratch_dir("build-both-stand-in", create=True)
-    script = _start_build_both(
-        directory,
-        blocks="output-held",
-        on_signal="ends",
-        grace=LONGER_THAN_THE_TEST,
-        output_wait=SHORT,
-        jobs="4",
-        output=subprocess.PIPE,
-    )
-    try:
-        output, _ = script.communicate(timeout=EXITS_WITHIN_SECONDS)
-        assert script.returncode == 0
-        assert (directory / "smoke-suite-started").exists()
-        lines = output.decode().splitlines()
-        for name, build in (("smoke", "smoke-build"), ("tests", "test-build")):
-            exit_line = next(
-                i for i, line in enumerate(lines) if line.startswith(f"[{name}] exit ")
-            )
-            assert lines.index(f"[{name}] {build} ends") < exit_line
-    finally:
-        _end(script)
-        _end_holder(directory / "output-held-started")
 
 
 @pytest.mark.smoke
@@ -938,7 +647,6 @@ def test_a_script_started_with_sigint_ignored_goes_on_after_ctrl_c(scratch_dir):
         blocks="unit-suite",
         on_signal="ends",
         grace=LONGER_THAN_THE_TEST,
-        jobs="4",
         sigint="ignored",
     )
     try:
@@ -951,33 +659,88 @@ def test_a_script_started_with_sigint_ignored_goes_on_after_ctrl_c(scratch_dir):
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("jobs", ["1", "4"])
 @pytest.mark.parametrize(
     "fails, exit_status",
     [
         ("", 0),
-        ("smoke-build=3,test-build=5", 3),
-        ("test-build=5", 5),
+        ("test-build=5,binary-build=3", 5),
+        ("binary-build=3", 3),
         ("unit-suite=4,smoke-suite=6", 4),
         ("smoke-suite=6", 6),
     ],
 )
 def test_the_script_exits_with_the_status_of_the_first_step_that_failed(
-    scratch_dir, fails, exit_status, jobs
+    scratch_dir, fails, exit_status
 ):
-    """The steps in order: the smoke build, the unit tests' build, the unit suite and the smoke
-    suite."""
+    """The steps in order: the unit tests' build, the binaries' build, the unit suite and the
+    smoke suite."""
     directory = scratch_dir("build-both-stand-in", create=True)
     script = _start_build_both(
-        directory,
-        blocks="none",
-        on_signal="ends",
-        grace=SHORT,
-        jobs=jobs,
-        fails=fails,
+        directory, blocks="", on_signal="ends", grace=SHORT, fails=fails
     )
     try:
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == exit_status
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+def test_the_binaries_build_after_the_unit_tests_in_the_same_target_directory_and_environment(
+    scratch_dir,
+):
+    """The binaries' build starts once the unit tests' build has ended, then the unit suite and the
+    smoke suite run. Neither build names a target directory of its own, and both get the same
+    compiler wrapper and target directory variables, so cargo shares the unit tests' build with
+    the binaries' build."""
+    build_both = _build_both()
+    directory = scratch_dir("build-both-stand-in", create=True)
+    script = _start_build_both(directory, blocks="", on_signal="ends", grace=SHORT)
+    try:
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 0
+        assert _steps(directory) == [
+            f"{step} {event}"
+            for step in (
+                "metadata",
+                "test-build",
+                "binary-build",
+                "unit-suite",
+                "smoke-suite",
+            )
+            for event in ("started", "ended")
+        ]
+        builds = ("test-build", "binary-build")
+        arguments = [
+            json.loads((directory / f"{build}-arguments").read_text())
+            for build in builds
+        ]
+        assert arguments == [build_both.TEST_BUILD, build_both.BINARY_BUILD]
+        test_environment, binary_environment = (
+            json.loads((directory / f"{build}-environment").read_text())
+            for build in builds
+        )
+        assert "RUSTC_WRAPPER" in test_environment
+        assert binary_environment == test_environment
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("option", ["--jobs", "-j"])
+def test_the_job_option_reaches_both_builds(scratch_dir, option):
+    directory = scratch_dir("build-both-stand-in", create=True)
+    script = _start_build_both(
+        directory,
+        blocks="",
+        on_signal="ends",
+        grace=SHORT,
+        options=(option, "3"),
+    )
+    try:
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 0
+        for build in ("test-build", "binary-build"):
+            arguments = json.loads((directory / f"{build}-arguments").read_text())
+            assert arguments[-2:] == ["-j", "3"]
+            assert arguments.count("-j") == 1
     finally:
         _end(script)
 
@@ -997,25 +760,23 @@ def _group_ended(group: int) -> bool:
     reason="the test looks for the processes left in the script's process group with "
     "os.killpg, which Windows lacks",
 )
-@pytest.mark.parametrize("on_signal", ["ends", "ignores"])
-def test_a_build_the_script_cannot_start_ends_the_build_it_started(
-    scratch_dir, on_signal
-):
-    """Where the script cannot start the unit tests' build, as when the system can start no more
-    processes, and no more threads for its messages, it ends the smoke build it started, by a
-    kill where the build ignores SIGTERM, before it fails with that error."""
+def test_a_build_the_script_cannot_start_ends_the_script(scratch_dir):
+    """Where the script cannot start the binaries' build, as when the system can start no more
+    processes, and no more threads for its messages, it fails with that error, leaves no process
+    behind and starts no later step."""
     directory = scratch_dir("build-both-stand-in", create=True)
     script = _start_build_both(
         directory,
-        blocks="smoke-build",
-        on_signal=on_signal,
+        blocks="",
+        on_signal="ends",
         grace=SHORT,
-        jobs="4",
-        fails="test-build=unstartable",
+        fails="binary-build=unstartable",
     )
     try:
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 1
         assert _group_ended(script.pid)
+        for step in LATER_STEPS["test-build"]:
+            assert not (directory / f"{step}-started").exists()
     finally:
         _end(script)
         if not _group_ended(script.pid):
@@ -1027,73 +788,168 @@ def test_the_smoke_suite_runs_without_the_variables_that_name_other_binaries(
     scratch_dir, monkeypatch
 ):
     """`LORE_EXECUTABLE_PATH` and `LORE_SERVER_EXECUTABLE_PATH` name the binaries the smoke suite
-    runs ahead of the options that name the smoke binaries."""
-    for name in _build_both().BINARY_VARIABLES:
+    runs ahead of its binary options, which name those the binaries' build wrote, and
+    `LORE_LIBRARY_PATH` the `liblore` its tests use ahead of the one beside the client."""
+    for name in build_both_stand_in.SMOKE_VARIABLES:
         monkeypatch.setenv(name, "elsewhere")
     directory = scratch_dir("build-both-stand-in", create=True)
-    script = _start_build_both(
-        directory, blocks="none", on_signal="ends", grace=SHORT, jobs="4"
-    )
+    script = _start_build_both(directory, blocks="", on_signal="ends", grace=SHORT)
     try:
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 0
-        assert json.loads((directory / "smoke-suite-environment").read_text()) == {}
+        assert json.loads((directory / "smoke-suite-environment").read_text()) == {
+            build_both_stand_in.EXPECTS_TEST_UTIL: "1"
+        }
     finally:
         _end(script)
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("jobs", ["1", "4"])
-def test_the_builds_run_without_a_job_server_the_script_inherits(
-    scratch_dir, monkeypatch, jobs
+@pytest.mark.parametrize(
+    "left",
+    [build_both_stand_in.BUILT_WITHOUT_TEST_UTIL, b""],
+    ids=["built-without", "empty"],
+)
+def test_an_artifact_a_build_without_test_util_left_is_built_again_before_the_smoke_suite(
+    scratch_dir, left
 ):
-    """Cargo joins a job server that `CARGO_MAKEFLAGS`, `MAKEFLAGS` or `MFLAGS` names, as `make`
-    hands one on, in place of keeping to its own job limit: with one job the builds get none of
-    them, and at once only the script's own `CARGO_MAKEFLAGS`."""
-    inherited = "-j8 --jobserver-auth=fifo:elsewhere"
-    for name in _build_both().JOBSERVER_VARIABLES:
-        monkeypatch.setenv(name, inherited)
+    """A `liblore` that a build without `test-util` left in `deps`, or an empty one a link cut
+    short left, which a binaries' build that takes it as fresh would keep, is removed before that
+    build, which writes it again, and the smoke suite runs on the one built with `test-util`. One
+    built with `test-util` stays."""
+    build_both = _build_both()
     directory = scratch_dir("build-both-stand-in", create=True)
-    script = _start_build_both(
-        directory, blocks="none", on_signal="ends", grace=SHORT, jobs=jobs
+    deps = directory / "target" / "debug" / "deps"
+    deps.mkdir(parents=True)
+    (deps / build_both.LIBRARY).write_bytes(left)
+    kept = deps / f"loreserver{build_both.EXE}"
+    built_with = (
+        build_both_stand_in.STAMP_MARKER
+        + b"\0"
+        + build_both_stand_in.TEST_UTIL_BUILD_MARK
+        + b"kept"
     )
+    kept.write_bytes(built_with)
+    script = _start_build_both(directory, blocks="", on_signal="ends", grace=SHORT)
     try:
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 0
-        for build in ("smoke-build", "test-build"):
-            given = json.loads((directory / f"{build}-environment").read_text())
-            assert set(given) == (set() if jobs == "1" else {"CARGO_MAKEFLAGS"})
-            assert inherited not in given.values()
+        assert "smoke-suite started" in _steps(directory)
+        assert build_both.ARTIFACT_VARIANT.built_with_test_util(
+            directory / "target" / "debug" / build_both.LIBRARY
+        )
+        assert kept.read_bytes() == built_with
     finally:
         _end(script)
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("jobs", ["1", "4"])
+def test_an_artifact_built_without_test_util_fails_the_script_before_the_suites(
+    scratch_dir,
+):
+    """A binary the binaries' build writes without `test-util` ends the script with exit status 1,
+    before the unit and smoke suites."""
+    build_both = _build_both()
+    directory = scratch_dir("build-both-stand-in", create=True)
+    (directory / build_both_stand_in.WITHOUT_TEST_UTIL).write_text(f"lore{build_both.EXE}\n")
+    script = _start_build_both(directory, blocks="", on_signal="ends", grace=SHORT)
+    try:
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 1
+        assert "unit-suite started" not in _steps(directory)
+        assert "smoke-suite started" not in _steps(directory)
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("replaced", ["", "lore", "loreserver", "library"])
+def test_an_artifact_replaced_after_the_script_s_check_fails_the_smoke_session(
+    scratch_dir, replaced
+):
+    """An artifact that a build without `test-util` writes again after the script checked the
+    binaries' build, before the smoke suite starts, ends the smoke session, which runs no test, and
+    the script exits with its status. With nothing replaced, the session collects its tests."""
+    build_both = _build_both()
+    names = {
+        "lore": f"lore{EXE}",
+        "loreserver": f"loreserver{EXE}",
+        "library": build_both.LIBRARY,
+    }
+    directory = scratch_dir("build-both-stand-in", create=True)
+    (directory / build_both_stand_in.REPLACED_BEFORE_THE_SUITE).write_text(
+        names.get(replaced, "")
+    )
+    script = _start_build_both(directory, blocks="", on_signal="ends", grace=SHORT)
+    try:
+        expected = pytest.ExitCode.USAGE_ERROR if replaced else pytest.ExitCode.OK
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == expected
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "selected, state",
+    [("", "")]
+    + [
+        (name, state)
+        for name in ("lore", "loreserver", "library")
+        for state in ("unmarked", "absent")
+    ],
+)
+@pytest.mark.parametrize("named_by", ["options", "variables"])
+def test_a_session_expecting_test_util_fails_on_an_artifact_absent_or_built_without_it(
+    scratch_dir, selected, state, named_by
+):
+    """Where the run expects `test-util`, as `build-both.py` runs the smoke suite, a binary option
+    or variable that names a binary or `liblore` built without it, or a file that doesn't exist,
+    ends the session as a usage error before it runs a test. With every artifact built with it, the
+    session collects its tests."""
+    directory = scratch_dir("elsewhere-build", create=True)
+    paths = {
+        "lore": directory / f"lore{EXE}",
+        "loreserver": directory / f"loreserver{EXE}",
+        "library": directory / _build_both().LIBRARY,
+    }
+    for name, path in paths.items():
+        if name != selected:
+            path.write_bytes(build_both_stand_in.BUILT_WITH_TEST_UTIL)
+        elif state == "unmarked":
+            path.write_bytes(build_both_stand_in.BUILT_WITHOUT_TEST_UTIL)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in build_both_stand_in.SMOKE_VARIABLES
+    }
+    env[build_both_stand_in.EXPECTS_TEST_UTIL] = "1"
+    options = []
+    if named_by == "options":
+        options = [
+            f"--lore-client-binary={paths['lore']}",
+            f"--lore-server-binary={paths['loreserver']}",
+        ]
+    else:
+        env["LORE_EXECUTABLE_PATH"] = str(paths["lore"])
+        env["LORE_SERVER_EXECUTABLE_PATH"] = str(paths["loreserver"])
+        env["LORE_LIBRARY_PATH"] = str(paths["library"])
+    code = build_both_stand_in.run_session(options, env, directory / "basetemp")
+    assert code == (pytest.ExitCode.USAGE_ERROR if selected else pytest.ExitCode.OK)
+
+
+@pytest.mark.smoke
 def test_the_builds_and_the_unit_suite_compile_through_the_compiler_wrapper(
-    scratch_dir, jobs
+    scratch_dir,
 ):
-    """Both builds and the unit suite name the wrapper as both compiler wrappers, with the
-    repository's root: compiled into the smoke build's own target directory for the smoke build,
-    where `cargo.py` with that `--target-dir` compiles it, so either command reuses the other's
-    build, and into the target directory for the unit tests' build and the unit suite."""
+    """Both builds and the unit suite name the wrapper, compiled into the target directory, as
+    both compiler wrappers, with the repository's root."""
     directory = scratch_dir("build-both-stand-in", create=True)
-    script = _start_build_both(
-        directory, blocks="none", on_signal="ends", grace=SHORT, jobs=jobs
-    )
+    script = _start_build_both(directory, blocks="", on_signal="ends", grace=SHORT)
     try:
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 0
-        for step in ("smoke-build", "test-build", "unit-suite"):
-            given = json.loads(
-                (directory / f"{step}-crate-flags-environment").read_text()
-            )
+        for step in ("test-build", "binary-build", "unit-suite"):
+            given = json.loads((directory / f"{step}-environment").read_text())
             wrapper = Path(given["RUSTC_WRAPPER"])
             assert given["RUSTC_WORKSPACE_WRAPPER"] == str(wrapper)
             assert wrapper.is_file()
-            wrappers = (
-                directory / "target" / "smoke"
-                if step == "smoke-build"
-                else directory / "target"
-            ) / "lore-crate-flags"
-            assert wrapper.is_relative_to(wrappers)
+            assert wrapper.is_relative_to(directory / "target" / "lore-crate-flags")
             assert given["LORE_CRATE_FLAGS_ROOT"] == str(conftest.REPOSITORY_ROOT)
     finally:
         _end(script)
@@ -1109,13 +965,11 @@ def test_a_wrapper_that_fails_to_compile_ends_the_script_before_the_builds(
 ):
     monkeypatch.setenv("RUSTC", "/bin/false")
     directory = scratch_dir("build-both-stand-in", create=True)
-    script = _start_build_both(
-        directory, blocks="none", on_signal="ends", grace=SHORT, jobs="4"
-    )
+    script = _start_build_both(directory, blocks="", on_signal="ends", grace=SHORT)
     try:
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 1
-        assert not (directory / "smoke-build-started").exists()
         assert not (directory / "test-build-started").exists()
+        assert not (directory / "binary-build-started").exists()
     finally:
         _end(script)
 
@@ -1150,19 +1004,15 @@ def test_sigterm_while_the_wrapper_compiles_ends_the_compiler_before_the_builds(
     compiler.chmod(0o755)
     monkeypatch.setenv("RUSTC", str(compiler))
     script = _start_build_both(
-        directory,
-        blocks="none",
-        on_signal="ends",
-        grace=LONGER_THAN_THE_TEST,
-        jobs="4",
+        directory, blocks="", on_signal="ends", grace=LONGER_THAN_THE_TEST
     )
     try:
         _wait_for_step(script, started)
         _send(script, interrupt=False)
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 128 + signal.SIGTERM
         assert not _running(int(started.read_text()))
-        assert not (directory / "smoke-build-started").exists()
         assert not (directory / "test-build-started").exists()
+        assert not (directory / "binary-build-started").exists()
     finally:
         _end(script)
 
@@ -1177,7 +1027,7 @@ def test_sigterm_while_the_wrapper_compiles_ends_the_compiler_before_the_builds(
         (["scripts/test/test_build_both.py"], False),
         (
             [
-                "scripts/test/test_build_both.py::test_the_job_limit_reads_a_count_as_cargo_reads_its_jobs"
+                "scripts/test/test_build_both.py::test_the_job_option_reaches_both_builds"
             ],
             False,
         ),
@@ -1187,8 +1037,12 @@ def test_sigterm_while_the_wrapper_compiles_ends_the_compiler_before_the_builds(
 def test_the_smoke_suite_runs_the_tests_its_options_name_else_the_whole_directory(
     pytest_args, runs_the_directory
 ):
+    """The suite runs with its default binary options, which name the binaries in `debug` in the
+    target directory, where the binaries' build wrote them."""
     command = _build_both().smoke_suite(pytest_args)
     assert command[len(command) - len(pytest_args) :] == pytest_args
     assert ("scripts/test/" in command) == runs_the_directory
-    assert "--lore-client-binary=smoke" in command
-    assert "--lore-server-binary=smoke" in command
+    assert not any(
+        arg.startswith(("--lore-client-binary", "--lore-server-binary"))
+        for arg in command
+    )

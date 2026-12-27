@@ -8,7 +8,8 @@
 //! instead, and `lore-stamp` writes the build name into the slot of a finished binary, shared
 //! library or static library. The package version is compiled in, so an artifact reports the
 //! package version it was built with, whichever `lore-stamp` stamped it. An artifact that was never
-//! stamped reports `<package version>+local`.
+//! stamped reports `<package version>+local`. An artifact built with `test-util` holds
+//! [`TEST_UTIL_BUILD_MARK`] in its slot until it is stamped.
 use std::borrow::Cow;
 use std::ffi::CString;
 use std::sync::LazyLock;
@@ -23,6 +24,11 @@ pub const STAMP_MARKER: &[u8; 32] = b"lore-build-version-slot/v1:8e41f";
 /// Size of the build name field that follows the marker, in bytes, the terminating NUL included.
 pub const STAMP_BUILD_CAPACITY: usize = 96;
 
+/// The bytes that follow the first byte, a NUL, of the build name field of an artifact built with
+/// `test-util` and never stamped, which tell it from one built without. The field still holds no
+/// build name, so the artifact reports the version an unstamped one reports.
+pub const TEST_UTIL_BUILD_MARK: &[u8; 16] = b"built:test-util!";
+
 /// The build name an artifact that was never stamped reports.
 const LOCAL_BUILD_NAME: &str = "local";
 
@@ -33,11 +39,27 @@ struct StampSlot {
     build: [u8; STAMP_BUILD_CAPACITY],
 }
 
-/// The version slot. A build name field holding only NULs was never stamped.
+/// The version slot. A build name field whose first byte is a NUL was never stamped.
 static STAMP_SLOT: StampSlot = StampSlot {
     marker: *STAMP_MARKER,
-    build: [0; STAMP_BUILD_CAPACITY],
+    build: unstamped_build_field(),
 };
+
+/// The build name field of an artifact that was never stamped: NULs, and with `test-util`
+/// [`TEST_UTIL_BUILD_MARK`] after the first.
+const fn unstamped_build_field() -> [u8; STAMP_BUILD_CAPACITY] {
+    #[cfg_attr(not(feature = "test-util"), allow(unused_mut))]
+    let mut field = [0; STAMP_BUILD_CAPACITY];
+    #[cfg(feature = "test-util")]
+    {
+        let mut index = 0;
+        while index < TEST_UTIL_BUILD_MARK.len() {
+            field[1 + index] = TEST_UTIL_BUILD_MARK[index];
+            index += 1;
+        }
+    }
+    field
+}
 
 /// The version of this build: `<package version>+<build name>`, with the stamped build name, or
 /// `local` if the artifact was never stamped.
@@ -59,7 +81,7 @@ pub fn version_name(build: &str) -> String {
 /// The build name field as `lore-stamp` left it.
 ///
 /// The slot is read with a volatile read: `lore-stamp` rewrites it after compilation, and a plain
-/// read of the immutable static may be folded to its NUL-filled initializer. Reading the whole slot
+/// read of the immutable static may be folded to its initializer. Reading the whole slot
 /// keeps the unread marker from being split away from the build name field.
 fn stamped_build_field() -> [u8; STAMP_BUILD_CAPACITY] {
     // SAFETY: the pointer comes from a live, initialized static, so it is valid and aligned.

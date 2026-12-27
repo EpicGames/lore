@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-20
+amended: 2026-12-27
 ---
 
 # ADR-00067: The tests of a crate that holds a smoke binary are a package of their own
@@ -21,7 +22,10 @@ should the tests of those two crates be built so that a test build never replace
 ## Decision Drivers
 
 - The smoke suite runs only binaries without test hooks, whatever ran before it, without a rule a
-  developer must remember.
+  developer must remember. **Amended 2026-12-27:** the smoke binaries of a local build carry
+  `test-util`, and the driver that holds is that no test build writes a binary the smoke suite
+  runs. A binary built with `test-util` must do what one built without it does while no test arms
+  it (`testing.md`, *Test points stay inert unless a test arms them*).
 - The package names, binary names and library paths that repositories building against this one
   use, and the binaries the smoke build's command builds, stay as they are.
 - Every test keeps its name and what it asserts.
@@ -42,7 +46,14 @@ Chosen option: "The tests of each crate are a package of their own", because it 
 impossible rather than detected, and the test build no longer compiles and links the two binaries.
 A target directory of its own for the smoke build leaves the binaries in `target/release`, which the
 smoke suite's defaults run, as a test build writes them, so it relies on a rule a developer must
-remember.
+remember. **Amended 2026-12-27:** the overwrite this prevents is a test build's: a test build still
+writes neither binary. The smoke binaries carry `test-util` themselves, built by `cargo
+smoke-binaries` into `target/debug`, which the smoke suite's defaults run, in the target directory
+of the unit tests' build. A plain `cargo build` writes the same paths without `test-util`, and
+`liblore`, and on Windows each executable, is one file in `deps` for both variants. Cargo links
+`liblore` again at each switch on Linux, and `scripts/build-both.py` doesn't rely on that: it
+removes such a file built without `test-util` before the alias and checks afterwards that the
+smoke suite runs artifacts built with `test-util`.
 
 - `lore-client`'s tests are the package `lore-client-tests` (`lore-client/tests/Cargo.toml`), and
   `lore-server`'s are `lore-server-tests` (`lore-server/tests/Cargo.toml`), each with the test
@@ -63,13 +74,19 @@ remember.
 ### Consequences
 
 - Good, because after any sequence of the smoke build and test builds, the smoke binaries in
-  `target/release/` are the smoke build's.
+  `target/release/` are the smoke build's. **Amended 2026-12-27:** in `target/debug`, after any
+  sequence of test builds and `cargo smoke-binaries`, the binaries and `liblore` are the alias's. A
+  plain `cargo build` in between is another build of them, and which of the two `liblore`, or on
+  Windows which executable, `target/debug` holds then depends on the order of those builds
+  (`testing.md`, *Build profile*). No documented command builds the alias into `target/release`.
 - Good, because the test build builds neither binary: it compiles two binary crates and links two
   large binaries fewer, cold and after every edit below them.
 - Good, because the package and binary names and the library paths are as they were, and the
   smoke build's command builds the same binaries. The documented command adds
   `--target-dir target/smoke` only so that it can run while a test build runs: cargo locks a
-  target directory for the whole of a build.
+  target directory for the whole of a build. **Amended 2026-12-27:** the smoke build's command is
+  `cargo smoke-binaries`, run after the unit tests' build in its target directory, with no target
+  directory of its own.
 - Bad, because one crate's tests run under another package's name:
   `cargo test --release -p lore-client-tests --test unit <name>`, not `-p lore-client`.
   `cargo test -p lore-client` and `-p lore-server` run none of these tests, and a script outside
@@ -84,6 +101,15 @@ remember.
   another package.
 - Bad, because a command that selects the binaries and the tests at once, such as
   `cargo build --release --all-targets`, still builds the binaries with the tests' features.
+- **Amended 2026-12-27:** the smoke binaries of a local build carry `test-util`. After the unit
+  tests' build, `cargo smoke-binaries`, an alias in `.cargo/config.toml`, builds `lore`,
+  `loreserver` and `liblore` with the test build's features into the same target directory,
+  reusing everything it compiled, and the smoke suite runs them; `test-util` must not alter
+  behaviour when nothing in a unit or integration test arms it (`testing.md`, *Test points stay
+  inert unless a test arms them*). The test packages still keep a test build from building the
+  binaries, so a test build doesn't write or link them. The binaries that ship carry no
+  `test-util`: the workspace-hack check fails where a normal build, or a normal or build dependency
+  in a member's manifest, turns it on.
 
 ## More Information
 

@@ -477,18 +477,6 @@ impl Kind {
     }
 }
 
-#[cfg(feature = "test-util")]
-thread_local! {
-    /// The jobs this thread has queued, by their [`Kind`] and by the priority they were queued
-    /// at, which only a test build counts.
-    static QUEUED_HERE: [[Cell<u64>; 3]; 2] = const {
-        [
-            [Cell::new(0), Cell::new(0), Cell::new(0)],
-            [Cell::new(0), Cell::new(0), Cell::new(0)],
-        ]
-    };
-}
-
 /// The jobs a thread has queued on any pool, by kind, each array indexed by [`Priority::index`]:
 /// `reads[Priority::High.index()]` counts the reads queued at high priority. Jobs a thread ran
 /// itself ([`run_file_operations_on_this_thread`]) queue at no priority.
@@ -510,13 +498,14 @@ impl QueuedJobs {
     }
 }
 
-/// The jobs the calling thread has queued on any pool so far, a count only a test build keeps, as
-/// [`jobs_run`] is.
+/// The jobs the calling thread has queued on any pool since its first call of this, a count only a
+/// test build keeps, as [`jobs_run`] is. The first call on a thread starts the count and returns
+/// zero counts, so a test calls it before the jobs it counts.
 #[cfg(feature = "test-util")]
 pub fn queued_on_this_thread() -> QueuedJobs {
-    QUEUED_HERE.with(|counts| QueuedJobs {
-        reads: std::array::from_fn(|at| counts[Kind::Read as usize][at].get()),
-        writes: std::array::from_fn(|at| counts[Kind::Write as usize][at].get()),
+    crate::thread_points::read(|points| QueuedJobs {
+        reads: std::array::from_fn(|at| points.queued[Kind::Read as usize][at].get()),
+        writes: std::array::from_fn(|at| points.queued[Kind::Write as usize][at].get()),
     })
 }
 
@@ -1300,8 +1289,8 @@ impl SyscallPool {
     fn enqueue(&self, kind: Kind, job: Arc<dyn Job>) {
         let priority = kind.default_priority().max(scope::current_priority());
         #[cfg(feature = "test-util")]
-        QUEUED_HERE.with(|counts| {
-            let count = &counts[kind as usize][priority.index()];
+        crate::thread_points::count(|points| {
+            let count = &points.queued[kind as usize][priority.index()];
             count.set(count.get() + 1);
         });
         self.shared.enqueue(priority, job);

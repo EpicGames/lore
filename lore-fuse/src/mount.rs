@@ -542,6 +542,9 @@ pub mod test_util {
 
     static PLANTED: Mutex<Vec<Planted>> = parking_lot::const_mutex(Vec::new());
 
+    /// How many windows [`PLANTED`] holds, read without its lock.
+    static PLANTED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
     /// A busy window planted for a mount path, which a plain unmount of that path retries for
     /// until this drops.
     #[must_use]
@@ -556,6 +559,7 @@ pub mod test_util {
                 window,
                 attempts: Arc::clone(&attempts),
             });
+            PLANTED_COUNT.fetch_add(1, Ordering::Release);
             Self(attempts)
         }
 
@@ -574,11 +578,16 @@ pub mod test_util {
                 .position(|window| Arc::ptr_eq(&window.attempts, &self.0))
             {
                 planted.swap_remove(index);
+                PLANTED_COUNT.fetch_sub(1, Ordering::Release);
             }
         }
     }
 
+    /// `f` of the window planted for `path`; `None` at once where none is planted.
     fn with_planted<T>(path: &Path, f: impl FnOnce(&Planted) -> T) -> Option<T> {
+        if PLANTED_COUNT.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         PLANTED
             .lock()
             .iter()

@@ -8,6 +8,7 @@
 //! for.
 
 mod bucket_load_tasks;
+mod covered_operations;
 mod gc_limits;
 mod oodle_migration_bench;
 mod store_gc_trigger;

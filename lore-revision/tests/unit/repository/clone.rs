@@ -2533,6 +2533,7 @@ async fn creating_over_an_existing_shared_store_opens_it_once_and_registers_the_
     use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::repository::SharedStoreToUseConfig;
     use lore_revision::repository::create_local;
+    use lore_revision::repository::store_opens::count_opens_in;
     use lore_revision::repository::store_opens::opens_in;
     use lore_revision::shared_store::get_shared_store_path_for_repo;
 
@@ -2575,7 +2576,13 @@ async fn creating_over_an_existing_shared_store_opens_it_once_and_registers_the_
                 .await
                 .expect("find the shared store")
                 .expect("the shared store exists");
+            count_opens_in(&store);
             let before = opens_in(&store);
+            assert_eq!(
+                before,
+                Default::default(),
+                "the first creation's opens, made before the store was named, are not counted"
+            );
 
             let second = create("second").await;
 
@@ -2722,6 +2729,7 @@ async fn creating_with_stores_in_memory_makes_no_shared_store() {
 #[tokio::test]
 async fn a_shared_store_a_failed_creation_made_stays_for_the_next_creation() {
     use lore_revision::global::GlobalConfig;
+    use lore_revision::repository::store_opens::count_opens_in;
     use lore_revision::repository::store_opens::opens_in;
     use lore_revision::shared_store::locate_shared_store_for_repo;
     use lore_revision::shared_store::registry::SharedStoreRegistry;
@@ -2762,6 +2770,7 @@ async fn a_shared_store_a_failed_creation_made_stays_for_the_next_creation() {
                         == normalize_remote_url(CREATE_INSTANCE_REMOTE)),
                 "the store is the remote's default"
             );
+            count_opens_in(&store);
             let before = opens_in(&store);
 
             create_instance_with(&parent.path().join("instance"), config, false)

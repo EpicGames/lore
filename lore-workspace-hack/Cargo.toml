@@ -1,6 +1,6 @@
 [package]
 name = "lore-workspace-hack"
-description = "Gives the smoke binaries' build, the workspace build and the test builds one feature set per host dependency, and per target dependency where the features change no code, so they share what they compile. See scripts/workspace-hack/generate.py."
+description = "Gives the build of the binaries alone, the workspace build and the test builds one feature set per host dependency, and per target dependency where the features change no code, so they share what they compile. See scripts/workspace-hack/generate.py."
 edition = "2024"
 version.workspace = true
 publish = false

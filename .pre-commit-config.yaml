@@ -55,7 +55,7 @@ repos:
         name: generated feature sections are current
         language: python
         entry: python scripts/workspace-hack/generate.py --check
-        files: (^|/)Cargo\.(toml|lock)$|^scripts/workspace-hack/
+        files: (^|/)Cargo\.(toml|lock)$|^scripts/workspace-hack/|^\.cargo/config\.toml$
         pass_filenames: false
 
       # A crate that splits its unit tests into several binaries names the modules of each in a

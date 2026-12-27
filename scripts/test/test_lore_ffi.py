@@ -1,19 +1,24 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 import ctypes
+import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
-from lore import Lore
-
 from lore_ffi import (
     FILE_NOT_FOUND,
     HEADER_PATH,
     MIRRORED_STRUCTS,
     LoreGlobalArgs,
-    LoreLibrary,
     header_enum_value,
     header_struct_fields,
 )
+
+from lore import Lore
+
+DRIVER = Path(__file__).with_name("lore_ffi.py")
 
 # `lore_file_audit_outcome_t`, which the records carry as an integer.
 OUTCOME_ATTRIBUTED = 0
@@ -212,14 +217,19 @@ def test_a_call_whose_token_is_cancelled_before_it_starts_completes_cancelled(
     cancelled code; the token stays cancelled, and once destroyed it cancels
     nothing. The token takes the padding after `stats`, so the structure keeps
     its size."""
-    library = LoreLibrary(lore_library_path)
     cancelled = header_enum_value("lore_error_code_t", "LORE_ERROR_CODE_CANCELLED")
     assert ctypes.sizeof(LoreGlobalArgs) == 192
 
-    token = library.cancel_token_create()
-    assert token != 0, "zero is never a token"
-    library.cancel(token)
-    assert library.service_status(token) == cancelled
-    assert library.service_status(token) == cancelled, "a token stays cancelled"
-    library.cancel_token_destroy(token)
-    assert library.service_status(token) == 0, "a destroyed token cancels nothing"
+    # The driver loads the library out of process, as every other C API test does.
+    driver = subprocess.run(
+        [sys.executable, str(DRIVER), "cancelled-service-status", lore_library_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert driver.returncode == 0, driver.stdout + driver.stderr
+    status = json.loads(driver.stdout)
+    assert status["token"] != 0, "zero is never a token"
+    assert status["cancelled"] == cancelled
+    assert status["cancelled_again"] == cancelled, "a token stays cancelled"
+    assert status["destroyed"] == 0, "a destroyed token cancels nothing"

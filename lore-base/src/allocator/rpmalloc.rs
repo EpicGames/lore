@@ -131,25 +131,40 @@ unsafe impl GlobalAlloc for RpmallocAllocator {
 
 pub(crate) static RPMALLOC_ALLOCATOR: RpmallocAllocator = RpmallocAllocator;
 
+/// A callback [`on_next_heap_lock_wait`] arms, boxed again for [`HEAP_LOCK_WAIT`] to hold through a
+/// thin pointer.
+#[cfg(feature = "test-util")]
+type HeapLockWait = Box<dyn FnOnce()>;
+
 #[cfg(feature = "test-util")]
 thread_local! {
-    static HEAP_LOCK_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
+    /// The callback armed on this thread, owned through the pointer. It has no destructor, so it
+    /// takes one pointer of thread-local storage, is readable while the thread's thread-locals are
+    /// destroyed, and leaks a callback still armed when its thread ends.
+    static HEAP_LOCK_WAIT: std::cell::Cell<Option<std::ptr::NonNull<HeapLockWait>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Runs `wait` the next time this thread waits for a private heap's lock, inside the wait, with
-/// tracking suspended, before the thread blocks.
+/// tracking suspended, before the thread blocks. Replaces, and drops, a callback armed before.
 #[cfg(feature = "test-util")]
 pub fn on_next_heap_lock_wait(wait: impl FnOnce() + 'static) {
-    HEAP_LOCK_WAIT.with(|armed| *armed.borrow_mut() = Some(Box::new(wait)));
+    let armed = std::ptr::NonNull::from(Box::leak(Box::new(Box::new(wait) as HeapLockWait)));
+    if let Some(earlier) = HEAP_LOCK_WAIT.replace(Some(armed)) {
+        // SAFETY: the pointer came from `Box::leak`, and taking it from the cell made this its only
+        // owner.
+        drop(unsafe { Box::from_raw(earlier.as_ptr()) });
+    }
 }
 
 /// Runs the callback [`on_next_heap_lock_wait`] armed on this thread, if any.
 #[cfg(feature = "test-util")]
 fn heap_lock_wait() {
-    // A thread can allocate after its thread-locals are destroyed, so `with` would panic there.
-    if let Ok(Some(wait)) = HEAP_LOCK_WAIT.try_with(|armed| armed.borrow_mut().take()) {
-        wait();
+    if let Some(wait) = HEAP_LOCK_WAIT.take() {
+        // SAFETY: the pointer came from `Box::leak`, and taking it from the cell made this its only
+        // owner.
+        let wait = unsafe { Box::from_raw(wait.as_ptr()) };
+        (*wait)();
     }
 }
 

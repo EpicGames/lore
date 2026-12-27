@@ -28,7 +28,7 @@ use crate::store::fake::store_with_separate_metadata_table;
 /// A migrator over `fake` with no retries, writing unless `is_dry_run`.
 async fn make_migrator(fake: &Fake, is_dry_run: bool) -> Arc<MetadataMigrator> {
     Arc::new(MetadataMigrator::new(MetadataMigratorConfig {
-        dynamodb: lore_aws::dynamodb::MockDynamoDb::default(),
+        dynamodb: lore_aws::dynamodb::MockDynamoDb::default().into(),
         store: store_with_separate_metadata_table(fake).await,
         metadata_table_name: FRAGMENT_METADATA_TABLE_NAME.into(),
         api_call_max_retries: 0,
@@ -342,7 +342,7 @@ mod discover_legacy_fragments_tests {
     async fn make_discover_migrator(dynamodb: MockDynamoDb) -> Arc<MetadataMigrator> {
         let fake = Fake::default();
         Arc::new(MetadataMigrator::new(MetadataMigratorConfig {
-            dynamodb,
+            dynamodb: dynamodb.into(),
             store: store(&fake).await,
             metadata_table_name: "test-metadata".into(),
             api_call_max_retries: 0,
@@ -1025,7 +1025,7 @@ mod run_migrator_tests {
 
     async fn make_config(fake: &Fake, dynamodb: MockDynamoDb) -> MetadataMigratorConfig {
         MetadataMigratorConfig {
-            dynamodb,
+            dynamodb: dynamodb.into(),
             store: store_with_separate_metadata_table(fake).await,
             metadata_table_name: FRAGMENT_METADATA_TABLE_NAME.into(),
             api_call_max_retries: 0,

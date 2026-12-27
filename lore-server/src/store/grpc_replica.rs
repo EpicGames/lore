@@ -30,8 +30,6 @@ use lore_telemetry::InstrumentProvider;
 use lore_telemetry::METRICS_OPERATION_LATENCY_METRIC_NAME;
 use lore_telemetry::drop_record::DropRecord;
 use lore_telemetry::observe::ObserveResult;
-#[cfg(feature = "test-util")]
-use mockall::automock;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 use opentelemetry::metrics::Histogram;
@@ -221,15 +219,10 @@ pub struct ReplicationClientImpl {
     instruments: Arc<ReplicationClientInstruments>,
 }
 
-#[cfg(feature = "test-util")]
-pub use MockReplicationClientImpl as ReplicationClient;
-#[cfg(not(feature = "test-util"))]
-pub use ReplicationClientImpl as ReplicationClient;
 use lore_storage::FlushOptions;
 use lore_telemetry::tracing::fields::ADDRESS;
 use lore_telemetry::tracing::fields::PARTITION_ID;
 
-#[cfg_attr(feature = "test-util", automock)]
 impl ReplicationClientImpl {
     pub fn new(
         client: ReplicationServiceClient<Channel>,
@@ -508,6 +501,35 @@ impl ReplicationClientImpl {
     }
 }
 
+/// The replication client a [`GrpcReplica`] puts through: the gRPC client, or a mock a test
+/// builds.
+#[cfg_attr(
+    feature = "test-util",
+    expect(
+        clippy::large_enum_variant,
+        reason = "the service client stays unboxed, and only tests build the mock"
+    )
+)]
+pub enum ReplicationClient {
+    Service(ReplicationClientImpl),
+    #[cfg(feature = "test-util")]
+    Mock(MockReplicationClientImpl),
+}
+
+#[cfg(feature = "test-util")]
+mockall::mock! {
+    /// A mock of [`ReplicationClientImpl`]'s `put`.
+    pub ReplicationClientImpl {
+        pub async fn put(
+            &self,
+            repository: Partition,
+            address: Address,
+            fragment: Fragment,
+            payload: Option<Bytes>,
+        ) -> Result<(), ReplicationClientError>;
+    }
+}
+
 struct ReplicationClientInstrumentProvider;
 
 impl InstrumentProvider for ReplicationClientInstrumentProvider {
@@ -597,17 +619,23 @@ impl ImmutableStore for GrpcReplica {
             warn!({PARTITION_ID} = %repository, {ADDRESS} = %address, ?fragment, payload_length = payload.len(), "gRPC Large replicated put detected");
         }
 
-        self.client
-            .put(repository, address, fragment, payload)
-            .await
-            .map_err(|e| {
-                if let ReplicationClientError::SlowDown = e {
-                    StoreError::from(SlowDown)
-                } else {
-                    warn!(error = ?e, "Replication put failed");
-                    StoreError::internal_with_context(e, "Replication put failed")
-                }
-            })
+        let result = match &self.client {
+            ReplicationClient::Service(client) => {
+                client.put(repository, address, fragment, payload).await
+            }
+            #[cfg(feature = "test-util")]
+            ReplicationClient::Mock(client) => {
+                client.put(repository, address, fragment, payload).await
+            }
+        };
+        result.map_err(|e| {
+            if let ReplicationClientError::SlowDown = e {
+                StoreError::from(SlowDown)
+            } else {
+                warn!(error = ?e, "Replication put failed");
+                StoreError::internal_with_context(e, "Replication put failed")
+            }
+        })
     }
 
     async fn obliterate(

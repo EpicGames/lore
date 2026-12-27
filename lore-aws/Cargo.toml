@@ -40,8 +40,9 @@ lore-revision = { workspace = true }
 lore-error-set = { workspace = true }
 lore-macro = { workspace = true }
 lore-telemetry = { workspace = true }
-# Stands in for the S3 and DynamoDB facades in this crate's own tests, behind `test-util`. The
-# stores name those facades directly, so the double has to be built into the library.
+# The mocks behind the `Mock` variants of the S3 and DynamoDB facades, which this crate's own tests
+# hand to the stores, behind `test-util`. The facades name the mocks, so they are built into the
+# library.
 mockall = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -76,7 +77,6 @@ lore-credential = { workspace = true, features = ["test-util"] }
 lore-fuse = { path = "../lore-fuse", features = ["test-util"] }
 lore-storage = { workspace = true, features = ["default", "test-util"] }
 lore-transport = { workspace = true, features = ["test-util"] }
-bitcode = { version = "0.6", features = ["derive", "serde", "std"] }
 hyper = { version = "1", features = ["client", "full", "http1", "http2", "server"] }
 log = { version = "0.4", default-features = false, features = ["alloc", "std"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["simd", "simd-adler32", "with-alloc"] }

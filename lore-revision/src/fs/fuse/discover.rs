@@ -156,11 +156,11 @@ pub fn live_lore_mounts_kept(
 }
 
 /// Whether the mount at `mount_point` answers, as a stale mount, left by a server that ended
-/// without unmounting it, doesn't. Built with `test-util`, counts each probe in
-/// [`test_util::probes`].
+/// without unmounting it, doesn't. Built with `test-util`, counts each probe on a thread that
+/// counts them in [`test_util::probes`].
 fn answers(mount_point: &Path) -> bool {
     #[cfg(feature = "test-util")]
-    test_util::PROBES.with(|probes| probes.set(probes.get() + 1));
+    crate::test_util::count_where_made(|points| points.probes.set(points.probes.get() + 1));
     !lore_fuse::mount::is_stale_mount(mount_point)
 }
 
@@ -171,6 +171,8 @@ pub mod test_util {
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use parking_lot::Mutex;
 
@@ -178,20 +180,19 @@ pub mod test_util {
     use super::LORE_SOURCE_PREFIX;
     use crate::instance::InstanceId;
 
-    thread_local! {
-        /// How many mounts this thread has probed.
-        pub(super) static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    /// How many mounts this thread has probed for whether they answer.
+    /// How many mounts this thread has probed for whether they answer, counted from the thread's
+    /// first call on.
     pub fn probes() -> usize {
-        PROBES.with(std::cell::Cell::get)
+        crate::test_util::thread_points(|points| points.probes.get())
     }
 
     /// Each planted mount point, with its table's text, or `None` for a table that fails to read.
     type PlantedTables = Vec<(PathBuf, Option<String>)>;
 
     static PLANTED: LazyLock<Mutex<PlantedTables>> = LazyLock::new(Default::default);
+
+    /// How many [`PlantedTable`]s are alive, read without the lock of [`PLANTED`].
+    static ALIVE: AtomicUsize = AtomicUsize::new(0);
 
     /// A planted table, which lookups read until it drops.
     #[must_use]
@@ -202,6 +203,7 @@ pub mod test_util {
             PLANTED
                 .lock()
                 .retain(|(mount_point, _)| *mount_point != self.0);
+            ALIVE.fetch_sub(1, Ordering::Release);
         }
     }
 
@@ -219,6 +221,7 @@ pub mod test_util {
 
     fn plant(mount_point: &Path, table: Option<String>) -> PlantedTable {
         PLANTED.lock().push((mount_point.to_path_buf(), table));
+        ALIVE.fetch_add(1, Ordering::Release);
         PlantedTable(mount_point.to_path_buf())
     }
 
@@ -233,8 +236,12 @@ pub mod test_util {
         )
     }
 
-    /// The deepest table planted at or above `path`, read as the file would be.
+    /// The deepest table planted at or above `path`, read as the file would be; `None` at once
+    /// where no table is planted.
     pub(super) fn planted_for(path: &Path) -> Option<std::io::Result<String>> {
+        if ALIVE.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         let planted = PLANTED.lock();
         let (_, table) = planted
             .iter()

@@ -276,3 +276,49 @@ async fn a_cached_store_takes_the_limits_of_a_later_open_that_collects() {
     .expect("reuses");
     assert_eq!(counters.caps(), (4 << 40, 3_000_000));
 }
+
+/// The opens of a store count only in a directory a test named before the open, so a directory no
+/// test names keeps no count.
+#[tokio::test]
+async fn the_opens_of_a_store_count_only_in_a_named_directory() {
+    use lore_revision::repository::store_opens::Opens;
+    use lore_revision::repository::store_opens::count_opens_in;
+    use lore_revision::repository::store_opens::opens_in;
+
+    let dir = TempDir::new("lore-store-opens-unnamed-");
+    let named = dir.child("named");
+    let unnamed = dir.child("unnamed");
+    count_opens_in(&named);
+
+    for store in [&named, &unnamed] {
+        create_immutable_store_at_path(store.clone(), ImmutableStoreCreateOptions::none(), false)
+            .await
+            .expect("opens");
+    }
+    count_opens_in(&unnamed);
+
+    assert_eq!(opens_in(&named).immutable, 1);
+    assert_eq!(opens_in(&unnamed), Opens::default());
+}
+
+/// The opens of a store in a directory a test names before it exists, through a symbolic link,
+/// are counted under the directory the store's open resolves it to.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_opens_of_a_store_named_through_a_link_before_it_exists_are_counted() {
+    use lore_revision::repository::store_opens::count_opens_in;
+    use lore_revision::repository::store_opens::opens_in;
+
+    let dir = TempDir::new("lore-store-opens-through-a-link-");
+    std::fs::create_dir(dir.child("real")).expect("a directory to link to");
+    std::os::unix::fs::symlink(dir.child("real"), dir.child("link")).expect("a link");
+    let store = dir.child("link").join("store");
+    count_opens_in(&store);
+
+    let (_store, _opening) =
+        create_immutable_store_at_path(store.clone(), ImmutableStoreCreateOptions::none(), false)
+            .await
+            .expect("opens");
+
+    assert_eq!(opens_in(&store).immutable, 1);
+}

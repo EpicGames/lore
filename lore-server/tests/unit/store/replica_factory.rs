@@ -128,3 +128,45 @@ mod num_clients {
         parse("num_clients = 0").expect_err("a replica needs at least one client");
     }
 }
+
+mod make_replica_target {
+    use lore_revision::cluster::peer::PeerInfo;
+    use lore_revision::store::composite::replica_factory::ReplicaFactory;
+    use lore_transport::quic::client::CertificateSettings;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_same_region_peer_over_grpc_gets_a_write_target() {
+        let peer = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a peer port");
+        let factory = ReplicationStoreTargetFactory::new(
+            None, /* grpc_tls */
+            CertificateSettings {
+                custom_ca: None,
+                client: None,
+            },
+            None,  /* sni_override */
+            100,   /* client_message_buffer */
+            false, /* read_replicas_enabled */
+            true,  /* use_grpc_write_replication */
+        );
+        let peer_info = PeerInfo {
+            id: "peer".to_string(),
+            address: "127.0.0.1".to_string(),
+            port: peer.local_addr().expect("peer address").port(),
+            locality: Locality::SameRegion,
+            metric_id: "peer".to_string(),
+        };
+
+        let targets = factory
+            .make_replica_target(&peer_info)
+            .await
+            .expect("a write target for the peer");
+
+        assert!(targets.write.is_some());
+        assert!(targets.read.is_none());
+    }
+}

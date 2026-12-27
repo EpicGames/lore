@@ -698,9 +698,11 @@ async fn edit(
 /// of that delta. A cancel at each of those checks fails it with `Cancelled`.
 #[tokio::test]
 async fn weaving_a_merge_that_runs_no_diff_stops_at_a_cancel_before_each_change() {
+    use lore_revision::commit::test_util::count_second_parent_diffs_in;
     use lore_revision::commit::test_util::second_parent_diffs;
 
     let (repository, merged, parents, edited) = a_merge_of_two_edits().await;
+    count_second_parent_diffs_in(repository.id);
     assert_weave_stops_at_each_check(
         || {
             let repository = repository.clone();

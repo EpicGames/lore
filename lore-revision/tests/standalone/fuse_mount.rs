@@ -28,6 +28,7 @@ use lore_revision::fs::fuse::mount_manager::StopStep;
 use lore_revision::fs::mount_manager::MountManager;
 use lore_revision::fs::mount_manager_state::MountManagerState;
 use lore_revision::global::external_dir::external_dir_for_instance;
+use lore_revision::global::external_dir::resolve::test_util::count_in;
 use lore_revision::global::external_dir::resolve::test_util::reads_in;
 use lore_revision::global::external_dir::setting::RootId;
 use lore_revision::global::external_dir::setting::Setting;

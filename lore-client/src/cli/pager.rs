@@ -40,8 +40,14 @@ impl Default for Pager {
 
 impl Pager {
     pub fn new() -> Self {
+        Self::make_current(PagerProcess::new())
+    }
+
+    /// Makes `process` the pager that the print macros write to, until the returned pager and
+    /// its clones are dropped. With no process, they write to their backup streams.
+    fn make_current(process: Option<PagerProcess>) -> Self {
         let pager = Pager {
-            process: PagerProcess::new().map(|pd| Arc::new(Mutex::new(pd))),
+            process: process.map(|pd| Arc::new(Mutex::new(pd))),
         };
         #[cfg(debug_assertions)]
         if CURRENT_PAGER.read().strong_count() > 0 {
@@ -132,5 +138,21 @@ impl<W: Write> Write for PagerWithBackup<W> {
 pub fn get_current_pager() -> Pager {
     Pager {
         process: CURRENT_PAGER.read().upgrade(),
+    }
+}
+
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use std::process::Child;
+
+    use super::Pager;
+    use super::PagerProcess;
+
+    impl Pager {
+        /// Makes `child` the current pager, as `Pager::new` makes the configured pager current,
+        /// so that the print macros write to its stdin.
+        pub fn from_child(child: Child) -> Self {
+            Self::make_current(Some(PagerProcess { child }))
+        }
     }
 }

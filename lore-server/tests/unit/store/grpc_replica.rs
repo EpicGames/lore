@@ -28,7 +28,7 @@ async fn test_put() -> Result<(), Box<dyn std::error::Error>> {
         )
         .return_once(|_, _, _, _| Ok(()));
 
-    let store = GrpcReplica::new(client);
+    let store = GrpcReplica::new(ReplicationClient::Mock(client));
 
     Arc::new(store)
         .put(
@@ -60,7 +60,7 @@ async fn test_put_fails_with_slowdown() -> Result<(), Box<dyn std::error::Error>
         )
         .return_once(|_, _, _, _| Err(ReplicationClientError::SlowDown));
 
-    let store = GrpcReplica::new(client);
+    let store = GrpcReplica::new(ReplicationClient::Mock(client));
 
     let err = Arc::new(store)
         .put(
@@ -99,7 +99,7 @@ async fn test_put_fails_with_other_error() -> Result<(), Box<dyn std::error::Err
             ))
         });
 
-    let store = GrpcReplica::new(client);
+    let store = GrpcReplica::new(ReplicationClient::Mock(client));
 
     let err = Arc::new(store)
         .put(

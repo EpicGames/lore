@@ -42,7 +42,6 @@ lore-notification = { workspace = true, features = ["test-util"] }
 lore-revision = { workspace = true, features = ["default", "test-util"] }
 lore-storage = { workspace = true, features = ["default", "test-util"] }
 lore-transport = { workspace = true, features = ["test-util"] }
-bitcode = { version = "0.6", features = ["derive", "serde", "std"] }
 clap = { version = "4", features = ["color", "derive", "env", "error-context", "help", "std", "string", "suggestions", "unicode", "usage"] }
 clap_builder = { version = "4", default-features = false, features = ["color", "env", "error-context", "help", "std", "string", "suggestions", "unicode", "usage"] }
 hyper = { version = "1", features = ["client", "full", "http1", "http2", "server"] }
