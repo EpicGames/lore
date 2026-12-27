@@ -65,9 +65,12 @@ pub use source::ListedDirectory;
 pub use source::OpenDirectory;
 pub use source::Source;
 pub use source::is_gone_kind;
+pub use volume::Capacity;
 pub use volume::Locality;
 pub use volume::Space;
 pub use volume::Volume;
+pub use volume::VolumeKey;
+pub use volume::capacity_of;
 #[cfg(all(feature = "test-util", target_family = "windows"))]
 pub use volume::drive_type_is_local;
 #[cfg(target_family = "windows")]
@@ -82,6 +85,9 @@ pub use volume::magic_is_local;
 #[cfg(all(feature = "test-util", target_os = "macos"))]
 pub use volume::name_is_local;
 pub use volume::space_of;
+#[cfg(all(feature = "test-util", target_family = "windows"))]
+pub use volume::volume_call_argument;
+pub use volume::volume_key_of;
 pub use volume::volume_of;
 
 /// A way of cloning the entries of a tree.

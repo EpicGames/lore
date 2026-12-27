@@ -1,41 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::cell::Cell;
+use std::cell::RefCell;
+use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
+use lore_io::clone::Capacity;
 use lore_server::util::local_store_monitor::*;
-
-fn mount_for<'a>(path: &str, mounts: &'a [(&'a str, u64)]) -> Option<(&'a Path, u64)> {
-    mount_holding(
-        Path::new(path),
-        mounts
-            .iter()
-            .map(|(mount_point, available_bytes)| (Path::new(*mount_point), *available_bytes)),
-    )
-}
-
-fn space_for(path: &str, mounts: &[(&str, u64)]) -> Option<u64> {
-    mount_for(path, mounts).map(|(_, available_bytes)| available_bytes)
-}
-
-/// The volumes `paths` land on, as mount point and the stores held there.
-fn volumes_for<'a>(
-    paths: &'a [&'a str],
-    mounts: &'a [(&'a str, u64)],
-) -> Vec<(&'a Path, Vec<&'a Path>)> {
-    let mut volumes = Volumes::new();
-
-    for path in paths {
-        if let Some((mount_point, available_bytes)) = mount_for(path, mounts) {
-            add_store_to_volume(&mut volumes, mount_point, available_bytes, Path::new(*path));
-        }
-    }
-
-    volumes
-        .into_iter()
-        .map(|volume| (volume.mount_point, volume.stores.into_vec()))
-        .collect()
-}
 
 #[test]
 fn a_path_under_a_root_is_under_it() {
@@ -182,102 +154,20 @@ fn a_parent_component_is_settled_against_the_filesystem() {
 }
 
 #[test]
-fn space_comes_from_the_only_matching_mount() {
-    assert_eq!(space_for("/srv/lore", &[("/", 100)]), Some(100));
-}
-
-#[test]
-fn the_longest_matching_mount_point_wins() {
-    assert_eq!(
-        space_for("/var/tmp/lore", &[("/", 100), ("/var", 50)]),
-        Some(50)
-    );
-}
-
-#[test]
-fn the_longest_matching_mount_point_wins_whatever_the_order() {
-    assert_eq!(
-        space_for("/var/tmp/lore", &[("/var", 50), ("/", 100)]),
-        Some(50)
-    );
-}
-
-#[test]
-fn a_mount_point_equal_to_the_path_matches() {
-    assert_eq!(space_for("/data", &[("/data", 50)]), Some(50));
-}
-
-#[test]
-fn a_textual_prefix_is_not_a_matching_mount() {
-    assert_eq!(space_for("/variable/lore", &[("/var", 50)]), None);
-}
-
-#[test]
-fn a_path_on_no_known_mount_has_no_reading() {
-    assert_eq!(space_for("/srv/lore", &[("/data", 50)]), None);
-}
-
-#[test]
-fn the_volume_is_the_longest_matching_mount_point() {
-    assert_eq!(
-        mount_for("/var/tmp/lore", &[("/", 100), ("/var", 50)]),
-        Some((Path::new("/var"), 50))
-    );
-}
-
-/// One reading covers the filesystem, so two stores on it are one entry.
-#[test]
-fn two_stores_on_one_volume_are_checked_once() {
-    assert_eq!(
-        volumes_for(
-            &["/data/immutable", "/data/mutable"],
-            &[("/", 100), ("/data", 50)]
-        ),
-        vec![(
-            Path::new("/data"),
-            vec![Path::new("/data/immutable"), Path::new("/data/mutable")]
-        )]
-    );
-}
-
-#[test]
-fn stores_on_separate_volumes_are_checked_apart() {
-    assert_eq!(
-        volumes_for(
-            &["/data/immutable", "/srv/mutable"],
-            &[("/", 100), ("/data", 50)]
-        ),
-        vec![
-            (Path::new("/data"), vec![Path::new("/data/immutable")]),
-            (Path::new("/"), vec![Path::new("/srv/mutable")]),
-        ]
-    );
-}
-
-/// A repeated path joins the volume rather than opening a second one.
-/// `start_local_store_monitor` drops duplicates before the check runs.
-#[test]
-fn a_repeated_path_joins_the_volume_it_already_sits_on() {
-    assert_eq!(
-        volumes_for(&["/data/store", "/data/store"], &[("/data", 50)]),
-        vec![(
-            Path::new("/data"),
-            vec![Path::new("/data/store"), Path::new("/data/store")]
-        )]
-    );
-}
-
-#[test]
-fn a_store_on_no_known_mount_lands_on_no_volume() {
-    assert!(volumes_for(&["/srv/lore"], &[("/data", 50)]).is_empty());
-}
-
-#[test]
 fn a_path_list_separates_paths_with_commas() {
-    let paths = [Path::new("/data/immutable"), Path::new("/data/mutable")];
+    let stores = [
+        StoreReading {
+            path: Path::new("/data/immutable"),
+            available_bytes: 0,
+        },
+        StoreReading {
+            path: Path::new("/data/mutable"),
+            available_bytes: 0,
+        },
+    ];
 
     assert_eq!(
-        PathList(&paths).to_string(),
+        PathList(&stores).to_string(),
         "/data/immutable, /data/mutable"
     );
 }
@@ -296,19 +186,14 @@ fn an_empty_root_matches_nothing() {
     ));
 }
 
-#[test]
-fn an_empty_mount_point_holds_nothing() {
-    assert_eq!(space_for("/srv/lore", &[("", 50)]), None);
-}
-
 fn plainly(path: &str) -> PathBuf {
     plain_prefix(PathBuf::from(path))
 }
 
-/// Windows canonicalization spells a drive verbatim, the mount table does
-/// not, and a store on a drive matches no mount until the two agree.
+/// Windows canonicalization spells a drive verbatim, the configuration does
+/// not, and a store on a drive matches no temporary root until the two agree.
 #[test]
-fn a_verbatim_disk_is_spelled_as_the_mount_table_spells_it() {
+fn a_verbatim_disk_is_spelled_as_the_configuration_spells_it() {
     assert_eq!(
         plainly(r"\\?\C:\lore\store"),
         PathBuf::from(r"C:\lore\store")
@@ -316,7 +201,7 @@ fn a_verbatim_disk_is_spelled_as_the_mount_table_spells_it() {
 }
 
 #[test]
-fn a_verbatim_share_is_spelled_as_the_mount_table_spells_it() {
+fn a_verbatim_share_is_spelled_as_the_configuration_spells_it() {
     assert_eq!(
         plainly(r"\\?\UNC\server\share\store"),
         PathBuf::from(r"\\server\share\store")
@@ -336,66 +221,313 @@ fn a_path_carrying_no_verbatim_prefix_stands() {
     assert_eq!(plainly("/srv/lore/store"), PathBuf::from("/srv/lore/store"));
 }
 
-/// A directory that exists, so `resolved_location` settles the store paths
-/// under a mount point the test names, whatever the platform spells one.
-///
-/// Read through [`real_location`], which is how the check spells a path it
-/// resolves: `canonicalize` alone answers a verbatim path on Windows, and a
-/// mount point spelled that way matches none of the stores under it.
-fn mount_root(prefix: &str) -> (lore_base::test_util::TempDir, PathBuf) {
-    let dir = lore_base::test_util::TempDir::new(prefix);
-    let root = real_location(dir.path()).expect("resolve temporary directory");
-
-    (dir, root)
+/// A volume key read from the first component under the root, so `/data/one`
+/// and `/data/two` share a volume and `/srv/one` is on another, whatever the
+/// host mounts.
+fn first_component(path: &Path) -> io::Result<String> {
+    path.components()
+        .nth(1)
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
-fn check(root: &Path, paths: &[PathBuf], mounted: bool, warned: &mut [bool]) -> Vec<Vec<PathBuf>> {
-    let mount = [(root, 50u64)];
-    let mounts = if mounted { &mount[..] } else { &[][..] };
+/// A capacity of `available` bytes free out of a total of 1 TiB.
+fn capacity(available: u64) -> Capacity {
+    Capacity {
+        available,
+        total: 1 << 40,
+    }
+}
 
-    volumes_holding(paths, || mounts.iter().copied(), warned)
-        .into_iter()
-        .map(|volume| volume.stores.iter().map(PathBuf::from).collect())
+/// A capacity that answers `bytes` free for every path, recording each path
+/// read.
+struct SpaceReader {
+    bytes: u64,
+    read: RefCell<Vec<PathBuf>>,
+}
+
+impl SpaceReader {
+    fn new(bytes: u64) -> Self {
+        Self {
+            bytes,
+            read: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Capacity> {
+        self.read.borrow_mut().push(path.to_path_buf());
+        Ok(capacity(self.bytes))
+    }
+
+    fn paths_read(&self) -> Vec<PathBuf> {
+        self.read.borrow().clone()
+    }
+}
+
+/// The stores on each volume a check found.
+fn stores_by_volume<K>(volumes: &Volumes<'_, K>) -> Vec<Vec<PathBuf>> {
+    volumes
+        .iter()
+        .map(|volume| {
+            volume
+                .stores
+                .iter()
+                .map(|store| store.path.to_path_buf())
+                .collect()
+        })
         .collect()
 }
 
+/// Four stores on the volume of one directory are each read at their own path
+/// and reported together: the check reads the stores' paths and no other.
 #[test]
-fn stores_under_one_mount_share_a_volume() {
-    let (_dir, root) = mount_root("local-store-monitor-one-volume-");
-    let paths = [root.join("one"), root.join("two")];
+fn stores_on_one_volume_are_read_at_their_paths_and_reported_together() {
+    let dir = lore_base::test_util::TempDir::new("local-store-monitor-one-volume-");
+    let paths: Vec<PathBuf> = ["one", "two", "three", "four"]
+        .into_iter()
+        .map(|name| dir.child(name))
+        .collect();
+    for path in &paths {
+        std::fs::create_dir(path).expect("create store directory");
+    }
+    let space = SpaceReader::new(50);
 
-    assert_eq!(
-        check(&root, &paths, true, &mut [false, false]),
-        vec![paths.to_vec()]
+    let volumes = volumes_holding(
+        &paths,
+        lore_io::clone::volume_key_of,
+        |path| space.read(path),
+        &mut [false; 4],
     );
+
+    assert_eq!(space.paths_read(), paths);
+    assert_eq!(stores_by_volume(&volumes), vec![paths.clone()]);
+    assert_eq!(volumes[0].available_bytes, 50);
 }
 
 #[test]
-fn a_path_no_mount_matches_yields_no_volume() {
-    let (_dir, root) = mount_root("local-store-monitor-no-mount-");
-    let paths = [root.join("one")];
+fn stores_on_separate_volumes_are_read_apart() {
+    let paths = [
+        PathBuf::from("/data/immutable"),
+        PathBuf::from("/srv/mutable"),
+        PathBuf::from("/data/cache"),
+    ];
+    let space = SpaceReader::new(50);
 
-    assert!(check(&root, &paths, false, &mut [false]).is_empty());
+    let volumes = volumes_holding(
+        &paths,
+        first_component,
+        |path| space.read(path),
+        &mut [false; 3],
+    );
+
+    assert_eq!(space.paths_read(), paths);
+    assert_eq!(
+        stores_by_volume(&volumes),
+        vec![
+            vec![paths[0].clone(), paths[2].clone()],
+            vec![paths[1].clone()],
+        ]
+    );
+}
+
+/// A repeated path joins the volume rather than opening a second one.
+/// `start_local_store_monitor` drops duplicates before the check runs.
+#[test]
+fn a_repeated_path_joins_the_volume_it_already_sits_on() {
+    let paths = [PathBuf::from("/data/store"), PathBuf::from("/data/store")];
+    let space = SpaceReader::new(50);
+
+    let volumes = volumes_holding(
+        &paths,
+        first_component,
+        |path| space.read(path),
+        &mut [false; 2],
+    );
+
+    assert_eq!(stores_by_volume(&volumes), vec![paths.to_vec()]);
+}
+
+/// On Linux the volume is named by the path it was read at, never by a mount
+/// point found through the directories above it, which can lie on other
+/// volumes.
+#[cfg(all(target_family = "unix", not(target_os = "macos")))]
+#[test]
+fn a_volume_is_named_by_the_store_path_it_was_read_at() {
+    let dir = lore_base::test_util::TempDir::new("local-store-monitor-name-");
+    let paths = [dir.child("store")];
+    std::fs::create_dir(&paths[0]).expect("create store directory");
+
+    let volumes = volumes_holding(
+        &paths,
+        lore_io::clone::volume_key_of,
+        |_| Ok(capacity(50)),
+        &mut [false],
+    );
+
+    assert_eq!(volume_name_of(&volumes[0]), paths[0]);
+}
+
+/// A store not created yet is read at its deepest existing ancestor.
+#[test]
+fn a_store_not_created_yet_is_read_at_its_deepest_existing_ancestor() {
+    let dir = lore_base::test_util::TempDir::new("local-store-monitor-unborn-");
+    let paths = [dir.child("store").join("immutable")];
+    let space = SpaceReader::new(50);
+
+    let volumes = volumes_holding(
+        &paths,
+        lore_io::clone::volume_key_of,
+        |path| space.read(path),
+        &mut [false],
+    );
+
+    assert_eq!(space.paths_read(), vec![dir.path().to_path_buf()]);
+    assert_eq!(stores_by_volume(&volumes), vec![paths.to_vec()]);
+}
+
+#[test]
+fn a_store_whose_volume_has_no_key_lands_on_no_volume() {
+    let paths = [PathBuf::from("/srv/lore")];
+    let space = SpaceReader::new(50);
+    let mut warned = [false];
+
+    let volumes = volumes_holding(
+        &paths,
+        |_| -> io::Result<u64> { Err(io::ErrorKind::NotFound.into()) },
+        |path| space.read(path),
+        &mut warned,
+    );
+
+    assert!(volumes.is_empty());
+    assert!(space.paths_read().is_empty());
+    assert_eq!(warned, [true]);
+}
+
+/// Only a missing path falls back to an ancestor: a store its volume refuses
+/// to answer for, such as a dead mount, is not read on its parent's volume.
+#[test]
+fn an_unreadable_store_is_not_read_at_its_ancestor() {
+    let paths = [PathBuf::from("/srv/lore")];
+    let space = SpaceReader::new(50);
+    let mut warned = [false];
+
+    let volumes = volumes_holding(
+        &paths,
+        |path| {
+            if path == paths[0] {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(0u64)
+            }
+        },
+        |path| space.read(path),
+        &mut warned,
+    );
+
+    assert!(volumes.is_empty());
+    assert!(space.paths_read().is_empty());
+    assert_eq!(warned, [true]);
+}
+
+/// A missing store whose ancestor fails otherwise, such as one on a dead
+/// mount, stops the walk there: no volume further up is read.
+#[test]
+fn a_missing_store_under_an_unreadable_ancestor_is_not_read_further_up() {
+    let paths = [PathBuf::from("/srv/lore/store")];
+    let keys_read = RefCell::new(Vec::new());
+    let space = SpaceReader::new(50);
+    let mut warned = [false];
+
+    let volumes = volumes_holding(
+        &paths,
+        |path| {
+            keys_read.borrow_mut().push(path.to_path_buf());
+            match path.to_str() {
+                Some("/srv/lore/store") => Err(io::ErrorKind::NotFound.into()),
+                Some("/srv/lore") => Err(io::ErrorKind::PermissionDenied.into()),
+                _ => Ok(0u64),
+            }
+        },
+        |path| space.read(path),
+        &mut warned,
+    );
+
+    assert!(volumes.is_empty());
+    assert!(space.paths_read().is_empty());
+    assert_eq!(
+        keys_read.into_inner(),
+        vec![PathBuf::from("/srv/lore/store"), PathBuf::from("/srv/lore")]
+    );
+    assert_eq!(warned, [true]);
+}
+
+/// The error of a missing store whose ancestor fails otherwise is that of the
+/// store itself.
+#[test]
+fn a_missing_store_under_an_unreadable_ancestor_fails_as_missing() {
+    let error = volume_key_at(Path::new("/srv/lore/store"), |path| {
+        if path == Path::new("/srv/lore/store") {
+            Err::<u64, _>(io::ErrorKind::NotFound.into())
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    })
+    .expect_err("no key is read");
+
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn a_store_whose_free_space_cannot_be_read_lands_on_no_volume() {
+    let paths = [PathBuf::from("/srv/lore")];
+    let mut warned = [false];
+
+    let volumes = volumes_holding(
+        &paths,
+        first_component,
+        |_| Err(io::ErrorKind::PermissionDenied.into()),
+        &mut warned,
+    );
+
+    assert!(volumes.is_empty());
+    assert_eq!(warned, [true]);
 }
 
 /// The flag holds the warning back for as long as the condition lasts, and
 /// a reading releases it so the next spell is reported afresh.
 #[test]
 fn an_unreadable_path_warns_once_per_spell() {
-    let (_dir, root) = mount_root("local-store-monitor-spell-");
-    let paths = [root.join("one")];
+    let paths = [PathBuf::from("/srv/lore")];
+    let readable = Cell::new(false);
     let mut warned = [false];
+    let check = |warned: &mut [bool]| {
+        volumes_holding(
+            &paths,
+            first_component,
+            |_| {
+                if readable.get() {
+                    Ok(capacity(50))
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            },
+            warned,
+        )
+        .len()
+    };
 
-    check(&root, &paths, false, &mut warned);
+    assert_eq!(check(&mut warned), 0);
     assert_eq!(warned, [true]);
 
-    check(&root, &paths, false, &mut warned);
+    assert_eq!(check(&mut warned), 0);
     assert_eq!(warned, [true]);
 
-    check(&root, &paths, true, &mut warned);
+    readable.set(true);
+    assert_eq!(check(&mut warned), 1);
     assert_eq!(warned, [false]);
 
-    check(&root, &paths, false, &mut warned);
+    readable.set(false);
+    assert_eq!(check(&mut warned), 0);
     assert_eq!(warned, [true]);
 }
 
@@ -406,22 +538,28 @@ mod publish_free_space {
 
     use super::*;
 
-    /// Volumes as a check builds them, from `mounts` and the store `paths` on them.
-    fn checked<'a>(paths: &'a [&'a str], mounts: &'a [(&'a str, u64)]) -> Volumes<'a> {
-        let mut volumes = Volumes::new();
-        for path in paths {
-            let (mount_point, available_bytes) =
-                mount_for(path, mounts).expect("every path is on a mount");
-            add_store_to_volume(&mut volumes, mount_point, available_bytes, Path::new(*path));
-        }
-        volumes
+    /// Volumes as a check builds them, from `paths` and the free space of the
+    /// volume each first component names in `space`.
+    fn checked<'a>(paths: &'a [PathBuf], space: &[(&str, u64)]) -> Volumes<'a, String> {
+        volumes_holding(
+            paths,
+            first_component,
+            |path| {
+                let key = first_component(path)?;
+                space
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, bytes)| capacity(*bytes))
+                    .ok_or_else(|| io::ErrorKind::NotFound.into())
+            },
+            &mut vec![false; paths.len()],
+        )
     }
 
     #[test]
     fn a_reading_takes_the_free_space_of_the_volume_holding_its_path() {
-        let mounts = [("/srv", 64), ("/var", 512)];
-        let paths = ["/srv/urc", "/var/lore"];
-        let volumes = checked(&paths, &mounts);
+        let paths = [PathBuf::from("/srv/urc"), PathBuf::from("/var/lore")];
+        let volumes = checked(&paths, &[("srv", 64), ("var", 512)]);
         let srv = Arc::new(FreeSpace::default());
         let var = Arc::new(FreeSpace::default());
 
@@ -439,14 +577,84 @@ mod publish_free_space {
 
     #[test]
     fn a_reading_whose_path_no_volume_holds_is_cleared() {
-        let mounts = [("/srv", 64)];
-        let paths = ["/srv/urc"];
-        let volumes = checked(&paths, &mounts);
+        let paths = [PathBuf::from("/srv/urc")];
+        let volumes = checked(&paths, &[("srv", 64)]);
         let elsewhere = Arc::new(FreeSpace::default());
         elsewhere.record(1024);
 
         publish_free_space(&volumes, &[(PathBuf::from("/var/lore"), elsewhere.clone())]);
 
         assert_eq!(elsewhere.bytes(), None);
+    }
+
+    /// Two stores on one volume that see different total sizes, as under a
+    /// directory quota, are reported and published apart, each with its own
+    /// free space.
+    #[test]
+    fn stores_on_one_volume_under_different_quotas_are_published_apart() {
+        let paths = [PathBuf::from("/data/mutable"), PathBuf::from("/data/cache")];
+        let volumes = volumes_holding(
+            &paths,
+            first_component,
+            |path| {
+                Ok(if path == paths[0] {
+                    Capacity {
+                        available: 64,
+                        total: 1024,
+                    }
+                } else {
+                    capacity(4096)
+                })
+            },
+            &mut [false; 2],
+        );
+        let mutable = Arc::new(FreeSpace::default());
+        let cache = Arc::new(FreeSpace::default());
+
+        publish_free_space(
+            &volumes,
+            &[
+                (paths[0].clone(), mutable.clone()),
+                (paths[1].clone(), cache.clone()),
+            ],
+        );
+
+        assert_eq!(
+            stores_by_volume(&volumes),
+            vec![vec![paths[0].clone()], vec![paths[1].clone()]]
+        );
+        assert_eq!(mutable.bytes(), Some(64));
+        assert_eq!(cache.bytes(), Some(4096));
+    }
+
+    /// Two stores on one volume of one total size that read different free
+    /// space, as when a write lands between the readings, are reported
+    /// together with the lesser, read at the path that read it, and published
+    /// each with its own.
+    #[test]
+    fn stores_on_one_volume_reading_moving_free_space_are_reported_together() {
+        let paths = [PathBuf::from("/data/mutable"), PathBuf::from("/data/cache")];
+        let volumes = volumes_holding(
+            &paths,
+            first_component,
+            |path| Ok(capacity(if path == paths[0] { 4096 } else { 4000 })),
+            &mut [false; 2],
+        );
+        let mutable = Arc::new(FreeSpace::default());
+        let cache = Arc::new(FreeSpace::default());
+
+        publish_free_space(
+            &volumes,
+            &[
+                (paths[0].clone(), mutable.clone()),
+                (paths[1].clone(), cache.clone()),
+            ],
+        );
+
+        assert_eq!(stores_by_volume(&volumes), vec![paths.to_vec()]);
+        assert_eq!(volumes[0].available_bytes, 4000);
+        assert_eq!(volumes[0].read_at, paths[1].as_path());
+        assert_eq!(mutable.bytes(), Some(4096));
+        assert_eq!(cache.bytes(), Some(4000));
     }
 }

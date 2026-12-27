@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
-//! The volume a path lies on and its free space, which describe a clone between two paths and
-//! decide whether a copy between them fits, and the locality of its file system.
+//! What a path's file system says of the volume the path lies on: its identity, key, capacity,
+//! free space and locality.
 
 use std::io;
 use std::path::Path;
@@ -299,16 +299,40 @@ fn drive_type_is_local(drive_type: u32) -> bool {
     matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE)
 }
 
+/// The bytes on a volume as a user sees them through one path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacity {
+    /// The bytes free for this user.
+    pub available: u64,
+    /// The bytes the volume holds in all, as seen through the path: a directory or project quota
+    /// on the path sets it to the quota's limit.
+    pub total: u64,
+}
+
+/// The [`Capacity`] of the volume that holds `path`, which exists, read with the one call that
+/// answers it: `statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows. No other volume is read.
+#[cfg(target_family = "unix")]
+pub fn capacity_of(path: &Path) -> io::Result<Capacity> {
+    let stat = statvfs(path)?;
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the fields' types differ between targets"
+    )]
+    let (available, total, block) = (
+        stat.f_bavail as u64,
+        stat.f_blocks as u64,
+        stat.f_frsize as u64,
+    );
+    Ok(Capacity {
+        available: available.saturating_mul(block),
+        total: total.saturating_mul(block),
+    })
+}
+
 /// The free space on the volume that holds `path`, which exists.
 #[cfg(target_family = "unix")]
 pub fn space_of(path: &Path) -> io::Result<Space> {
-    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))?;
-    // SAFETY: zeroed is a valid statvfs, which the call fills.
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is NUL-terminated and `stat` is a valid statvfs to fill.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let stat = statvfs(path)?;
     #[allow(
         clippy::unnecessary_cast,
         reason = "the fields' types differ between targets"
@@ -320,26 +344,47 @@ pub fn space_of(path: &Path) -> io::Result<Space> {
     })
 }
 
-/// The free space on the volume that holds `path`, which exists.
-#[cfg(target_family = "windows")]
-pub fn space_of(path: &Path) -> io::Result<Space> {
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+#[cfg(target_family = "unix")]
+fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
+    let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))?;
+    // SAFETY: zeroed is a valid statvfs, which the call fills.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is NUL-terminated and `stat` is a valid statvfs to fill.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
+}
 
-    let wide = windows::wide(path);
-    let mut available = 0u64;
-    // SAFETY: `wide` is NUL-terminated; the totals the call can skip are null.
+/// The [`Capacity`] of the volume that holds `path`, which exists, read with the one call that
+/// answers it: `statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows. No other volume is read.
+#[cfg(target_family = "windows")]
+pub fn capacity_of(path: &Path) -> io::Result<Capacity> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide = volume_call_argument(path)?;
+    let (mut available, mut total) = (0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated; the total free bytes the call can skip are null.
     let done = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
             &mut available,
-            std::ptr::null_mut(),
+            &mut total,
             std::ptr::null_mut(),
         )
     };
     if done == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(Capacity { available, total })
+}
+
+/// The free space on the volume that holds `path`, which exists.
+#[cfg(target_family = "windows")]
+pub fn space_of(path: &Path) -> io::Result<Space> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+
+    let available = capacity_of(path)?.available;
     let root = windows::volume_root(path)?;
     let (mut sectors, mut bytes) = (0u32, 0u32);
     // SAFETY: `root` is NUL-terminated; the cluster counts the call can skip are null.
@@ -361,6 +406,73 @@ pub fn space_of(path: &Path) -> io::Result<Space> {
     })
 }
 
+/// What tells apart the volumes that hold paths: the device number on Unix, the root of the
+/// volume holding the resolved path on Windows. Two volumes never share a key; one file system can
+/// have several, one for each Btrfs subvolume.
+#[cfg(target_family = "unix")]
+pub type VolumeKey = u64;
+
+/// What tells apart the volumes that hold paths: the device number on Unix, the root of the
+/// volume holding the resolved path on Windows. Two volumes never share a key.
+#[cfg(target_family = "windows")]
+pub type VolumeKey = PathBuf;
+
+/// The [`VolumeKey`] of the volume that holds `path`, which exists, read from `path` alone, with
+/// links followed as a read of its free space follows them: its device number, from one `stat`, on
+/// Unix; on Windows the root `GetVolumePathNameW` gives for `path` resolved, since that call
+/// follows no directory junction or symbolic link. No other volume is read, and a missing `path`
+/// fails with [`io::ErrorKind::NotFound`].
+#[cfg(target_family = "unix")]
+pub fn volume_key_of(path: &Path) -> io::Result<VolumeKey> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(std::fs::metadata(path)?.dev())
+}
+
+/// The [`VolumeKey`] of the volume that holds `path`, which exists, read from `path` alone, with
+/// links followed as a read of its free space follows them: its device number, from one `stat`, on
+/// Unix; on Windows the root `GetVolumePathNameW` gives for `path` resolved, since that call
+/// follows no directory junction or symbolic link. No other volume is read, and a missing `path`
+/// fails with [`io::ErrorKind::NotFound`].
+#[cfg(target_family = "windows")]
+pub fn volume_key_of(path: &Path) -> io::Result<VolumeKey> {
+    let resolved = std::fs::canonicalize(path)?;
+    windows::volume_root(&resolved).map(|root| PathBuf::from(windows::text(&root)))
+}
+
+/// `path` as a direct Win32 call that reads its volume takes it: absolute, NUL-terminated, with the
+/// verbatim prefix past `MAX_PATH`, and with a separator after a UNC share root, which
+/// `GetDiskFreeSpaceExW` requires; every caller gets the same argument.
+#[cfg(target_family = "windows")]
+#[lore_macro::test_pub]
+fn volume_call_argument(path: &Path) -> io::Result<Vec<u16>> {
+    let mut path = std::path::absolute(path)?.into_os_string();
+    if is_bare_unc_share(Path::new(&path)) {
+        path.push(r"\");
+    }
+    Ok(crate::win_path::to_extended_wide(Path::new(&path)))
+}
+
+/// Whether `path` is a UNC share root with no separator after the share, as `\\server\share` or
+/// `\\?\UNC\server\share`.
+#[cfg(target_family = "windows")]
+fn is_bare_unc_share(path: &Path) -> bool {
+    use std::path::Component;
+    use std::path::Prefix;
+
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            let names_a_share = match prefix.kind() {
+                Prefix::UNC(..) => true,
+                Prefix::VerbatimUNC(_, share) => !share.is_empty(),
+                _ => false,
+            };
+            names_a_share && prefix.as_os_str().len() == path.as_os_str().len()
+        }
+        _ => false,
+    }
+}
+
 #[cfg(target_family = "unix")]
 fn statfs(path: &Path) -> io::Result<libc::statfs> {
     let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))?;
@@ -376,27 +488,24 @@ fn statfs(path: &Path) -> io::Result<libc::statfs> {
 #[cfg(target_family = "windows")]
 mod windows {
     use std::io;
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
 
+    use windows_sys::Win32::Foundation::MAX_PATH;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
-
-    pub(super) fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain([0]).collect()
-    }
 
     pub(super) fn text(wide: &[u16]) -> String {
         let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
         String::from_utf16_lossy(&wide[..end])
     }
 
-    /// The root of the volume that holds `path`, NUL-terminated.
+    /// The root of the volume that holds `path`, NUL-terminated, read into a buffer one longer
+    /// than `path`, since the root `GetVolumePathNameW` gives ends with a separator.
     pub(super) fn volume_root(path: &Path) -> io::Result<Vec<u16>> {
-        let wide = wide(path);
-        let mut root = vec![0u16; 1024];
+        let wide = super::volume_call_argument(path)?;
+        let mut root = vec![0u16; (wide.len() + 1).max(MAX_PATH as usize + 1)];
         // SAFETY: `wide` is NUL-terminated and `root` holds the length given.
         if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
             return Err(io::Error::last_os_error());

@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 //! `detect` and `choose` pick the backend for a pair of directories, `volume_of` names a volume,
-//! and `locality_of` says whether its file system is local. The faithful copy of an entry keeps
-//! the target's value of a refused `security.*` attribute only, refuses immutable and append-only
-//! entries, and on Windows the attributes and links its backup stream can't keep.
+//! `volume_key_of` tells volumes apart, `capacity_of` reads a volume's size, and `locality_of` says
+//! whether its file system is local.
+//! The faithful copy of an entry keeps the target's value of a refused `security.*` attribute only,
+//! refuses immutable and append-only entries, and on Windows the attributes and links its backup
+//! stream can't keep.
 
 use std::io;
 use std::path::Path;
@@ -12,9 +14,11 @@ use std::path::Path;
 use lore_base::test_util::TempDir;
 use lore_io::clone::Backend;
 use lore_io::clone::Detection;
+use lore_io::clone::capacity_of;
 use lore_io::clone::choose;
 use lore_io::clone::detect;
 use lore_io::clone::duplicate_ranges;
+use lore_io::clone::volume_key_of;
 use lore_io::clone::volume_of;
 
 /// What [`detect`] finds for cloning from a new directory under `root` into another beside it,
@@ -262,6 +266,118 @@ fn a_windows_volume_holds_what_a_copy_keeps_only_with_every_flag() {
         FILE_SUPPORTS_SPARSE_FILES,
     ] {
         assert!(!volume(all & !missing).holds_acls_streams_and_sparse_files());
+    }
+}
+
+/// Two directories on one volume have one key, and a path that doesn't exist has none.
+#[test]
+fn two_directories_on_one_volume_have_one_key() {
+    let root = TempDir::new("lore-io-clone-volume-key-");
+    let inner = root.join("inner");
+    std::fs::create_dir(&inner).expect("create the directory");
+
+    assert_eq!(
+        volume_key_of(&inner).expect("the key of the directory"),
+        volume_key_of(root.path()).expect("the key of the root"),
+    );
+    assert_eq!(
+        volume_key_of(&root.join("missing"))
+            .expect_err("a missing path has no key")
+            .kind(),
+        io::ErrorKind::NotFound,
+    );
+}
+
+/// A directory's capacity has a total no smaller than what is free, and a path that doesn't exist
+/// has none.
+#[test]
+fn a_directory_has_a_capacity_that_holds_its_free_space() {
+    let root = TempDir::new("lore-io-clone-capacity-");
+
+    let capacity = capacity_of(root.path()).expect("the capacity of the directory");
+
+    assert!(capacity.total > 0);
+    assert!(capacity.available <= capacity.total);
+    assert_eq!(
+        capacity_of(&root.join("missing"))
+            .expect_err("a missing path has no capacity")
+            .kind(),
+        io::ErrorKind::NotFound,
+    );
+}
+
+/// A directory whose absolute path, without the verbatim prefix, runs past `MAX_PATH` several
+/// times over has the capacity, free space, locality and volume of the volume that holds it.
+#[cfg(target_family = "windows")]
+#[test]
+fn a_directory_past_max_path_reads_as_its_volume() {
+    use std::os::windows::ffi::OsStrExt;
+
+    use lore_io::clone::locality_of;
+    use lore_io::clone::space_of;
+
+    let root = TempDir::new("lore-io-clone-long-");
+    let mut deep = root.path().to_path_buf();
+    while deep.as_os_str().encode_wide().count() <= 1024 {
+        deep = deep.join("directory-with-a-name-long-enough-to-get-there");
+    }
+    std::fs::create_dir_all(&deep).expect("create the directory");
+    assert!(deep.is_absolute());
+    assert!(!deep.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+
+    let capacity = capacity_of(&deep).expect("the capacity of the directory");
+    assert!(capacity.total > 0);
+    assert!(capacity.available <= capacity.total);
+    assert!(
+        space_of(&deep)
+            .expect("the free space of the directory")
+            .block
+            > 0
+    );
+    assert_eq!(
+        locality_of(&deep).expect("the locality of the directory"),
+        locality_of(root.path()).expect("the locality of the root"),
+    );
+    let (inner, outer) = (
+        volume_of(&deep).expect("the volume of the directory"),
+        volume_of(root.path()).expect("the volume of the root"),
+    );
+    assert_eq!((inner.id, inner.filesystem), (outer.id, outer.filesystem));
+}
+
+/// The argument a direct Win32 call that reads a volume gets ends a UNC share root with a
+/// separator, in the plain and the verbatim form and with either separator, once, and leaves a
+/// directory below a share or on a drive as it is.
+#[cfg(target_family = "windows")]
+#[test]
+fn a_unc_share_root_reaches_win32_with_a_trailing_separator() {
+    use std::os::windows::ffi::OsStrExt;
+
+    use lore_io::clone::volume_call_argument;
+
+    let wide = |path: &str| {
+        Path::new(path)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<u16>>()
+    };
+    for (path, argument) in [
+        (r"\\server\share", r"\\server\share\"),
+        (r"\\server\share\", r"\\server\share\"),
+        (r"//server/share", r"\\server\share\"),
+        (r"\\?\UNC\server\share", r"\\?\UNC\server\share\"),
+        (r"\\?\UNC\server\share\", r"\\?\UNC\server\share\"),
+        (r"\\server\share\store", r"\\server\share\store"),
+        (r"\\?\UNC\server\share\store", r"\\?\UNC\server\share\store"),
+        (r"C:\store", r"C:\store"),
+        (r"\\?\C:\store", r"\\?\C:\store"),
+    ] {
+        assert_eq!(
+            volume_call_argument(Path::new(path)).expect("the argument"),
+            wide(argument),
+            "{path}",
+        );
     }
 }
 

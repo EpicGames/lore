@@ -7,11 +7,11 @@ use std::sync::atomic::Ordering;
 
 use opentelemetry::metrics::Gauge;
 
-/// The free space of the volume that holds a local store, as the last check of that volume read
-/// it.
+/// The free space read at a local store's path, by the last check of it: the free space of the
+/// volume that holds it, or of the quota it is under.
 ///
 /// A monitor writes it and any number of readers load it. It holds no reading before the first
-/// check, nor after a check that could not read the volume.
+/// check, nor after a check that could not read it.
 #[derive(Debug)]
 pub struct FreeSpace(AtomicU64);
 
@@ -25,12 +25,12 @@ impl Default for FreeSpace {
 }
 
 impl FreeSpace {
-    /// Records `bytes` as the volume's free space.
+    /// Records `bytes` as the free space read.
     pub fn record(&self, bytes: u64) {
         self.0.store(bytes.min(NO_READING - 1), Ordering::Relaxed);
     }
 
-    /// Drops the reading, for a check that could not read the volume.
+    /// Drops the reading, for a check that could not read it.
     pub fn clear(&self) {
         self.0.store(NO_READING, Ordering::Relaxed);
     }
@@ -46,8 +46,8 @@ impl FreeSpace {
 /// that hovers at the floor does not turn caching off and on at every check.
 const RESUME_MARGIN_DIVISOR: u64 = 10;
 
-/// Whether the composite store may start a write to its local store, from the free space of the
-/// volume that holds it.
+/// Whether the composite store may start a write to its local store, from the free space read at
+/// its path.
 #[derive(Debug)]
 pub(super) struct LocalCacheGate {
     free_space: Arc<FreeSpace>,

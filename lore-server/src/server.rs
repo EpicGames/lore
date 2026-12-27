@@ -1027,7 +1027,7 @@ impl ConfiguredImmutableStore {
     }
 }
 
-/// `local_free_space` is the reading of the volume a composite store's local tier is on.
+/// `local_free_space` is the free space read at a composite store's local tier's path.
 async fn configure_immutable_store_via_plugin(
     registry: &PluginRegistry,
     settings: &Settings,

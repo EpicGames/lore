@@ -150,15 +150,15 @@ class TestLocalStoreWarnings:
     def test_low_disk_space_is_reported(self, server_log_path):
         """The monitor reports a volume that cannot meet the threshold.
 
-        The mount point separates this from the warning a path no mounted
-        filesystem matches draws, and the threshold proves the configured
-        value reached the monitor.
+        The volume field separates this from the warning an unreadable store
+        path draws, and the threshold proves the configured value reached the
+        monitor.
         """
         found = _wait_for_log_lines(
             server_log_path,
             lambda line: (
                 "WARN" in line
-                and "mount_point" in line
+                and "volume=" in line
                 and str(UNREACHABLE_THRESHOLD_BYTES) in line
             ),
         )

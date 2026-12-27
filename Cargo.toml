@@ -224,7 +224,7 @@ serde_with = { version = "3.14.0", default-features = false, features = ["alloc"
 serial_test = { version = "3.3.1" }
 socket2 = "0.6.0"
 syn = "2.0.106"
-sysinfo = { version = "0.39.6", default-features = false, features = ["disk", "system", "linux-tmpfs"] }
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 temp-env = "0.3.6"
 thiserror = "2.0.16"
 time = { version = "0.3.55", default-features = false, features = ["parsing", "std"] }
