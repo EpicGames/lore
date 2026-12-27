@@ -180,21 +180,21 @@ class Side:
         self.counts: dict[tuple[str, str], Count] = {}
 
     def build(self, bench_name, workload=None):
-        """Build the bench, with only `workload` in it where given, and return the binary. One
-        codegen unit and no incremental compilation: with the release profile's many units, a
+        """Build the bench on the `dev` profile, with only `workload` in it where given, and return
+        the binary. One codegen unit and no incremental compilation: with the profile's many units, a
         change to unrelated code repartitions them and moves a workload's count by up to 8%. Debug
         information stays in the binary: the next workload's build rewrites the `.dwo` files a kept
-        binary would read. Integer overflow is not checked, as in `release-lto`, so a count holds no
+        binary would read. Integer overflow is not checked, as in `release`, so a count holds no
         overflow check the shipped build doesn't make."""
         bench = BENCHES[bench_name]
-        env = dict(os.environ, CARGO_TARGET_DIR=str(self.target), CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1",
-                   CARGO_PROFILE_RELEASE_INCREMENTAL="false", CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="off",
-                   CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS="false")
+        env = dict(os.environ, CARGO_TARGET_DIR=str(self.target), CARGO_PROFILE_DEV_CODEGEN_UNITS="1",
+                   CARGO_PROFILE_DEV_INCREMENTAL="false", CARGO_PROFILE_DEV_SPLIT_DEBUGINFO="off",
+                   CARGO_PROFILE_DEV_OVERFLOW_CHECKS="false")
         # Read at build time by the benches: every other workload's code is left out.
         env.pop("STATE_BENCH_ONLY", None)
         if workload:
             env["STATE_BENCH_ONLY"] = workload
-        command = ["cargo", "build", "--release", "-p", bench.package, "--example", bench_name, "--features",
+        command = ["cargo", "build", "-p", bench.package, "--example", bench_name, "--features",
                    bench.features]
         log = self.logs / f"{bench_name}-{self.label}-{workload or 'all'}.build.log"
         with open(log, "w") as output:
@@ -204,7 +204,7 @@ class Side:
         if result.returncode != 0:
             raise GateError(f"the {self.label} build of {bench_name} {workload or ''} failed (exit "
                             f"{result.returncode}); see {log}")
-        return self.target / "release" / "examples" / bench_name
+        return self.target / "debug" / "examples" / bench_name
 
     def workloads(self, bench_name, binary):
         """The workloads the bench names, from its `--list`."""

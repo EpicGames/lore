@@ -41,8 +41,8 @@ ssh-keygen -t ed25519 -N '' -C bench -f ~/.local/share/bench/bench_ed25519
 tar -C /path/to/parent -cf - mytree | zstd -T0 -10 > ~/bench-www/corpus.tar.zst
 
 # Lore, with the profile releases use
-(cd ../.. && cargo build --profile release-lto --bin lore --bin loreserver)
-cp ../../target/release-lto/lore ../../target/release-lto/loreserver ~/bench-www/
+(cd ../.. && cargo build --release --bin lore --bin loreserver)
+cp ../../target/release/lore ../../target/release/loreserver ~/bench-www/
 
 # P4, if the run includes it: p4d and p4 for Linux from Perforce (r25.1 here, or a newer release)
 curl -o ~/bench-www/p4d https://filehost.perforce.com/perforce/r25.1/bin.linux26x86_64/p4d

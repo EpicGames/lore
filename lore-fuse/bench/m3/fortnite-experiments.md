@@ -52,10 +52,10 @@ the same for every run: a remote executor or cache configured there changes what
 
   ```sh
   lore clone lores://<lore-host>/<this repository> /data/lore-fuse-vfs
-  cd /data/lore-fuse-vfs && cargo build --profile release-lto -p lore-client
+  cd /data/lore-fuse-vfs && cargo build --release -p lore-client
   ```
 
-  or copy `target/release-lto/lore` from a machine that built it, and still clone the checkout for the
+  or copy `target/release/lore` from a machine that built it, and still clone the checkout for the
   scripts.
 - A Lore login to `<lore-host>`, the Lore server that holds the Fortnite repository:
   `lore login lores://<lore-host>`. The login is kept in the keyring and `~/.config`, not under
@@ -95,7 +95,7 @@ the same for every run: a remote executor or cache configured there changes what
 `/data/fn-exp/env.sh`, sourced by the scripts through `M2_ENV`:
 
 ```sh
-export LORE=/data/lore-fuse-vfs/target/release-lto/lore
+export LORE=/data/lore-fuse-vfs/target/release/lore
 export LORE_SERVICE_EXECUTABLE=$LORE
 export LORE_GLOBAL_PATH=/data/fn-exp/global      # registry, shared store and external directories of these runs only
 export LORE_SERVICE_SOCKET=fn-exp                 # a service of these runs only

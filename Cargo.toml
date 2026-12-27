@@ -267,13 +267,13 @@ zerocopy = { version = "0.8.26", features = [
 
 # The Windows target's rustflags in .cargo/config.toml set split-debuginfo, and take precedence over
 # every profile's setting. On macOS, `off` runs no `dsymutil` and deletes the object files of the
-# crate being linked, which in a `release-lto` build hold all of its Rust code, so a macOS
-# `release-lto` build has debug information only as the macOS note in .cargo/config.toml says.
+# crate being linked, which in a `release` build hold all of its Rust code, so a macOS `release`
+# build has debug information only as the macOS note in .cargo/config.toml says.
 
 # `cargo build`, `cargo run` and `cargo check`, and through the `test` profile, which inherits from
-# this one, `cargo test`. It optimizes as `release` does, keeps Cargo's debug assertions, integer
-# overflow checks, unwinding and incremental compilation, and leaves out link-time optimization, so
-# tests run optimized code while a rebuild after an edit stays short.
+# this one, `cargo test`. It optimizes at the `opt-level` of `release`, keeps Cargo's debug
+# assertions, integer overflow checks, unwinding and incremental compilation, and leaves out
+# link-time optimization, so tests run optimized code while a rebuild after an edit stays short.
 [profile.dev]
 opt-level = 3
 # Every test target links the whole workspace, so the debug information a link copies goes into
@@ -295,43 +295,31 @@ split-debuginfo = "unpacked"
 # generates about half of its units again or more. See ADR-00066.
 lto = "off"
 
-# Builds that name it, with `--release`. Tests and local builds use `dev`, which has its settings.
+# The shipped binaries' build, with `--release`. Development builds and tests use `dev`.
 [profile.release]
-debug = "line-tables-only"
-# Where this keeps the debug information on each platform: see `split-debuginfo` in `dev`.
-split-debuginfo = "unpacked"
-incremental = true
-debug-assertions = true
-# Integer overflow panics, as in `dev`. Unset, Cargo turns overflow checks off here even with
-# `debug-assertions = true`.
-overflow-checks = true
-# Off, even the thin link-time optimization that rustc applies by default across the code
-# generation units of each crate: with that, a crate rebuilt after an edit generates about half of
-# its units again or more. `release-lto` sets its own. See ADR-00066.
-lto = "off"
-
-# The shipped binaries' build
-[profile.release-lto]
-inherits = "release"
 incremental = false
 opt-level = 3
 # Full debug info more than doubles the memory of the fat-LTO links, and nearly doubles their time.
 debug = "line-tables-only"
-# Overrides `release`: the shipped binaries run away from their target directory, so they keep all
-# their debug information in the binary.
+# The shipped binaries run away from their target directory, so they keep all their debug
+# information in the binary.
 split-debuginfo = "off"
 lto = "fat"
 codegen-units = 4
-# Overrides `release`. It also selects how a crate awaits another crate's high-level operations:
-# with debug assertions off, each `*_boxed_in_debug` and `*_stacked_in_debug` form returns the
-# operation's own future, which its callers compile again, rather than a boxed or stacked one.
-# See ADR-00072.
+# Debug assertions also select how a crate awaits another crate's high-level operations: with them
+# off, each `*_boxed_in_debug` and `*_stacked_in_debug` form returns the operation's own future,
+# which its callers compile again, rather than a boxed or stacked one. See ADR-00072.
 debug-assertions = false
-# Overrides `release`: integer overflow wraps in the shipped binaries.
+# Integer overflow wraps in the shipped binaries.
 overflow-checks = false
-# Only here, not in `release`: tests always build with unwind, so an abort in `release` makes
-# `cargo test --release` compile every library twice, once per panic strategy. See ADR-00063.
+# The shipped binaries stop at the first panic. Tests always build with unwind, so
+# `cargo test --release` builds the libraries the binaries use twice, once per panic strategy.
+# See ADR-00063.
 panic = "abort"
+
+# The same build as `release`, under the name CI's workflows use.
+[profile.release-lto]
+inherits = "release"
 
 # Package overrides. Use this if you want to generate debug info or de-optimise a specific package
 #[profile.release.package.lore-revision]
@@ -346,7 +334,7 @@ debug-assertions = false
 debug-assertions = false
 
 # Built with debug assertions, tokio boxes every spawned future over 2 KiB rather than over 16 KiB,
-# a second allocation per spawn that release-lto does not make.
+# a second allocation per spawn that `release` does not make.
 [profile.dev.package.tokio]
 debug-assertions = false
 

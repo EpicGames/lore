@@ -38,6 +38,6 @@ if (($# == 0)); then
     set -- "${artifacts[@]/#/${TARGET_DIR}/release/}"
 fi
 
-CARGO_TARGET_DIR="${TARGET_DIR}/lore-stamp" exec cargo run --quiet --release \
+CARGO_TARGET_DIR="${TARGET_DIR}/lore-stamp" exec cargo run --quiet \
     --manifest-path "${REPO_ROOT}/Cargo.toml" -p lore-base --bin lore-stamp -- \
     --build "${revision}" "$@"

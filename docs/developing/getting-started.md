@@ -29,21 +29,21 @@ cargo build
 
 `cargo build -p lore-capi` builds the C library, `liblore.so` and `liblore.a`, and its header `lore.h`. Building only the `lore` crate, the CLI or the server doesn't build it.
 
-`cargo build` builds with the `dev` profile, which tests and local builds use. It optimizes the code and keeps debug assertions, and compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. Published releases are built with the `release-lto` profile, which optimizes across the whole program. An integer overflow panics in a `dev` build and wraps in a published release.
+`cargo build` builds with the `dev` profile, which tests and local builds use. It optimizes the code and keeps debug assertions, and compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. `cargo build --release` builds the shipped binaries, as published releases are built, with the `release` profile: it optimizes across the whole program, aborts on a panic and has no debug assertions, and it takes much longer and more memory to build. Develop and test on `dev`. An integer overflow panics in a `dev` build and wraps in a `release` build.
 
 Where a build keeps its debug information depends on the platform and the profile. `cargo build` and `cargo test` use the `dev` profile, and `--release` the `release` profile:
 
-- On Linux, a `dev` or `release` build keeps part of it in `.dwo` files in the target directory. Where they can't be read, as on another machine or after `cargo clean`, a stack trace shows file and line but not inlined frames. Each incremental build adds the `.dwo` files of the code it compiles and removes none, so the target directory grows until `cargo clean`.
-- On macOS, a `dev` or `release` build keeps it in the object files in the target directory and makes no `.dSYM` bundle. Without them, a stack trace shows no file and line.
+- On Linux, a `dev` build keeps part of it in `.dwo` files in the target directory. Where they can't be read, as on another machine or after `cargo clean`, a stack trace shows file and line but not inlined frames. Each incremental build adds the `.dwo` files of the code it compiles and removes none, so the target directory grows until `cargo clean`.
+- On macOS, a `dev` build keeps it in the object files in the target directory and makes no `.dSYM` bundle. Without them, a stack trace shows no file and line.
 - On Windows, every build keeps it in `.pdb` files.
-- A `release-lto` build keeps all of it in the binary on Linux. On macOS, a `release-lto` build has debug information, a `.dSYM` bundle for profiling, only when you build it with `--config 'profile.release-lto.split-debuginfo="packed"'`.
+- A `release` build keeps all of it in the binary on Linux. On macOS, a `release` build has debug information, a `.dSYM` bundle for profiling, only when you build it with `--config 'profile.release.split-debuginfo="packed"'`.
 
 ### Stamp a build version
 
 A build reports its version as `<package version>+local`. No build compiles a per-build version in, so a changing build number never invalidates the build cache. To give finished artifacts a build version, stamp them after building and before signing:
 
 ```sh
-cargo run --release -p lore-base --bin lore-stamp -- --build <name> \
+cargo run -p lore-base --bin lore-stamp -- --build <name> \
     target/release/lore target/release/loreserver \
     target/release/liblore.so target/release/liblore.a
 ```

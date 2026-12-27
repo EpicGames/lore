@@ -26,7 +26,9 @@ those options?
 - An sccache a developer uses keeps caching.
 - A plain `cargo build --release` and `cargo unit` build as before.
 - Measurements of run time, allocations and memory copies stay on the code a plain build makes.
-- The shipped profile, `release-lto`, and CI's builds don't change.
+- The shipped profile, `release-lto`, and CI's builds don't change. **Amended 2026-12-27:** the
+  shipped profile is `release`, which `release-lto` inherits unchanged, and a plain
+  `cargo build --release` builds it.
 
 ## Considered Options
 
@@ -73,7 +75,13 @@ change with it.
   commands of ADR-00067, ADR-00068 and ADR-00069 run on `dev`. A `release` build stays a valid
   explicit choice and builds through the wrapper the same way. `cargo check`, `cargo clippy` and an
   editor's rust-analyzer build in the same `debug` directory and wait for a build there, and a
-  build waits for them, unless they are given a target directory of their own.
+  build waits for them, unless they are given a target directory of their own. **Amended
+  2026-12-27:** `release` is the shipped build's profile, and its settings are no longer `dev`'s.
+  Build it plainly, with `cargo build --release`: through the script, the wrapper gives Lore's
+  crates its options in that build too, `-Clink-dead-code` among them, so its binaries are not the
+  shipped ones. The wrapper reads no profile and changes no profile
+  setting, and a plain cargo command never runs it: only the script names it as `RUSTC_WRAPPER`
+  and `RUSTC_WORKSPACE_WRAPPER`.
 
 ## Pros and Cons of the Options
 
@@ -81,7 +89,8 @@ change with it.
 
 - Good, because every command gets them without a script.
 - Bad, because `release-lto` and the shipped binaries would get them too, or need a profile of their
-  own, and `rustflags` would need `RUSTC_BOOTSTRAP` for every crate, the dependencies included.
+  own (**amended 2026-12-27:** `release`, the shipped build's profile), and `rustflags` would need
+  `RUSTC_BOOTSTRAP` for every crate, the dependencies included.
 
 ### `cargo unit`'s launcher running its build through the wrapper itself
 

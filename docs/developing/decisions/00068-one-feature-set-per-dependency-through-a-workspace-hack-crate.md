@@ -117,7 +117,11 @@ script changes, and CI's lint job runs every hook.
   another test feature, and the `release-lto` `lore` and `loreserver` define no symbol of a
   `test_util` module or of `mockall`. **Amended 2026-12-27:** the unit graph of `cargo
   smoke-binaries` holds `test-util` by design; the graphs that hold none are those of the binaries'
-  build alone, of `cargo build` and of the `release-lto` binaries.
+  build alone, of `cargo build` and of the `release-lto` binaries. **Amended 2026-12-27:**
+  `cargo build --release` builds the shipped binaries, and `--profile release-lto` builds the same
+  binaries under another name, so the `release-lto` binaries here are those of
+  `cargo build --release`, the shipped build, not one of the `dev` builds that ADR-00077 maps this
+  record's earlier `release` commands to.
 - Bad, because every crate above a dependency whose features change gets another identity hash, and
   that is most crates of the smoke and shipped builds, so their machine code is not byte for byte
   what it would be without the hack crate, as after any change to a procedural macro's features.

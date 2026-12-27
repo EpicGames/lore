@@ -24,7 +24,7 @@ fn report_callback_panic(callback: &str, panic: &str) {
 /// and the callback returns `T::default()`, which is each callback's failure value. A panic must
 /// not unwind into SWFS's C code, and must not end the service the mount belongs to.
 ///
-/// Only builds that unwind reach `report`: the shipped build, `release-lto`, aborts on a panic
+/// Only builds that unwind reach `report`: the shipped build, `release`, aborts on a panic
 /// (`panic = "abort"`) before anything can catch it, which is why the callback paths return errors
 /// rather than panic.
 #[lore_macro::test_pub]

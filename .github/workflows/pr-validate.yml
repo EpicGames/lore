@@ -178,7 +178,8 @@ jobs:
         run: docker compose --file lore-integration-tests/compose.yaml down --volumes
 
   # Runs the tests in scripts/test that carry the `smoke` marker, through uv,
-  # against release binaries built here.
+  # against `lore`, `loreserver` and `liblore` built here on the dev profile
+  # with the unit tests' test hooks (`cargo smoke-binaries`).
   smoke:
     name: smoke (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -214,9 +215,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # Build on /mnt. See the unit job for the reason. The `release` value of
-      # the --lore-*-binary options below names the binaries in the target
-      # directory cargo reports, which follows CARGO_TARGET_DIR.
+      # Build on /mnt. See the unit job for the reason. The smoke suite runs
+      # the binaries in the `debug` directory of the target directory cargo
+      # reports, which follows CARGO_TARGET_DIR.
       - name: Build on the larger /mnt volume
         if: runner.os == 'Linux'
         run: |
@@ -231,11 +232,8 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
-      - name: Build lore and loreserver (release)
-        run: >
-          cargo build --release
-          --package lore-client --package lore-server
-          --bin lore --bin loreserver
+      - name: Build lore, loreserver and liblore (dev, with test hooks)
+        run: cargo smoke-binaries
 
       # The FUSE smoke tests mount through fusermount3, which needs the fuse
       # kernel module. The runner image already ships /dev/fuse and a setuid
@@ -249,11 +247,13 @@ jobs:
           ls -l /dev/fuse
 
       # `uv run` installs the test dependencies from uv.lock.
+      # LORE_SMOKE_EXPECTS_TEST_UTIL makes the session check, as it starts,
+      # that the binaries and liblore it runs were built with the test hooks.
       - name: Smoke tests
+        env:
+          LORE_SMOKE_EXPECTS_TEST_UTIL: "1"
         run: >
           uv run pytest scripts/test -m smoke -n 4
-          --lore-client-binary release
-          --lore-server-binary release
           ${{ matrix.basetemp-arg }}
 
   # Reports one result for the jobs above so branch protection can require a

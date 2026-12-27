@@ -240,9 +240,10 @@ python3 scripts/store-stress/stress.py all --minutes 20   # every mode in turn, 
 
 `build` makes two harness builds:
 
-- **Production, `target/stress-production/`.** Debug assertions and integer overflow checks off, as
-  in a release. The workload modes use it, so that a defect shows as the damage it does rather than a
-  failed assertion.
+- **Production, `target/stress-production/`.** The `dev` profile with debug assertions and integer
+  overflow checks off, as in the shipped build, and unwinding, so a panic in a spawned task is
+  reported rather than ending the process. The workload modes use it, so that a defect shows as the
+  damage it does rather than a failed assertion.
 - **Assertions, `target/debug/`.** The `dev` profile builds with debug assertions and integer
   overflow checks on. Scenarios also run under this build, where an assertion can fail first.
 
@@ -291,7 +292,7 @@ Results go to `target/store-stress/results/<mode>-<time>/`:
 A single run by hand:
 
 ```sh
-B=target/stress-production/release/examples/store_stress
+B=target/stress-production/debug/examples/store_stress
 $B work /tmp/s1 --seconds 20 --keys 4000 --groups 4 --fan-out-threshold 8 --gc-tasks 4
 $B verify /tmp/s1 --deep
 LD_PRELOAD=target/store-stress/crashpoint.so STRESS_PATH=/tmp/s1/immutable STRESS_CRASH_AT=300 \

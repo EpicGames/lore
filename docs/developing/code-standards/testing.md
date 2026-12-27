@@ -48,7 +48,7 @@ Edge cases belong in unit tests. The smoke test covers the happy path only.
 
 ### Build profile
 
-Build and run tests on the `dev` profile, the one `cargo build` and `cargo test` use without `--release` or `--profile`, one test or a full suite alike. It optimizes the code, and compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and the same builds serve every test run. Its code runs slower than that of `release-lto`, the shipped build's profile. A `dev` build keeps debug assertions, and an integer overflow panics in it and wraps in `release-lto`. While iterating on a change, run only the tests it touches: a unit test by its name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
+Build and run tests on the `dev` profile, the one `cargo build` and `cargo test` use without `--release` or `--profile`, one test or a full suite alike. It optimizes the code, and compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and the same builds serve every test run. Its code runs slower than that of `release`, the shipped build's profile, which `cargo build --release` builds with fat link-time optimization, `panic = "abort"` and neither debug assertions nor overflow checks, and which takes much longer to build. A `dev` build keeps debug assertions, and an integer overflow panics in it and wraps in `release`. Don't build or test on `release` to iterate. While iterating on a change, run only the tests it touches: a unit test by its name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
 
 ```bash
 # One unit test, in whichever test binary of its package holds it
@@ -89,7 +89,7 @@ cargo build
 uv run pytest scripts/test/
 ```
 
-CI doesn't rely on these defaults: its smoke jobs pass `--lore-client-binary` and `--lore-server-binary` the paths of the binaries in its own build's directory.
+GitHub's change-request smoke job uses these defaults, after `cargo smoke-binaries`. The other CI smoke jobs don't: they pass `--lore-client-binary` and `--lore-server-binary` the paths of the binaries in their own build's directory.
 
 `cargo unit`, an alias in `.cargo/config.toml` for the workspace's `lore-test-launcher`, takes the options and test name filter of `cargo test`, and the options after `--` of the test binaries, and builds as `cargo test` builds, on `dev` unless its options name another profile, such as `cargo unit --release`. It then runs the test binaries in parallel, longest first, within one budget of test threads (`RUST_TEST_THREADS`, else the processors) shared out among the binaries running at once, while cargo runs the doc tests, each in a process of its own as under `cargo test`. It runs every binary whether or not another failed, as `cargo test --no-fail-fast` does, prints each binary's output whole, then each failed test with the command that runs it again, and exits as `cargo test` does. `cargo test` runs the same tests, one binary after another. The launcher's documentation in `lore-test-launcher/src/lib.rs` covers its environment variables and the files it keeps in `<target dir>/debug/test-launcher/` for `dev`: each binary's output in the last run, its wall time and its wall time times its threads, which order the next run and share out its threads, the report of the run, and the lock a run holds while it uses them, so a second run in the same target directory waits for the first.
 
@@ -97,7 +97,7 @@ CI doesn't rely on these defaults: its smoke jobs pass `--lore-client-binary` an
 
 `python3 scripts/lore-crate-flags/cargo.py <cargo arguments>` runs a cargo command with the workspace's own crates compiled through the compiler wrapper `scripts/lore-crate-flags/lore-crate-flags.rs`, with the options that the builds of CI's change-request validation give them, compiling the same wrapper from the checkout. The options, and why, are listed in one place, the wrapper's doc comment. Build through it, cold and while iterating: `python3 scripts/lore-crate-flags/cargo.py build` for the binaries and libraries, and any cargo command of this page as `python3 scripts/lore-crate-flags/cargo.py <its arguments>`. `scripts/build-both.py` builds, and runs `cargo unit`, through it. [ADR-00077](../decisions/00077-release-builds-for-development-compile-lore-s-crates-through-compiler-wrapper.md) records the decision.
 
-Measured on x86-64 Linux with 44 processors and rustc 1.99.1, as medians of three or more runs with the arms alternating, on a shared machine, with incremental compilation as the profile sets it, on the `release` profile, whose settings `dev` shares. A cold build rebuilds every workspace crate, its dependencies already built; an edit changes one line in a function body:
+Measured on x86-64 Linux with 44 processors and rustc 1.99.1, as medians of three or more runs with the arms alternating, on a shared machine, with incremental compilation as the profile sets it, on a profile with the settings `dev` has. A cold build rebuilds every workspace crate, its dependencies already built; an edit changes one line in a function body:
 
 | Build | Plain | Through the wrapper |
 | --- | --- | --- |
@@ -119,7 +119,7 @@ The script compiles the wrapper with `rustc` the first time and after each chang
 
 A build through the wrapper runs CPU-bound code slower than a plain build: the wrapper's doc comment says why. Measure run time, allocations or memory copies, such as for [async-futures.md §10](async-futures.md#10-measurement-and-tests) and [Instruction counts](#6-instruction-counts), on binaries a plain build built: run those scripts outside the script, with neither `RUSTC_WRAPPER` nor `RUSTC_WORKSPACE_WRAPPER` naming the wrapper, and time binaries that a plain build built into a target directory of its own, as `cargo build --target-dir target/plain`. Both builds write `target/debug`, and a cdylib such as `liblore`, or an executable on Windows, has the same file in `deps` in both, which the build that ran last wrote.
 
-Neither agents nor the CI of a change request build the unit suite on `release-lto`, the shipped build's profile: that is the nightly release workflow's alone, and it may take long.
+Neither agents nor the CI of a change request build the unit suite on `release`, the shipped build's profile: that is the nightly release workflow's alone, and it may take long. Build the shipped binaries plainly, with `cargo build --release`, not through `scripts/lore-crate-flags/cargo.py`, whose wrapper would give Lore's crates its options in that build too.
 
 When the wrapper's options change, measure the builds again, as whole builds with the arms alternating, and update the measurements above.
 

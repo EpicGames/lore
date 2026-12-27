@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-24
+amended: 2026-12-27
 ---
 
 # ADR-00075: A crate scopes a task-local through one future type per task-local and output
@@ -49,6 +50,7 @@ the scope machinery once per task-local and output without a clone per poll.
   back.
 - Bad, because a scoped future dropped after a poll that unwound is dropped without the value,
   which tokio's form keeps. A build that aborts on a panic, such as `release-lto`, never gets there.
+  **Amended 2026-12-27:** such as `release`, the shipped build, which `release-lto` inherits.
 
 ## Pros and Cons of the Options
 

@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-23
+amended: 2026-12-27
 ---
 
 # ADR-00073: Pin a large per-item future in place where `pin!` copies it
@@ -14,7 +15,9 @@ the `Map` was built. `std::pin::pin!` took the future as a value, which the comp
 stack temporary and copied into the awaiting future's state. Binding the call with `let` and pinning
 the binding with `Pin::new_unchecked` built it in its final place, but took an `unsafe` block that
 every later use must keep sound. When may a future be pinned in place this way, and what must each
-use keep?
+use keep? **Amended 2026-12-27:** in this record, `release` names the development build that
+profile was when the copies were counted, whose settings `dev` has, and `release-lto` the shipped
+build, which `release` is.
 
 ## Decision Drivers
 

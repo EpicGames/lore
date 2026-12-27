@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /build
 COPY . .
 
-# Built with `release-lto`, the profile of a published release: the server aborts on a panic, has
+# Built with the `release` profile, that of a published release: the server aborts on a panic, has
 # no debug assertions, and keeps its debug information in the binary, which is all the image
 # copies.
 
@@ -18,12 +18,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
     if [ "$TARGETARCH" = "arm64" ]; then \
-        cargo build --profile release-lto --bin loreserver \
+        cargo build --release --bin loreserver \
             --config .cargo/neoverse-512tvb.toml --features lore-base/neoverse-512tvb; \
     else \
-        cargo build --profile release-lto --bin loreserver; \
+        cargo build --release --bin loreserver; \
     fi && \
-    cp /build/target/release-lto/loreserver /build/loreserver-bin
+    cp /build/target/release/loreserver /build/loreserver-bin
 
 FROM debian:trixie-slim
 

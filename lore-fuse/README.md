@@ -1641,7 +1641,7 @@ After each step the FUSE instance matched an ordinary one byte for byte, and eac
 `lore-revision/tests/unit/fs/fuse/write_mount.rs`, against r1858, 32 alternating rounds per
 profile on a second machine, pinned to one thread per core, on 2026-10-31:
 
-| Bench | release | release-lto |
+| Bench | Development build | Shipped build |
 |---|---|---|
 | Commit of 400 written files | −3.0% | −2.6% |
 | The same, from reconciliation on | −9.9% | −7.8% |

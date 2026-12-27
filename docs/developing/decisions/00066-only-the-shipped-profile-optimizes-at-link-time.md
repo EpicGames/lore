@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-19
+amended: 2026-12-27
 ---
 
 # ADR-00066: Only the shipped profile optimizes at link time
@@ -39,7 +40,9 @@ that makes the builds every doc, script and CI job runs rebuild quickly, and it 
 `release-lto` as it was: that profile sets `lto = "fat"` itself.
 
 Link-time optimization belongs to `release-lto` alone. Keep `lto = "off"` in `release` and in any
-profile tests use.
+profile tests use. **Amended 2026-12-27:** the shipped build's profile is `release`, which sets
+`lto = "fat"`, and `release-lto` inherits it and sets nothing else. Development builds and tests
+use `dev`, which keeps `lto = "off"`, as any profile tests use does.
 
 ### Consequences
 
@@ -50,15 +53,19 @@ profile tests use.
 - Bad, because code built with `release` runs slower: 6% to 10% on average in the State's node
   operation bench, and up to 1.34 times as long in some of its workloads. Tests run code further
   from the shipped build's, which already differs in its debug assertions and panic strategy.
+  **Amended 2026-12-27:** this holds for `dev`, which has the settings `release` had here.
 - Bad, because a wall-clock benchmark built with `release` measures code further from the shipped
   build's, and doesn't compare with numbers recorded before this decision. A benchmark that stands
-  for the shipped build builds with `release-lto`.
+  for the shipped build builds with `release-lto`. **Amended 2026-12-27:** a benchmark built with
+  `release` measures the shipped build's code.
 - Neutral, because no server image changes: `lore-server/Dockerfile` builds from source with
   `release-lto`, and the published images package the binaries built with `release-lto`.
+  **Amended 2026-12-27:** `lore-server/Dockerfile` builds with `--release`, the same build.
 - Neutral, because the instruction gate builds its benches with `release` in one code generation
   unit, where rustc applies no link-time optimization by default either. Its builds change only in
   cargo's unit hashes, which hash the profile's `lto`: built that way, 21,922 of the 21,981
-  functions of `state_bench` keep their name and size.
+  functions of `state_bench` keep their name and size. **Amended 2026-12-27:** the gate builds on
+  `dev`, with the same settings as its `release` builds had.
 
 ## More Information
 

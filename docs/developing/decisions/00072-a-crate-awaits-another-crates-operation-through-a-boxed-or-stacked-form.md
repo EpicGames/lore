@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-25
+amended: 2026-12-27
 ---
 
 # ADR-00072: A crate awaits another crate's operation through a boxed or stacked form
@@ -18,7 +19,9 @@ or per request, and erasing it in a buffer costs a copy of the future and a poll
 pointer. The builds that developers and the tests run are rebuilt often, and gain from compiling
 each future once; the shipped binaries' build, `release-lto`, is built rarely, and its binaries
 would pay the erasure's allocations, copies and indirect polls on every call. How should a crate
-await another crate's high-level operation?
+await another crate's high-level operation? **Amended 2026-12-27:** the shipped binaries' build is
+`release`, which `release-lto` inherits and leaves unchanged; development builds and tests use
+`dev`.
 
 ## Decision Drivers
 
@@ -51,7 +54,9 @@ leaves the shipped binaries as if each caller awaited the operation directly.
   versions. Where debug assertions are off, as in `release-lto`, the function is as written: it
   returns the operation's own future, and its callers compile that future as they would awaiting
   the operation itself. Where they are on, as in `dev` and `release` and the test builds of those
-  profiles, it erases the future as below.
+  profiles, it erases the future as below. **Amended 2026-12-27:** debug assertions are off in
+  `release`, the shipped build, as in `release-lto`, which inherits it, and on in `dev` and its
+  test builds.
 - The form is `*_boxed_in_debug` where the caller awaits the operation once per client command or
   C API call and boxes it to keep its own future small in the builds with debug assertions, as
   `lore`'s commands box the futures of staging, committing and merging. Where debug assertions are
@@ -81,7 +86,8 @@ leaves the shipped binaries as if each caller awaited the operation directly.
 - The switch is `cfg(debug_assertions)`, which `release-lto` alone of Lore's profiles turns off
   for Lore's crates. The panic strategy, which `release-lto` alone sets to abort, would serve as
   well for the binaries, but a test binary always unwinds, so a test run at `release-lto` would
-  never compile the operations' own futures.
+  never compile the operations' own futures. **Amended 2026-12-27:** `release` turns debug
+  assertions off and aborts on a panic, and `release-lto` inherits both from it.
 - `async-futures.md` §1 states the rule.
 
 ### Consequences
@@ -108,13 +114,16 @@ leaves the shipped binaries as if each caller awaited the operation directly.
   awaits a `*_stacked_in_debug` form in its own state copies the future there once and polls it
   through a pointer the optimizer cannot inline.
 - Bad, because `release-lto` compiles each operation's future in every crate that awaits it, as
-  awaiting the operation directly does, so its front end and codegen gain nothing.
+  awaiting the operation directly does, so its front end and codegen gain nothing. **Amended
+  2026-12-27:** this holds for `release`, the shipped build.
 - Bad, because the two kinds of build run different code at each call: the tests, which build with
   debug assertions, run the erased forms, and the shipped binaries the plain ones. Both versions
   come from one function, which leaves the future's construction the same in both, but only a
   build without debug assertions compiles the plain ones: a caller that relies on the
   box being `Unpin` compiles with debug assertions and fails without them. A change to a form or
   its callers is checked at `release-lto` (`async-futures.md` §10), which no CI job does.
+  **Amended 2026-12-27:** at `release`, with `cargo check --release`, which no change-request CI
+  job does.
 - Bad, because an operation that takes its caller's future or closure as `dyn` or `fn` in its
   form polls or calls it through a pointer in every build, once per poll of the future and per
   call of the closure, which awaiting the generic operation directly avoids.
@@ -154,4 +163,5 @@ mechanism in [`testing.md`](../code-standards/testing.md), *Awaiting `lore`'s di
 service's run*. `StackFuture` is Lore's own type rather than the `stackfuture` crate's: that crate's
 constructor isn't inlined and copies the future twice, and its buffer size is chosen by hand. The
 `debug-assertions` setting of `[profile.release-lto]` in the workspace's `Cargo.toml` selects the
-plain versions; tokio's spawn depends on debug assertions too (`[profile.release.package.tokio]`).
+plain versions (**amended 2026-12-27:** of `[profile.release]`, which `release-lto` inherits);
+tokio's spawn depends on debug assertions too (`[profile.release.package.tokio]`).

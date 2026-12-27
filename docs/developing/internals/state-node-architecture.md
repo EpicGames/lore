@@ -195,7 +195,7 @@ The node operations are on every command's path and every request of a VFS provi
 - **Synchronous fast paths:** Most writers try a synchronous path on resident blocks before building any async state; flagging a directory that's dirty already, on a served State, costs two read locks, the State's and the block's.
 - **Sweeping only what may hold a slot:** Flagging a block where it may hold a detached slot costs one store under a lock its section holds already, and sweeping reads only the flagged blocks in memory. A session that only reads never sweeps.
 
-The release profile keeps debug assertions, so checks wanted only under test sit behind the `state-hooks` feature rather than in `debug_assert!`.
+The `dev` profile, which development builds and tests use, keeps debug assertions, so checks wanted only under test sit behind the `state-hooks` feature rather than in `debug_assert!`.
 
 ### Measurement
 

@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-14
+amended: 2026-12-27
 ---
 
 # ADR-00063: Only the shipped profile aborts on a panic
@@ -35,20 +36,28 @@ Chosen option: "abort only in `release-lto`", because it's the only option that 
 library once for `cargo test --release` and leaves the shipped build as it was.
 
 `panic = "abort"` is set in `[profile.release-lto]` only. Don't set it in `release` or in a profile
-that `cargo test` uses: tests ignore it, and the libraries are then built twice.
+that `cargo test` uses: tests ignore it, and the libraries are then built twice. **Amended
+2026-12-27:** `release` is the shipped build's profile and sets `panic = "abort"`, and
+`release-lto` inherits `release` and sets nothing else. Development builds and tests use `dev`,
+which unwinds, so they build each library once. Don't set `panic = "abort"` in `dev` or in a
+profile that inherits it.
 
 ### Consequences
 
 - Good, because `cargo test --release` builds each library once, and the stress harnesses reuse the
-  libraries the tests built.
+  libraries the tests built. **Amended 2026-12-27:** this holds for `dev`, on which the tests and
+  the stress harnesses build; `cargo test --release` builds the libraries the binaries use twice,
+  once per panic strategy.
 - Good, because the shipped build still aborts on a panic.
 - Bad, because a panic in a `release` or `iteration` build no longer ends the process. A panic in a
   spawned task ends only that task, and the process goes on. The panic message still prints.
+  **Amended 2026-12-27:** this holds for a `dev` build; a `release` build aborts.
 - Bad, because the stress harnesses must report a panic as a failed run, since it no longer ends the
   process. `store_stress` reports a panic in a task spawned to outlive its operation as
   `spawned-panic`.
 - Neutral, because a server image built from source with `lore-server/Dockerfile` builds with
-  `release-lto`, as CI builds the binary of a production deployment, and so aborts.
+  `release-lto`, as CI builds the binary of a production deployment, and so aborts. **Amended
+  2026-12-27:** it builds with `--release`.
 
 ## More Information
 

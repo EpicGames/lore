@@ -47,11 +47,11 @@ rustflags = [
 ]
 
 # macOS: both blocks repeat the [build] flags (see the note there). The profiles
-# in Cargo.toml set split-debuginfo. A release-lto build has debug information
+# in Cargo.toml set split-debuginfo. A release build has debug information
 # (a .dSYM bundle, for profiling) only when built with
-# --config 'profile.release-lto.split-debuginfo="packed"'.
+# --config 'profile.release.split-debuginfo="packed"'.
 # force-unwind-tables=yes: these targets emit no unwind tables by default when a
-# panic aborts (the release-lto profile), and panic backtraces and the
+# panic aborts (the release profile), and panic backtraces and the
 # allocation tracker walk them. x86_64 and aarch64 Linux (gnu) emit them by
 # default, and Windows MSVC always requires them.
 [target.x86_64-apple-darwin]

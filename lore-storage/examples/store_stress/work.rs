@@ -894,7 +894,7 @@ impl Work {
     }
 
     /// A panic in a task spawned to outlive its operation is a violation, as a worker's is: the
-    /// `release` profile unwinds, so the panic does not end the process.
+    /// harness's builds unwind, so the panic does not end the process.
     fn check_spawned(&self, joined: Result<(), tokio::task::JoinError>) {
         if let Err(err) = joined
             && err.is_panic()
