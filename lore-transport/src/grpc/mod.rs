@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 wraith321
 // SPDX-License-Identifier: MIT
 mod admin_client;
 #[cfg(not(feature = "test-util"))]
@@ -1419,7 +1420,6 @@ impl Admin for GRPCAdmin {
 }
 
 /// Storage protocol implementation over gRPC
-#[lore_macro::test_pub]
 struct GRPCStorage {
     connection: Arc<GRPCConnection>,
     client: storage_client::StorageService,
@@ -1586,18 +1586,19 @@ impl Storage for GRPCStorage {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.sessions.insert(
             session_id,
-            Arc::new(storage_client::GrpcSessionContext {
+            Arc::new(storage_client::GrpcSessionContext::new(
                 partition,
-                correlation_id: correlation_id.to_string(),
-                auth_token: token,
-            }),
+                correlation_id.to_string(),
+                token,
+            )),
         );
         Ok(session_id)
     }
 
     async fn session_stop(&self, session_id: u32) -> Result<(), ProtocolError> {
-        self.sessions.remove(&session_id);
-        self.client.remove_session_streams(session_id);
+        if let Some((_, ctx)) = self.sessions.remove(&session_id) {
+            self.client.remove_session_streams(session_id, &ctx);
+        }
         Ok(())
     }
 
