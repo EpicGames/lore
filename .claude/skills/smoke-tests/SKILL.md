@@ -20,7 +20,7 @@ An argument matching `workers=N` enables pytest-xdist parallel execution with N 
 
 All workers in a run share a single `loreserver` launched by `gw0`; secondary worker fixtures used in `test_replicated_store` and `test_topology` allocate their own free ephemeral ports dynamically. Pick whatever worker count fits the host — there's no per-session cap.
 
-The skill runs the smoke suite of the one-build workflow, `python3 scripts/build-both.py --smoke`, as `docs/developing/code-standards/testing.md` describes in *Build profile*: it builds the binaries and `liblore` with the unit tests' features into `debug` in the target directory, on the `dev` profile, checks that they were built with `test-util`, and runs the suite with the check that ends its session where one of them wasn't, for a filtered run and a full run alike.
+The skill runs the smoke suite of the one-build workflow, `python3 dev.py smoke`, which runs `python3 scripts/build-both.py --smoke --` with the options after it, as `docs/developing/code-standards/testing.md` describes in *Build profile*: it builds the binaries and `liblore` with the unit tests' features into `debug` in the target directory, on the `dev` profile, checks that they were built with `test-util`, and runs the suite with the check that ends its session where one of them wasn't, for a filtered run and a full run alike.
 
 ### Test Filter (optional)
 
@@ -53,8 +53,10 @@ Run the build and the smoke tests in one command. Append `-n ${WORKERS}` if work
 
 **Base command (sequential, all smoke tests):**
 ```bash
-python3 scripts/build-both.py --smoke -- -m=smoke --log-cli-level=INFO
+python3 dev.py smoke -- -m=smoke --log-cli-level=INFO
 ```
+
+It runs `python3 scripts/build-both.py --smoke -- -m=smoke --log-cli-level=INFO`.
 
 **With workers (parallel execution):** append `-n ${WORKERS}`
 
@@ -62,12 +64,12 @@ python3 scripts/build-both.py --smoke -- -m=smoke --log-cli-level=INFO
 
 Example: 4 workers, filter `test_replication`:
 ```bash
-python3 scripts/build-both.py --smoke -- -m=smoke --log-cli-level=INFO \
+python3 dev.py smoke -- -m=smoke --log-cli-level=INFO \
   -n 4 \
   -k "test_replication"
 ```
 
-The script runs the unit tests' build first, which after an edit also compiles the unit tests of the crates the edit reaches, then the binaries' build, then the suite. Its output names each build as it starts, and it exits with the status of the first step that failed.
+`scripts/build-both.py` runs the unit tests' build first, which after an edit also compiles the unit tests of the crates the edit reaches, then the binaries' build, then the suite. Its output names each build as it starts, and it exits with the status of the first step that failed.
 
 ### Step 3: Handle Failures
 
@@ -82,8 +84,8 @@ If a build or the tests fail:
 ## Notes
 
 - The smoke tests run the `lore` and `loreserver` binaries and `liblore` that the script's build wrote to `debug` in the target directory, `./target/debug/` unless `CARGO_TARGET_DIR` names another
-- To run the full unit suite as well, use `python3 scripts/build-both.py --unit --smoke -- -m smoke`, which runs the build both suites share and then both suites, as `testing.md` describes in *Build profile*
+- To run the full unit suite as well, use `python3 dev.py test -- -m smoke` (`python3 scripts/build-both.py --unit --smoke -- -m smoke`), which runs the build both suites share and then both suites, as `testing.md` describes in *Build profile*
 - Tests marked `swfs` need the EpicVFS driver (Windows only). If the machine lacks the driver, use `-m "smoke and not swfs"` in place of `-m=smoke`.
 - Read relevant code standards from `docs/developing/code-standards/` when fixing issues
 - **Use a 40-minute timeout** for the command, which builds and runs the tests
-- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `python3 scripts/build-both.py --smoke -- -m=smoke 2>&1 | tee /tmp/smoke-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.
+- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `python3 dev.py smoke -- -m=smoke 2>&1 | tee /tmp/smoke-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.

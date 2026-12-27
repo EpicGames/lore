@@ -50,9 +50,22 @@ Edge cases belong in unit tests. The smoke test covers the happy path only.
 
 Build and run tests on the `dev` profile, the one `cargo build` and `cargo test` use without `--release` or `--profile`, one test or a full suite alike. It optimizes the code, and compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and the same builds serve every test run. Its code runs slower than that of `release`, the shipped build's profile, which `cargo build --release` builds with fat link-time optimization, `panic = "abort"` and neither debug assertions nor overflow checks, and which takes much longer to build. A `dev` build keeps debug assertions, and an integer overflow panics in it and wraps in `release`. Don't build or test on `release` to iterate. While iterating on a change, run only the tests it touches: a unit test by its name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
 
+`dev.py` in the repository's root is the entry point for these commands. Each subcommand prints the command it runs, runs it in the repository's root with the arguments after the subcommand passed on (`check` takes none), and exits with its exit status, or, where the command can't start, with 127 where it isn't found and 126 otherwise:
+
+| Command | Runs |
+| --- | --- |
+| `python3 dev.py build [cargo args]` | `python3 scripts/lore-crate-flags/cargo.py build [cargo args]` |
+| `python3 dev.py unit [cargo args]` | `python3 scripts/lore-crate-flags/cargo.py unit [cargo args]` |
+| `python3 dev.py smoke [pytest args]` | `python3 scripts/build-both.py --smoke -- [pytest args]` |
+| `python3 dev.py test [pytest args]` | `python3 scripts/build-both.py --unit --smoke -- [pytest args]` |
+| `python3 dev.py check` | `cargo +nightly fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings --no-deps` and `python3 scripts/workspace-hack/generate.py --check`, each whether or not one before it failed; it fails where one fails |
+| `python3 dev.py fmt [cargo fmt args]` | `cargo +nightly fmt --all [cargo fmt args]` |
+
+`smoke` and `test` drop a leading `--` from the arguments, so `python3 dev.py test -- -n 16` and `python3 dev.py test -n 16` pass the same options to pytest. `scripts/build-both.py`'s own options, such as `--jobs`, `--timings` and `-v`, need `python3 scripts/build-both.py` run directly. On Windows, run `python dev.py`. Another cargo command, such as `cargo test` by test binary, runs through `python3 scripts/lore-crate-flags/cargo.py` itself.
+
 ```bash
 # One unit test, in whichever test binary of its package holds it
-python3 scripts/lore-crate-flags/cargo.py unit -p lore-telemetry -- observe::result::can_observe_success_no_callback --exact
+python3 dev.py unit -p lore-telemetry -- observe::result::can_observe_success_no_callback --exact
 
 # One unit test, or the tests a name matches, by its test binary
 python3 scripts/lore-crate-flags/cargo.py test -p lore-telemetry --test unit observe::result::can_observe_success_no_callback
@@ -61,20 +74,20 @@ python3 scripts/lore-crate-flags/cargo.py test -p lore-telemetry --test unit obs
 python3 scripts/lore-crate-flags/cargo.py test -p lore-server-tests --test unit topology::
 
 # One smoke test: the build of both suites, then the test, against the binaries built with the unit tests' features in target/debug
-python3 scripts/build-both.py --smoke -- "scripts/test/<file>.py::<test>"
+python3 dev.py smoke -- "scripts/test/<file>.py::<test>"
 
 # The full unit and smoke suites: one build for both, then both suites
-python3 scripts/build-both.py --unit --smoke
+python3 dev.py test
 
 # The full unit suite, its test binaries in parallel
-python3 scripts/lore-crate-flags/cargo.py unit
+python3 dev.py unit
 ```
 
 `python3 scripts/lore-crate-flags/cargo.py` runs the cargo command after it with the workspace's crates compiled through a compiler wrapper, which builds them fastest cold and about as fast after an edit, as [The fastest `dev` builds](#the-fastest-dev-builds) describes. Without it, each command builds as plain cargo does, more slowly.
 
 Without `--test`, the test name goes after `--`, as in the first command. With the name before `--`, cargo also builds the package's library as a test, whatever `[lib] test = false` says. That build compiles the crate a second time, and in `lore` it fails to link.
 
-One build serves both suites, and local iteration uses it. The unit tests' build, `cargo test --no-run`, builds every crate with its test hooks, the `test-util` features that the crates' dev-dependencies turn on. `cargo smoke-binaries`, an alias in `.cargo/config.toml`, builds `lore`, `loreserver` and `liblore` into `target/debug` with those same features, and builds no test target: it names each crate's `test-util` in `--features`, and a crate's `test-util` turns on the features of its dependencies that its tests turn on. So cargo makes the same crate builds as the unit tests' build: after it, the alias compiles only `lore-capi` and the two binaries' crates, and links the binaries and the library, `liblore` both shared and static; the [workspace-hack check](#one-feature-set-for-every-command) fails where it would build a crate otherwise. A smoke run alone is `python3 scripts/build-both.py --smoke`, with the suite's options after `--`: it runs the unit tests' build too, which after an edit also compiles the unit tests of the crates the edit reaches, and ends the run where one doesn't compile. A test build alone writes no `lore` or `loreserver` (see [A crate that holds a smoke binary keeps its tests in a package of their own](#a-crate-that-holds-a-smoke-binary-keeps-its-tests-in-a-package-of-their-own)). The smoke tests run these binaries, test hooks included, which [Test points stay inert unless a test arms them](#test-points-stay-inert-unless-a-test-arms-them) keeps from changing what they do. A plain `cargo build` builds without test hooks, as the binaries that ship are built, which the workspace-hack check enforces: it is a variant of its own, whose crates cargo keeps beside the other's in the same target directory, so switching between them compiles no crate again. `liblore`, whose file in `deps` carries no hash, and on Windows each executable, is one file for both variants. On x86-64 Linux cargo links `liblore` again at each switch, 1.1 to 1.7 s on the machine below, so the file is the last build's, and a `liblore` used outside the smoke suite is of the variant built last; other platforms weren't measured. `scripts/build-both.py` doesn't rely on it: before it runs the alias it removes each such file built without `test-util`, and after it checks that the binaries and `liblore` it hands the smoke suite were built with `test-util`. It runs the smoke suite with `LORE_SMOKE_EXPECTS_TEST_UTIL` set, and the suite then checks the same mark, once, as its session starts, on the `lore`, `loreserver` and `liblore` it resolved, whichever option or variable named them, and ends the session where one lacks it. The suite doesn't guard against a build in another terminal that replaces one of them while it runs. To use a plain `liblore` again after the alias, build it with `cargo build` last. Nothing documented builds the alias into `target/release`.
+One build serves both suites, and local iteration uses it. The unit tests' build, `cargo test --no-run`, builds every crate with its test hooks, the `test-util` features that the crates' dev-dependencies turn on. `cargo smoke-binaries`, an alias in `.cargo/config.toml`, builds `lore`, `loreserver` and `liblore` into `target/debug` with those same features, and builds no test target: it names each crate's `test-util` in `--features`, and a crate's `test-util` turns on the features of its dependencies that its tests turn on. So cargo makes the same crate builds as the unit tests' build: after it, the alias compiles only `lore-capi` and the two binaries' crates, and links the binaries and the library, `liblore` both shared and static; the [workspace-hack check](#one-feature-set-for-every-command) fails where it would build a crate otherwise. A smoke run alone is `python3 dev.py smoke`, which runs `python3 scripts/build-both.py --smoke`, with the suite's options after `--`: it runs the unit tests' build too, which after an edit also compiles the unit tests of the crates the edit reaches, and ends the run where one doesn't compile. A test build alone writes no `lore` or `loreserver` (see [A crate that holds a smoke binary keeps its tests in a package of their own](#a-crate-that-holds-a-smoke-binary-keeps-its-tests-in-a-package-of-their-own)). The smoke tests run these binaries, test hooks included, which [Test points stay inert unless a test arms them](#test-points-stay-inert-unless-a-test-arms-them) keeps from changing what they do. A plain `cargo build` builds without test hooks, as the binaries that ship are built, which the workspace-hack check enforces: it is a variant of its own, whose crates cargo keeps beside the other's in the same target directory, so switching between them compiles no crate again. `liblore`, whose file in `deps` carries no hash, and on Windows each executable, is one file for both variants. On x86-64 Linux cargo links `liblore` again at each switch, 1.1 to 1.7 s on the machine below, so the file is the last build's, and a `liblore` used outside the smoke suite is of the variant built last; other platforms weren't measured. `scripts/build-both.py` doesn't rely on it: before it runs the alias it removes each such file built without `test-util`, and after it checks that the binaries and `liblore` it hands the smoke suite were built with `test-util`. It runs the smoke suite with `LORE_SMOKE_EXPECTS_TEST_UTIL` set, and the suite then checks the same mark, once, as its session starts, on the `lore`, `loreserver` and `liblore` it resolved, whichever option or variable named them, and ends the session where one lacks it. The suite doesn't guard against a build in another terminal that replaces one of them while it runs. To use a plain `liblore` again after the alias, build it with `cargo build` last. Nothing documented builds the alias into `target/release`.
 
 Cargo locks the profile's directory of a target directory, `debug` for `dev`, for the whole of a build, so in one target directory a second build waits for the first. `cargo check`, `cargo clippy` and an editor's rust-analyzer use the `debug` directory too, so each waits for a build there, and a build waits for it. Give the editor a target directory of its own, as rust-analyzer's `rust-analyzer.cargo.targetDir` setting does.
 
@@ -95,7 +108,7 @@ GitHub's change-request smoke job uses these defaults, after `cargo smoke-binari
 
 #### The fastest `dev` builds
 
-`python3 scripts/lore-crate-flags/cargo.py <cargo arguments>` runs a cargo command with the workspace's own crates compiled through the compiler wrapper `scripts/lore-crate-flags/lore-crate-flags.rs`, with the options that the builds of CI's change-request validation give them, compiling the same wrapper from the checkout. The options, and why, are listed in one place, the wrapper's doc comment. Build through it, cold and while iterating: `python3 scripts/lore-crate-flags/cargo.py build` for the binaries and libraries, and any cargo command of this page as `python3 scripts/lore-crate-flags/cargo.py <its arguments>`. `scripts/build-both.py` builds, and runs `cargo unit`, through it. [ADR-00077](../decisions/00077-release-builds-for-development-compile-lore-s-crates-through-compiler-wrapper.md) records the decision.
+`python3 scripts/lore-crate-flags/cargo.py <cargo arguments>` runs a cargo command with the workspace's own crates compiled through the compiler wrapper `scripts/lore-crate-flags/lore-crate-flags.rs`, with the options that the builds of CI's change-request validation give them, compiling the same wrapper from the checkout. The options, and why, are listed in one place, the wrapper's doc comment. Build through it, cold and while iterating: `python3 dev.py build`, which runs `python3 scripts/lore-crate-flags/cargo.py build`, for the binaries and libraries, and any cargo command of this page as `python3 scripts/lore-crate-flags/cargo.py <its arguments>`. `scripts/build-both.py` builds, and runs `cargo unit`, through it. [ADR-00077](../decisions/00077-release-builds-for-development-compile-lore-s-crates-through-compiler-wrapper.md) records the decision.
 
 Measured on x86-64 Linux with 44 processors and rustc 1.99.1, as medians of three or more runs with the arms alternating, on a shared machine, with incremental compilation as the profile sets it, on a profile with the settings `dev` has. A cold build rebuilds every workspace crate, its dependencies already built; an edit changes one line in a function body:
 
@@ -565,26 +578,26 @@ def test_commit(new_lore_repo):
 
 ### Running with uv
 
-Tests require Python 3.13 or 3.14. Use `uv` to manage dependencies. The one-build workflow runs the suite through `python3 scripts/build-both.py --smoke`, with pytest's options after `--` ([Build profile](#build-profile)):
+Tests require Python 3.13 or 3.14. Use `uv` to manage dependencies. The one-build workflow runs the suite through `python3 dev.py smoke`, which runs `python3 scripts/build-both.py --smoke --` with pytest's options after it ([Build profile](#build-profile)):
 
 ```bash
 # Install dependencies
 uv sync
 
 # Run all smoke tests with local server, against the binaries the script builds in target/debug
-python3 scripts/build-both.py --smoke
+python3 dev.py smoke
 
 # Run only tests marked as smoke
-python3 scripts/build-both.py --smoke -- -m smoke
+python3 dev.py smoke -- -m smoke
 
 # Run smoke tests on a machine without the EpicVFS driver (skips SWFS tests)
-python3 scripts/build-both.py --smoke -- -m "smoke and not swfs"
+python3 dev.py smoke -- -m "smoke and not swfs"
 
 # Run tests in parallel (uses pytest-xdist)
-python3 scripts/build-both.py --smoke -- -n auto
+python3 dev.py smoke -- -n auto
 
 # Against external server
-python3 scripts/build-both.py --smoke -- --disable-local-server --lore-remote-url=lore://host:port
+python3 dev.py smoke -- --disable-local-server --lore-remote-url=lore://host:port
 ```
 
 `uv run pytest scripts/test/`, with the same options, runs the suite against binaries a build already wrote, and doesn't check which build wrote them: those of a plain `cargo build` in `debug` in the target directory, where a command that names no binary looks, or, with the binary options, a release build or another tree, as `--lore-client-binary release --lore-server-binary release` does.
@@ -695,7 +708,7 @@ the commands of a virtual instance included. Naming none would not do that: a
 virtual instance's commands start a service from the `lore` that ran them.
 
 ```bash
-LORE_TEST_SHARED_SERVICE=1 python3 scripts/build-both.py --smoke -- -m smoke -n 4
+LORE_TEST_SHARED_SERVICE=1 python3 dev.py smoke -- -m smoke -n 4
 ```
 
 The service listens on a socket named for the run, with a global directory of
@@ -715,7 +728,7 @@ service_dir=$(mktemp -d)
 LORE_SERVICE_SOCKET=lore_service-smoke LORE_GLOBAL_PATH=$service_dir \
     LORE_AUTH_PATH=$service_dir LORE_AUTH_STORE=fallback LORE_LOG_FILE=0 \
     target/debug/lore service run &
-LORE_TEST_SERVICE_SOCKET=lore_service-smoke python3 scripts/build-both.py --smoke -- -m smoke -n 4
+LORE_TEST_SERVICE_SOCKET=lore_service-smoke python3 dev.py smoke -- -m smoke -n 4
 ```
 
 Each call carries the test's `LORE_GLOBAL_PATH`, `LORE_AUTH_PATH` and
@@ -743,7 +756,7 @@ through the harness takes where the test names none, so the suite runs over
 virtual instances. The service mounts a virtual instance, so the run needs one:
 
 ```bash
-LORE_TEST_SHARED_SERVICE=1 LORE_TEST_VFS=fuse python3 scripts/build-both.py --smoke -- -m smoke -n 4
+LORE_TEST_SHARED_SERVICE=1 LORE_TEST_VFS=fuse python3 dev.py smoke -- -m smoke -n 4
 ```
 
 A test that clones bare, untracked or as a dry run keeps that form, since a

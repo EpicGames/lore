@@ -23,13 +23,17 @@ pre-commit install
 
 ## Build
 
+`dev.py` in the repository's root is the entry point for building and testing. Each subcommand prints the command it runs and passes the arguments after it on (`check` takes none); `python3 dev.py --help` lists them, and [Build profile](code-standards/testing.md#build-profile) in `testing.md` says what each runs. On Windows, run `python dev.py`.
+
 ```sh
-cargo build
+python3 dev.py build
 ```
 
-`cargo build -p lore-capi` builds the C library, `liblore.so` and `liblore.a`, and its header `lore.h`. Building only the `lore` crate, the CLI or the server doesn't build it.
+It runs `python3 scripts/lore-crate-flags/cargo.py build`, which builds the workspace on the `dev` profile with its crates compiled through a compiler wrapper, the fastest way to build them. A plain `cargo build` builds the workspace without the wrapper, more slowly.
 
-`cargo build` builds with the `dev` profile, which tests and local builds use. It optimizes the code and keeps debug assertions, and compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. `cargo build --release` builds the shipped binaries, as published releases are built, with the `release` profile: it optimizes across the whole program, aborts on a panic and has no debug assertions, and it takes much longer and more memory to build. Develop and test on `dev`. An integer overflow panics in a `dev` build and wraps in a `release` build.
+`python3 dev.py build -p lore-capi` builds the C library, `liblore.so` and `liblore.a`, and its header `lore.h`. Building only the `lore` crate, the CLI or the server doesn't build it.
+
+`python3 dev.py build` and `cargo build` build with the `dev` profile, which tests and local builds use. It optimizes the code and keeps debug assertions, and compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. `cargo build --release` builds the shipped binaries, as published releases are built, with the `release` profile: it optimizes across the whole program, aborts on a panic and has no debug assertions, and it takes much longer and more memory to build. Develop and test on `dev`. An integer overflow panics in a `dev` build and wraps in a `release` build.
 
 Where a build keeps its debug information depends on the platform and the profile. `cargo build` and `cargo test` use the `dev` profile, and `--release` the `release` profile:
 
@@ -52,17 +56,17 @@ Each binary and library then reports `<package version>+<name>`. `lore-stamp` wr
 
 ## Run the tests
 
-Build and run the tests on the `dev` profile. One build serves the unit tests and the smoke tests: the unit tests' build, then `cargo smoke-binaries`, which builds the `lore` and `loreserver` binaries and `liblore` with the same features, test hooks included, and reuses everything the first compiled. `scripts/build-both.py` runs both, then the unit suite and the smoke suite:
+Build and run the tests on the `dev` profile. One build serves the unit tests and the smoke tests: the unit tests' build, then `cargo smoke-binaries`, which builds the `lore` and `loreserver` binaries and `liblore` with the same features, test hooks included, and reuses everything the first compiled. `python3 dev.py test` runs `python3 scripts/build-both.py --unit --smoke`, which runs both builds, then the unit suite and the smoke suite:
 
 ```sh
-python3 scripts/build-both.py --unit --smoke
+python3 dev.py test
 ```
 
 Each suite also runs on its own, and the smoke suite's command runs the build both suites share. The smoke tests run the binaries in `debug` in the target directory, `target` unless `CARGO_TARGET_DIR` names another, and take their options after `--`:
 
 ```sh
-python3 scripts/lore-crate-flags/cargo.py unit
-python3 scripts/build-both.py --smoke
+python3 dev.py unit    # python3 scripts/lore-crate-flags/cargo.py unit
+python3 dev.py smoke   # python3 scripts/build-both.py --smoke
 ```
 
 `cargo unit` builds the tests as `cargo test` does and runs the test binaries in parallel. `cargo test` runs the same tests, one binary after another. `python3 scripts/lore-crate-flags/cargo.py` runs the cargo command after it with the workspace's crates compiled through a compiler wrapper, the fastest way to build them, as `scripts/build-both.py` builds them; [The fastest `dev` builds](code-standards/testing.md#the-fastest-dev-builds) in `testing.md` describes it.
@@ -70,7 +74,7 @@ python3 scripts/build-both.py --smoke
 The SWFS smoke tests run on Windows and need the EpicVFS driver, which isn't publicly available. Without it, skip them:
 
 ```sh
-python3 scripts/build-both.py --smoke -- -m "smoke and not swfs"
+python3 dev.py smoke -- -m "smoke and not swfs"
 ```
 
 `scripts/build-both.py` checks that the binaries and `liblore` it runs the smoke suite on were built with `test-util`. The binaries of a plain `cargo build`, which have no test hooks, serve too, run with `uv run pytest scripts/test/` outside that check: a plain `cargo build` writes them to `target/debug` as well, and on Linux links `liblore` again over the other variant's, so the `liblore` there is that of the build that ran last.
@@ -81,11 +85,13 @@ The tests of `lore-client` and `lore-server` are the packages `lore-client-tests
 
 ## Run the format and lint checks
 
-CI runs these checks, and they must pass before a pull request merges:
+CI runs these checks, and they must pass before a pull request merges. `python3 dev.py fmt` formats the workspace with `cargo +nightly fmt --all`, and `python3 dev.py check` runs the format check, the lint and the check of the feature sections below, each whether or not one before it failed, and fails where one fails:
 
 ```sh
-cargo +nightly fmt --all
-cargo clippy --all-targets -- -D warnings --no-deps
+python3 dev.py fmt     # cargo +nightly fmt --all
+python3 dev.py check   # cargo +nightly fmt --all -- --check
+                       # cargo clippy --all-targets -- -D warnings --no-deps
+                       # python3 scripts/workspace-hack/generate.py --check
 ```
 
 After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, regenerate the feature sections the crates' manifests end with, and check them. The generator runs on x86-64 Linux only, since the sections are for that platform. [`testing.md`](code-standards/testing.md#one-feature-set-for-every-command) describes what they do:
