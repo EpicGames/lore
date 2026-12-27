@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
 from lore_parsers import (
     SharedStoreList,
     assert_store_lists_instance,
@@ -393,3 +394,17 @@ def without_lines(output: str, listed: str) -> list[str]:
             kept.append(line)
     assert not remaining, f"{remaining} missing from:\n{output}"
     return kept
+
+
+ERROR_PRIVILEGE_NOT_HELD = 1314
+
+
+def symlink_or_skip(link: Path, target: Path | str) -> None:
+    """Makes `link` a symbolic link to `target`, or skips the test where Windows doesn't let the
+    account running it create one."""
+    try:
+        link.symlink_to(target, target_is_directory=(link.parent / target).is_dir())
+    except OSError as error:
+        if getattr(error, "winerror", None) == ERROR_PRIVILEGE_NOT_HELD:
+            pytest.skip("this Windows account may not create symbolic links")
+        raise

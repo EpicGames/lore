@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_utils import symlink_or_skip
 
 SCRIPT = Path(__file__).resolve().parents[1] / "workspace-hack" / "generate.py"
 _spec = importlib.util.spec_from_file_location("workspace_hack_generate", SCRIPT)
@@ -172,20 +173,6 @@ def _failing_generation(rewrite: dict[str, str]):
     return fake
 
 
-ERROR_PRIVILEGE_NOT_HELD = 1314
-
-
-def _symlink(link: Path, target: Path | str) -> None:
-    """Makes `link` a symbolic link to `target`, or skips the test where Windows doesn't let the
-    account running it create one."""
-    try:
-        link.symlink_to(target, target_is_directory=(link.parent / target).is_dir())
-    except OSError as error:
-        if getattr(error, "winerror", None) == ERROR_PRIVILEGE_NOT_HELD:
-            pytest.skip("this Windows account may not create symbolic links")
-        raise
-
-
 def _unchanged(files: list[Path], *changed: Path) -> None:
     for p in files:
         if p not in changed:
@@ -237,7 +224,7 @@ def test_writing_through_a_scratch_directory_behind_a_symbolic_link(monkeypatch,
     monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "regenerated\n"}))
     scratch = scratch_dir("workspace-hack-scratch", create=True)
     (scratch / "real").mkdir()
-    _symlink(scratch / "link", "real")
+    symlink_or_skip(scratch / "link", "real")
     generate.write_sections(scratch / "link")
     assert files[1].read_text() == "regenerated\n"
     _unchanged(files, files[1])
@@ -329,7 +316,7 @@ def test_the_check_refuses_a_manifest_linked_out_of_the_workspace(monkeypatch, s
     outside.write_text("original Cargo.toml\n")
     os.utime(outside, ns=(1_000_000_000, 1_000_000_000))
     files[1].unlink()
-    _symlink(files[1], outside)
+    symlink_or_skip(files[1], outside)
     monkeypatch.setattr(generate, "generate", _generating({"crate/Cargo.toml": "regenerated\n"}))
     with pytest.raises(SystemExit):
         generate.check_sections(scratch_dir("workspace-hack-scratch", create=True))

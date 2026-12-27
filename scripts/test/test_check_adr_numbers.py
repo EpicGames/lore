@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from test_utils import symlink_or_skip
 
 SCRIPT = Path(__file__).resolve().parents[1] / "check-adr-numbers.sh"
 DECISIONS = "docs/developing/decisions"
@@ -134,7 +135,7 @@ def test_docs_tree_that_is_a_symlink_is_checked(scratch_dir):
     root = _make_root(
         scratch_dir, {"real/developing/decisions": ["00001-a.md", "00001-b.md"]}
     )
-    (root / "docs").symlink_to("real", target_is_directory=True)
+    symlink_or_skip(root / "docs", "real")
 
     result = _check(root)
 
