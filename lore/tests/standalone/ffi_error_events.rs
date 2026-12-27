@@ -32,7 +32,6 @@ mod tests {
     use lore_revision::repository::RepositoryError;
     use rand::Rng;
     use rand::distr::Alphanumeric;
-    use serial_test::serial;
 
     use super::test_util::TempDir;
 
@@ -202,7 +201,6 @@ mod tests {
     // A failing op delivers one error-bearing event, the enriched `Complete`. A
     // consumer reconstructs the file, line, column, and context from the trace
     // carried on that event. The sync entry point also returns the FFI code.
-    #[serial]
     #[test]
     fn failing_op_delivers_one_complete_with_reconstructable_trace() {
         lore_base::own_process!();
@@ -244,7 +242,6 @@ mod tests {
     // makes the library forward logs to the event dispatcher. The message names
     // the failure and the trace follows on indented `  at file:line:column`
     // lines.
-    #[serial]
     #[test]
     fn failing_op_logs_error_message_with_trace() {
         lore_base::own_process!();
@@ -275,7 +272,6 @@ mod tests {
     }
 
     // The synchronous entry point returns `0` when its op succeeds.
-    #[serial]
     #[test]
     fn sync_entry_point_returns_zero_on_success() {
         lore_base::own_process!();
@@ -302,7 +298,6 @@ mod tests {
     // The delete entry point resolves a bare name against the repository's
     // remote, so in a repository created without one it reports `NoRemote`
     // through the return value and `Complete` without reaching a server.
-    #[serial]
     #[test]
     fn delete_entry_point_reports_a_missing_remote() {
         lore_base::own_process!();
@@ -337,7 +332,6 @@ mod tests {
     // The asynchronous entry point returns `void`; the failure code arrives
     // only through `Complete.status`. A missing-repository call reports the real
     // FFI code (45), not the old flat `1`.
-    #[serial]
     #[test]
     fn async_entry_point_delivers_code_through_complete_status() {
         lore_base::own_process!();
@@ -377,7 +371,6 @@ mod tests {
     // detail out during the callback can read its copy after the callback has
     // returned. This test copies inside `record_event` and asserts only against
     // the owned copies here, never the original FFI pointers.
-    #[serial]
     #[test]
     fn copied_detail_is_readable_after_callback_returns() {
         lore_base::own_process!();

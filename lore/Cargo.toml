@@ -65,7 +65,6 @@ lore-revision = { workspace = true, features = ["test-util"] }
 # The connections the revision graph's context tests connect over (`Connection::detached`).
 lore-transport = { workspace = true, features = ["test-util"] }
 rand = { workspace = true }
-serial_test = { workspace = true }
 # The admin server the sweep of a remote obliterate answers through.
 lore-proto = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }

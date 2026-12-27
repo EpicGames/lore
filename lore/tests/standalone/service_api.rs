@@ -57,7 +57,6 @@ mod tests {
     use lore_revision::interface::LoreGlobalArgs;
     use rand::distr::Alphanumeric;
     use rand::distr::SampleString;
-    use serial_test::serial;
 
     use super::test_util::Classifier;
     use super::test_util::Delivered;
@@ -338,7 +337,8 @@ mod tests {
 
     /// The [`Recording`] that [`record`] uses. `record` does nothing while it is `None`.
     /// [`recording`] sets it. Every test that records through [`delivered`] or
-    /// [`delivered_asynchronously`] holds the `#[serial]` lock, so no two tests record at once.
+    /// [`delivered_asynchronously`] runs in a process of its own (`own_process!`), so no two tests
+    /// record at once.
     static RECORDED: Mutex<Option<Recording>> = Mutex::new(None);
 
     /// Records every `Complete` and `End`, and every event after the first `End`.
@@ -509,7 +509,6 @@ mod tests {
     /// and a synchronous and an asynchronous call that fail in the service. In the child that
     /// [`RUN_THE_SERVICE_VAR`] marks, the test runs the service instead.
     #[test]
-    #[serial]
     fn a_relayed_call_delivers_one_end() {
         lore_base::own_process!();
         if std::env::var_os(RUN_THE_SERVICE_VAR).is_some() {
@@ -634,7 +633,6 @@ mod tests {
     /// A stop asks for no service to be running. With none running that is
     /// already so, which is a success and not a failure to find one.
     #[test]
-    #[serial]
     fn stopping_when_no_service_runs_succeeds() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-stop-none-");
@@ -649,7 +647,6 @@ mod tests {
     /// A quit reaches only a service running in this process. With none there it
     /// is a no-op that succeeds, and must not go looking for one elsewhere.
     #[test]
-    #[serial]
     fn quitting_when_no_service_runs_in_this_process_succeeds() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-quit-none-");
@@ -664,7 +661,6 @@ mod tests {
     /// A quit ends a service running in this process: `run` returns success,
     /// and the socket stops accepting.
     #[test]
-    #[serial]
     fn quitting_ends_a_service_running_in_this_process() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-quit-running-");
@@ -688,7 +684,6 @@ mod tests {
     /// A service can be run again in the same process after one has been quit,
     /// and the earlier quit does not stop the later service on arrival.
     #[test]
-    #[serial]
     fn a_service_can_run_again_after_being_quit() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-quit-restart-");
@@ -718,7 +713,6 @@ mod tests {
     /// serving, as a signal can, is kept and ends the service rather than being
     /// lost.
     #[test]
-    #[serial]
     fn a_quit_while_the_service_is_starting_is_not_lost() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-quit-starting-");
@@ -752,7 +746,6 @@ mod tests {
     /// A second `run` in a process that already runs a service fails without
     /// disturbing the first: a later quit still reaches and ends it.
     #[test]
-    #[serial]
     fn a_concurrent_run_fails_and_leaves_the_service_quittable() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-run-concurrent-");
@@ -789,7 +782,6 @@ mod tests {
     /// Dropping the `run` future before it finishes does not leave an
     /// unreachable service holding the socket.
     #[test]
-    #[serial]
     fn dropping_run_releases_the_socket() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-run-dropped-");
@@ -818,7 +810,6 @@ mod tests {
     /// Running the service leaves the process's working directory as it was,
     /// since an embedder's is not the service's to change.
     #[test]
-    #[serial]
     fn running_the_service_leaves_the_working_directory_alone() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-run-cwd-");
@@ -840,7 +831,6 @@ mod tests {
     /// A quit with the service already gone is the state it asks for, so it
     /// succeeds again rather than reaching for a service that has ended.
     #[test]
-    #[serial]
     fn quitting_twice_succeeds() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-quit-twice-");
@@ -937,7 +927,6 @@ mod tests {
     /// protocol is another, before it reads a call. It goes on serving after a
     /// refusal.
     #[test]
-    #[serial]
     fn a_service_refuses_a_client_of_another_build() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-handshake-");
@@ -1007,7 +996,6 @@ mod tests {
     /// A service stops on the stop request that any build of its protocol writes,
     /// whatever that build's schemas, and answers it with the stop's status.
     #[test]
-    #[serial]
     fn a_service_stops_on_a_stop_request() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-stop-request-");
@@ -1025,7 +1013,6 @@ mod tests {
     /// the accept loop, which waits for connections as long as the service runs, must hold none of
     /// its threads.
     #[test]
-    #[serial]
     fn a_service_under_the_least_thread_limit_answers_its_clients() {
         lore_base::own_process!();
         // Safety: the test runs alone in its process (`own_process!`), and no runtime exists yet
@@ -1058,7 +1045,6 @@ mod tests {
     /// only needed to start a service when none is running; a running service can
     /// be used without one configured.
     #[test]
-    #[serial]
     fn use_automatically_alone_turns_relaying_on() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-use-automatically-");
@@ -1076,7 +1062,6 @@ mod tests {
     /// The executable alone asks for nothing. Naming one says which build would
     /// serve the machine, not that anything should be relayed to it.
     #[test]
-    #[serial]
     fn the_executable_alone_does_not_turn_relaying_on() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-executable-alone-");
@@ -1091,7 +1076,6 @@ mod tests {
     /// needed to start a service; relaying stays on so that a running service can
     /// still be used.
     #[test]
-    #[serial]
     fn clearing_the_executable_does_not_turn_relaying_off() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-clear-executable-");
@@ -1117,7 +1101,6 @@ mod tests {
     /// No service can be reached, and the directory named holds no repository, so
     /// a call that ran here would fail differently.
     #[test]
-    #[serial]
     fn the_link_list_staged_entry_point_relays_to_the_service() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-link-list-staged-");
@@ -1146,7 +1129,6 @@ mod tests {
     /// Turning the setting off turns relaying off within the process, for the
     /// same reason.
     #[test]
-    #[serial]
     fn turning_the_setting_off_turns_relaying_off_within_the_process() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-setting-off-");
@@ -1167,7 +1149,6 @@ mod tests {
     /// No service can be reached, and the registry here is empty, so a call that
     /// ran here would succeed.
     #[test]
-    #[serial]
     fn the_shared_store_list_entry_point_relays_to_the_service() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-shared-store-list-");
@@ -1196,7 +1177,6 @@ mod tests {
     /// run and failed. The executable named here does not exist, so nothing can
     /// be started and nothing can be reached.
     #[test]
-    #[serial]
     fn a_relayed_call_with_no_reachable_service_reports_that_distinctly() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-unavailable-");
@@ -1236,7 +1216,6 @@ mod tests {
     /// No service can be reached, and the directory named holds no repository, so
     /// a call that ran here would fail differently.
     #[test]
-    #[serial]
     fn the_cherry_pick_entry_point_relays_to_the_service() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-cherry-pick-");
@@ -1272,7 +1251,6 @@ mod tests {
     /// which is not a Lore binary would sit out the full timeout to be told only
     /// that nothing started listening.
     #[test]
-    #[serial]
     fn a_service_that_exits_instead_of_listening_is_reported_promptly() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-exits-");
@@ -1308,7 +1286,6 @@ mod tests {
     /// The failure names the executable it could not start, which is what says
     /// whether the path a caller named is the problem.
     #[test]
-    #[serial]
     fn a_service_that_cannot_be_started_names_the_executable() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-missing-");
@@ -1337,7 +1314,6 @@ mod tests {
     /// With no executable named, a program that has not said its own executable runs the
     /// service starts none, and the failure names where one can be set.
     #[test]
-    #[serial]
     fn a_start_with_none_named_starts_nothing_in_a_program_that_does_not_serve() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-none-named-");
@@ -1367,7 +1343,6 @@ mod tests {
     /// failing with a connection error. This is the expected behavior when the
     /// service is not started.
     #[test]
-    #[serial]
     fn status_without_service_returns_not_running() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-status-none-");
@@ -1422,7 +1397,6 @@ mod tests {
     /// this process's ID and no mount, and the external root is the default location, which can
     /// be used, with no leftovers.
     #[test]
-    #[serial]
     fn status_of_a_service_running_here_carries_every_field() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-status-running-");
@@ -1534,7 +1508,6 @@ mod tests {
     /// and one `End`. [`delivered_asynchronously`] runs the asynchronous call twice. The socket
     /// answers four calls.
     #[test]
-    #[serial]
     fn a_call_answered_with_the_move_reply_runs_in_this_process() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-move-reply-runs-");
@@ -1606,7 +1579,6 @@ mod tests {
     /// A relayed call outside any instance that the service socket answers with the move reply
     /// runs in this process, as it would with no service.
     #[test]
-    #[serial]
     fn a_call_outside_an_instance_answered_with_the_move_reply_runs_in_this_process() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-move-reply-outside-");
@@ -1627,7 +1599,6 @@ mod tests {
     /// A relayed listing of the shared stores with their instances, which the service socket
     /// answers with the move reply, runs in this process without asking the socket again.
     #[test]
-    #[serial]
     fn a_listing_with_instances_answered_with_the_move_reply_asks_the_socket_once() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-move-reply-listing-");
@@ -1651,7 +1622,6 @@ mod tests {
     /// point holds none while the service is stopped, fails with `ServiceUnavailable` once the
     /// service socket has answered with the move reply, in place of the open's own failure.
     #[test]
-    #[serial]
     fn a_call_without_a_lore_directory_answered_with_the_move_reply_is_unavailable() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-move-reply-no-lore-");
@@ -1675,7 +1645,6 @@ mod tests {
     /// the code on the return value and on one `Complete` carrying the detail,
     /// then `End`.
     #[test]
-    #[serial]
     fn a_relayed_call_that_reaches_no_service_completes_with_the_failure() {
         lore_base::own_process!();
         let _settings = relaying_to_no_service("service-api-relay-complete-");
@@ -1696,7 +1665,6 @@ mod tests {
     /// The asynchronous entry point returns nothing, so `Complete` is the only
     /// place a relayed call's failure reaches its caller.
     #[test]
-    #[serial]
     fn an_asynchronous_relayed_call_that_reaches_no_service_completes_with_the_failure() {
         lore_base::own_process!();
         let _settings = relaying_to_no_service("service-api-relay-complete-async-");
@@ -1792,7 +1760,6 @@ mod tests {
 
     /// A handle opened while a child runs reads as running until the child exits, then as exited.
     #[test]
-    #[serial]
     fn the_process_handle_tells_when_its_process_has_exited() {
         lore_base::own_process!();
         let mut running = child_running_for(2_000);
@@ -1826,7 +1793,6 @@ mod tests {
     /// The socket is held as soon as a service gives it up, and refused at once, before the bound,
     /// where it is still held once the stopped service's process has exited.
     #[test]
-    #[serial]
     fn the_socket_is_held_once_freed_and_refused_while_another_holds_it() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-occupy-");
@@ -1880,7 +1846,6 @@ mod tests {
     /// Exclusive access is taken once a child holding shared access, as a stopped service does,
     /// has exited, and is refused at the bound while another holder keeps it.
     #[test]
-    #[serial]
     fn exclusive_access_waits_for_the_stopped_process_and_refuses_a_holder() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-exclusive-");
@@ -1941,7 +1906,6 @@ mod tests {
     /// Exclusive access waits for the stopped service's process as well as for the lock, and is
     /// refused at the bound while the process still runs.
     #[test]
-    #[serial]
     fn exclusive_access_is_refused_at_the_bound_while_the_process_runs() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-bound-");
@@ -1979,7 +1943,6 @@ mod tests {
     /// A service of another build, which refuses the status, is stopped as `lore service stop`
     /// stops one, the socket is held once it stops answering, and no service is started again.
     #[test]
-    #[serial]
     fn a_service_of_another_build_is_stopped_with_no_restart() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-other-build-");
@@ -2044,7 +2007,6 @@ mod tests {
     /// A socket that a move by another build holds, which refuses the status as a service of
     /// another build does, and then the stop, refuses the move with `MountsBusy`.
     #[test]
-    #[serial]
     fn a_socket_held_by_a_move_of_another_build_refuses_the_move() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-held-other-build-");
@@ -2066,7 +2028,6 @@ mod tests {
     /// A service that closes the connection on the status and on the stop, as one of an older
     /// protocol does, can't be stopped, and refuses the move with `MountsBusy`.
     #[test]
-    #[serial]
     fn a_service_that_leaves_the_stop_unanswered_refuses_the_move() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-older-protocol-");
@@ -2160,7 +2121,6 @@ mod tests {
     /// once and starts the service again from its executable.
     #[cfg(target_family = "unix")]
     #[test]
-    #[serial]
     fn a_cancel_while_the_stopped_service_exits_starts_it_again() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-cancel-stop-");
@@ -2213,7 +2173,6 @@ mod tests {
     /// the external root, gives the socket up and starts the service again.
     #[cfg(target_family = "unix")]
     #[test]
-    #[serial]
     fn a_refusal_after_the_stop_starts_the_service_again() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-refused-after-stop-");
@@ -2277,7 +2236,6 @@ mod tests {
     /// it stopped waiting for is kept for collection.
     #[cfg(target_family = "unix")]
     #[test]
-    #[serial]
     fn a_cancel_while_the_service_starts_again_ends_the_wait() {
         lore_base::own_process!();
         let (ended, settings) =
@@ -2306,7 +2264,6 @@ mod tests {
     /// for it to answer: the service is started again all the same.
     #[cfg(target_family = "unix")]
     #[test]
-    #[serial]
     fn a_cancel_before_the_service_starts_again_ends_only_the_wait() {
         lore_base::own_process!();
         let starting = &*lore::remote::service_process::STARTING;
@@ -2411,7 +2368,6 @@ mod tests {
     /// A dry run cancelled while it measures the root stops measuring and fails, and changes
     /// nothing.
     #[test]
-    #[serial]
     fn a_dry_run_cancelled_at_once_fails() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-dry-cancel-");
@@ -2471,7 +2427,6 @@ mod tests {
     /// status, as no service of another build does, fails the reading of the status, rather than
     /// reading as one of another build.
     #[test]
-    #[serial]
     fn a_status_closed_without_an_answer_fails() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-status-closed-");
@@ -2536,7 +2491,6 @@ mod tests {
     /// A start again that fails twice reports that no service started, which the move reports as
     /// a warning rather than a failure.
     #[test]
-    #[serial]
     fn a_start_again_that_fails_twice_reports_no_service() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-restart-fails-");
@@ -2665,7 +2619,6 @@ mod tests {
     /// The command refuses a program that runs the service itself, which it can't stop and start
     /// again, with `MountsBusy`.
     #[test]
-    #[serial]
     fn set_external_directory_refuses_a_program_that_runs_the_service() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-embedded-");
@@ -2696,7 +2649,6 @@ mod tests {
     /// socket and before it serves connections, as one whose service runs, naming the service
     /// this program runs.
     #[test]
-    #[serial]
     fn set_external_directory_refuses_a_program_whose_service_is_starting() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-starting-");
@@ -2771,7 +2723,6 @@ mod tests {
     /// A start in a program whose service is still starting succeeds at once, as one whose
     /// service runs, and the service then serves.
     #[test]
-    #[serial]
     fn a_start_while_this_programs_service_starts_succeeds() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-start-starting-");
@@ -2791,7 +2742,6 @@ mod tests {
     /// A status in a program whose service is still starting reports that service, running in
     /// this process, as one whose service runs.
     #[test]
-    #[serial]
     fn a_status_while_this_programs_service_starts_reports_it() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-status-starting-");
@@ -2828,7 +2778,6 @@ mod tests {
     /// A stop in a program whose service is still starting is kept, and the service ends once it
     /// has started, with no quit.
     #[test]
-    #[serial]
     fn a_stop_while_this_programs_service_starts_ends_it() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-stop-starting-");
@@ -2856,7 +2805,6 @@ mod tests {
     /// A status in a program whose service start waits on a socket another holds reports no
     /// service of this program.
     #[test]
-    #[serial]
     fn a_status_while_this_programs_start_is_refused_the_socket_reports_none_here() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-status-refused-");
@@ -2950,7 +2898,6 @@ mod tests {
     /// A start refused a connect while this program's service, begun after the start looked for
     /// one here, has claimed the socket and not yet listens, succeeds, as one that finds it here.
     #[test]
-    #[serial]
     fn a_start_racing_this_programs_claim_succeeds() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-start-racing-claim-");
@@ -2967,7 +2914,6 @@ mod tests {
     /// A status refused a connect while this program's service, begun after the status looked for
     /// one here, has claimed the socket, reports that service, running in this process.
     #[test]
-    #[serial]
     fn a_status_racing_this_programs_claim_reports_it() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-status-racing-claim-");
@@ -3001,7 +2947,6 @@ mod tests {
     /// A stop refused a connect while this program's service, begun after the stop looked for one
     /// here, has claimed the socket, is kept and ends that service once it has started.
     #[test]
-    #[serial]
     fn a_stop_racing_this_programs_claim_ends_it() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-stop-racing-claim-");
@@ -3025,7 +2970,6 @@ mod tests {
     /// The command refuses a program whose service, begun after the command looked for one here,
     /// has claimed the socket and not yet listens, naming the service this program runs.
     #[test]
-    #[serial]
     fn set_external_directory_racing_this_programs_claim_is_refused() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-racing-claim-");
@@ -3069,7 +3013,6 @@ mod tests {
     /// A start that connects to the service this program began to run after it looked for one
     /// here succeeds, as one that finds it here.
     #[test]
-    #[serial]
     fn a_start_racing_this_programs_service_start_succeeds() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-start-racing-");
@@ -3085,7 +3028,6 @@ mod tests {
     /// A status that connects to the service this program began to run after it looked for one
     /// here reports that service, running in this process.
     #[test]
-    #[serial]
     fn a_status_racing_this_programs_service_start_reports_it() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-status-racing-");
@@ -3118,7 +3060,6 @@ mod tests {
     /// A stop that connects to the service this program began to run after it looked for one
     /// here ends that service.
     #[test]
-    #[serial]
     fn a_stop_racing_this_programs_service_start_ends_it() {
         lore_base::own_process!();
         let _settings = machine_settings("service-api-stop-racing-");
@@ -3142,7 +3083,6 @@ mod tests {
     /// The command refuses a program whose service began to run after the command looked for one
     /// here, naming the service this program runs.
     #[test]
-    #[serial]
     fn set_external_directory_racing_this_programs_service_start_is_refused() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-racing-");
@@ -3184,7 +3124,6 @@ mod tests {
 
     /// A dry run checks and reports, and changes nothing.
     #[test]
-    #[serial]
     fn a_dry_run_of_set_external_directory_changes_nothing() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-dry-run-");
@@ -3213,7 +3152,6 @@ mod tests {
     /// A dry run of a move that copies to a volume without the room for it is refused with
     /// `InvalidArguments`, as the move would be before anything stops, and changes nothing.
     #[test]
-    #[serial]
     fn a_dry_run_of_a_copy_to_a_full_volume_is_refused() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-dry-run-full-");
@@ -3250,7 +3188,6 @@ mod tests {
     /// would before anything stops, and changes nothing. Runs as root, which can give the root away.
     #[cfg(target_family = "unix")]
     #[test]
-    #[serial]
     fn a_dry_run_of_a_first_copy_refuses_a_root_another_user_owns() {
         lore_base::own_process!();
         // SAFETY: geteuid has no preconditions.
@@ -3286,7 +3223,6 @@ mod tests {
     /// A dry run while another move holds the service socket is refused with `MountsBusy`, as the
     /// move would be.
     #[test]
-    #[serial]
     fn a_dry_run_while_another_move_holds_the_socket_is_refused() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-dry-run-held-");
@@ -3329,7 +3265,6 @@ mod tests {
     /// A dry run of `--adopt` refuses a link or a junction to the root, which names the root
     /// without being one, with `InvalidArguments`.
     #[test]
-    #[serial]
     fn a_dry_run_adopt_of_a_link_to_the_root_is_refused() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-adopt-link-");
@@ -3374,7 +3309,6 @@ mod tests {
     /// `--abandon` is refused with `InvalidArguments` while `external-root` is missing, and while
     /// the root it names is available.
     #[test]
-    #[serial]
     fn an_abandon_of_no_setting_or_an_available_root_is_refused() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-abandon-refused-");
@@ -3418,7 +3352,6 @@ mod tests {
 
     /// `--adopt` with `--abandon` is refused with `InvalidArguments`.
     #[test]
-    #[serial]
     fn adopt_with_abandon_is_refused() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-both-");
@@ -3441,7 +3374,6 @@ mod tests {
     /// A relative path resolves against the caller's working directory, and the root moves there,
     /// with no service running.
     #[test]
-    #[serial]
     fn a_relative_target_resolves_against_the_caller() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-relative-");
@@ -3472,7 +3404,6 @@ mod tests {
     /// A relative path that steps up resolves to a path with no `.` or `..` left, which the
     /// setting names.
     #[test]
-    #[serial]
     fn a_relative_target_that_steps_up_is_set_without_its_steps() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-step-up-");
@@ -3507,7 +3438,6 @@ mod tests {
 
     /// A cancel while the final switch waits for a held store undoes the move.
     #[test]
-    #[serial]
     fn a_cancelled_set_external_directory_undoes_the_move() {
         lore_base::own_process!();
         use lore_revision::test_util::MoveStep;
@@ -3864,7 +3794,6 @@ mod tests {
     /// that doesn't run the command's subcommand refuses the move, in a dry run too.
     #[cfg(target_os = "windows")]
     #[test]
-    #[serial]
     fn a_configured_executable_without_the_subcommand_refuses_the_move() {
         lore_base::own_process!();
         let settings = machine_settings("service-api-set-external-probe-");

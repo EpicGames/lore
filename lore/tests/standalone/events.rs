@@ -26,7 +26,6 @@ mod tests {
     use parking_lot::Mutex;
     use rand::Rng;
     use rand::distr::Alphanumeric;
-    use serial_test::serial;
 
     use super::test_util::TempDir;
     use super::*;
@@ -131,7 +130,6 @@ mod tests {
         }
     }
 
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn repository_basic_create() {
         lore_base::own_process!();
@@ -169,7 +167,6 @@ mod tests {
         );
     }
 
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn repository_create_no_callback() {
         lore_base::own_process!();
@@ -187,7 +184,6 @@ mod tests {
         }
     }
 
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn repository_status_invalid_repository() {
         lore_base::own_process!();
@@ -216,7 +212,6 @@ mod tests {
         }
     }
 
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn repo_create_c() {
         lore_base::own_process!();

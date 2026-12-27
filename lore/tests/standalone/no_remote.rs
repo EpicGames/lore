@@ -30,7 +30,6 @@ mod tests {
     use lore_revision::interface::LoreGlobalArgs;
     use lore_revision::repository::LoreSharedStoreMode;
     use parking_lot::Mutex;
-    use serial_test::serial;
 
     use super::test_util::TempDir;
 
@@ -132,7 +131,6 @@ mod tests {
 
     // The headline of the change: no URL, no offline flag, and the repository is created
     // with no remote recorded for later commands to try to reach.
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn create_without_a_url_records_no_remote() {
         lore_base::own_process!();
@@ -154,7 +152,6 @@ mod tests {
 
     // A bare name with no host is likewise a repository with no remote, rather than the
     // "URL must include a host name" refusal it used to be outside offline mode.
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn create_from_a_bare_name_records_no_remote() {
         lore_base::own_process!();
@@ -175,7 +172,6 @@ mod tests {
     // host and a path. Reading the first segment as a host truncated the name to `project`
     // and recorded `lores://org` as the remote — inventing a remote the caller never
     // configured, for a repository they asked to have none.
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_slash_separated_name_is_a_name_not_a_host() {
         lore_base::own_process!();
@@ -195,7 +191,6 @@ mod tests {
 
     // A URL that does name a host is still recorded, so the remote-less path did not
     // swallow the ordinary case.
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn create_with_a_url_still_records_the_remote() {
         lore_base::own_process!();
@@ -226,7 +221,6 @@ mod tests {
 
     // The other half of the ticket: a network command against a remote-less repository
     // reports `NoRemote`, and specifically not `Disconnected`.
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn login_without_a_remote_is_no_remote() {
         lore_base::own_process!();
@@ -273,7 +267,6 @@ mod tests {
 
     // Resolving the auth endpoint takes the same path, and is what `lore auth` reaches
     // for before it has any endpoint of its own to work from.
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn local_user_info_without_a_remote_is_no_remote() {
         lore_base::own_process!();
@@ -311,7 +304,6 @@ mod tests {
     // Asking for a local repository is explicit. Without `--offline` an argument naming no
     // host is refused rather than quietly becoming a repository name — the reinterpretation
     // that made an unset `LORE_REMOTE_URL` indistinguishable from a deliberate local create.
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_local_repository_has_to_be_asked_for() {
         lore_base::own_process!();
@@ -346,7 +338,6 @@ mod tests {
     // `repository info` builds its query URL out of the configured remote. With none it
     // used to assemble a hostless URL and report the result as a malformed one, which
     // described the code's own construction rather than anything the user configured.
-    #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn repository_info_without_a_remote_is_no_remote() {
         lore_base::own_process!();

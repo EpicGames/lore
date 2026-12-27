@@ -1873,7 +1873,6 @@ dependencies = [
  "regex-automata",
  "serde",
  "serde_json",
- "serial_test",
  "smallvec",
  "thiserror",
  "time",
