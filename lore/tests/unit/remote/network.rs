@@ -38,22 +38,32 @@ fn run_client(name: &str) {
     conn.writer().write_all(TEST_STRING.as_bytes()).unwrap();
 }
 
+/// How long [`run_both`] waits for the service to end after the client failed, before it fails
+/// the test with the client's panic and leaves the service waiting in `accept`.
+const SERVICE_ENDS_AFTER_A_FAILED_CLIENT_WITHIN: Duration = Duration::from_secs(5);
+
+/// Runs the service and a client on `name` and answers what the service received. The client is
+/// joined first. Where it failed before reaching the service, one more connect ends the service's
+/// wait in `accept`; the test then fails with the client's panic, whether or not the service has
+/// ended within [`SERVICE_ENDS_AFTER_A_FAILED_CLIENT_WITHIN`], so a connect that can't reach the
+/// service either leaves the test failing rather than hanging.
 fn run_both(name: &str) -> String {
     let (sender, receiver) = std::sync::mpsc::channel::<()>();
-    // Scoped threads, so both borrow `name` rather than requiring it to be
-    // `'static` as `std::thread::spawn` would.
-    std::thread::scope(|scope| {
-        let service = scope.spawn(move || run_service(name, sender));
-        // The signal arrives after the listener is bound and listening, so
-        // the backlog already holds the connect below. Nothing to wait for.
-        receiver.recv().unwrap();
-        let client = scope.spawn(move || {
-            run_client(name);
-        });
-        let result = service.join().unwrap();
-        client.join().unwrap();
-        result
-    })
+    let service = std::thread::spawn({
+        let name = name.to_string();
+        move || run_service(&name, sender)
+    });
+    receiver.recv().unwrap();
+    let client = std::thread::scope(|scope| scope.spawn(move || run_client(name)).join());
+    if let Err(panic) = client {
+        let _ = UdsStream::connect(name);
+        let deadline = Instant::now() + SERVICE_ENDS_AFTER_A_FAILED_CLIENT_WITHIN;
+        while !service.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::panic::resume_unwind(panic);
+    }
+    service.join().unwrap()
 }
 
 #[test]

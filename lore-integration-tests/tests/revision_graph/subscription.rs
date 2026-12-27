@@ -7,7 +7,6 @@
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
-use std::time::Instant;
 
 use lore::notification::LoreNotificationSubscribeArgs;
 use lore::repository::LoreRepositoryCloneArgs;
@@ -160,16 +159,15 @@ async fn passes_in_a_copy_of_this_binary(test: &str) {
         .env(SHUTDOWN_COPY_DONE, &done)
         .spawn()
         .expect("spawn a copy of this binary");
-    let killed_at = Instant::now() + COPY_TIMEOUT;
-    let status = loop {
-        if let Some(status) = copy.try_wait().expect("poll the copy") {
-            break status;
-        }
-        if Instant::now() >= killed_at {
-            let _ = copy.kill();
-            break copy.wait().expect("reap the copy");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let status = if let Some(status) =
+        lore_base::test_util::child::exit_within(&mut copy, COPY_TIMEOUT)
+            .await
+            .expect("poll the copy")
+    {
+        status
+    } else {
+        let _ = copy.kill();
+        copy.wait().expect("reap the copy")
     };
     assert!(status.success(), "the copy running {test} failed: {status}");
     assert!(done.exists(), "the copy ran the scenario of {test}");

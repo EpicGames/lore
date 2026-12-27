@@ -68,14 +68,24 @@ fn run_in_a_new_process(temp: &std::path::Path, keep: Option<&str>) {
     } else {
         command.env_remove(lore_base::test_util::KEEP_TEST_DATA_VAR);
     }
-    let output = command.output().expect("run a new process of this binary");
+    let output = lore_base::test_util::child::output_within(&mut command, NEW_PROCESS_ENDS_WITHIN);
+    let Some(status) = output.status else {
+        panic!(
+            "the new process of this binary ends within {NEW_PROCESS_ENDS_WITHIN:?}: {}\n{}",
+            output.stdout, output.stderr
+        );
+    };
     assert!(
-        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        status.success() && output.stdout.contains("1 passed"),
         "the new process runs the test: {}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.stdout,
+        output.stderr
     );
 }
+
+/// How long a new process of this binary is given to run its one test: far longer than it takes,
+/// so one that hasn't ended by then is stuck rather than slow.
+const NEW_PROCESS_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// How many sandboxes of test processes are left in `temp`.
 fn sandboxes_in(temp: &std::path::Path) -> usize {

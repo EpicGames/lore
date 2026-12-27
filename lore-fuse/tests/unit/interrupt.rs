@@ -363,17 +363,10 @@ async fn poll_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool 
 /// Waits (by polling `try_wait`, never a blocking `wait`) for `child` to exit, and returns the
 /// signal that terminated it, if any.
 async fn wait_for_exit_signal(child: &mut Child, timeout: Duration) -> Option<i32> {
-    let mut status = None;
-    poll_until(timeout, || {
-        if let Ok(Some(exit_status)) = child.try_wait() {
-            status = Some(exit_status);
-            true
-        } else {
-            false
-        }
-    })
-    .await;
-    status.and_then(|s| s.signal())
+    lore_base::test_util::child::exit_within(child, timeout)
+        .await
+        .expect("poll the reader")
+        .and_then(|status| status.signal())
 }
 
 /// Finds the connection id `fusermount3` assigned to the mount at `path`, by scanning

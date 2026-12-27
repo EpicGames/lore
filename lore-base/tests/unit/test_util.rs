@@ -156,3 +156,165 @@ fn a_closed_port_refuses_connections() {
         Some(ErrorKind::ConnectionRefused)
     );
 }
+
+/// Names, for a copy of this binary running [`a_child_that_writes_and_waits`], a line to write to
+/// stdout first.
+const CHILD_LINE_VAR: &str = "LORE_TEST_UTIL_CHILD_LINE";
+
+/// Names, for a copy of this binary running [`a_child_that_writes_and_waits`], how many bytes to
+/// write to stdout after its line, before it ends without waiting.
+const CHILD_BYTES_VAR: &str = "LORE_TEST_UTIL_CHILD_BYTES";
+
+/// Names, for a copy of this binary running [`a_child_that_writes_and_waits`], a file to add a byte
+/// to every 50 ms while it waits, so its parent can tell it still runs.
+const CHILD_BEATS_VAR: &str = "LORE_TEST_UTIL_CHILD_BEATS";
+
+/// How long [`a_child_that_writes_and_waits`] waits where asked, which ends a copy no parent killed.
+const CHILD_WAITS_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a test gives a copy of this binary to start, however loaded the machine.
+const CHILD_STARTS_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Where [`CHILD_LINE_VAR`] names a line, writes it to stdout, then either writes the bytes
+/// [`CHILD_BYTES_VAR`] asks for and ends, or waits [`CHILD_WAITS_FOR`], adding a byte to the file
+/// [`CHILD_BEATS_VAR`] names every 50 ms, as a child that hangs does; returns at once otherwise.
+#[test]
+fn a_child_that_writes_and_waits() {
+    let Some(line) = std::env::var_os(CHILD_LINE_VAR) else {
+        return;
+    };
+    let mut stdout = std::io::stdout();
+    std::io::Write::write_all(
+        &mut stdout,
+        format!("{}\n", line.to_string_lossy()).as_bytes(),
+    )
+    .expect("write the line");
+    if let Some(bytes) = std::env::var(CHILD_BYTES_VAR)
+        .ok()
+        .and_then(|bytes| bytes.parse::<usize>().ok())
+    {
+        std::io::Write::write_all(&mut stdout, &vec![b'x'; bytes]).expect("write the bytes");
+        std::io::Write::flush(&mut stdout).expect("flush stdout");
+        return;
+    }
+    std::io::Write::flush(&mut stdout).expect("flush stdout");
+    let beats = std::env::var_os(CHILD_BEATS_VAR);
+    let until = std::time::Instant::now() + CHILD_WAITS_FOR;
+    while std::time::Instant::now() < until {
+        if let Some(beats) = &beats {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(beats)
+                .expect("open the beats file");
+            std::io::Write::write_all(&mut file, b".").expect("add a beat");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// A copy of this binary running [`a_child_that_writes_and_waits`], which writes `line` and waits.
+fn waiting_child(line: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().expect("this binary"));
+    command
+        .args([
+            "test_util::a_child_that_writes_and_waits",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD_LINE_VAR, line);
+    command
+}
+
+/// The bytes in the file at `path`, none where it doesn't exist yet.
+fn beats_in(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |beats| beats.len())
+}
+
+/// `spawned_output_within` kills a child still running at its bound, answers no status, and
+/// carries the output the child wrote before, within the bound and the waits that follow it; the
+/// child has ended by then, as its beats file stops growing. The bound counts from the child's
+/// first beat, so a slow start can't end it early.
+#[test]
+fn a_child_past_its_bound_is_killed_with_the_output_it_wrote() {
+    let scratch = TempDir::new("lore-test-util-child-beats-");
+    let beats = scratch.child("beats");
+    let mut child = waiting_child("written before the wait")
+        .env(CHILD_BEATS_VAR, &beats)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the child");
+    let started_by = std::time::Instant::now() + CHILD_STARTS_WITHIN;
+    while beats_in(&beats) == 0 && std::time::Instant::now() < started_by {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if beats_in(&beats) == 0 {
+        let _ = child.kill();
+        panic!("the child didn't beat within {CHILD_STARTS_WITHIN:?}");
+    }
+    let bound = std::time::Duration::from_secs(1);
+    let started = std::time::Instant::now();
+
+    let output = child::spawned_output_within(child, bound);
+
+    let elapsed = started.elapsed();
+    let beaten = beats_in(&beats);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(output.status.is_none(), "{output:?}");
+    assert!(
+        output.stdout.contains("written before the wait"),
+        "{output:?}"
+    );
+    assert_eq!(
+        beaten,
+        beats_in(&beats),
+        "the child has ended once spawned_output_within returns"
+    );
+    assert!(
+        elapsed < bound + child::REAPED_WITHIN + child::OUTPUT_DRAINS_WITHIN,
+        "the child outlived its bound by {:?}",
+        elapsed - bound
+    );
+}
+
+/// `output_within` keeps at most `CAPTURED_BYTES_AT_MOST` of a child's stdout and reads on past it,
+/// so a child writing twice as much still ends by itself.
+#[test]
+fn a_child_writing_past_the_capture_keeps_its_first_bytes() {
+    let output = child::output_within(
+        waiting_child("first").env(
+            CHILD_BYTES_VAR,
+            (2 * child::CAPTURED_BYTES_AT_MOST).to_string(),
+        ),
+        CHILD_STARTS_WITHIN,
+    );
+
+    assert!(
+        output.status.is_some_and(|status| status.success()),
+        "{:?}",
+        output.status
+    );
+    assert!(
+        output.stdout.contains("first\nxxx"),
+        "{:?}",
+        &output.stdout[..64]
+    );
+    assert_eq!(output.stdout.len(), child::CAPTURED_BYTES_AT_MOST);
+}
+
+/// `output_within` answers the status and output of a child that ends within its bound.
+#[test]
+fn a_child_within_its_bound_answers_its_status_and_output() {
+    let mut command = waiting_child("unused");
+    command.env_remove(CHILD_LINE_VAR);
+
+    let output = child::output_within(&mut command, CHILD_STARTS_WITHIN);
+
+    assert!(
+        output.status.is_some_and(|status| status.success()),
+        "{output:?}"
+    );
+    assert!(output.stdout.contains("1 passed"), "{output:?}");
+}
