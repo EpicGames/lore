@@ -293,6 +293,20 @@ pub async fn existing_group_dirs(index_path: &Path, group_count: usize) -> Optio
     Some(existing)
 }
 
+/// Whether `index_path` may be a symbolic link or junction, below which a group directory may be
+/// missing because the link's target is away: true where something other than a directory that is
+/// not a link is at it, or where the stat fails other than as `NotFound`, false where such a
+/// directory or nothing is.
+pub(crate) async fn index_may_be_link(index_path: &Path) -> bool {
+    match lore_io::IoDriver::global()
+        .symlink_stat(index_path.to_path_buf())
+        .await
+    {
+        Ok(stat) => !crate::fs_util::is_plain_directory(&stat),
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// The value `name` stands for, when it is exactly two lowercase hex digits as [`write_hex_byte`]
 /// writes them: a group directory name, or the `<bb>` of a bucket file name.
 #[lore_macro::test_pub]

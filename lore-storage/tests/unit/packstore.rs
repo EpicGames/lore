@@ -20,6 +20,7 @@ use lore_storage::test_util::hold_packfile_write;
 use lore_storage::test_util::limit_packfile_size;
 use lore_storage::test_util::pause_at;
 
+use crate::store_fixture::io_error_kind;
 use crate::store_fixture::wait_until;
 
 fn payload(byte: u8) -> Bytes {
@@ -79,6 +80,241 @@ async fn a_failed_directory_stat_fails_the_load() {
     fail_directory_stats(1);
     assert!(packstore.sizes().await.is_err());
     assert_eq!(packstore.sizes().await.unwrap(), vec![64]);
+}
+
+/// A packstore on disk whose directory is missing loads as holding no packfile, and creates neither
+/// the directory nor a packfile until its first store. Once loaded it reads the directory no more,
+/// whatever it is asked, until it is released, after which it reads it again.
+#[tokio::test]
+async fn a_packstore_without_a_directory_creates_it_at_its_first_store() {
+    let dir = TempDir::new("packstore-first-store-");
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    packstore.resume().await.unwrap();
+    fail_directory_stats(1);
+    assert_eq!(packstore.sizes().await.unwrap(), Vec::<usize>::new());
+    assert_eq!(packstore.total_size().await.unwrap(), 0);
+    fail_directory_stats(0);
+    assert!(!dir.child("group").exists());
+
+    assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    assert!(dir.child("group").join("pack").join("1").is_file());
+
+    assert!(packstore.release_files());
+    fail_directory_stats(1);
+    let error = packstore.sizes().await.unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(io_error_kind(&error), Some(std::io::ErrorKind::Other));
+    assert_eq!(packstore.sizes().await.unwrap(), vec![64]);
+}
+
+/// A store that opens a packfile after the last, into a packstore holding packfiles whose
+/// directory has been moved aside, fails and creates neither the directory nor a packfile, which
+/// would have a later load take the packfiles moved aside for lost. Once the directory is back, the
+/// next store opens that packfile beside packfile 1. Unix only: Windows refuses to move a
+/// directory that holds an open packfile, so the case cannot arise there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_store_after_the_directory_moved_aside_creates_no_directory() {
+    let dir = TempDir::new("packstore-moved-aside-");
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    let pack = dir.child("group").join("pack");
+    std::fs::rename(&pack, dir.child("away")).unwrap();
+    packstore.stop_writes(&[1]).await.unwrap();
+    let error = packstore.store(payload(2)).await.unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(io_error_kind(&error), Some(std::io::ErrorKind::NotFound));
+    assert!(!pack.exists());
+
+    std::fs::rename(dir.child("away"), &pack).unwrap();
+    assert_eq!(packstore.store(payload(3)).await.unwrap().id, 2);
+    assert_eq!(packstore.load(1, 0, 64).await.unwrap(), payload(1));
+}
+
+/// The first store into a packstore whose directory is missing fails where its first packfile
+/// cannot be opened, and leaves the next store to open it.
+#[tokio::test]
+async fn a_first_store_that_cannot_open_its_packfile_leaves_the_next_to_open_it() {
+    let dir = TempDir::new("packstore-first-open-");
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    fail_packfile_opens(1);
+    let error = packstore.store(payload(1)).await.unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(io_error_kind(&error), Some(std::io::ErrorKind::Other));
+    fail_packfile_opens(0);
+    assert_eq!(packstore.store(payload(2)).await.unwrap().id, 1);
+    assert_eq!(packstore.sizes().await.unwrap(), vec![64]);
+}
+
+/// The first store into a packstore that holds nothing fails with the error the creation of its
+/// directory met, where the directory cannot be created. The next store, once it can be, creates
+/// it and opens its first packfile.
+///
+/// The directory cannot be created because `index`, above the group directory, is a symbolic link
+/// to nothing, which the packstore is not told of, as a store tells the packstores of its groups,
+/// see [`PackStore::set_index_linked`]. Unix only, since creating a symbolic link on Windows takes
+/// a privilege the tests may not hold.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_first_store_whose_directory_cannot_be_created_fails_with_the_creation_error() {
+    let dir = TempDir::new("packstore-first-create-");
+    std::os::unix::fs::symlink(dir.child("target"), dir.child("index")).unwrap();
+    let packstore = PackStore::new(Some(dir.child("index").join("group")), 1, None);
+    let error = packstore.store(payload(1)).await.unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(
+        io_error_kind(&error),
+        Some(std::io::ErrorKind::AlreadyExists)
+    );
+    assert!(!dir.child("target").exists());
+
+    std::fs::create_dir(dir.child("target")).unwrap();
+    assert_eq!(packstore.store(payload(2)).await.unwrap().id, 1);
+    assert!(
+        dir.child("target")
+            .join("group")
+            .join("pack")
+            .join("1")
+            .is_file()
+    );
+}
+
+/// A packstore whose directory held nothing reads the directory again once its files are
+/// released, and finds the packfiles there by then.
+#[tokio::test]
+async fn a_packstore_that_holds_nothing_reads_its_directory_again_once_released() {
+    let dir = TempDir::new("packstore-nothing-released-");
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    packstore.resume().await.unwrap();
+    assert_eq!(packstore.sizes().await.unwrap(), Vec::<usize>::new());
+    {
+        let other = PackStore::new(Some(dir.child("group")), 1, None);
+        assert_eq!(other.store(payload(1)).await.unwrap().id, 1);
+        other.flush_all(false).await.unwrap();
+    }
+    assert_eq!(packstore.sizes().await.unwrap(), Vec::<usize>::new());
+
+    assert!(packstore.release_files());
+    assert_eq!(packstore.sizes().await.unwrap(), vec![64]);
+    assert_eq!(packstore.load(1, 0, 64).await.unwrap(), payload(1));
+}
+
+/// A packstore whose directory held nothing reads the directory again once it is forgotten, as a
+/// store does when another process wrote it, and finds the packfiles there by then.
+#[tokio::test]
+async fn a_packstore_that_holds_nothing_reads_its_directory_again_once_forgotten() {
+    let dir = TempDir::new("packstore-nothing-forgotten-");
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    packstore.resume().await.unwrap();
+    assert_eq!(packstore.sizes().await.unwrap(), Vec::<usize>::new());
+    {
+        let other = PackStore::new(Some(dir.child("group")), 1, None);
+        assert_eq!(other.store(payload(1)).await.unwrap().id, 1);
+        other.flush_all(false).await.unwrap();
+    }
+
+    packstore.forget().await;
+    assert_eq!(packstore.sizes().await.unwrap(), vec![64]);
+    assert_eq!(packstore.load(1, 0, 64).await.unwrap(), payload(1));
+}
+
+/// A packfile closed holding a write no sync covered is no longer reported unsettled once the
+/// packstore's directory is gone: the load that finds nothing there drops it, as a load that
+/// finds no packfile does.
+#[tokio::test]
+async fn a_load_that_finds_nothing_drops_the_released_packfiles() {
+    let dir = TempDir::new("packstore-nothing-released-dropped-");
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    assert!(packstore.release_files());
+    std::fs::rename(dir.child("group"), dir.child("away")).unwrap();
+
+    packstore.resume().await.unwrap();
+    let mut sizes = [PackfileSize::default(); 4];
+    assert_eq!(packstore.unsettled_sizes(&mut sizes).await, Some(0));
+}
+
+/// A read of a packfile from a packstore whose directory held nothing loads it as a packstore
+/// whose directory holds packfiles: the directory is created and packfile 1 opened empty, and the
+/// read fails, as for a packfile shorter than the payload.
+#[tokio::test]
+async fn a_read_from_a_packstore_that_holds_nothing_creates_its_first_packfile() {
+    let dir = TempDir::new("packstore-read-nothing-");
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    packstore.resume().await.unwrap();
+    assert!(!dir.child("group").exists());
+
+    let error = packstore.load(1, 0, 64).await.unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(
+        io_error_kind(&error),
+        Some(std::io::ErrorKind::UnexpectedEof)
+    );
+    assert_eq!(packstore.sizes().await.unwrap(), vec![0]);
+    assert!(dir.child("group").join("pack").join("1").is_file());
+}
+
+/// An obliterate in a packstore whose directory held nothing loads it as a packstore whose
+/// directory holds packfiles, and writes its zeros into packfile 1, opened empty.
+#[tokio::test]
+async fn an_obliterate_in_a_packstore_that_holds_nothing_zeroes_its_first_packfile() {
+    let dir = TempDir::new("packstore-obliterate-nothing-");
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    packstore.resume().await.unwrap();
+
+    packstore.obliterate(1, 64, 64).await.unwrap();
+    let packfile = std::fs::read(dir.child("group").join("pack").join("1")).unwrap();
+    assert_eq!(packfile.len(), 128);
+    assert!(packfile.iter().all(|byte| *byte == 0));
+}
+
+/// A packstore whose directory is a symbolic link to nothing is not taken for one that holds
+/// nothing: its load tries to create the directory, and fails. Unix only, since creating a
+/// symbolic link on Windows takes a privilege the tests may not hold.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_packstore_behind_a_dangling_link_fails_to_load() {
+    let dir = TempDir::new("packstore-dangling-");
+    std::fs::create_dir(dir.child("group")).unwrap();
+    std::os::unix::fs::symlink(dir.child("target"), dir.child("group").join("pack")).unwrap();
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    let error = packstore.resume().await.unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(
+        io_error_kind(&error),
+        Some(std::io::ErrorKind::AlreadyExists)
+    );
+    let error = packstore.store(payload(1)).await.unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(
+        io_error_kind(&error),
+        Some(std::io::ErrorKind::AlreadyExists)
+    );
+    assert!(!dir.child("target").exists());
+}
+
+/// A packstore whose group directory is a symbolic link is not taken for one that holds nothing
+/// where nothing is found at its directory: its load creates the directory through the link, and
+/// fails while the link's target is away. Unix only, since creating a symbolic link on Windows
+/// takes a privilege the tests may not hold.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_packstore_below_a_linked_group_directory_creates_its_directory_at_load() {
+    let dir = TempDir::new("packstore-linked-group-");
+    std::os::unix::fs::symlink(dir.child("target"), dir.child("group")).unwrap();
+    let packstore = PackStore::new(Some(dir.child("group")), 1, None);
+    let error = packstore.resume().await.unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(
+        io_error_kind(&error),
+        Some(std::io::ErrorKind::AlreadyExists)
+    );
+    assert!(!dir.child("target").exists());
+
+    std::fs::create_dir(dir.child("target")).unwrap();
+    packstore.resume().await.unwrap();
+    assert!(dir.child("target").join("pack").join("1").is_file());
+    assert_eq!(packstore.sizes().await.unwrap(), vec![0]);
 }
 
 /// Opening the next packfile when one fills can fail, as when no descriptor is left, which leaves

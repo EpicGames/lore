@@ -2008,6 +2008,66 @@ async fn write_file_segments_atomic_replaces_target() {
     }
 }
 
+/// A whole-file write, in place or atomic, into a directory that is missing fails as `NotFound`
+/// and creates nothing, and with `create_parent` creates the directory and those missing above it
+/// and writes the file.
+#[tokio::test]
+async fn a_whole_file_write_creates_a_missing_directory_where_asked() {
+    for driver in drivers() {
+        for atomic in [false, true] {
+            let dir = TempDir::new("lore-io-write-create-parent-");
+            let path = dir.child("a").join("b").join("data");
+            let write = |options: OpenOptions, segments: Vec<Vec<u8>>| {
+                let path = path.clone();
+                let driver = driver.clone();
+                async move {
+                    if atomic {
+                        driver
+                            .write_file_segments_atomic(
+                                path.with_extension("tmp"),
+                                path,
+                                &options,
+                                segments,
+                                false,
+                                (),
+                            )
+                            .await
+                    } else {
+                        driver
+                            .write_file_segments(path, &options, segments, false, ())
+                            .await
+                    }
+                }
+            };
+            let options = OpenOptions::new().write(true).create(true).truncate(true);
+
+            let refused = write(options.clone(), vec![pattern(64, 81)]).await;
+            assert_eq!(
+                refused.map_err(|err| err.kind()),
+                Err(std::io::ErrorKind::NotFound),
+                "{} atomic {atomic}",
+                driver.backend_name()
+            );
+            assert!(
+                !dir.child("a").exists(),
+                "{} atomic {atomic}",
+                driver.backend_name()
+            );
+
+            let segments: Vec<Vec<u8>> = vec![pattern(16, 82), pattern(2048, 83)];
+            let flat: Vec<u8> = segments.concat();
+            write(options.create_parent(true), segments).await.unwrap();
+            let read = driver.read_file_bytes(path.clone()).await.unwrap();
+            assert_eq!(
+                &read[..],
+                &flat[..],
+                "{} atomic {atomic}",
+                driver.backend_name()
+            );
+        }
+    }
+}
+
 /// A write over an existing longer file writes into that file, rather than replacing it, and leaves
 /// it holding the new contents alone, with and without a sync.
 #[tokio::test]

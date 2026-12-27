@@ -164,6 +164,16 @@ pub(crate) async fn wait_for(condition: impl AsyncFn() -> bool, failure: &str) {
     .expect(failure);
 }
 
+/// The kind of the first I/O error in the chain of `error`, from `error` itself through its
+/// sources.
+pub(crate) fn io_error_kind(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<std::io::ErrorKind> {
+    std::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| error.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind)
+}
+
 /// Assert that each of `payloads`, an address and the bytes stored under it, reads back from
 /// `store`.
 pub(crate) async fn assert_payloads_read_back(

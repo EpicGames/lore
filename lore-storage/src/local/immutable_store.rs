@@ -384,6 +384,10 @@ struct GroupSurvey {
     serialize_version: u32,
     /// One entry per group, in group order, always [`GROUP_COUNT`] long.
     levels: Vec<GroupLevels>,
+    /// Whether the `index` directory may be a symbolic link, which a group directory may be
+    /// missing below because the link's target is away, see
+    /// [`crate::local::fan_out::index_may_be_link`].
+    index_linked: bool,
     /// The highest group with anything on disk — a level marker, or bucket files from
     /// before fan-out — or `-1` where no group has either.
     #[cfg(feature = "oodle")]
@@ -1432,7 +1436,8 @@ impl ImmutableStoreBucket {
     /// stored, and the file is synced and its directory after. Without, the file records the
     /// sizes of the packfiles a crash could leave shorter than an entry pointing into them, see
     /// [`crate::PackStore::unsettled_sizes`], or, when it cannot, see [`recordable_sizes`], the
-    /// packfiles are synced as with `sync_data`.
+    /// packfiles are synced as with `sync_data`. The group's directory is created where the write
+    /// finds it missing ([`lore_io::OpenOptions::create_parent`]).
     async fn serialize_files(
         bucket: OwnedRwLockReadGuard<ImmutableStoreBucket, ImmutableStoreBucket>,
         group: Arc<ImmutableStoreGroup>,
@@ -1482,18 +1487,11 @@ impl ImmutableStoreBucket {
             contents.finish(header, &[]);
         }
 
-        if let Some(parent_path) = path.parent()
-            && !parent_path.exists()
-        {
-            let _ = lore_io::IoDriver::global()
-                .create_dir_all(parent_path)
-                .await;
-        }
-
         let file_options = lore_io::OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true);
+            .truncate(true)
+            .create_parent(true);
         let completion = crate::local::fan_out::write_share(&group.writes);
         #[cfg(feature = "test-util")]
         let completion = crate::test_util::park_store_write(completion).await;
@@ -1543,7 +1541,7 @@ impl ImmutableStoreBucket {
             lore_io::top_priority(async {
                 let mut file = Self::deserialize_files(path).await?;
                 let cleared = group
-                    .clear_lost_payloads(&mut file, group_index, bucket_index)
+                    .check_packfiles(&mut file, group_index, bucket_index)
                     .await?;
                 Ok::<_, LocalImmutableStoreError>((file, cleared))
             })
@@ -1658,6 +1656,37 @@ impl ImmutableStoreGroup {
         self.packstore.flush_all(sync_data).await.map_err(|err| {
             LocalImmutableStoreError::internal_with_context(err, "Failed syncing packfiles")
         })
+    }
+
+    /// Clear the locations of the entries of `file` that may point past the end of their packfile,
+    /// see [`Self::clear_lost_payloads`], and return whether one was cleared. Then, where the
+    /// packstore is loaded and holds nothing and an entry pointed into a packfile, resume it as one
+    /// whose packfiles are gone, see [`crate::PackStore::resume_pointed_into`]: a packstore loaded
+    /// before the bucket, or by the clearing, which loads it for a file that records packfile
+    /// sizes. A packstore loaded only after the bucket stays holding nothing until a read, an
+    /// obliterate or a store reaches it.
+    async fn check_packfiles(
+        &self,
+        file: &mut BucketFile,
+        group_index: usize,
+        bucket_index: usize,
+    ) -> Result<bool, LocalImmutableStoreError> {
+        let cleared = self
+            .clear_lost_payloads(file, group_index, bucket_index)
+            .await?;
+        if self.packstore.may_hold_nothing()
+            && (cleared || file.entry.iter().any(|entry| entry.data.pack_file != 0))
+        {
+            Box::pin(self.packstore.resume_pointed_into())
+                .await
+                .map_err(|err| {
+                    LocalImmutableStoreError::internal_with_context(
+                        err,
+                        "Failed to resume the packfiles a bucket points into",
+                    )
+                })?;
+        }
+        Ok(cleared)
     }
 
     /// Clear the payload location of each entry of `file` that may point past the end of its
@@ -2188,6 +2217,7 @@ impl LocalImmutableStore {
             *self.info.write().await = info;
         }
         for (group, level) in self.group.iter().zip(survey.levels.iter()) {
+            group.packstore.set_index_linked(survey.index_linked);
             group
                 .invalidate(level.count, level.committed, survey.serialize_version)
                 .await;
@@ -2224,8 +2254,10 @@ impl LocalImmutableStore {
         // is what paces them. Completions arrive in whatever order the reads finish, so each task
         // carries the group it answers for.
         let mut group_levels = vec![GroupLevel::Unwritten; GROUP_COUNT];
+        let mut index_linked = false;
         if let Some(path) = immutable_path {
             let index_path = path.as_path().join("index");
+            index_linked = crate::local::fan_out::index_may_be_link(&index_path).await;
             // One listing says which groups exist, so only those are read; the rest stay
             // unwritten. Without one, every group is probed.
             let existing =
@@ -2365,6 +2397,7 @@ impl LocalImmutableStore {
         Ok(GroupSurvey {
             serialize_version,
             levels,
+            index_linked,
             #[cfg(feature = "oodle")]
             highest_materialized,
         })
@@ -2397,6 +2430,9 @@ impl LocalImmutableStore {
                 packpath,
                 gc_counters,
             ));
+        }
+        for group in &group {
+            group.packstore.set_index_linked(survey.index_linked);
         }
         group
     }

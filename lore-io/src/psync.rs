@@ -222,7 +222,7 @@ impl PsyncDriver {
 
     pub(crate) async fn write_file_segments<B: StableBufList, C: Send + 'static>(
         &self,
-        options: std::fs::OpenOptions,
+        options: crate::OpenOptions,
         path: PathBuf,
         buffers: B,
         durable: bool,
@@ -231,7 +231,7 @@ impl PsyncDriver {
         SyscallPool::global()
             .submit_write(move || {
                 let written = options
-                    .open(&path)
+                    .open_on_this_thread(&path)
                     .and_then(|file| write_segments(file, buffers, durable));
                 if written.is_ok() && durable {
                     // Best-effort, as after an atomic write: the directory entry matters only to a
@@ -246,7 +246,7 @@ impl PsyncDriver {
 
     pub(crate) async fn write_file_segments_atomic<B: StableBufList, C: Send + 'static>(
         &self,
-        options: std::fs::OpenOptions,
+        options: crate::OpenOptions,
         temporary_path: PathBuf,
         final_path: PathBuf,
         buffers: B,
@@ -255,7 +255,7 @@ impl PsyncDriver {
     ) -> std::io::Result<()> {
         SyscallPool::global()
             .submit_write(move || {
-                let file = options.open(&temporary_path)?;
+                let file = options.open_on_this_thread(&temporary_path)?;
                 let written = write_segments(file, buffers, durable)
                     .and_then(|()| std::fs::rename(&temporary_path, &final_path));
                 if written.is_err() {
@@ -603,7 +603,7 @@ impl PsyncDriver {
 /// remaining a directory. This restores the pre-1.94 contract every caller here was written
 /// against: success means the directory exists, however that came to be true.
 #[lore_macro::test_pub]
-fn forgive_existing_dir(
+pub(crate) fn forgive_existing_dir(
     result: std::io::Result<()>,
     path: &std::path::Path,
 ) -> std::io::Result<()> {

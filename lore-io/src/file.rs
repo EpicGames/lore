@@ -19,6 +19,7 @@ pub struct OpenOptions {
     create: bool,
     create_new: bool,
     truncate: bool,
+    create_parent: bool,
     #[cfg(target_family = "windows")]
     unbuffered: bool,
     #[cfg(not(target_family = "windows"))]
@@ -55,6 +56,34 @@ impl OpenOptions {
     pub fn truncate(mut self, truncate: bool) -> OpenOptions {
         self.truncate = truncate;
         self
+    }
+
+    /// Where the open of a whole-file write ([`crate::IoDriver::write_file_segments`],
+    /// [`crate::IoDriver::write_file_segments_atomic`]) fails as `NotFound`, as it does where the
+    /// file's directory is missing, creates the directory and those missing above it, and opens
+    /// once more. The open that finds the directory makes no other call. Other opens ignore it.
+    pub fn create_parent(mut self, create_parent: bool) -> OpenOptions {
+        self.create_parent = create_parent;
+        self
+    }
+
+    /// Opens `path` on the calling thread with the options [`Self::to_std`] gives, creating its
+    /// directory where [`Self::create_parent`] asks.
+    pub(crate) fn open_on_this_thread(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<std::fs::File> {
+        let options = self.to_std();
+        match options.open(path) {
+            Err(err) if self.create_parent && err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = path.parent() else {
+                    return Err(err);
+                };
+                crate::psync::forgive_existing_dir(std::fs::create_dir_all(parent), parent)?;
+                options.open(path)
+            }
+            opened => opened,
+        }
     }
 
     /// Opens the file for unbuffered I/O: on Windows with `FILE_FLAG_NO_BUFFERING`, so its reads

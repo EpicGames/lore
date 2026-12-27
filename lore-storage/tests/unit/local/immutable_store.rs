@@ -45,6 +45,7 @@ use crate::store_fixture::COMPACTION_HANG_TIMEOUT;
 use crate::store_fixture::assert_payloads_read_back;
 use crate::store_fixture::compact_group_toward;
 use crate::store_fixture::group_entries;
+use crate::store_fixture::io_error_kind;
 use crate::store_fixture::payload_in_groups;
 use crate::store_fixture::payloads_in_one_group;
 use crate::store_fixture::payloads_in_two_groups;
@@ -3508,14 +3509,8 @@ async fn a_bucket_failure_collected_before_a_later_resume_failure_is_returned() 
 
     let error = loaded.unwrap_err();
     assert!(error.is_internal());
-    let kind = std::iter::successors(
-        Some(&error as &(dyn std::error::Error + 'static)),
-        |error| error.source(),
-    )
-    .find_map(|error| error.downcast_ref::<std::io::Error>())
-    .map(std::io::Error::kind);
     assert_eq!(
-        kind,
+        io_error_kind(&error),
         Some(std::io::ErrorKind::Other),
         "the bucket's failure is returned"
     );
@@ -11271,6 +11266,15 @@ async fn two_payloads_written(
     dir: &Path,
     partition: Partition,
 ) -> (usize, Vec<Address>, Vec<Vec<u8>>) {
+    two_payloads_flushed(dir, partition, FlushOptions::default()).await
+}
+
+/// As [`two_payloads_written`], with the store flushed with `flush`.
+async fn two_payloads_flushed(
+    dir: &Path,
+    partition: Partition,
+    flush: FlushOptions,
+) -> (usize, Vec<Address>, Vec<Vec<u8>>) {
     use lore_storage::immutable_store::ImmutableStore;
 
     let (group_index, payloads) = payloads_in_one_group(3);
@@ -11281,7 +11285,7 @@ async fn two_payloads_written(
     for payload in &payloads[..2] {
         addresses.push(put_payload(&store, partition, Context::default(), payload, false).await);
     }
-    store.clone().flush(FlushOptions::default()).await.unwrap();
+    store.clone().flush(flush).await.unwrap();
     (group_index, addresses, payloads)
 }
 
@@ -11353,11 +11357,12 @@ async fn payloads_in_a_missing_packfile_are_cleared_when_their_bucket_loads() {
 
     let dir = lore_base::test_util::TempDir::new("is_sizes_missing_packfile_");
     let partition = Partition::from([0x45u8; 16]);
-    let (group_index, payloads) = payloads_in_one_group(1);
+    let (group_index, payloads) = payloads_in_one_group(2);
     let address = {
         let store = LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
             .await
             .unwrap();
+        put_payload(&store, partition, Context::default(), &payloads[1], false).await;
         store.group[group_index]
             .packstore
             .stop_writes(&[1])
@@ -12720,4 +12725,313 @@ mod background_flush_hold {
             .unwrap();
         assert!(store.hold_background_flush().is_none());
     }
+}
+
+/// The settings of a store laid out at the full bucket count from the start, as a server's is.
+fn full_layout_settings() -> ImmutableStoreSettings {
+    ImmutableStoreSettings {
+        initial_fan_out_level: lore_storage::local::fan_out::FAN_OUT_LEVEL_MAX,
+        ..client_settings()
+    }
+}
+
+/// The group directories the store at `dir` holds, by name, none where it holds no index
+/// directory.
+fn group_directories(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir.join("immutable").join("index")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A store opened with every bucket loaded, as a server opens one, creates no group directory,
+/// and a verify, a compaction, an eviction and a load of the index read the groups as empty
+/// and create none either.
+#[tokio::test]
+async fn a_store_opened_with_every_bucket_loaded_creates_no_group_directory() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_no_group_directory_");
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), full_layout_settings())
+        .await
+        .unwrap();
+    store.deserialize_all_buckets().await.unwrap();
+    assert_eq!(group_directories(&dir), Vec::<String>::new());
+
+    store.clone().verify(false).await.unwrap();
+    let mut resume = None;
+    loop {
+        resume = store.clone().compact(0, resume, false, None).await.unwrap();
+        if resume.is_none() {
+            break;
+        }
+    }
+    assert_eq!(store.clone().evict(0, false, None).await.unwrap(), 0);
+    store.clone().load_index().await.unwrap();
+    store.clone().flush(FlushOptions::default()).await.unwrap();
+    assert_eq!(group_directories(&dir), Vec::<String>::new());
+}
+
+/// The first write into a group of a store opened with every bucket loaded creates the group's
+/// directory and its packfile directory, and no other group's, and the payload reads back once
+/// the store is opened again.
+#[tokio::test]
+async fn the_first_write_into_a_group_creates_its_directories() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_group_directory_at_write_");
+    let partition = Partition::from([0x47u8; 16]);
+    let (group_index, payloads) = payloads_in_one_group(1);
+    let address = {
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), full_layout_settings())
+            .await
+            .unwrap();
+        store.deserialize_all_buckets().await.unwrap();
+        let address = put_payload(&store, partition, Context::default(), &payloads[0], false).await;
+        store.clone().flush(FlushOptions::default()).await.unwrap();
+        address
+    };
+    assert_eq!(group_directories(&dir), [format!("{group_index:02x}")]);
+    assert!(group_pack_dir(&dir, group_index).join("1").is_file());
+
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), full_layout_settings())
+        .await
+        .unwrap();
+    store.deserialize_all_buckets().await.unwrap();
+    assert_eq!(
+        store
+            .clone()
+            .get(partition, address)
+            .await
+            .unwrap()
+            .payload
+            .as_deref(),
+        Some(payloads[0].as_slice())
+    );
+}
+
+/// A payload of a bucket file written with a sync is obliterated once `remove` has taken its
+/// group's packfiles away from the packfile directory `pack`, with `dir` the store's directory:
+/// with the store opened with every bucket loaded, the obliterate succeeds, the packfile
+/// directory and packfile 1 are there after it, with zeros at the payload's range, and the
+/// tombstone is on disk once the store is opened again.
+async fn a_synced_payload_with_its_packfiles_gone_is_obliterated(
+    remove: impl FnOnce(&Path, &Path),
+) {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_synced_packfiles_gone_obliterate_");
+    let partition = Partition::from([0x4cu8; 16]);
+    let (group_index, addresses, _) =
+        two_payloads_flushed(&dir, partition, FlushOptions::SYNC_DATA).await;
+    let location = {
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
+            .await
+            .unwrap();
+        store
+            .clone()
+            .find(partition, addresses[1])
+            .await
+            .unwrap()
+            .data
+    };
+    let pack = group_pack_dir(&dir, group_index);
+    remove(&dir, &pack);
+
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), full_layout_settings())
+        .await
+        .unwrap();
+    store.deserialize_all_buckets().await.unwrap();
+    let stats = Arc::new(lore_storage::store_types::StoreObliterateStats::default());
+    store
+        .clone()
+        .obliterate(partition, addresses[1], stats.clone())
+        .await
+        .unwrap();
+    assert_eq!(stats.num_payloads.load(atomic::Ordering::Relaxed), 1);
+    let packfile = std::fs::read(pack.join(location.pack_file.to_string())).unwrap();
+    let start = location.pack_offset as usize;
+    assert!(
+        packfile[start..start + location.size_payload as usize]
+            .iter()
+            .all(|byte| *byte == 0)
+    );
+    drop(store);
+
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
+        .await
+        .unwrap();
+    let tombstone = store.clone().find(partition, addresses[1]).await.unwrap();
+    assert_eq!(tombstone.matching, StoreMatch::MatchFull);
+    assert_ne!(
+        tombstone.data.flags & FragmentFlags::PayloadObliterated.bits(),
+        0
+    );
+}
+
+/// [`a_synced_payload_with_its_packfiles_gone_is_obliterated`], with the packfile directory moved
+/// away.
+#[tokio::test]
+async fn a_synced_payload_whose_packfile_directory_is_gone_is_obliterated() {
+    a_synced_payload_with_its_packfiles_gone_is_obliterated(|dir, pack| {
+        std::fs::rename(pack, dir.join("pack_away")).unwrap();
+    })
+    .await;
+}
+
+/// [`a_synced_payload_with_its_packfiles_gone_is_obliterated`], with the packfiles moved out of
+/// the packfile directory, which stays empty.
+#[tokio::test]
+async fn a_synced_payload_whose_packfile_is_gone_from_its_directory_is_obliterated() {
+    a_synced_payload_with_its_packfiles_gone_is_obliterated(|dir, pack| {
+        for packfile in std::fs::read_dir(pack).unwrap() {
+            let packfile = packfile.unwrap();
+            let mut away = std::ffi::OsString::from("packfile_away_");
+            away.push(packfile.file_name());
+            std::fs::rename(packfile.path(), dir.join(away)).unwrap();
+        }
+    })
+    .await;
+}
+
+/// A group whose bucket points into a packfile, with nothing at its packfile directory, loads as
+/// one whose packfiles are gone: a store opened with every bucket loaded creates the directory
+/// and opens packfile 1 empty, and the group's packfile sizes and lengths read as that packfile's.
+#[tokio::test]
+async fn a_group_pointing_into_a_packfile_with_nothing_at_its_directory_opens_its_first_packfile() {
+    let dir = lore_base::test_util::TempDir::new("is_points_into_gone_pack_");
+    let partition = Partition::from([0x4du8; 16]);
+    let (group_index, _, _) = two_payloads_written(&dir, partition).await;
+    let pack = group_pack_dir(&dir, group_index);
+    std::fs::rename(&pack, dir.join("pack_away")).unwrap();
+
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), full_layout_settings())
+        .await
+        .unwrap();
+    store.deserialize_all_buckets().await.unwrap();
+    assert!(pack.join("1").is_file());
+    let packstore = &store.group[group_index].packstore;
+    assert_eq!(packstore.sizes().await.unwrap(), vec![0]);
+    assert_eq!(packstore.opened_lengths().await.unwrap(), vec![0]);
+}
+
+/// A store whose `index` directory is a symbolic link to nothing opens, and fails to load its
+/// buckets, since no group directory can be created below the link, and creates nothing at the
+/// link's target. Unix only, since creating a symbolic link on Windows takes a privilege the tests
+/// may not hold.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_store_whose_index_is_a_dangling_link_fails_to_load_its_buckets() {
+    let dir = lore_base::test_util::TempDir::new("is_dangling_index_");
+    let immutable = dir.join("immutable");
+    std::fs::create_dir_all(&immutable).unwrap();
+    std::os::unix::fs::symlink(dir.join("index_away"), immutable.join("index")).unwrap();
+
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), full_layout_settings())
+        .await
+        .unwrap();
+    let error = store.deserialize_all_buckets().await.unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(
+        io_error_kind(&error),
+        Some(std::io::ErrorKind::AlreadyExists)
+    );
+    assert!(!dir.join("index_away").exists());
+}
+
+/// A group whose bucket points into a packfile, with nothing at its packfile directory, loads as
+/// one whose packfiles are gone where the bucket loads before its packstore, as a client's lookup
+/// loads it, and the bucket file's recorded sizes have the load check them against the packstore,
+/// which loads it: the packfile directory is created and packfile 1 opened empty.
+#[tokio::test]
+async fn a_bucket_loaded_before_its_packstore_with_nothing_at_its_directory_opens_its_first_packfile()
+ {
+    let dir = lore_base::test_util::TempDir::new("is_points_into_gone_pack_lazily_");
+    let partition = Partition::from([0x4eu8; 16]);
+    let (group_index, addresses, _) =
+        two_payloads_flushed(&dir, partition, FlushOptions::SYNC_DATA).await;
+    let pack = group_pack_dir(&dir, group_index);
+    std::fs::rename(&pack, dir.join("pack_away")).unwrap();
+
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
+        .await
+        .unwrap();
+    store.clone().find(partition, addresses[1]).await.unwrap();
+    assert!(pack.join("1").is_file());
+    let packstore = &store.group[group_index].packstore;
+    assert_eq!(packstore.sizes().await.unwrap(), vec![0]);
+    assert_eq!(packstore.opened_lengths().await.unwrap(), vec![0]);
+}
+
+/// A group directory not found below an `index` that is a symbolic link is taken for one whose
+/// link may dangle, whether or not the link's target held group directories when the store was
+/// opened: once the target is away, the group's packfiles fail to load, and nothing is created at
+/// the target. Unix only, since creating a symbolic link on Windows takes a privilege the tests
+/// may not hold.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_group_below_an_index_link_whose_target_went_away_fails_to_load() {
+    let dir = lore_base::test_util::TempDir::new("is_index_link_gone_");
+    let partition = Partition::from([0x4fu8; 16]);
+    let (group_index, _, _) = two_payloads_written(&dir, partition).await;
+    let index = dir.join("immutable").join("index");
+    std::fs::rename(&index, dir.join("index_target")).unwrap();
+    std::os::unix::fs::symlink(dir.join("index_target"), &index).unwrap();
+
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), client_settings())
+        .await
+        .unwrap();
+    std::fs::rename(dir.join("index_target"), dir.join("index_away")).unwrap();
+    let empty_group = (group_index + 1) % 256;
+    let error = store.group[empty_group]
+        .packstore
+        .resume()
+        .await
+        .unwrap_err();
+    assert!(error.is_internal());
+    assert_eq!(
+        io_error_kind(&error),
+        Some(std::io::ErrorKind::AlreadyExists)
+    );
+    assert!(!dir.join("index_target").exists());
+}
+
+/// A bucket write whose group directory is missing creates it, and the bucket reads back once the
+/// store is opened again. The group's level is committed by a first flush, so the second flush
+/// writes the bucket on its own, and the group directory is moved away before it. Unix only:
+/// Windows refuses to move a directory that holds an open packfile.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bucket_write_creates_its_missing_group_directory() {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_bucket_write_creates_group_");
+    let partition = Partition::from([0x50u8; 16]);
+    let (group_index, payloads) = payloads_in_one_group(2);
+    let group = lore_storage::local::fan_out::group_dir_path(
+        &dir.join("immutable").join("index"),
+        group_index,
+    );
+    let address = {
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), full_layout_settings())
+            .await
+            .unwrap();
+        put_payload(&store, partition, Context::default(), &payloads[0], false).await;
+        store.clone().flush(FlushOptions::default()).await.unwrap();
+        let address = put_payload(&store, partition, Context::default(), &payloads[1], false).await;
+        std::fs::rename(&group, dir.join("group_away")).unwrap();
+        store.clone().flush(FlushOptions::default()).await.unwrap();
+        address
+    };
+    assert!(group.is_dir());
+
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), full_layout_settings())
+        .await
+        .unwrap();
+    let found = store.clone().find(partition, address).await.unwrap();
+    assert_eq!(found.matching, StoreMatch::MatchFull);
 }

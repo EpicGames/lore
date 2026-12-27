@@ -17,6 +17,12 @@ pub(crate) async fn exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Whether `stat`, of a path not followed, describes a directory that is not a symbolic link or
+/// junction.
+pub(crate) fn is_plain_directory(stat: &lore_io::Stat) -> bool {
+    stat.kind == lore_io::StatKind::Directory && !stat.reparse_point
+}
+
 pub async fn unlink_recursive<P: AsRef<Path>>(absolute_path: P) -> tokio::io::Result<()> {
     let absolute_path = absolute_path.as_ref();
     lore_base::lore_trace!("Deleting {}", absolute_path.display());

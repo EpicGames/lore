@@ -365,7 +365,7 @@ impl IoDriver {
         // dispatched through a backend, its arguments would be carried at each level.
         PsyncDriver
             .write_file_segments_atomic(
-                options.to_std(),
+                options.clone(),
                 temporary_path.into(),
                 final_path.into(),
                 buffers,
@@ -393,7 +393,7 @@ impl IoDriver {
         completion: C,
     ) -> std::io::Result<()> {
         PsyncDriver
-            .write_file_segments(options.to_std(), path.into(), buffers, durable, completion)
+            .write_file_segments(options.clone(), path.into(), buffers, durable, completion)
             .await
     }
 
