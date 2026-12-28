@@ -317,10 +317,6 @@ overflow-checks = false
 # See ADR-00063.
 panic = "abort"
 
-# The same build as `release`, under the name CI's workflows use.
-[profile.release-lto]
-inherits = "release"
-
 # Package overrides. Use this if you want to generate debug info or de-optimise a specific package
 #[profile.release.package.lore-revision]
 #debug = 2

@@ -28,7 +28,8 @@ those options?
 - Measurements of run time, allocations and memory copies stay on the code a plain build makes.
 - The shipped profile, `release-lto`, and CI's builds don't change. **Amended 2026-12-27:** the
   shipped profile is `release`, which `release-lto` inherits unchanged, and a plain
-  `cargo build --release` builds it.
+  `cargo build --release` builds it. **Amended 2026-12-27:** `release-lto` was removed, and
+  `release` is the shipped build.
 
 ## Considered Options
 
@@ -40,7 +41,8 @@ those options?
 
 Chosen option: "A script that runs any cargo command through the wrapper", because it is the only
 option that gives every `release` build and test run the options on Linux, macOS and Windows while
-the plain commands, `release-lto` and CI stay as they are.
+the plain commands, `release-lto` and CI stay as they are. **Amended 2026-12-27:** `release-lto`
+was removed, and `release` is the shipped build.
 
 The script compiles the wrapper with plain `rustc` once per content of its source into the target
 directory, and runs cargo with it as both `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`. Cargo

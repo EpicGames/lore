@@ -24,6 +24,7 @@ Which profiles optimize at link time?
 
 - A rebuild of the tests and the binaries after an edit is quick.
 - The shipped build, `release-lto`, keeps its fat link-time optimization and every other setting.
+  **Amended 2026-12-27:** `release-lto` was removed, and `release` is the shipped build.
 - One profile serves tests and local builds, with the commands the docs, scripts and CI already
   use.
 
@@ -37,19 +38,21 @@ Which profiles optimize at link time?
 
 Chosen option: "`lto = "off"` in `release`, and remove `iteration`", because it's the only option
 that makes the builds every doc, script and CI job runs rebuild quickly, and it leaves
-`release-lto` as it was: that profile sets `lto = "fat"` itself.
+`release-lto` as it was: that profile sets `lto = "fat"` itself. **Amended 2026-12-27:**
+`release-lto` was removed, and `release` is the shipped build.
 
 Link-time optimization belongs to `release-lto` alone. Keep `lto = "off"` in `release` and in any
 profile tests use. **Amended 2026-12-27:** the shipped build's profile is `release`, which sets
 `lto = "fat"`, and `release-lto` inherits it and sets nothing else. Development builds and tests
-use `dev`, which keeps `lto = "off"`, as any profile tests use does.
+use `dev`, which keeps `lto = "off"`, as any profile tests use does. **Amended 2026-12-27:**
+`release-lto` was removed, and `release` is the shipped build.
 
 ### Consequences
 
 - Good, because a rebuild after an edit, and a cold build, take less time, less CPU time and less
   memory.
 - Good, because `release-lto` builds with the same compiler command lines, and the same binaries,
-  as before.
+  as before. **Amended 2026-12-27:** `release-lto` was removed, and `release` is the shipped build.
 - Bad, because code built with `release` runs slower: 6% to 10% on average in the State's node
   operation bench, and up to 1.34 times as long in some of its workloads. Tests run code further
   from the shipped build's, which already differs in its debug assertions and panic strategy.

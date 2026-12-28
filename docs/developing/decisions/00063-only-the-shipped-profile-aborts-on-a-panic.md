@@ -40,7 +40,8 @@ that `cargo test` uses: tests ignore it, and the libraries are then built twice.
 2026-12-27:** `release` is the shipped build's profile and sets `panic = "abort"`, and
 `release-lto` inherits `release` and sets nothing else. Development builds and tests use `dev`,
 which unwinds, so they build each library once. Don't set `panic = "abort"` in `dev` or in a
-profile that inherits it.
+profile that inherits it. **Amended 2026-12-27:** `release-lto` was removed, and `release` is the
+shipped build.
 
 ### Consequences
 

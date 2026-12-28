@@ -121,7 +121,8 @@ script changes, and CI's lint job runs every hook.
   `cargo build --release` builds the shipped binaries, and `--profile release-lto` builds the same
   binaries under another name, so the `release-lto` binaries here are those of
   `cargo build --release`, the shipped build, not one of the `dev` builds that ADR-00077 maps this
-  record's earlier `release` commands to.
+  record's earlier `release` commands to. **Amended 2026-12-27:** `release-lto` was removed, and
+  `release` is the shipped build.
 - Bad, because every crate above a dependency whose features change gets another identity hash, and
   that is most crates of the smoke and shipped builds, so their machine code is not byte for byte
   what it would be without the hack crate, as after any change to a procedural macro's features.
@@ -136,7 +137,8 @@ script changes, and CI's lint job runs every hook.
   `regex-automata` gain their `perf` and `unicode` features, `regex-syntax` its `unicode` features,
   `syn` 2 gains `fold`, `serde_core` gains `result` and `indexmap` gains `default`, and
   `aho-corasick` is compiled for the host. A build of the whole workspace, `cargo build --release`
-  or `cargo build --profile release-lto`, changes no feature set.
+  or `cargo build --profile release-lto`, changes no feature set. **Amended 2026-12-27:**
+  `release-lto` was removed, and `release` is the shipped build.
 - Bad, because `cargo build -p lore-client` alone also compiles `num-traits`, `libm` and
   `autocfg`, which the CLI doesn't need otherwise, and its `displaydoc` derives gain `std`.
 - Bad, because every new package or dependency, every changed feature and every update of the lock

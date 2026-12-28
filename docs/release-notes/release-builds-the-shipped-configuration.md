@@ -6,5 +6,5 @@ type: breaking
   the whole program, aborting on a panic, and with neither debug assertions nor integer overflow
   checks, so an integer overflow wraps. It takes much longer and more memory to build than before.
   Develop and run tests on the default `dev` profile, `cargo build` and `cargo test` without
-  `--release`. `--profile release-lto` builds the same binaries as `--release`, into
-  `target/release-lto`.
+  `--release`. `--profile release-lto` no longer exists, and a build that names it fails: build
+  the shipped binaries with `--release`, into `target/release` rather than `target/release-lto`.

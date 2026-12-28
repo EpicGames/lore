@@ -21,7 +21,7 @@ each future once; the shipped binaries' build, `release-lto`, is built rarely, a
 would pay the erasure's allocations, copies and indirect polls on every call. How should a crate
 await another crate's high-level operation? **Amended 2026-12-27:** the shipped binaries' build is
 `release`, which `release-lto` inherits and leaves unchanged; development builds and tests use
-`dev`.
+`dev`. **Amended 2026-12-27:** `release-lto` was removed, and `release` is the shipped build.
 
 ## Decision Drivers
 
@@ -56,7 +56,8 @@ leaves the shipped binaries as if each caller awaited the operation directly.
   the operation itself. Where they are on, as in `dev` and `release` and the test builds of those
   profiles, it erases the future as below. **Amended 2026-12-27:** debug assertions are off in
   `release`, the shipped build, as in `release-lto`, which inherits it, and on in `dev` and its
-  test builds.
+  test builds. **Amended 2026-12-27:** `release-lto` was removed, and `release` is the shipped
+  build.
 - The form is `*_boxed_in_debug` where the caller awaits the operation once per client command or
   C API call and boxes it to keep its own future small in the builds with debug assertions, as
   `lore`'s commands box the futures of staging, committing and merging. Where debug assertions are
@@ -87,7 +88,8 @@ leaves the shipped binaries as if each caller awaited the operation directly.
   for Lore's crates. The panic strategy, which `release-lto` alone sets to abort, would serve as
   well for the binaries, but a test binary always unwinds, so a test run at `release-lto` would
   never compile the operations' own futures. **Amended 2026-12-27:** `release` turns debug
-  assertions off and aborts on a panic, and `release-lto` inherits both from it.
+  assertions off and aborts on a panic, and `release-lto` inherits both from it. **Amended
+  2026-12-27:** `release-lto` was removed, and `release` is the shipped build.
 - `async-futures.md` §1 states the rule.
 
 ### Consequences
@@ -163,5 +165,6 @@ mechanism in [`testing.md`](../code-standards/testing.md), *Awaiting `lore`'s di
 service's run*. `StackFuture` is Lore's own type rather than the `stackfuture` crate's: that crate's
 constructor isn't inlined and copies the future twice, and its buffer size is chosen by hand. The
 `debug-assertions` setting of `[profile.release-lto]` in the workspace's `Cargo.toml` selects the
-plain versions (**amended 2026-12-27:** of `[profile.release]`, which `release-lto` inherits);
+plain versions (**amended 2026-12-27:** of `[profile.release]`, which `release-lto` inherits;
+**amended 2026-12-27:** `release-lto` was removed, and `release` is the shipped build);
 tokio's spawn depends on debug assertions too (`[profile.release.package.tokio]`).
