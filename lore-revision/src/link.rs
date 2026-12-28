@@ -68,6 +68,7 @@ use crate::state::State;
 use crate::state::StateError;
 use crate::util::path::RelativePath;
 use crate::util::path::RelativePathBuf;
+use crate::util::path::covering_paths;
 use crate::util::serde::u8_as_bool;
 
 pub mod add;
@@ -5210,13 +5211,6 @@ async fn links_elsewhere(
         .await?
         .iter()
         .any(|path| !base_paths.contains(path)))
-}
-
-/// Each directory above `path` and `path` itself, outermost first, with whether it is `path`.
-fn covering_paths(path: &str) -> impl Iterator<Item = (&str, bool)> {
-    path.match_indices('/')
-        .map(|(end, _)| (&path[..end], false))
-        .chain(std::iter::once((path, true)))
 }
 
 /// The changes among `changes`, sorted by path, at `path`.

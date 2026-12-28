@@ -2527,6 +2527,13 @@ impl SwfsOperation {
             .contains(&RelativePathKey(path.clone()))
     }
 
+    /// Whether the directory of `path` is listed from the mount rather than from what SWFS froze
+    /// ([`Self::read_directory`]), which it is once this operation wrote something to the mount
+    /// directly in it.
+    pub fn lists_directory_of_from_mount(&self, path: &RelativePath) -> bool {
+        self.wrote_to_disk_in(&path.parent_path())
+    }
+
     /// Whether this operation wrote something to the mount directly in the directory at `path`.
     fn wrote_to_disk_in(&self, path: &RelativePath) -> bool {
         self.disk_directories

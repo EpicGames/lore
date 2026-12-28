@@ -28,9 +28,11 @@ use crate::event;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
+use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::DirectoryEntry;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
+use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
@@ -1145,24 +1147,27 @@ fn restage<'a>(
 /// two or more and none of them the tree's or, through `checked`, the path's ([`SpelledApart`]).
 /// Paths are answered from the instance root.
 ///
-/// Each component is read off its directory ([`spellings_in`]), a component above the last among
-/// the directories alone, and the last as a directory where `checked` lists it as one
-/// ([`settles_as_directory`]), so the rest of the path is found below whichever spelling of a
-/// directory holds it; a directory that cannot be read fails the resolution, naming it. A tracked
-/// directory is resolved through `checked`, the stage's record, where given
-/// ([`recorded_directory_spelling`]), so that the walks of a stage settle it once, under its merge
-/// lock; it is then settled under the case option also where it is held under one other spelling
-/// than the tree's. A directory the tree holds no node at is resolved through `checked` as well
-/// ([`untracked_spelling`]). A link the tree holds is settled outside the record and its merge
-/// lock. Otherwise a directory held under one spelling is taken as it is held. The case option
-/// applies to a directory as it is reached, before it is known whether the rest of the path is
-/// held below it, as a walk of the directory applies it: a path held nowhere, as a mistyped target
-/// or a file marked added and deleted since, still merges the directory into the tree's spelling
-/// under `Keep`, into the other under `Rename`, and fails under `Error`. Under `Rename` the deepest
-/// directory on the way taken under another spelling than the tree's is answered as well, for the
-/// stage to stage its move. A cold path, reached only through boxed callers: only a path the file
-/// system holds ambiguously, a path it does not hold where the tree holds nothing committed, or a
-/// target at or below a directory the targets spell in two cases reaches it.
+/// Each component is read off its directory, a component above the last among the directories
+/// alone, and the last as a directory where `checked` lists it as one ([`settles_as_directory`]),
+/// so the rest of the path is found below whichever spelling of a directory holds it; a directory
+/// the tree holds a link at, or any directory where `checked` is not given, is read for its
+/// spellings as a directory directly ([`directory_spellings_in`]); a directory that cannot be read
+/// fails the resolution, naming it. The last component, where it is not taken as a directory, is
+/// answered from the listing `checked` records, where given, unless the provider answers for each
+/// name ([`component_spellings`]). A tracked directory is resolved through `checked`, the stage's
+/// record, where given ([`recorded_directory_spelling`]), so that the walks of a stage settle it
+/// once, under its merge lock; it is then settled under the case option also where it is held under
+/// one other spelling than the tree's. A directory the tree holds no node at is resolved through
+/// `checked` as well ([`untracked_spelling`]). A link the tree holds is settled outside the record
+/// and its merge lock. Otherwise a directory held under one spelling is taken as it is held. The
+/// case option applies to a directory as it is reached, before it is known whether the rest of the
+/// path is held below it, as a walk of the directory applies it: a path held nowhere, as a mistyped
+/// target or a file marked added and deleted since, still merges the directory into the tree's
+/// spelling under `Keep`, into the other under `Rename`, and fails under `Error`. Under `Rename`
+/// the deepest directory on the way taken under another spelling than the tree's is answered as
+/// well, for the stage to stage its move. A cold path, reached only through boxed callers: only a
+/// path the file system holds ambiguously, a path it does not hold where the tree holds nothing
+/// committed, or a target at or below a directory the targets spell in two cases reaches it.
 pub(crate) async fn resolve_spelled_apart(
     operation: &InstanceWriteOperationImpl,
     base: &NodeMapping,
@@ -1236,7 +1241,11 @@ pub(crate) async fn resolve_spelled_apart(
                 }
             }
             _ => {
-                let mut spellings = spellings_in(operation, &held, name, directories).await?;
+                let mut spellings = if directories {
+                    directory_spellings_in(operation, &held, name).await?
+                } else {
+                    component_spellings(operation, checked, &held, name).await?
+                };
                 let tracked_name = tracked.as_ref().map(|(_, name)| name.as_str());
                 match spellings.len() {
                     0 => {
@@ -1288,9 +1297,9 @@ pub(crate) async fn resolve_spelled_apart(
 
 /// Whether `name`, the last component of a path in `parent` on disk, is settled as a directory
 /// ([`resolve_spelled_apart`]): where `checked`, the stage's record, lists `name` among the
-/// directories `parent` holds ([`listed_directory_spellings`]) and the tree's node there, where it
-/// holds one, is a directory. A spelling of it in `parent` that is a file fails the stage: a file
-/// and a directory of one folded name cannot be merged. A cold path, boxed by its caller.
+/// directories `parent` holds ([`recorded_entries`]) and the tree's node there, where it holds one,
+/// is a directory. A spelling of it in `parent` that the record lists as a file fails the stage: a
+/// file and a directory of one folded name cannot be merged. A cold path, boxed by its caller.
 async fn settles_as_directory(
     operation: &InstanceWriteOperationImpl,
     base: &NodeMapping,
@@ -1313,34 +1322,43 @@ async fn settles_as_directory(
         }
         _ => {}
     }
-    let directories = listed_directory_spellings(operation, checked, parent, name).await?;
-    if !directories.iter().any(|spelled| spelled == name) {
-        return Ok(false);
+    let held_as_directory = recorded_entries(
+        operation,
+        checked,
+        parent,
+        hash::hash_string(name),
+        |group| {
+            group
+                .iter()
+                .any(|(spelled, is_dir)| *is_dir && spelled == name)
+                .then(|| {
+                    group
+                        .iter()
+                        .find(|(_, is_dir)| !*is_dir)
+                        .map(|(spelled, _)| spelled.clone())
+                })
+        },
+    )
+    .await?;
+    match held_as_directory {
+        None => Ok(false),
+        Some(None) => Ok(true),
+        Some(Some(file)) => Err(case_variants_refused(&format!(
+            "{}, {}",
+            parent.join(name),
+            parent.join(&file)
+        ))),
     }
-    for spelled in spellings_in(operation, parent, name, false).await? {
-        if !directories.contains(&spelled)
-            && !operation
-                .file_info(&parent.join(&spelled))
-                .await
-                .is_ok_and(|info| info.is_dir())
-        {
-            return Err(case_variants_refused(&format!(
-                "{}, {}",
-                parent.join(name),
-                parent.join(&spelled)
-            )));
-        }
-    }
-    Ok(true)
 }
 
-/// The spelling of `name`, a directory on the way the tree holds no node at, that a stage takes
-/// in `parent`, a directory on disk, from the directories `parent` holds as `checked`, the stage's
+/// The spelling of `name`, a directory on the way the tree holds no node at, that a stage takes in
+/// `parent`, a directory on disk, from the directories `parent` holds as `checked`, the stage's
 /// record, keeps them ([`listed_directory_spellings`]): the one held, where one is; where two or
-/// more are and `name` is one of them, the one the case option settles on ([`settle_spellings`]),
-/// the last in byte order under `Keep` and `Rename`, the others merged into it under the record's
-/// merge lock and left out of the listing it keeps, and a failure under `Error`. `None` where
-/// `parent` holds no spelling of it, or two or more and not `name`.
+/// more are and `name` is one of them, the one the case option settles on
+/// ([`settle_recorded_spellings`]), the last in byte order under `Keep` and `Rename`, the others
+/// merged into it under the record's merge lock and left out of the listing it keeps, and a failure
+/// under `Error`. `None` where `parent` holds no spelling of it, or two or more and not `name`.
+#[lore_macro::test_pub]
 async fn untracked_spelling(
     operation: &InstanceWriteOperationImpl,
     checked: &util::fs::ResolvedPrefixes,
@@ -1351,14 +1369,21 @@ async fn untracked_spelling(
     let mut spellings = listed_directory_spellings(operation, checked, parent, name).await?;
     if spellings.len() > 1 {
         let _merging = checked.merging().await;
+        let notes_before = operation.noted_respellings();
         spellings = listed_directory_spellings(operation, checked, parent, name).await?;
         if spellings.len() > 1 {
             if !spellings.iter().any(|spelled| spelled == name) {
                 return Ok(None);
             }
             let settled =
-                settle_spellings(operation, parent, &spellings, None, case_change).await?;
-            checked.record_settled(parent.as_str(), hash::hash_string(name), &settled);
+                settle_recorded_spellings(operation, parent, &spellings, None, case_change).await?;
+            checked.record_settled(
+                operation,
+                parent.as_str(),
+                hash::hash_string(name),
+                &settled,
+                notes_before,
+            );
             return Ok(Some(settled));
         }
     }
@@ -1374,21 +1399,32 @@ pub(crate) struct SpelledApart {
     respelled: Option<RelativePath>,
 }
 
+/// Every spelling of `name` that the directory at `directory` holds as a directory, read off the
+/// directory ([`listing_of`]), a file being no spelling of a directory; none where the file system
+/// holds no directory there, so that nothing below it is held under any spelling. A directory that
+/// cannot be read otherwise fails, naming it.
+async fn directory_spellings_in(
+    operation: &InstanceWriteOperationImpl,
+    directory: &RelativePath,
+    name: &str,
+) -> Result<Vec<String>, StageError> {
+    let listed = listing_of(operation, directory, Some(hash::hash_string(name))).await?;
+    Ok(listed
+        .into_iter()
+        .filter(|(_, _, is_dir)| *is_dir)
+        .map(|(_, spelled, _)| spelled)
+        .collect())
+}
+
 /// Every spelling of `name` the directory at `directory` holds
-/// ([`InstanceReadOperationImpl::names_folding_to`]), or, where `directories` says so, every one
-/// that is a directory ([`listing_of`]), a file being no spelling of a directory; none where the
-/// file system holds no directory there, so that nothing below it is held under any spelling. A
-/// directory that cannot be read otherwise fails, naming it.
+/// ([`InstanceReadOperationImpl::names_folding_to`]); none where the file system holds no directory
+/// there, so that nothing below it is held under any spelling. A directory that cannot be read
+/// otherwise fails, naming it.
 async fn spellings_in(
     operation: &InstanceWriteOperationImpl,
     directory: &RelativePath,
     name: &str,
-    directories: bool,
 ) -> Result<Vec<String>, StageError> {
-    if directories {
-        let listed = listing_of(operation, directory, Some(hash::hash_string(name))).await?;
-        return Ok(listed.into_iter().map(|(_, spelled)| spelled).collect());
-    }
     match operation.names_folding_to(directory, name).await {
         Err(err) if err.is_file_not_found() => Ok(Vec::new()),
         read => read.forward_any_with::<StageError, _>(|| {
@@ -1414,6 +1450,44 @@ async fn settle_spellings(
     tracked: Option<&str>,
     case_change: StageCaseChange,
 ) -> Result<String, StageError> {
+    let winner = winning_spelling(directory, spellings, tracked, case_change)?;
+    let to = directory.join(winner);
+    for other in spellings.iter().filter(|spelled| *spelled != winner) {
+        unify_case(operation, &directory.join(other), &to).await?;
+    }
+    Ok(winner.to_owned())
+}
+
+/// [`settle_spellings`] of the spellings of a directory name that `directory` holds, for a stage
+/// whose record settles the listing it keeps of `directory` once they are settled
+/// ([`util::fs::ResolvedPrefixes::record_settled`]): each rename is noted as a move of its two
+/// paths alone ([`InstanceWriteOperationImpl::rename_to_settled_spelling`]), so that the listing
+/// of `directory` is settled in place rather than read again.
+async fn settle_recorded_spellings(
+    operation: &InstanceWriteOperationImpl,
+    directory: &RelativePath,
+    spellings: &[String],
+    tracked: Option<&str>,
+    case_change: StageCaseChange,
+) -> Result<String, StageError> {
+    let winner = winning_spelling(directory, spellings, tracked, case_change)?;
+    let to = directory.join(winner);
+    for other in spellings.iter().filter(|spelled| *spelled != winner) {
+        unify_recorded_case(operation, &directory.join(other), &to).await?;
+    }
+    Ok(winner.to_owned())
+}
+
+/// The spelling [`settle_spellings`] settles `spellings`, those of one name in `directory`, on:
+/// `tracked`, the tree's spelling, under `Keep`; under `Rename` the last in byte order other than
+/// `tracked`, or `tracked` where there is none; the last in byte order where the tree holds no
+/// spelling. Under `Error`, fails.
+fn winning_spelling<'a>(
+    directory: &RelativePath,
+    spellings: &'a [String],
+    tracked: Option<&'a str>,
+    case_change: StageCaseChange,
+) -> Result<&'a str, StageError> {
     match case_change {
         StageCaseChange::Error => {
             lore_error!(
@@ -1423,22 +1497,15 @@ async fn settle_spellings(
             );
             Err(StageError::internal("A name case mismatch was detected"))
         }
-        StageCaseChange::Keep | StageCaseChange::Rename => {
-            let winner = match (case_change, tracked) {
-                (StageCaseChange::Rename, Some(tracked)) => spellings
-                    .iter()
-                    .filter(|spelled| *spelled != tracked)
-                    .max()
-                    .map_or(tracked, String::as_str),
-                (_, Some(tracked)) => tracked,
-                (_, None) => spellings.iter().max().map_or("", String::as_str),
-            };
-            let to = directory.join(winner);
-            for other in spellings.iter().filter(|spelled| *spelled != winner) {
-                unify_case(operation, &directory.join(other), &to).await?;
-            }
-            Ok(winner.to_owned())
-        }
+        StageCaseChange::Keep | StageCaseChange::Rename => Ok(match (case_change, tracked) {
+            (StageCaseChange::Rename, Some(tracked)) => spellings
+                .iter()
+                .filter(|spelled| *spelled != tracked)
+                .max()
+                .map_or(tracked, String::as_str),
+            (_, Some(tracked)) => tracked,
+            (_, None) => spellings.iter().max().map_or("", String::as_str),
+        }),
     }
 }
 
@@ -1537,9 +1604,11 @@ async fn resolve_ambiguous(
 /// directory settled under another spelling ([`staged_from`]). Without the record only the
 /// directories below `base` are looked at. A cold path, boxed by its callers.
 ///
-/// For each path it reads the last name, and each link on the way, outside the record, and without
-/// the record each directory on the way the tree holds no directory at: a stage of many paths held
-/// nowhere, as forced mistyped targets, lists such a directory once per path below it.
+/// For each path it reads each link on the way outside the record, the last name from the listing
+/// the record keeps unless the provider answers for each name ([`component_spellings`]), and
+/// without the record the last name and each directory on the way the tree holds no directory at:
+/// a stage of many paths held nowhere, as forced mistyped targets, lists such a directory once per
+/// path below it.
 async fn held_spelled_apart(
     operation: &InstanceWriteOperationImpl,
     base: &NodeMapping,
@@ -1733,14 +1802,16 @@ enum Respelling {
 /// tree's spellings, which leaves the path to stage as absent.
 ///
 /// `checked`, the stage's record, holds what each directory resolved to and what each parent read
-/// holds ([`util::fs::ResolvedPrefixes`]), so each is resolved and each parent read once per stage;
-/// a walk that finds a directory resolved takes its spelling, whether or not the disk shows the
-/// merge, as a dry run leaves it. A directory is settled under the record's merge lock. A
-/// directory above `base` is staged from the node of its parent in `base`'s State; where that is
-/// above the State's root and the path does not lie below `base`, the stage fails under `Rename`,
-/// as the tree's spelling cannot be renamed there, and the path is answered as absent otherwise.
-/// Boxed by its callers, which take it only for a path the working tree does not hold below a
-/// directory the record has not settled ([`util::fs::ResolvedPrefixes::spelled_once`]).
+/// holds ([`util::fs::ResolvedPrefixes`]), so each is resolved once per stage and each parent read
+/// once, and again after a rename that may change it
+/// ([`util::fs::ResolvedPrefixes::recorded_group`]); a walk that finds a directory resolved takes
+/// its spelling, whether or not the disk shows the merge, as a dry run leaves it. A directory is
+/// settled under the record's merge lock. A directory above `base` is staged from the node of its
+/// parent in `base`'s State; where that is above the State's root and the path does not lie below
+/// `base`, the stage fails under `Rename`, as the tree's spelling cannot be renamed there, and the
+/// path is answered as absent otherwise. Boxed by its callers, which take it only for a path the
+/// working tree does not hold below a directory the record has not settled
+/// ([`util::fs::ResolvedPrefixes::spelled_once`]).
 async fn held_below_respelled_directory(
     operation: &InstanceWriteOperationImpl,
     base: &NodeMapping,
@@ -1921,15 +1992,18 @@ async fn tree_spelled_path(
 /// ([`listed_directory_spellings`]), and recorded. The tree's spelling where `parent` holds the
 /// name under it and no other; none where it holds no spelling of it, or two or more, neither the
 /// tree's nor `given` ([`held_spelling`]), which a path spelling it otherwise resolves again; and
-/// otherwise the spelling the case option settles on among those it holds ([`settle_spellings`]),
-/// as for a directory held under one other spelling than the tree's or under two or more: `Keep`
-/// renames or merges them into the tree's spelling, `Rename` takes the other, the others merged
-/// into it, and `Error` fails; the spellings merged away are left out of the listing the record
-/// keeps. The case option so applies before it is known whether the path below the directory is
-/// held. Only the settling holds the record's merge lock, and it is skipped where another walk
-/// recorded the directory meanwhile, so the walks of a stage settle a directory once and list in
-/// parallel. A walk that reads the recorded listing another walk's settling left takes that
-/// settling ([`util::fs::ResolvedPrefixes::record_directory_spelling`]).
+/// otherwise the spelling the case option settles on among those it holds
+/// ([`settle_recorded_spellings`]), as for a directory held under one other spelling than the
+/// tree's or under two or more: `Keep` renames or merges them into the tree's spelling, `Rename`
+/// takes the other, the others merged into it, and `Error` fails; the spellings merged away are
+/// left out of the listing the record keeps. The case option so applies before it is known whether
+/// the path below the directory is held. Only the settling holds the record's merge lock, and it is
+/// skipped where another walk recorded the directory meanwhile; under the lock the spellings are
+/// read again, so that the settling acts on the spellings held once it holds the lock. So the walks
+/// of a stage settle a directory once and list in parallel. A walk that reads the recorded listing
+/// another walk's settling left takes that settling
+/// ([`util::fs::ResolvedPrefixes::record_directory_spelling`]).
+#[lore_macro::test_pub]
 async fn recorded_directory_spelling(
     operation: &InstanceWriteOperationImpl,
     checked: &util::fs::ResolvedPrefixes,
@@ -1955,27 +2029,138 @@ async fn recorded_directory_spelling(
     if let Some(spelling) = recorded() {
         return Ok(spelling);
     }
-    let settled = settle_spellings(operation, parent, &spellings, Some(name), case_change).await?;
-    Ok(checked.record_settled_directory(directory, parent.join(&settled).as_str()))
+    let notes_before = operation.noted_respellings();
+    let spellings = listed_directory_spellings(operation, checked, parent, name).await?;
+    if let Some(spelling) = held_spelling(&spellings, name, given) {
+        return Ok(checked.record_directory_spelling(directory, spelling));
+    }
+    let settled =
+        settle_recorded_spellings(operation, parent, &spellings, Some(name), case_change).await?;
+    Ok(checked.record_settled_directory(
+        operation,
+        directory,
+        parent.join(&settled).as_str(),
+        notes_before,
+    ))
 }
 
 /// The spellings of the directory `name` the directory `parent` on disk holds, from its listing as
-/// `checked`, the stage's record, keeps it, and otherwise listed ([`listing_of`]) and recorded.
-/// Walks that miss the record together each list `parent`, and the record keeps the first listing.
+/// `checked`, the stage's record, keeps it ([`recorded_entries`]).
 async fn listed_directory_spellings(
     operation: &InstanceWriteOperationImpl,
     checked: &util::fs::ResolvedPrefixes,
     parent: &RelativePath,
     name: &str,
 ) -> Result<Vec<String>, StageError> {
-    let fold = hash::hash_string(name);
-    if let Some(spellings) = checked.listed_spellings(parent.as_str(), fold) {
-        return Ok(spellings);
+    recorded_entries(
+        operation,
+        checked,
+        parent,
+        hash::hash_string(name),
+        directory_names,
+    )
+    .await
+}
+
+/// The names in `group`, entries of one folded name each with whether it is a directory, that are
+/// directories.
+fn directory_names(group: &[(String, bool)]) -> Vec<String> {
+    group
+        .iter()
+        .filter(|(_, is_dir)| *is_dir)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The spellings of `name`, of either kind, the directory `directory` on disk holds, as
+/// [`spellings_in`] answers them. Where `checked`, the stage's record, is given, they are the names
+/// in the listing the record keeps of `directory` ([`recorded_entries`]), so that a stage of many
+/// paths in one directory reads it once, and again only after a rename that drops the listing,
+/// unless the provider answers for each name without reading the directory
+/// ([`CaseLookup::PerName`]). Otherwise they are read off the directory.
+#[lore_macro::test_pub]
+async fn component_spellings(
+    operation: &InstanceWriteOperationImpl,
+    checked: Option<&util::fs::ResolvedPrefixes>,
+    directory: &RelativePath,
+    name: &str,
+) -> Result<Vec<String>, StageError> {
+    match checked {
+        Some(checked) if operation.case_lookup() != CaseLookup::PerName => {
+            recorded_entries(
+                operation,
+                checked,
+                directory,
+                hash::hash_string(name),
+                |group| group.iter().map(|(spelled, _)| spelled.clone()).collect(),
+            )
+            .await
+        }
+        _ => spellings_in(operation, directory, name).await,
     }
-    checked.record_listing(parent.as_str(), listing_of(operation, parent, None).await?);
-    Ok(checked
-        .listed_spellings(parent.as_str(), fold)
-        .unwrap_or_default())
+}
+
+/// Answers `answer` of the entries of the name folding to `fold` that the directory `parent` on
+/// disk holds, each name with whether it is a directory, from the listing `checked`, the stage's
+/// record, keeps of it ([`util::fs::ResolvedPrefixes::recorded_group`]). Where the record keeps
+/// none, or a rename to another spelling the stage made since the read dropped it, the directory
+/// is read into the record ([`record_listing_of`]) and the record asked again, until it answers,
+/// each answer checked against the renames noted up to the moment it is given. So no answer comes
+/// from a listing read before a rename in the directory, of it or of a directory above it started,
+/// nor from a listing another walk dropped before this one asked. A listing read while such a
+/// rename runs holds what the rename has moved so far, as a read of the directory then does, and
+/// is read again once the rename ends. The renames a walk holding the record's merge lock makes to
+/// settle a directory name in `parent`, and those a descent makes to unify a directory in `parent`
+/// with the tree's spelling, are the exception: the listing is settled in place once they end, or,
+/// for a descent's rename that leaves another spelling of the name, has the spelling renamed away
+/// leave it, where the settling is applied: where the operation noted renames when the rename
+/// started and no move of `parent` or a directory above it since ([`settle_recorded_spellings`],
+/// [`unify_case_settled_in`]). A walk that finds the
+/// spellings a settling under that lock moves away until then settles them under that lock, after
+/// the settling; a descent's unifying takes no such lock.
+/// The read is boxed as the cold path it is, a miss of the record, so that a lookup the record
+/// answers holds no listing's future.
+async fn recorded_entries<T>(
+    operation: &InstanceWriteOperationImpl,
+    checked: &util::fs::ResolvedPrefixes,
+    parent: &RelativePath,
+    fold: u64,
+    answer: impl Fn(&[(String, bool)]) -> T,
+) -> Result<T, StageError> {
+    loop {
+        if let Some(answered) = checked.recorded_group(operation, parent.as_str(), fold, &answer) {
+            return Ok(answered);
+        }
+        Box::pin(record_listing_of(operation, checked, parent)).await?;
+    }
+}
+
+/// Reads the listing of the directory `parent` on disk into `checked`, the stage's record
+/// ([`util::fs::ResolvedPrefixes::record_listing`]), unless the record holds it. One walk reads
+/// it at a time ([`util::fs::ResolvedPrefixes::reading_listing`]), so walks that reach `parent`
+/// together read it once. The operation notes its renames to another spelling from before the read
+/// on ([`InstanceReadOperationImpl::note_respellings`]), so that a rename that may change what
+/// the listing holds drops it.
+async fn record_listing_of(
+    operation: &InstanceWriteOperationImpl,
+    checked: &util::fs::ResolvedPrefixes,
+    parent: &RelativePath,
+) -> Result<(), StageError> {
+    let Some(_reading) = checked.reading_listing(parent.as_str()).await else {
+        return Ok(());
+    };
+    if checked.listing_recorded(parent.as_str()) {
+        return Ok(());
+    }
+    operation.note_respellings();
+    let read_at = operation.respellings();
+    checked.record_listing(
+        operation,
+        parent.as_str(),
+        read_at,
+        listing_of(operation, parent, None).await?,
+    );
+    Ok(())
 }
 
 /// What `spellings`, those of the directory `name` its parent holds, resolve it to without the
@@ -1997,15 +2182,15 @@ fn held_spelling(
     }
 }
 
-/// The names of the directories the directory at `path` holds, each with its fold, read in one
-/// listing, only those of the fold `only` where given; none where the file system holds no
-/// directory there. A file is left out: it is no spelling of a directory. A directory that cannot
-/// be read otherwise fails, naming it.
+/// The names of the entries the directory at `path` holds, each with its fold and whether it is a
+/// directory, read in one listing ([`InstanceReadOperationImpl::read_directory`]), only those of
+/// the fold `only` where given; none where the file system holds no directory there. A directory
+/// that cannot be read otherwise fails, naming it.
 async fn listing_of(
     operation: &InstanceWriteOperationImpl,
     path: &RelativePath,
     only: Option<u64>,
-) -> Result<Vec<(u64, String)>, StageError> {
+) -> Result<Vec<(u64, String, bool)>, StageError> {
     let context = || {
         if path.is_empty() {
             "listing the instance root for other spellings".to_owned()
@@ -2023,8 +2208,8 @@ async fn listing_of(
             break;
         };
         let entry = entry.forward_any_with::<StageError, _>(context)?;
-        if entry.info.is_dir() && only.is_none_or(|fold| fold == entry.name_hash) {
-            names.push((entry.name_hash, entry.name));
+        if only.is_none_or(|fold| fold == entry.name_hash) {
+            names.push((entry.name_hash, entry.name, entry.info.is_dir()));
         }
     }
     Ok(names)
@@ -2277,10 +2462,13 @@ impl StageDescent {
     /// either side is left to the commit, which takes the deletion of a node marked dirty as
     /// deleted beside a staged one of its name.
     ///
-    /// A directory the case option unified with the tree's spelling on disk is recorded as settled
-    /// at the path it then stands at in `checked`, the stage's record, where given
-    /// ([`util::fs::ResolvedPrefixes::record_settled_directory`]), so no later lookup of the stage
-    /// settles it again from a listing read before.
+    /// A directory the case option unified with the tree's spelling on disk is recorded in
+    /// `checked`, the stage's record, where given, so no later lookup of the stage settles it again
+    /// from a listing read before: as settled at the path it then stands at, with the listing the
+    /// record keeps of its parent settled in place where the rename left one directory of its name,
+    /// and otherwise with the spelling renamed away left out of that listing, where the settling is
+    /// applied, and with that listing read again where it isn't ([`stage_descended_node_from_metadata`],
+    /// [`util::fs::ResolvedPrefixes::record_unified_directory`]).
     ///
     /// Its own future: inline, what a step holds across its awaits would be reserved in the
     /// directory walk's state of [`stage_filesystem_path_reaching`].
@@ -2358,8 +2546,7 @@ impl StageDescent {
                 added,
                 prepended: _,
                 marked_added,
-                unified,
-            } = stage_node_from_metadata(
+            } = stage_descended_node_from_metadata(
                 operation,
                 NodeMapping {
                     repository: self.repository.clone(),
@@ -2373,6 +2560,7 @@ impl StageDescent {
                 stats.clone(),
                 link_tracker.cloned(),
                 current_known,
+                checked,
                 self.states,
             )
             .await?;
@@ -2402,15 +2590,6 @@ impl StageDescent {
                     .forward::<StageError>("Failed to resolve node name")?;
                 self.absolute_path.push(&*final_name);
                 self.relative_path.push(&final_name);
-            }
-            if unified
-                && current_info.is_dir()
-                && let Some(checked) = checked
-            {
-                checked.record_settled_directory(
-                    self.relative_path.as_str(),
-                    self.relative_path.as_str(),
-                );
             }
 
             let parent = (self.node, self.states);
@@ -4895,10 +5074,6 @@ pub(crate) struct StagedChild {
     /// Whether the stage found the child's node marked dirty as added and not staged, as a dirty
     /// mark of a type change leaves the node it adds beside the node it replaces.
     pub marked_added: bool,
-    /// Whether the stage unified the spelling the file system holds the child under with the
-    /// tree's, as the case option asks: renamed or merged into the tree's under `Keep`, or the
-    /// tree's merged into it under `Rename`.
-    pub unified: bool,
 }
 
 impl StagedChild {
@@ -4910,7 +5085,6 @@ impl StagedChild {
             prepended: false,
             added: false,
             marked_added: false,
-            unified: false,
         }
     }
 }
@@ -4924,12 +5098,64 @@ pub(crate) async fn unify_case(
     from: &RelativePath,
     to: &RelativePath,
 ) -> Result<(), StageError> {
-    operation
-        .rename_to_spelling(from, to)
-        .await
-        .forward_any_with::<StageError, _>(|| {
-            format!("Unable to rename file system path {from} to {to}")
-        })
+    unified(operation.rename_to_spelling(from, to).await, from, to)
+}
+
+/// The outcome of `renamed`, the rename of `from` to `to` to another spelling of its name, as a
+/// stage reports it ([`unify_case`]).
+fn unified(
+    renamed: Result<(), FsError>,
+    from: &RelativePath,
+    to: &RelativePath,
+) -> Result<(), StageError> {
+    renamed.forward_any_with::<StageError, _>(|| {
+        format!("Unable to rename file system path {from} to {to}")
+    })
+}
+
+/// [`unify_case`] for a stage whose record settles the listing it keeps of the directory of `from`
+/// and `to` itself ([`InstanceWriteOperationImpl::rename_to_settled_spelling`]).
+async fn unify_recorded_case(
+    operation: &InstanceWriteOperationImpl,
+    from: &RelativePath,
+    to: &RelativePath,
+) -> Result<(), StageError> {
+    unified(
+        operation.rename_to_settled_spelling(from, to).await,
+        from,
+        to,
+    )
+}
+
+/// [`unify_case`] of the directory at `from`, the descent of a path met it under another spelling
+/// of the tree's, to `to`, the spelling the case option settles on, which `to` then spells in the
+/// tree too. Where `checked`, the stage's record, is given, the rename is noted as a move alone
+/// ([`unify_recorded_case`]), and recorded in it as soon as the rename ends
+/// ([`util::fs::ResolvedPrefixes::record_unified_directory`]). Where the settling is applied, as
+/// where the operation noted renames when the rename started and no move of the parent or a
+/// directory above it since, a listing of the parent that leaves one directory of the name has the
+/// directory recorded settled at `to` and is settled in place, and otherwise only `from` leaves
+/// the listing, or, where no current listing is recorded, a listing recorded later whose read
+/// began before. Where it isn't, or the record can't tell, the parent is read again. The count of
+/// notes a settling is recorded with is taken as the rename starts: the rename acts on the disk as it then stands, so
+/// only a move noted from then on can bring another spelling back. The rename takes no lock of the
+/// record, so that the descents of a stage rename directories at once; a walk that settles the
+/// directory from a listing of the parent while the rename runs, or before it is recorded, finds
+/// the spelling renamed away still listed and may rename it too, which fails where the spellings
+/// name different entries.
+async fn unify_case_settled_in(
+    operation: &InstanceWriteOperationImpl,
+    from: &RelativePath,
+    to: &RelativePath,
+    checked: Option<&util::fs::ResolvedPrefixes>,
+) -> Result<(), StageError> {
+    let Some(checked) = checked else {
+        return unify_case(operation, from, to).await;
+    };
+    let notes_before = operation.noted_respellings();
+    unify_recorded_case(operation, from, to).await?;
+    checked.record_unified_directory(operation, from.as_str(), to.as_str(), notes_before);
+    Ok(())
 }
 
 /// Stages the deletion of the node `replaced` of `state`, a child of `directory`, held in `block`,
@@ -5008,7 +5234,7 @@ async fn settle_retyped_spelling<const WALKED: bool>(
     let mut spellings = if WALKED {
         vec![observed.to_owned()]
     } else {
-        spellings_in(operation, directory, observed, false).await?
+        spellings_in(operation, directory, observed).await?
     };
     if tracked == observed && spellings.iter().all(|spelled| *spelled == tracked) {
         return Ok(None);
@@ -5338,6 +5564,41 @@ pub(crate) fn stage_node_from_metadata(
         link_tracker,
         known_child,
         None,
+        None,
+        parent_states,
+    )
+}
+
+/// [`stage_node_from_metadata`] of a component of a path a stage's descent reaches
+/// ([`StageDescent::descend`]), where a directory the case option unifies with the tree's spelling
+/// is recorded in `checked`, the stage's record, where given, which updates the listing it keeps
+/// of the directory's parent in place where the record can tell what the rename left, and otherwise
+/// has it read again ([`unify_case_settled_in`]).
+#[allow(clippy::too_many_arguments)]
+fn stage_descended_node_from_metadata<'a>(
+    operation: &'a Arc<InstanceWriteOperationImpl>,
+    base: NodeMapping,
+    name: String,
+    info: FileInfo,
+    options: StageOptions,
+    stats: Arc<StageStats>,
+    link_tracker: Option<Arc<crate::link::LinkTracker>>,
+    known_child: KnownChild,
+    checked: Option<&'a util::fs::ResolvedPrefixes>,
+    parent_states: FilterStates,
+) -> impl Future<Output = Result<StagedChild, StageError>> + 'a {
+    let checked = checked.filter(|_| info.is_dir());
+    stage_node_from_metadata_as::<false>(
+        operation,
+        base,
+        name,
+        info,
+        options,
+        stats,
+        link_tracker,
+        known_child,
+        None,
+        checked,
         parent_states,
     )
 }
@@ -5371,12 +5632,16 @@ fn stage_walked_node_from_metadata(
         link_tracker,
         known_child,
         pair,
+        None,
         parent_states,
     )
 }
 
 /// [`stage_node_from_metadata`], where `WALKED` says `name` is the only spelling the directory
-/// holds of it, and `pair` the pair the walk found ([`stage_walked_node_from_metadata`]).
+/// holds of it, `pair` the pair the walk found ([`stage_walked_node_from_metadata`]), and
+/// `checked` the stage's record that settles the listing of the directory of `name` itself where
+/// the case option unifies `name` with the tree's spelling
+/// ([`stage_descended_node_from_metadata`]).
 #[allow(clippy::too_many_arguments, unused_assignments)]
 async fn stage_node_from_metadata_as<const WALKED: bool>(
     operation: &Arc<InstanceWriteOperationImpl>,
@@ -5388,6 +5653,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
     link_tracker: Option<Arc<crate::link::LinkTracker>>,
     known_child: KnownChild,
     pair: Option<(NodeID, NodeID)>,
+    checked: Option<&util::fs::ResolvedPrefixes>,
     parent_states: FilterStates,
 ) -> Result<StagedChild, StageError> {
     let NodeMapping {
@@ -5407,7 +5673,6 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             prepended: false,
             added: false,
             marked_added: false,
-            unified: false,
         });
     }
 
@@ -5689,7 +5954,6 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             prepended: true,
             added: info.is_dir(),
             marked_added: false,
-            unified: false,
         });
     }
 
@@ -5745,7 +6009,6 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         None
     };
 
-    let mut unified = false;
     if let Some(node_name) = case_mismatch {
         match options.case_change {
             StageCaseChange::Keep => {
@@ -5760,8 +6023,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                 name = node_name;
                 let to_path = relative_path.join(&name);
 
-                unify_case(operation, &from_path, &to_path).await?;
-                unified = true;
+                unify_case_settled_in(operation, &from_path, &to_path, checked).await?;
             }
             StageCaseChange::Rename => {
                 // Stage a rename operation, updating the repository to match the file system
@@ -5784,8 +6046,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                     lore_debug!(
                         "Case rename: old path {old_path} still exists alongside {new_path}, unifying file system"
                     );
-                    unify_case(operation, &old_path, &new_path).await?;
-                    unified = true;
+                    unify_case_settled_in(operation, &old_path, &new_path, checked).await?;
                 }
 
                 from_path = Some(relative_path.join(&node_name).to_string());
@@ -5993,7 +6254,6 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         prepended: false,
         added,
         marked_added: node.is_dirty_add() && !node.is_staged(),
-        unified,
     })
 }
 

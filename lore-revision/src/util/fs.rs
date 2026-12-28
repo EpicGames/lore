@@ -162,16 +162,27 @@ pub fn mode_executable_observed(mode: Option<u32>) -> Option<bool> {
 /// this.
 ///
 /// It also records, for the stage it is built for, the spelling on disk of each directory on the
-/// way to a path the stage resolves one component at a time, by its path from the instance root
-/// as the tree spells it ([`DirectorySpelling`]), and, for each directory read, the directories it
-/// holds once the stage's merges are made ([`Self::record_settled`]). A parent's
-/// listing is read once and then served from the record to every walk that reaches the parent
-/// later; walks that reach it at the same time before it is recorded read it at most once each.
-/// Each directory is settled under the case option once per stage, by a walk holding the record's
-/// merge lock ([`Self::merging`]), or by the staging of a path whose descent unified the directory
-/// with the tree's spelling, which records it without that lock
-/// ([`Self::record_settled_directory`]). Its own lock is held only to look an entry up or record
-/// it.
+/// way to a path the stage resolves one component at a time, by its path from the instance root as
+/// the tree spells it ([`DirectorySpelling`]), and, for each directory read, the directories it
+/// holds once the stage's merges are made ([`Self::record_settled`]), with the names of its other
+/// entries. A parent's listing is read once, by one walk at a time ([`Self::reading_listing`]), and
+/// then served from the record to every walk that reaches the parent; walks read different parents
+/// at once. A rename to another spelling the stage makes in the parent, or of the parent or a
+/// directory above it, drops the parent's listing, and the next lookup reads it again
+/// ([`Self::recorded_group`]), but for the renames a walk holding the record's merge lock makes to
+/// settle a directory name in the parent, and those the descent of a path makes to unify a
+/// directory in the parent with the tree's spelling, after which the parent's listing is settled in
+/// place ([`Self::record_settled`], [`Self::record_settled_directory`],
+/// [`Self::record_unified_directory`]) and only the listings of the spellings renamed and of the
+/// directories below them are dropped; a descent's rename that leaves another spelling of the name
+/// has only the spelling it renamed away leave the parent's listing. Neither holds where a rename
+/// fails, changes where the parent is listed from, or the settling is not applied: the parent is
+/// then read again. Walks settle each
+/// directory under the case option once per stage, holding the record's merge lock
+/// ([`Self::merging`]); the staging of a path whose descent unified the directory with the tree's
+/// spelling records it without that lock ([`Self::record_unified_directory`]), and can overlap a
+/// walk's settling of the same directory. Its own lock is held only to look an entry up, to check
+/// a listing against the renames noted since it was read, or to record an entry.
 #[derive(Default)]
 pub struct ResolvedPrefixes {
     prefixes: std::collections::HashMap<String, String>,
@@ -184,22 +195,222 @@ pub struct ResolvedPrefixes {
 struct Respellings {
     /// Each directory resolved, by its path as the tree spells it.
     directories: std::collections::HashMap<String, DirectorySpelling>,
-    /// For each directory read, by its path on disk, the names of the directories it holds with
-    /// their folds, in the order of the folds, less the spellings the stage merged away.
-    listings: std::collections::HashMap<String, Vec<(u64, String)>>,
+    /// For each directory read, by its path on disk, what it held ([`Listing`]).
+    listings: std::collections::HashMap<String, Listing>,
+    /// For each directory walks read into the record, by its path on disk, the lock their reads
+    /// take turns on ([`ResolvedPrefixes::reading_listing`]), kept for the stage, so that the
+    /// reads after its listing is dropped take turns on it too.
+    reads: std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// For each directory on disk the stage settled the spelling of a directory name in
+    /// ([`ResolvedPrefixes::record_settled`]), by its path, the settling of each such name last
+    /// made, by its fold, which a listing of the directory read again keeps.
+    settled: std::collections::HashMap<String, lore_base::types::PassThroughHashMap<u64, Settling>>,
+}
+
+/// The spelling a directory name settled on, or one other spelling of it was unified with, in a
+/// directory a stage read ([`ResolvedPrefixes::record_settled`],
+/// [`ResolvedPrefixes::record_unified_directory`]).
+struct Settling {
+    spelling: String,
+    /// The one spelling renamed or merged into `spelling`, where a descent's rename of it alone
+    /// made the settling ([`ResolvedPrefixes::record_unified_directory`]), which may have left
+    /// other spellings of the name; `None` where every other spelling was merged into `spelling`.
+    unified_from: Option<String>,
+    /// How many notes of renames to another spelling the stage's operation had made before the
+    /// settling read the spellings it settled, or, for a descent's rename, before the rename
+    /// started ([`InstanceReadOperationImpl::noted_respellings`]).
+    /// A rename noted after them that moved the directory, or a directory above it, may have
+    /// brought another spelling back, and ends the settling
+    /// ([`InstanceReadOperationImpl::last_move_note`]).
+    notes_before: u64,
+    /// How many such notes the operation had made when the settling was recorded. A listing whose
+    /// read began before then may hold the spellings as they were before the settling's renames
+    /// ended, and is settled in place ([`Listing::settle_in_place`]).
+    notes_after: u64,
+}
+
+/// The entries of one folded name in a directory a stage read, each name with whether it is a
+/// directory ([`Listing`]).
+type FoldGroup = smallvec::SmallVec<[(String, bool); 1]>;
+
+/// What a directory a stage read held ([`ResolvedPrefixes::record_listing`]).
+struct Listing {
+    /// How many notes of renames to another spelling the stage's operation had made when the read
+    /// began, or when a lookup last found none of the notes since concerning the directory
+    /// ([`InstanceReadOperationImpl::respellings`]).
+    read_at: u64,
+    /// The name of each entry, with whether it is a directory, by its fold, less the directory
+    /// spellings the stage merged away. Each fold is a group of its own, so that a lookup or a
+    /// settling of one name touches only the entries of its fold.
+    entries: lore_base::types::PassThroughHashMap<u64, FoldGroup>,
+}
+
+impl Listing {
+    /// The entries folding to `fold`.
+    fn folding_to(&self, fold: u64) -> &[(String, bool)] {
+        self.entries
+            .get(&fold)
+            .map_or(&[], |group| group.as_slice())
+    }
+
+    /// Leaves `settled` the one directory of the name folding to `fold`, keeping the files of that
+    /// name, where the listing holds a directory spelled `settled`
+    /// ([`ResolvedPrefixes::record_listing`]). A listing without it is left as it is, so that it
+    /// answers what a read of the directory found.
+    fn settle(&mut self, fold: u64, settled: &str) {
+        let Some(group) = self.entries.get_mut(&fold) else {
+            return;
+        };
+        if group
+            .iter()
+            .any(|(name, is_dir)| *is_dir && name == settled)
+        {
+            group.retain(|(name, is_dir)| !*is_dir || name == settled);
+        }
+    }
+
+    /// Leaves `settled` the one directory of the name folding to `fold`, keeping the files of that
+    /// name, whatever directories of the name the listing holds: the listing then holds what the
+    /// directory holds once a settling's renames ended, where it was read before they ended.
+    fn settle_in_place(&mut self, fold: u64, settled: &str) {
+        let group = self.entries.entry(fold).or_default();
+        group.retain(|(name, is_dir)| !*is_dir || name == settled);
+        if !group
+            .iter()
+            .any(|(name, is_dir)| *is_dir && name == settled)
+        {
+            group.push((settled.to_owned(), true));
+        }
+    }
+
+    /// Whether a rename of the directory `from` to `to`, two spellings of the name folding to
+    /// `fold`, leaves one directory of the name, by what the listing holds: every directory of the
+    /// name it holds is `from` or `to`, or none is, as where the two spellings name the entry the
+    /// listing holds under its stored spelling, on a file system that folds case.
+    fn unifies_every_directory(&self, fold: u64, from: &str, to: &str) -> bool {
+        let mut pair = false;
+        let mut other = false;
+        for (name, is_dir) in self.folding_to(fold) {
+            if *is_dir {
+                if name == from || name == to {
+                    pair = true;
+                } else {
+                    other = true;
+                }
+            }
+        }
+        !(pair && other)
+    }
+
+    /// [`Self::unify`] where the listing holds a directory spelled `to`. A listing without it is
+    /// left as it is, so that it answers what a read of the directory found.
+    fn unify_where_held(&mut self, fold: u64, from: &str, to: &str) {
+        if self
+            .folding_to(fold)
+            .iter()
+            .any(|(name, is_dir)| *is_dir && name == to)
+        {
+            self.unify(fold, from, to);
+        }
+    }
+
+    /// Leaves the directory `from` of the name folding to `fold` out of the listing, and the
+    /// directory `to` in it, keeping every other entry: the listing then holds what the directory
+    /// holds once `from` was renamed or merged into `to`.
+    fn unify(&mut self, fold: u64, from: &str, to: &str) {
+        let group = self.entries.entry(fold).or_default();
+        group.retain(|(name, is_dir)| !*is_dir || name != from);
+        if !group.iter().any(|(name, is_dir)| *is_dir && name == to) {
+            group.push((to.to_owned(), true));
+        }
+    }
+}
+
+impl Settling {
+    /// Settles the name folding to `fold` in `listing`, read once the stage's operation had made
+    /// `read_at` notes of renames ([`ResolvedPrefixes::record_listing`]): in place where the read
+    /// began before the settling was recorded, so that it holds what the directory holds once the
+    /// settling's renames ended, and otherwise, for a settling that merged every other spelling,
+    /// where the listing holds the settled spelling, so that a listing read again in a dry run,
+    /// whose merges move nothing, answers the settled spelling as the listing it replaces did. A
+    /// listing read after a settling made by one rename has the spelling renamed away leave it
+    /// where it holds the settled spelling, as a dry run, whose renames move nothing, still lists
+    /// both.
+    fn apply(&self, listing: &mut Listing, fold: u64, read_at: u64) {
+        match &self.unified_from {
+            Some(from) if read_at < self.notes_after => listing.unify(fold, from, &self.spelling),
+            Some(from) => listing.unify_where_held(fold, from, &self.spelling),
+            None if read_at < self.notes_after => listing.settle_in_place(fold, &self.spelling),
+            None => listing.settle(fold, &self.spelling),
+        }
+    }
 }
 
 impl Respellings {
-    /// [`ResolvedPrefixes::record_settled`], under the lock the caller holds.
-    fn settle_listing(&mut self, parent: &str, fold: u64, settled: &str) {
-        let Some(listing) = self.listings.get_mut(parent) else {
+    /// The count of notes a settling of the name folding to `fold` in `parent` by `operation` is
+    /// recorded with, `notes_before` ([`ResolvedPrefixes::record_settled`]), where the settling
+    /// is applied. A settling whose `notes_before` is `None`, or less than the last note of a
+    /// rename that moved `parent` or a directory above it
+    /// ([`InstanceReadOperationImpl::last_move_note`]), is not: `None` is answered, the settling of
+    /// `fold` recorded before ends, and `operation` notes a change of what `parent` lists
+    /// ([`InstanceReadOperationImpl::note_listing_changed`]), so that every listing of `parent`
+    /// whose read began before then, recorded or recorded later, is read again, as its renames,
+    /// noted as moves alone, may have left it holding the spellings they moved away.
+    fn settling_applied(
+        &mut self,
+        operation: &InstanceReadOperationImpl,
+        parent: &str,
+        fold: u64,
+        notes_before: Option<u64>,
+    ) -> Option<u64> {
+        let last_moved = operation.last_move_note(parent);
+        let applied = notes_before.filter(|notes_before| *notes_before >= last_moved);
+        if applied.is_none() {
+            if let Some(by_fold) = self.settled.get_mut(parent) {
+                by_fold.remove(&fold);
+            }
+            operation.note_listing_changed(parent);
+        }
+        applied
+    }
+
+    /// Records `settling` of the name folding to `fold` in `parent`, in place of the one recorded
+    /// before.
+    fn record_settling(&mut self, parent: &str, fold: u64, settling: Settling) {
+        if let Some(by_fold) = self.settled.get_mut(parent) {
+            by_fold.insert(fold, settling);
+        } else {
+            self.settled.insert(
+                parent.to_owned(),
+                std::iter::once((fold, settling)).collect(),
+            );
+        }
+    }
+
+    /// [`ResolvedPrefixes::record_settled`], under the lock the caller holds, for the settlings
+    /// of `operation`, where the settling is applied ([`Self::settling_applied`]).
+    fn settle_listing(
+        &mut self,
+        operation: &InstanceReadOperationImpl,
+        parent: &str,
+        fold: u64,
+        settled: &str,
+        notes_before: Option<u64>,
+    ) {
+        let Some(notes_before) = self.settling_applied(operation, parent, fold, notes_before)
+        else {
             return;
         };
-        listing.retain(|(listed, name)| *listed != fold || name == settled);
-        let at = listing.partition_point(|(listed, _)| *listed < fold);
-        if listing.get(at).is_none_or(|(listed, _)| *listed != fold) {
-            listing.insert(at, (fold, settled.to_owned()));
+        if let Some(listing) = self.listings.get_mut(parent) {
+            listing.settle_in_place(fold, settled);
         }
+        let settling = Settling {
+            spelling: settled.to_owned(),
+            unified_from: None,
+            notes_before,
+            notes_after: operation.respellings(),
+        };
+        self.record_settling(parent, fold, settling);
     }
 }
 
@@ -260,8 +471,9 @@ impl ResolvedPrefixes {
 
     /// Records what the directory at `path`, as the tree spells it, was read to resolve to on disk
     /// without the case option, unless the stage settled it meanwhile
-    /// ([`Self::record_settled_directory`]): a listing read after the settling holds the one
-    /// spelling the settling left, which is no reason to undo it. Answers what is then recorded.
+    /// ([`Self::record_settled_directory`], [`Self::record_unified_directory`]): a listing read
+    /// after the settling holds the one spelling the settling left, which is no reason to undo it.
+    /// Answers what is then recorded.
     #[lore_macro::test_pub]
     pub(crate) fn record_directory_spelling(
         &self,
@@ -280,60 +492,229 @@ impl ResolvedPrefixes {
 
     /// Records that the directory at `directory`, as the tree spells it, settled under the case
     /// option at `settled`, its path on disk ([`DirectorySpelling::Settled`]), every other spelling
-    /// of its name dropped from the listing recorded for its parent ([`Self::record_settled`]).
-    /// Both are recorded under one lock, so no walk reads the recorded listing the settling left
-    /// without the settling. Answers what it recorded.
+    /// of its name dropped from the listing recorded for its parent, as [`Self::record_settled`]
+    /// drops them for a settling that read the spellings it settled once `notes_before` notes of
+    /// renames were made, `None` where `operation` noted no renames then. Both are recorded under
+    /// one lock, so no walk reads the recorded listing the settling left without the settling.
+    /// Answers what it recorded.
     #[lore_macro::test_pub]
     pub(crate) fn record_settled_directory(
         &self,
+        operation: &InstanceReadOperationImpl,
         directory: &str,
         settled: &str,
+        notes_before: Option<u64>,
     ) -> DirectorySpelling {
         let (parent, name) = settled.rsplit_once('/').unwrap_or(("", settled));
         let spelling = DirectorySpelling::Settled(settled.to_owned());
         let mut respellings = self.respellings.lock();
-        respellings.settle_listing(parent, crate::hash::hash_string(name), name);
+        respellings.settle_listing(
+            operation,
+            parent,
+            crate::hash::hash_string(name),
+            name,
+            notes_before,
+        );
         respellings
             .directories
             .insert(directory.to_owned(), spelling.clone());
         spelling
     }
 
-    /// The spellings of the directory name folding to `fold` the directory at `parent` on disk
-    /// holds, where the stage has read it ([`Self::record_listing`]).
+    /// Records that the directory `from`, a path on disk, was renamed or merged into `to`, another
+    /// spelling of its name in the same directory, which the tree spells it as, by a rename that
+    /// started once `notes_before` notes of renames were made. Where the listing recorded for
+    /// their parent leaves one directory of the name once the rename ended
+    /// ([`Listing::unifies_every_directory`]), the rename settled the name at `to`, recorded as
+    /// [`Self::record_settled_directory`] records it. Where the listing holds another spelling,
+    /// which the rename left, `from` alone leaves it ([`Listing::unify`]): while the listing is
+    /// recorded no read of the parent runs, so no other listing of it can hold `from`. That holds
+    /// only where the rename is applied as a settling is ([`Self::settling_applied`]): where
+    /// `notes_before` is `None`, or a rename noted after the first `notes_before` notes moved the
+    /// parent or a directory above it, which may have brought `from` back into the parent, the
+    /// listing is left as read and read again at its next lookup, and the settling of the name
+    /// recorded before is dropped. Where no
+    /// listing is recorded, or the one recorded was dropped by a rename noted since its read, nothing tells
+    /// whether the rename left another spelling: a listing of the parent recorded later has `from`
+    /// alone leave it where its read began before the rename was recorded
+    /// ([`Self::record_listing`]), unless another settling of the name is recorded in the parent,
+    /// which this one would replace, or this one is not applied ([`Self::settling_applied`]):
+    /// every listing of the parent whose read began before then is then read again. On every path
+    /// but the first the directory is resolved again from the parent's listing.
     #[lore_macro::test_pub]
-    pub(crate) fn listed_spellings(&self, parent: &str, fold: u64) -> Option<Vec<String>> {
-        let respellings = self.respellings.lock();
-        let listing = respellings.listings.get(parent)?;
-        let start = listing.partition_point(|(listed, _)| *listed < fold);
-        Some(
-            listing[start..]
-                .iter()
-                .take_while(|(listed, _)| *listed == fold)
-                .map(|(_, name)| name.clone())
-                .collect(),
-        )
+    pub(crate) fn record_unified_directory(
+        &self,
+        operation: &InstanceReadOperationImpl,
+        from: &str,
+        to: &str,
+        notes_before: Option<u64>,
+    ) {
+        let (parent, to_name) = to.rsplit_once('/').unwrap_or(("", to));
+        let from_name = from.rsplit_once('/').map_or(from, |(_, name)| name);
+        let fold = crate::hash::hash_string(to_name);
+        let mut respellings = self.respellings.lock();
+        let respellings = &mut *respellings;
+        let unifies_every_directory = respellings
+            .listings
+            .get(parent)
+            .filter(|listing| !operation.respelled_since(parent, listing.read_at))
+            .map(|listing| listing.unifies_every_directory(fold, from_name, to_name));
+        match unifies_every_directory {
+            Some(true) => {
+                respellings.settle_listing(operation, parent, fold, to_name, notes_before);
+                respellings
+                    .directories
+                    .insert(to.to_owned(), DirectorySpelling::Settled(to.to_owned()));
+                return;
+            }
+            Some(false) => {
+                if respellings
+                    .settling_applied(operation, parent, fold, notes_before)
+                    .is_some()
+                {
+                    if let Some(listing) = respellings.listings.get_mut(parent) {
+                        listing.unify(fold, from_name, to_name);
+                    }
+                    if let Some(by_fold) = respellings.settled.get_mut(parent) {
+                        by_fold.remove(&fold);
+                    }
+                }
+            }
+            None if respellings
+                .settled
+                .get(parent)
+                .is_some_and(|by_fold| by_fold.contains_key(&fold)) =>
+            {
+                if let Some(by_fold) = respellings.settled.get_mut(parent) {
+                    by_fold.remove(&fold);
+                }
+                operation.note_listing_changed(parent);
+            }
+            None => {
+                if let Some(notes_before) =
+                    respellings.settling_applied(operation, parent, fold, notes_before)
+                {
+                    let settling = Settling {
+                        spelling: to_name.to_owned(),
+                        unified_from: Some(from_name.to_owned()),
+                        notes_before,
+                        notes_after: operation.respellings(),
+                    };
+                    respellings.record_settling(parent, fold, settling);
+                }
+            }
+        }
+        respellings.directories.remove(to);
     }
 
-    /// Records `listing`, the names of the directories the directory at `parent` on disk holds,
-    /// with their folds, where no listing of `parent` is recorded yet; a listing recorded first is
-    /// kept.
+    /// Answers `answer` of the entries of the name folding to `fold` that the directory at
+    /// `parent` on disk holds, each name with whether it is a directory, from the listing the
+    /// stage recorded of it ([`Self::record_listing`]). `None` where no listing is recorded, or
+    /// where `operation` noted, since the listing was read, a rename to another spelling of an
+    /// entry of `parent`, or of `parent` or a directory above it
+    /// ([`InstanceReadOperationImpl::respelled_since`]): that listing is dropped, so that the
+    /// directory is read again. The listing is checked and answered under one lock, so that the
+    /// answer is of the listing as it is then. Where `operation` noted no rename since, the check
+    /// is one atomic load; otherwise the notes are read under the operation's lock, which is
+    /// taken inside the record's and never the other way round.
     #[lore_macro::test_pub]
-    pub(crate) fn record_listing(&self, parent: &str, mut listing: Vec<(u64, String)>) {
-        listing.sort_unstable_by_key(|(fold, _)| *fold);
-        self.respellings
-            .lock()
-            .listings
-            .entry(parent.to_owned())
-            .or_insert(listing);
+    pub(crate) fn recorded_group<T>(
+        &self,
+        operation: &InstanceReadOperationImpl,
+        parent: &str,
+        fold: u64,
+        answer: impl FnOnce(&[(String, bool)]) -> T,
+    ) -> Option<T> {
+        let mut respellings = self.respellings.lock();
+        let listing = respellings.listings.get_mut(parent)?;
+        let notes = operation.respellings();
+        if listing.read_at != notes {
+            if operation.respelled_since(parent, listing.read_at) {
+                respellings.listings.remove(parent);
+                return None;
+            }
+            listing.read_at = notes;
+        }
+        Some(answer(listing.folding_to(fold)))
+    }
+
+    /// Whether the stage has read the directory at `parent` on disk ([`Self::record_listing`]).
+    pub(crate) fn listing_recorded(&self, parent: &str) -> bool {
+        self.respellings.lock().listings.contains_key(parent)
+    }
+
+    /// Records `listing`, the name of each entry the directory at `parent` on disk holds, with its
+    /// fold and whether it is a directory, read once the stage's operation had made `read_at`
+    /// notes of renames to another spelling ([`InstanceReadOperationImpl::respellings`]), where no
+    /// listing of `parent` is recorded yet; a listing recorded first is kept. The spellings the
+    /// stage settled in `parent` are settled in it ([`Self::record_settled`]): in place where the
+    /// read began before the settling was recorded, so that it holds no spelling the settling's
+    /// renames moved away, and otherwise where it holds the settled spelling, so that a listing
+    /// read again in a dry run, whose merges move nothing, answers the settled spelling as the
+    /// listing it replaces did, except those settled before `operation` noted a rename that moved
+    /// `parent` or a directory above it ([`InstanceReadOperationImpl::last_move_note`]), which may
+    /// have brought another spelling back, and those settled while it noted no renames: those
+    /// settlings are dropped, and the listing answers as read.
+    #[lore_macro::test_pub]
+    pub(crate) fn record_listing(
+        &self,
+        operation: &InstanceReadOperationImpl,
+        parent: &str,
+        read_at: u64,
+        listing: Vec<(u64, String, bool)>,
+    ) {
+        let mut entries = std::collections::HashMap::with_capacity_and_hasher(
+            listing.len(),
+            std::hash::BuildHasherDefault::default(),
+        );
+        for (fold, name, is_dir) in listing {
+            entries
+                .entry(fold)
+                .or_insert_with(FoldGroup::new)
+                .push((name, is_dir));
+        }
+        let mut respellings = self.respellings.lock();
+        let respellings = &mut *respellings;
+        if let std::collections::hash_map::Entry::Vacant(vacant) =
+            respellings.listings.entry(parent.to_owned())
+        {
+            let listing = vacant.insert(Listing { read_at, entries });
+            if let Some(settled) = respellings.settled.get_mut(parent) {
+                let last_moved = operation.last_move_note(parent);
+                settled.retain(|fold, settling| {
+                    let kept = settling.notes_before >= last_moved;
+                    if kept {
+                        settling.apply(listing, *fold, read_at);
+                    }
+                    kept
+                });
+            }
+        }
     }
 
     /// Leaves `settled` the one spelling of the directory name folding to `fold` in the listing
-    /// recorded for `parent`, once every other was merged into it or renamed to it.
-    pub(crate) fn record_settled(&self, parent: &str, fold: u64, settled: &str) {
-        self.respellings
-            .lock()
-            .settle_listing(parent, fold, settled);
+    /// recorded for `parent`, once every other was merged into it or renamed to it, in place, and
+    /// in each listing of `parent` recorded after it, in place where its read began before the
+    /// settling was recorded and otherwise where it holds `settled` ([`Self::record_listing`]),
+    /// until a rename noted after the first `notes_before` notes, those made before the settling
+    /// read the spellings it settled ([`InstanceReadOperationImpl::noted_respellings`]), moves
+    /// `parent` or a directory above it. Where `operation` noted such a rename already, or
+    /// `notes_before` is `None`, as where `operation` noted no renames when the settling read its
+    /// spellings, the settling is not applied: every listing of `parent` whose read began before
+    /// then, recorded now or later, is read again at its next lookup
+    /// ([`InstanceReadOperationImpl::note_listing_changed`]), and the settling of the name recorded
+    /// before is dropped.
+    #[lore_macro::test_pub]
+    pub(crate) fn record_settled(
+        &self,
+        operation: &InstanceReadOperationImpl,
+        parent: &str,
+        fold: u64,
+        settled: &str,
+        notes_before: Option<u64>,
+    ) {
+        let mut respellings = self.respellings.lock();
+        respellings.settle_listing(operation, parent, fold, settled, notes_before);
     }
 
     /// Whether the stage has settled every directory on the way to `path` that a lookup for
@@ -355,6 +736,32 @@ impl ResolvedPrefixes {
     /// option, and holds that off until the guard is dropped.
     pub(crate) async fn merging(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.merging.lock().await
+    }
+
+    /// Waits until no other walk of the stage reads the directory at `parent` on disk into the
+    /// record, and holds that off until the guard is dropped; walks reading other directories go
+    /// on. `None` at once where a listing of `parent` is recorded ([`Self::record_listing`]). Every
+    /// walk that reads `parent` takes the same lock, after a read that failed or once its listing
+    /// was dropped included. Taken after [`Self::merging`] where a walk holds both.
+    #[lore_macro::test_pub]
+    pub(crate) async fn reading_listing(
+        &self,
+        parent: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let read = {
+            let mut respellings = self.respellings.lock();
+            if respellings.listings.contains_key(parent) {
+                return None;
+            }
+            if let Some(read) = respellings.reads.get(parent) {
+                read.clone()
+            } else {
+                let read = std::sync::Arc::<tokio::sync::Mutex<()>>::default();
+                respellings.reads.insert(parent.to_owned(), read.clone());
+                read
+            }
+        };
+        Some(read.lock_owned().await)
     }
 }
 

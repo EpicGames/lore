@@ -5044,6 +5044,1286 @@ async fn stage_keep_case_of_many_targets_under_another_spelling() {
     .await;
 }
 
+/// A stage of more files, or directories, given under another spelling of a tracked directory than
+/// a stage walks at once reads each spelling of the directory a bounded number of times, whatever
+/// the number of targets, under each case option that stages them: the spellings of each target's
+/// name are answered from the one listing of the directory the stage records. The reads allowed are
+/// that listing of the tree's spelling and the reads of the other spelling its merge makes. Each
+/// file is staged. The layout holds two spellings of one directory side by side, which a file
+/// system that folds case, as on Windows and by default on macOS, can't hold: there the test checks
+/// nothing.
+#[tokio::test]
+#[allow(clippy::large_futures)]
+async fn stage_of_many_targets_under_another_spelling_reads_the_directory_a_bounded_number_of_times()
+ {
+    use lore_revision::fs::filesystem_provider::test_util::PathCall;
+    if !spellings_coexist() {
+        return;
+    }
+    in_execution(async {
+        let count = lore_revision::MAX_CONCURRENT_TREE_TASKS + 10;
+        for below in ["", "/x.txt"] {
+            let names: Vec<String> = (0..count)
+                .map(|index| format!("f{index:04}.txt{below}"))
+                .collect();
+            let mut on_disk: Vec<(String, &str)> = vec![("Dir_Net/A.txt".to_string(), "a")];
+            on_disk.extend(names.iter().map(|name| (format!("Dir_net/{name}"), "n")));
+            let on_disk: Vec<(&str, &str)> =
+                on_disk.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+            let mut given: Vec<String> = vec!["Dir_Net/A.txt".to_string()];
+            given.extend((0..count).map(|index| format!("Dir_net/f{index:04}.txt")));
+            let given: Vec<&str> = given.iter().map(String::as_str).collect();
+            for case_change in [stage::StageCaseChange::Keep, stage::StageCaseChange::Rename] {
+                let fixture = layout_repository(&[("Dir_Net/A.txt", "a")], &on_disk).await;
+                let (calls, hook) = recorded_calls();
+                let (staged, tree) =
+                    stage_reading_through(&fixture, &given, case_change, Some(hook)).await;
+                assert!(staged, "{case_change:?} {below:?}");
+                assert_eq!(
+                    tree.iter().filter(|(_, action)| *action == "A").count(),
+                    count,
+                    "{case_change:?} {below:?}"
+                );
+                let reads = calls_of(
+                    &calls.lock(),
+                    &[PathCall::Listing, PathCall::Spellings],
+                    &["Dir_Net", "Dir_net"],
+                );
+                assert!(
+                    reads <= 4,
+                    "{case_change:?} {below:?}: {reads} reads for {count} targets"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+/// Under `Keep`, a stage of targets in many tracked directories of one parent, each given under the
+/// tree's spelling and under another, or under the other alone, reads the parent a bounded number
+/// of times, whatever the number of directories and whichever spelling of a directory is given
+/// first: each directory's settling, by a lookup or by the descent of a target under the other
+/// spelling, settles the listing the stage records of the parent in place. The directories are held
+/// under the other spelling alone, which each settling renames, or under both, which each settling
+/// merges. Each file is staged. A file system that folds case can't hold two spellings of one
+/// directory side by side: there only the first layout is staged, and the resolution of each
+/// target's path, which there reads the parent to find how it spells a directory the target
+/// spells otherwise (`filesystem_path_and_info`), is allowed one read of the parent for each
+/// directory.
+#[tokio::test]
+#[allow(clippy::large_futures)]
+async fn stage_keep_case_of_targets_in_many_respelled_sibling_directories_reads_their_parent_a_bounded_number_of_times()
+ {
+    use lore_revision::fs::filesystem_provider::test_util::PathCall;
+    in_execution(async {
+        let count = 50;
+        let committed: Vec<(String, &str)> = (0..count)
+            .map(|index| (format!("P/D{index:03}/t.txt"), "t"))
+            .collect();
+        let committed: Vec<(&str, &str)> =
+            committed.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+        let layouts: &[bool] = if spellings_coexist() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        let resolved_by_reading = if spellings_coexist() { 0 } else { count };
+        for order in ["tree first", "disk first", "disk only"] {
+            let mut given: Vec<String> = Vec::new();
+            for index in 0..count {
+                let (tree, disk) = (
+                    format!("P/D{index:03}/a.txt"),
+                    format!("P/d{index:03}/b.txt"),
+                );
+                match order {
+                    "tree first" => given.extend([tree, disk]),
+                    "disk first" => given.extend([disk, tree]),
+                    _ => given.push(disk),
+                }
+            }
+            let given: Vec<&str> = given.iter().map(String::as_str).collect();
+            let added = if order == "disk only" {
+                count
+            } else {
+                2 * count
+            };
+            for &both in layouts {
+                let mut on_disk: Vec<(String, &str)> = Vec::new();
+                for index in 0..count {
+                    let held = if both { "D" } else { "d" };
+                    on_disk.push((format!("P/{held}{index:03}/t.txt"), "t"));
+                    on_disk.push((format!("P/{held}{index:03}/a.txt"), "a"));
+                    on_disk.push((format!("P/d{index:03}/b.txt"), "b"));
+                }
+                let on_disk: Vec<(&str, &str)> =
+                    on_disk.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+                let fixture = layout_repository(&committed, &on_disk).await;
+                let (calls, hook) = recorded_calls();
+                let (staged, tree) = stage_reading_through(
+                    &fixture,
+                    &given,
+                    stage::StageCaseChange::Keep,
+                    Some(hook),
+                )
+                .await;
+                assert!(staged, "{order}, both: {both}");
+                assert_eq!(
+                    tree.iter().filter(|(_, action)| *action == "A").count(),
+                    added,
+                    "{order}, both: {both}: {tree:?}"
+                );
+                let reads = calls_of(
+                    &calls.lock(),
+                    &[PathCall::Listing, PathCall::Spellings],
+                    &["P"],
+                );
+                assert!(
+                    reads <= 4 + resolved_by_reading,
+                    "{order}, both: {both}: {reads} reads of the parent for {count} directories"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+/// The descent of a path given under the spelling the disk holds a tracked directory under, other
+/// than the tree's, which unifies the directory with the tree's spelling, settles the listing the
+/// stage records of the parent in place: lookups in the parent after it answer the settled spelling
+/// and the other names as held, and read the parent no more. The descent's own check under `Rename`
+/// that both spellings are held reads the parent itself (`spellings_held`). Under `Keep` the
+/// descent renames the directory held only under the other spelling to the tree's; under `Rename`
+/// it merges the tree's spelling, held beside the other, into the other, which a file system that
+/// folds case can't hold: there only `Keep` is staged.
+#[tokio::test]
+#[allow(clippy::large_futures)]
+async fn a_descent_unifying_a_directory_settles_the_listing_of_its_parent_in_place() {
+    let cases: &[(stage::StageCaseChange, Layout<'_>, &str, &str)] = &[
+        (
+            stage::StageCaseChange::Keep,
+            &[
+                ("P/d0/t.txt", "t"),
+                ("P/d0/b.txt", "b"),
+                ("P/d1/t.txt", "t"),
+            ],
+            "D0",
+            "d0",
+        ),
+        (
+            stage::StageCaseChange::Rename,
+            &[
+                ("P/D0/t.txt", "t"),
+                ("P/d0/b.txt", "b"),
+                ("P/d1/t.txt", "t"),
+            ],
+            "d0",
+            "D0",
+        ),
+    ];
+    let cases = if spellings_coexist() {
+        cases
+    } else {
+        &cases[..1]
+    };
+    in_execution(async {
+        for (case_change, on_disk, settled, merged_away) in cases {
+            let (immutable_store, mutable_store, _) =
+                test_store_create().await.expect("Failed to create stores");
+            let fixture = test_repository_create(
+                immutable_store,
+                mutable_store,
+                RepositoryId::from(uuid::Uuid::now_v7()),
+            )
+            .await;
+            write_layout(&fixture.path, &[("P/D0/t.txt", "t"), ("P/D1/t.txt", "t")]);
+            let state = test_commit_tree(&fixture, "Initial").await;
+            clear_working_tree(&fixture.path);
+            write_layout(&fixture.path, on_disk);
+            let repository = fixture.repository.clone();
+            let operation = repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("a filesystem operation");
+            let record = Arc::new(lore_revision::util::fs::ResolvedPrefixes::default());
+            let parent = relative("P");
+            let spellings = async |name: &str| {
+                let mut spellings =
+                    stage::component_spellings(&operation, Some(&record), &parent, name)
+                        .await
+                        .expect("the spellings");
+                spellings.sort();
+                spellings
+            };
+            assert_eq!(spellings("D1").await, ["d1"], "{case_change:?}");
+            let staged = stage::stage_filesystem_path(
+                operation.clone(),
+                lore_revision::state::NodeMapping::root(repository.clone(), state.clone()),
+                relative("P/d0/b.txt"),
+                stage::KnownChild::Unresolved,
+                Arc::default(),
+                StageOptions {
+                    case_change: *case_change,
+                    ..Default::default()
+                },
+                None,
+                None,
+                Some(record.clone()),
+                None,
+            )
+            .await
+            .expect("the stage");
+            assert!(staged.is_valid(), "{case_change:?}: the file is staged");
+            for moved in ["b.txt", "t.txt"] {
+                assert!(
+                    fixture.path.join("P").join(settled).join(moved).exists(),
+                    "{case_change:?}: the descent unifies the directory, holding {moved}"
+                );
+            }
+            if spellings_coexist() {
+                assert!(
+                    !fixture.path.join("P").join(merged_away).exists(),
+                    "{case_change:?}: the other spelling is gone"
+                );
+            }
+            let reads = operation.directory_reads();
+            assert_eq!(spellings("D0").await, [*settled], "{case_change:?}");
+            assert_eq!(spellings("D1").await, ["d1"], "{case_change:?}");
+            assert_eq!(operation.directory_reads(), reads, "{case_change:?}");
+            operation.finalize().await.expect("the operation finishes");
+        }
+    })
+    .await;
+}
+
+/// The descent of a path given under one of the spellings the disk holds a tracked directory under,
+/// which unifies that spelling with the one the case option settles on and leaves a third, leaves
+/// the stage's record answering the spellings of the directory's name as a read of the parent does,
+/// whether the record read the parent before the descent or after it. With the tree's spelling
+/// held, `Keep` has the descent merge the given spelling into the tree's, and `Rename` the tree's
+/// into the given one; without it, `Keep` renames the given spelling to the tree's. A file system
+/// that folds case can't hold the spellings side by side, so the test stages nothing there.
+#[tokio::test]
+#[allow(clippy::large_futures)]
+async fn a_descent_unifying_one_of_three_spellings_of_a_directory_leaves_the_record_answering_as_a_read()
+ {
+    if !spellings_coexist() {
+        return;
+    }
+    let layouts: &[Layout<'_>] = &[
+        &[
+            ("P/DIR/t.txt", "t"),
+            ("P/dir/b.txt", "b"),
+            ("P/Dir/c.txt", "c"),
+        ],
+        &[("P/dir/b.txt", "b"), ("P/Dir/c.txt", "c")],
+    ];
+    in_execution(async {
+        for (on_disk, case_change) in [
+            (layouts[0], stage::StageCaseChange::Keep),
+            (layouts[0], stage::StageCaseChange::Rename),
+            (layouts[1], stage::StageCaseChange::Keep),
+        ] {
+            for read_first in [true, false] {
+                let (immutable_store, mutable_store, _) =
+                    test_store_create().await.expect("Failed to create stores");
+                let fixture = test_repository_create(
+                    immutable_store,
+                    mutable_store,
+                    RepositoryId::from(uuid::Uuid::now_v7()),
+                )
+                .await;
+                write_layout(&fixture.path, &[("P/DIR/t.txt", "t")]);
+                let state = test_commit_tree(&fixture, "Initial").await;
+                clear_working_tree(&fixture.path);
+                write_layout(&fixture.path, on_disk);
+                let repository = fixture.repository.clone();
+                let operation = repository
+                    .file_system()
+                    .begin_operation()
+                    .await
+                    .expect("a filesystem operation");
+                let record = Arc::new(lore_revision::util::fs::ResolvedPrefixes::default());
+                let parent = relative("P");
+                let spellings =
+                    async |record: Option<&lore_revision::util::fs::ResolvedPrefixes>| {
+                        let mut spellings =
+                            stage::component_spellings(&operation, record, &parent, "DIR")
+                                .await
+                                .expect("the spellings");
+                        spellings.sort();
+                        spellings
+                    };
+                if read_first {
+                    assert_eq!(
+                        spellings(Some(&record)).await.len(),
+                        on_disk.len(),
+                        "{on_disk:?}"
+                    );
+                }
+                let staged = stage::stage_filesystem_path(
+                    operation.clone(),
+                    lore_revision::state::NodeMapping::root(repository.clone(), state.clone()),
+                    relative("P/dir/b.txt"),
+                    stage::KnownChild::Unresolved,
+                    Arc::default(),
+                    StageOptions {
+                        case_change,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    Some(record.clone()),
+                    None,
+                )
+                .await
+                .expect("the stage");
+                assert!(
+                    staged.is_valid(),
+                    "{on_disk:?} {case_change:?} {read_first}"
+                );
+                let read = spellings(None).await;
+                assert_eq!(
+                    read.len(),
+                    2,
+                    "{on_disk:?} {case_change:?} {read_first}: {read:?}"
+                );
+                assert_eq!(
+                    spellings(Some(&record)).await,
+                    read,
+                    "{on_disk:?} {case_change:?} {read_first}"
+                );
+                operation.finalize().await.expect("the operation finishes");
+            }
+        }
+    })
+    .await;
+}
+
+/// An operation of the OS provider over the working tree at `root`.
+fn os_operation(
+    root: &std::path::Path,
+) -> lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl {
+    lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl::new(
+        lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation::Os(
+            lore_revision::fs::os::OsFilesystem::new(root).begin_operation(),
+        ),
+        false,
+    )
+}
+
+/// `path`, a path below the instance root.
+fn relative(path: &str) -> lore_revision::util::path::RelativePath {
+    lore_revision::util::path::RelativePath::new_from_initial_path(path).expect("a relative path")
+}
+
+/// The spellings of `name` in `Dir_Net` that a stage over `operation` with the record `record`
+/// takes.
+async fn spellings_in_dir_net(
+    operation: &lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl,
+    record: &lore_revision::util::fs::ResolvedPrefixes,
+    name: &str,
+) -> Vec<String> {
+    stage::component_spellings(operation, Some(record), &relative("Dir_Net"), name)
+        .await
+        .expect("the spellings")
+}
+
+/// An operation of the test provider over the working tree at `root`, which reads the directory,
+/// carries renames out where `renames` says so and refuses them otherwise, and awaits `path_hook`
+/// where given.
+fn test_operation(
+    root: &std::path::Path,
+    renames: bool,
+    path_hook: Option<lore_revision::fs::filesystem_provider::test_util::PathHook>,
+) -> lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl {
+    use lore_revision::fs::filesystem_provider::test_util::TestOperation;
+    lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl::new(
+        lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation::Test(
+            TestOperation {
+                reads: Some(lore_revision::fs::os::OsFilesystem::new(root).begin_operation()),
+                path_hook,
+                refuses_rename: if renames { Some(|_| None) } else { None },
+                ..TestOperation::default()
+            },
+        ),
+        false,
+    )
+}
+
+/// A hook that, the first time `call` answers for `path`, reports it through the first channel it
+/// returns and holds the call until the second is sent to.
+fn holding_hook(
+    call: lore_revision::fs::filesystem_provider::test_util::PathCall,
+    path: &'static str,
+) -> (
+    lore_revision::fs::filesystem_provider::test_util::PathHook,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, on_reached) = tokio::sync::oneshot::channel();
+    let (release, on_release) = tokio::sync::oneshot::channel::<()>();
+    let held = Arc::new(parking_lot::Mutex::new(Some((reached, on_release))));
+    let hook: lore_revision::fs::filesystem_provider::test_util::PathHook =
+        Arc::new(move |answered, at| {
+            let taken = if answered == call && at.as_str() == path {
+                held.lock().take()
+            } else {
+                None
+            };
+            Box::pin(async move {
+                if let Some((reached, on_release)) = taken {
+                    reached.send(()).expect("report the call");
+                    on_release.await.expect("the release of the call");
+                }
+            })
+        });
+    (hook, on_reached, release)
+}
+
+/// Writes each file of `layout` below `root`.
+fn write_files(root: &std::path::Path, layout: &[&str]) {
+    for path in layout {
+        std::fs::create_dir_all(root.join(path).parent().expect("a parent")).expect("a directory");
+        std::fs::write(root.join(path), "x").expect("a file");
+    }
+}
+
+/// A provider that answers the spellings of each name without reading the directory, as a FUSE
+/// virtual instance does, is asked for each name where the stage keeps a record too: no listing is
+/// read into the record.
+#[tokio::test]
+async fn spellings_are_asked_for_each_name_of_a_provider_that_answers_per_name() {
+    use lore_revision::fs::filesystem_provider::CaseLookup;
+    use lore_revision::fs::filesystem_provider::test_util::TestOperation;
+    let temp = lore_base::test_util::TempDir::new("spellings-per-name-");
+    write_files(temp.path(), &["Dir_Net/kept.txt", "Dir_Net/f.txt"]);
+    let names_folding = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let operation = lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl::new(
+        lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation::Test(
+            TestOperation {
+                reads: Some(
+                    lore_revision::fs::os::OsFilesystem::new(temp.path()).begin_operation(),
+                ),
+                reads_spellings: true,
+                case_lookup: CaseLookup::PerName,
+                names_folding_count: names_folding.clone(),
+                directory_reads: listings.clone(),
+                ..TestOperation::default()
+            },
+        ),
+        false,
+    );
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    for name in ["kept.txt", "f.txt", "kept.txt"] {
+        assert_eq!(
+            spellings_in_dir_net(&operation, &record, name).await,
+            [name]
+        );
+    }
+    assert_eq!(names_folding.load(std::sync::atomic::Ordering::Acquire), 3);
+    assert_eq!(listings.load(std::sync::atomic::Ordering::Acquire), 0);
+}
+
+/// A listing a walk read of a directory before a merge into it ended, and records after, is not
+/// answered from: the walk finds the merge among the renames made since its read began and reads
+/// the directory again, so it finds the name the merge brought in.
+#[tokio::test]
+async fn a_listing_read_before_a_merge_into_the_directory_ended_is_read_again() {
+    use lore_revision::fs::filesystem_provider::test_util::PathCall;
+    if !spellings_coexist() {
+        return;
+    }
+    let temp = lore_base::test_util::TempDir::new("listing-overlapping-a-merge-");
+    write_files(temp.path(), &["Dir_Net/kept.txt", "Dir_net/moved.txt"]);
+    let (hook, on_read, release) = holding_hook(PathCall::Listing, "Dir_Net");
+    let operation = test_operation(temp.path(), true, Some(hook));
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+
+    let (spellings, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(
+            spellings_in_dir_net(&operation, &record, "moved.txt"),
+            async {
+                on_read.await.expect("the read of the directory");
+                operation
+                    .rename_to_spelling(&relative("Dir_net"), &relative("Dir_Net"))
+                    .await
+                    .expect("the merge");
+                release.send(()).expect("release the read");
+            }
+        )
+    })
+    .await
+    .expect("the lookup and the merge end");
+    assert_eq!(spellings, ["moved.txt"]);
+    assert_eq!(operation.directory_reads(), 2);
+}
+
+/// A merge into a directory that starts before the stage first reads a directory, and ends after
+/// the stage read the directory, is noted as it ends: the listing read meanwhile is read again.
+#[tokio::test]
+async fn a_merge_under_way_when_a_listing_is_first_read_is_noted_as_it_ends() {
+    use lore_revision::fs::filesystem_provider::test_util::PathCall;
+    if !spellings_coexist() {
+        return;
+    }
+    let temp = lore_base::test_util::TempDir::new("listing-during-an-unnoted-merge-");
+    write_files(temp.path(), &["Dir_Net/kept.txt", "Dir_net/moved.txt"]);
+    let (hook, on_renamed, release) = holding_hook(PathCall::Rename, "Dir_net");
+    let operation = test_operation(temp.path(), true, Some(hook));
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+
+    let (from, to) = (relative("Dir_net"), relative("Dir_Net"));
+    let (merged, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(operation.rename_to_spelling(&from, &to), async {
+            on_renamed.await.expect("the merge");
+            assert_eq!(
+                spellings_in_dir_net(&operation, &record, "kept.txt").await,
+                ["kept.txt"]
+            );
+            release.send(()).expect("release the merge");
+        })
+    })
+    .await
+    .expect("the merge and the lookup end");
+    merged.expect("the merge");
+    assert_eq!(
+        spellings_in_dir_net(&operation, &record, "moved.txt").await,
+        ["moved.txt"]
+    );
+    assert_eq!(operation.directory_reads(), 2);
+}
+
+/// A merge into a directory above a directory the stage read has the directory read again: the
+/// merge may have brought it entries.
+#[tokio::test]
+async fn a_listing_is_read_again_after_a_merge_into_a_directory_above_it() {
+    if !spellings_coexist() {
+        return;
+    }
+    let temp = lore_base::test_util::TempDir::new("listing-below-a-merge-");
+    write_files(
+        temp.path(),
+        &["P/Dir_Net/sub/kept.txt", "P/Dir_net/sub/moved.txt"],
+    );
+    let operation = os_operation(temp.path());
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    let sub = relative("P/Dir_Net/sub");
+    let spellings = async |name: &str| {
+        stage::component_spellings(&operation, Some(&record), &sub, name)
+            .await
+            .expect("the spellings")
+    };
+    assert_eq!(spellings("kept.txt").await, ["kept.txt"]);
+    operation
+        .rename_to_spelling(&relative("P/Dir_net"), &relative("P/Dir_Net"))
+        .await
+        .expect("the merge");
+    assert_eq!(spellings("moved.txt").await, ["moved.txt"]);
+    assert_eq!(operation.directory_reads(), 2);
+}
+
+/// A merge into a directory above a directory where the stage settled the spelling of a directory
+/// name, untracked or tracked, which brings in a spelling the settling merged away, has the record
+/// answer both spellings, as a read of the directory does, and an untracked settling of the name
+/// under `Error` then fails and leaves both on disk.
+#[tokio::test]
+async fn a_merge_into_a_directory_above_a_settled_name_brings_its_spellings_back() {
+    if !spellings_coexist() {
+        return;
+    }
+    in_execution(async {
+        for tracked in [false, true] {
+            let temp = lore_base::test_util::TempDir::new("settled-below-a-merge-");
+            write_files(
+                temp.path(),
+                &[
+                    "P/Dir_Net/sub/D/a.txt",
+                    "P/Dir_Net/sub/d/b.txt",
+                    "P/Dir_net/sub/D/c.txt",
+                ],
+            );
+            let operation = os_operation(temp.path());
+            let record = lore_revision::util::fs::ResolvedPrefixes::default();
+            let sub = relative("P/Dir_Net/sub");
+            if tracked {
+                assert_eq!(
+                    stage::recorded_directory_spelling(
+                        &operation,
+                        &record,
+                        "P/Dir_Net/sub/d",
+                        &sub,
+                        "d",
+                        "d",
+                        stage::StageCaseChange::Keep,
+                    )
+                    .await
+                    .expect("the settling"),
+                    lore_revision::util::fs::DirectorySpelling::Settled(
+                        "P/Dir_Net/sub/d".to_owned()
+                    )
+                );
+            } else {
+                assert_eq!(
+                    stage::untracked_spelling(
+                        &operation,
+                        &record,
+                        &sub,
+                        "d",
+                        stage::StageCaseChange::Keep,
+                    )
+                    .await
+                    .expect("the settling")
+                    .as_deref(),
+                    Some("d")
+                );
+            }
+            operation
+                .rename_to_spelling(&relative("P/Dir_net"), &relative("P/Dir_Net"))
+                .await
+                .expect("the merge");
+            let mut recorded = stage::component_spellings(&operation, Some(&record), &sub, "d")
+                .await
+                .expect("the spellings recorded");
+            let mut read = stage::component_spellings(&operation, None, &sub, "d")
+                .await
+                .expect("the spellings read");
+            recorded.sort();
+            read.sort();
+            assert_eq!(read, ["D", "d"], "tracked: {tracked}");
+            assert_eq!(recorded, read, "tracked: {tracked}");
+            let refused = stage::untracked_spelling(
+                &operation,
+                &record,
+                &sub,
+                "d",
+                stage::StageCaseChange::Error,
+            )
+            .await
+            .expect_err("the settling under Error");
+            assert!(refused.is_internal(), "tracked: {tracked}: {refused}");
+            for spelled in ["D", "d"] {
+                assert!(
+                    temp.path().join("P/Dir_Net/sub").join(spelled).is_dir(),
+                    "tracked: {tracked}: the refusal leaves {spelled}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+/// A settling recorded after a merge into a directory above its directory was noted, of spellings
+/// read before the merge, leaves the listing read after the merge as read, which holds the
+/// spelling the merge brought back.
+#[tokio::test]
+async fn a_settling_of_spellings_read_before_a_merge_above_them_leaves_the_listing_as_read() {
+    if !spellings_coexist() {
+        return;
+    }
+    let temp = lore_base::test_util::TempDir::new("settling-across-a-merge-");
+    write_files(
+        temp.path(),
+        &[
+            "P/Dir_Net/sub/D/a.txt",
+            "P/Dir_Net/sub/d/b.txt",
+            "P/Dir_net/c.txt",
+        ],
+    );
+    let operation = os_operation(temp.path());
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    let sub = relative("P/Dir_Net/sub");
+    let spellings = async || {
+        let mut recorded = stage::component_spellings(&operation, Some(&record), &sub, "d")
+            .await
+            .expect("the spellings recorded");
+        recorded.sort();
+        recorded
+    };
+    assert_eq!(spellings().await, ["D", "d"]);
+    let notes_before = operation.respellings();
+    operation
+        .rename_to_spelling(&relative("P/Dir_net"), &relative("P/Dir_Net"))
+        .await
+        .expect("the merge");
+    assert_eq!(spellings().await, ["D", "d"]);
+    record.record_settled(
+        &operation,
+        "P/Dir_Net/sub",
+        lore_storage::hash::hash_string("d"),
+        "d",
+        Some(notes_before),
+    );
+    assert_eq!(spellings().await, ["D", "d"]);
+}
+
+/// A settling that is not applied, its spellings read before a merge into a directory above them
+/// was noted, has the listing of its directory read again, which its renames, noted as moves alone,
+/// changed: the listing answers the one spelling the renames left.
+#[tokio::test]
+async fn a_settling_not_applied_has_the_listing_its_renames_changed_read_again() {
+    if !spellings_coexist() {
+        return;
+    }
+    let temp = lore_base::test_util::TempDir::new("settling-not-applied-");
+    write_files(
+        temp.path(),
+        &[
+            "P/Dir_Net/sub/D/a.txt",
+            "P/Dir_Net/sub/d/b.txt",
+            "P/Dir_net/c.txt",
+        ],
+    );
+    let operation = os_operation(temp.path());
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    let sub = relative("P/Dir_Net/sub");
+    let spellings = async || {
+        let mut recorded = stage::component_spellings(&operation, Some(&record), &sub, "d")
+            .await
+            .expect("the spellings recorded");
+        recorded.sort();
+        recorded
+    };
+    assert_eq!(spellings().await, ["D", "d"]);
+    let notes_before = operation.respellings();
+    operation
+        .rename_to_spelling(&relative("P/Dir_net"), &relative("P/Dir_Net"))
+        .await
+        .expect("the merge");
+    assert_eq!(spellings().await, ["D", "d"]);
+    operation
+        .rename_to_settled_spelling(&relative("P/Dir_Net/sub/D"), &relative("P/Dir_Net/sub/d"))
+        .await
+        .expect("the settling's merge");
+    record.record_settled(
+        &operation,
+        "P/Dir_Net/sub",
+        lore_storage::hash::hash_string("d"),
+        "d",
+        Some(notes_before),
+    );
+    assert_eq!(spellings().await, ["d"]);
+}
+
+/// A settling that is not applied, its spellings read before a merge into a directory above them
+/// was noted, has a listing of its directory whose read began before the settling's renames ended,
+/// recorded after the settling, read again: the listing answers the one spelling the renames left.
+#[tokio::test]
+async fn a_settling_not_applied_has_a_listing_read_during_its_renames_read_again() {
+    if !spellings_coexist() {
+        return;
+    }
+    let temp = lore_base::test_util::TempDir::new("settling-not-applied-read-during-");
+    write_files(
+        temp.path(),
+        &[
+            "P/Dir_Net/sub/D/a.txt",
+            "P/Dir_Net/sub/d/b.txt",
+            "P/Dir_net/c.txt",
+        ],
+    );
+    let operation = os_operation(temp.path());
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    let sub = relative("P/Dir_Net/sub");
+    let fold = lore_storage::hash::hash_string("d");
+    let spellings = async || {
+        let mut recorded = stage::component_spellings(&operation, Some(&record), &sub, "d")
+            .await
+            .expect("the spellings recorded");
+        recorded.sort();
+        recorded
+    };
+    assert_eq!(spellings().await, ["D", "d"]);
+    let notes_before = operation.respellings();
+    operation
+        .rename_to_spelling(&relative("P/Dir_net"), &relative("P/Dir_Net"))
+        .await
+        .expect("the merge");
+    let read_at = operation.respellings();
+    operation
+        .rename_to_settled_spelling(&relative("P/Dir_Net/sub/D"), &relative("P/Dir_Net/sub/d"))
+        .await
+        .expect("the settling's merge");
+    let later = lore_revision::util::fs::ResolvedPrefixes::default();
+    later.record_settled(&operation, "P/Dir_Net/sub", fold, "d", Some(notes_before));
+    later.record_listing(
+        &operation,
+        "P/Dir_Net/sub",
+        read_at,
+        vec![(fold, "D".to_owned(), true), (fold, "d".to_owned(), true)],
+    );
+    let reads = operation.directory_reads();
+    assert_eq!(
+        stage::component_spellings(&operation, Some(&later), &sub, "d")
+            .await
+            .expect("the spellings recorded"),
+        ["d"]
+    );
+    assert_eq!(operation.directory_reads(), reads + 1);
+}
+
+/// A dry run settles the spelling of a directory name once for every lookup of it, its merge
+/// moving nothing, until a merge into a directory above may bring a spelling back, after which it
+/// settles it once again.
+#[tokio::test]
+async fn a_dry_run_settles_a_directory_name_once_until_a_merge_above_it() {
+    if !spellings_coexist() {
+        return;
+    }
+    let temp = lore_base::test_util::TempDir::new("dry-run-settles-once-");
+    write_files(
+        temp.path(),
+        &[
+            "P/Dir_Net/sub/D/a.txt",
+            "P/Dir_Net/sub/d/b.txt",
+            "P/Dir_net/sub/D/c.txt",
+        ],
+    );
+    let dry_run = test_execution_with(LoreGlobalArgs {
+        dry_run: 1,
+        ..Default::default()
+    });
+    in_place(LORE_CONTEXT.scope(dry_run, async {
+        let operation = os_operation(temp.path());
+        let record = lore_revision::util::fs::ResolvedPrefixes::default();
+        let sub = relative("P/Dir_Net/sub");
+        let settle = async || {
+            let settled = stage::untracked_spelling(
+                &operation,
+                &record,
+                &sub,
+                "d",
+                stage::StageCaseChange::Keep,
+            )
+            .await
+            .expect("the settling");
+            assert_eq!(settled.as_deref(), Some("d"));
+            operation.respellings()
+        };
+        let settled_at = settle().await;
+        assert!(settled_at > 0, "the first lookup settles the name");
+        for _ in 0..3 {
+            assert_eq!(settle().await, settled_at);
+        }
+        operation
+            .rename_to_spelling(&relative("P/Dir_net"), &relative("P/Dir_Net"))
+            .await
+            .expect("the dry run of the merge");
+        let merged_at = operation.respellings();
+        let settled_again_at = settle().await;
+        assert!(
+            settled_again_at > merged_at,
+            "the first lookup after the merge settles the name again"
+        );
+        for _ in 0..3 {
+            assert_eq!(settle().await, settled_again_at);
+        }
+        assert!(
+            temp.path().join("P/Dir_Net/sub/D/a.txt").exists(),
+            "a dry run moves nothing"
+        );
+    }))
+    .await;
+}
+
+/// A stage's settling of a directory name settles the listing the record keeps of its directory in
+/// place, which is not read again: the listing recorded when the settling is recorded, and one
+/// recorded after it of a read that began before it ended, which may hold the spellings its renames
+/// moved away. A listing of a read that began after it is recorded as read.
+#[tokio::test]
+async fn a_settling_settles_the_listing_of_its_directory_in_place() {
+    let temp = lore_base::test_util::TempDir::new("settling-in-place-");
+    write_files(temp.path(), &["P/d/a.txt", "P/f.txt"]);
+    let operation = os_operation(temp.path());
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    let parent = relative("P");
+    let fold = lore_storage::hash::hash_string("d");
+    assert_eq!(
+        stage::component_spellings(&operation, Some(&record), &parent, "d")
+            .await
+            .expect("the spellings"),
+        ["d"]
+    );
+    let notes_before = operation.respellings();
+    operation
+        .rename_to_settled_spelling(&relative("P/d"), &relative("P/D"))
+        .await
+        .expect("the rename");
+    record.record_settled(&operation, "P", fold, "D", Some(notes_before));
+    assert_eq!(
+        stage::component_spellings(&operation, Some(&record), &parent, "d")
+            .await
+            .expect("the spellings"),
+        ["D"]
+    );
+    assert_eq!(operation.directory_reads(), 1);
+
+    let groups = |listing_read_at: u64| {
+        let later = lore_revision::util::fs::ResolvedPrefixes::default();
+        later.record_settled(&operation, "P", fold, "D", Some(notes_before));
+        later.record_listing(
+            &operation,
+            "P",
+            listing_read_at,
+            vec![(fold, "d".to_owned(), true)],
+        );
+        later
+            .recorded_group(&operation, "P", fold, <[(String, bool)]>::to_vec)
+            .expect("the listing")
+    };
+    assert_eq!(groups(notes_before), [("D".to_owned(), true)]);
+    assert_eq!(groups(operation.respellings()), [("d".to_owned(), true)]);
+}
+
+/// Over the OS file system, settling under `Keep` each of many tracked directories of one parent
+/// held under another spelling alone reads the parent once, whatever the number of directories,
+/// both where the settlings rename the directories and in a dry run, whose settlings move nothing
+/// and have later reads answer from where the content stays.
+/// On a file system that folds case, where a rename may keep the stored spelling, the record
+/// answers the settled one, which names the same entry.
+#[tokio::test]
+async fn settling_many_sibling_directories_over_the_os_file_system_reads_their_parent_once() {
+    let count = 50;
+    for dry_run in [false, true] {
+        let temp = lore_base::test_util::TempDir::new("settling-many-siblings-");
+        let layout: Vec<String> = (0..count)
+            .map(|index| format!("P/d{index:03}/t.txt"))
+            .collect();
+        write_files(
+            temp.path(),
+            &layout.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let execution = if dry_run {
+            dry_run_execution()
+        } else {
+            setup_test_execution()
+        };
+        in_place(LORE_CONTEXT.scope(execution, async {
+            let operation = os_operation(temp.path());
+            let record = lore_revision::util::fs::ResolvedPrefixes::default();
+            let parent = relative("P");
+            for index in 0..count {
+                let (tracked, given) = (format!("D{index:03}"), format!("d{index:03}"));
+                assert_eq!(
+                    stage::recorded_directory_spelling(
+                        &operation,
+                        &record,
+                        &format!("P/{tracked}"),
+                        &parent,
+                        &tracked,
+                        &given,
+                        stage::StageCaseChange::Keep,
+                    )
+                    .await
+                    .expect("the settling"),
+                    lore_revision::util::fs::DirectorySpelling::Settled(format!("P/{tracked}")),
+                    "dry run: {dry_run}"
+                );
+            }
+            assert_eq!(operation.directory_reads(), 1, "dry run: {dry_run}");
+            if spellings_coexist() {
+                assert_eq!(
+                    temp.path().join("P/d000").is_dir(),
+                    dry_run,
+                    "a dry run moves nothing"
+                );
+            }
+        }))
+        .await;
+    }
+}
+
+/// A stage's settling of a directory name whose rename fails has the listing the record keeps of
+/// its directory read again, as the rename may have moved part of what it renames.
+#[tokio::test]
+async fn a_settling_whose_rename_fails_has_the_listing_of_its_directory_read_again() {
+    if !spellings_coexist() {
+        return;
+    }
+    in_execution(async {
+        let temp = lore_base::test_util::TempDir::new("settling-refused-");
+        write_files(temp.path(), &["P/D/a.txt", "P/d/b.txt"]);
+        let refusing = test_operation(temp.path(), false, None);
+        let record = lore_revision::util::fs::ResolvedPrefixes::default();
+        let parent = relative("P");
+        let refused = stage::untracked_spelling(
+            &refusing,
+            &record,
+            &parent,
+            "d",
+            stage::StageCaseChange::Keep,
+        )
+        .await
+        .expect_err("the refused settling");
+        assert!(refused.is_internal(), "{refused}");
+        assert_eq!(refusing.directory_reads(), 1);
+        assert!(
+            record
+                .recorded_group(
+                    &refusing,
+                    "P",
+                    lore_storage::hash::hash_string("d"),
+                    <[(String, bool)]>::len
+                )
+                .is_none()
+        );
+    })
+    .await;
+}
+
+/// A rename to another spelling of an entry of a directory has the listing a stage keeps of the
+/// directory read again: one of an entry made after the read, which the listing lacks, and one that
+/// failed, which may have moved part of what it renames.
+#[tokio::test]
+async fn a_listing_is_read_again_after_a_respelling_of_an_entry_new_or_failed() {
+    let temp = lore_base::test_util::TempDir::new("listing-not-following-a-rename-");
+    write_files(temp.path(), &["Dir_Net/kept.txt", "Dir_Net/f.txt"]);
+    let operation = os_operation(temp.path());
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    assert_eq!(
+        spellings_in_dir_net(&operation, &record, "kept.txt").await,
+        ["kept.txt"]
+    );
+    write_files(temp.path(), &["Dir_Net/g.txt"]);
+    operation
+        .rename_to_spelling(&relative("Dir_Net/g.txt"), &relative("Dir_Net/G.txt"))
+        .await
+        .expect("the rename");
+    let recorded = spellings_in_dir_net(&operation, &record, "g.txt").await;
+    assert_eq!(operation.directory_reads(), 2);
+    let read = stage::component_spellings(&operation, None, &relative("Dir_Net"), "g.txt")
+        .await
+        .expect("the spellings read");
+    assert_eq!(recorded, read);
+
+    let refusing = test_operation(temp.path(), false, None);
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    assert_eq!(
+        spellings_in_dir_net(&refusing, &record, "f.txt").await,
+        ["f.txt"]
+    );
+    let refused = refusing
+        .rename_to_spelling(&relative("Dir_Net/f.txt"), &relative("Dir_Net/F.txt"))
+        .await
+        .expect_err("the refused rename");
+    assert!(refused.is_internal(), "{refused}");
+    assert_eq!(
+        spellings_in_dir_net(&refusing, &record, "f.txt").await,
+        ["f.txt"]
+    );
+    assert_eq!(refusing.directory_reads(), 2);
+}
+
+/// The spellings a stage takes for the names in a directory come from one listing of it, read
+/// again after each rename to another spelling the stage makes that may change it: the merge of
+/// another spelling of the directory into it, which brings names the listing lacked, and the
+/// respelling of a name in it. A rename in another directory leaves the listing as it was.
+#[tokio::test]
+async fn recorded_spellings_are_read_again_after_a_respelling_in_the_directory() {
+    if !spellings_coexist() {
+        return;
+    }
+    let temp = lore_base::test_util::TempDir::new("recorded-spellings-");
+    write_files(
+        temp.path(),
+        &[
+            "Dir_Net/kept.txt",
+            "Dir_Net/f.txt",
+            "Dir_net/moved.txt",
+            "Other/a.txt",
+        ],
+    );
+    let operation = os_operation(temp.path());
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+
+    assert_eq!(
+        spellings_in_dir_net(&operation, &record, "kept.txt").await,
+        ["kept.txt"]
+    );
+    assert_eq!(operation.directory_reads(), 1);
+    operation
+        .rename_to_spelling(&relative("Other/a.txt"), &relative("Other/A.txt"))
+        .await
+        .unwrap();
+    assert_eq!(
+        spellings_in_dir_net(&operation, &record, "kept.txt").await,
+        ["kept.txt"]
+    );
+    assert_eq!(operation.directory_reads(), 1);
+
+    operation
+        .rename_to_spelling(&relative("Dir_net"), &relative("Dir_Net"))
+        .await
+        .unwrap();
+    assert_eq!(
+        spellings_in_dir_net(&operation, &record, "moved.txt").await,
+        ["moved.txt"]
+    );
+    assert_eq!(operation.directory_reads(), 2);
+
+    operation
+        .rename_to_spelling(&relative("Dir_Net/f.txt"), &relative("Dir_Net/F.txt"))
+        .await
+        .unwrap();
+    assert_eq!(
+        spellings_in_dir_net(&operation, &record, "f.txt").await,
+        ["F.txt"]
+    );
+    assert_eq!(
+        spellings_in_dir_net(&operation, &record, "absent.txt").await,
+        Vec::<String>::new()
+    );
+    assert_eq!(operation.directory_reads(), 3);
+}
+
+/// The spellings of `name` in `Dir_Net` that the stage's record answers and that a read of the
+/// directory answers, each sorted.
+async fn recorded_and_read_spellings_in_dir_net(
+    operation: &lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl,
+    record: &lore_revision::util::fs::ResolvedPrefixes,
+    name: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut recorded = spellings_in_dir_net(operation, record, name).await;
+    let mut read = stage::component_spellings(operation, None, &relative("Dir_Net"), name)
+        .await
+        .expect("the spellings read");
+    recorded.sort();
+    read.sort();
+    (recorded, read)
+}
+
+/// A dry run's rename to another spelling over the OS file system moves nothing, and has the
+/// listing a stage keeps of the directory read again, so that it answers as a read of it does for
+/// each name the dry run respelled. Where the new spelling holds nothing, the read lists it beside
+/// the old; where it holds a file of the same content, or names the same entry, as on a file
+/// system that folds case, the read lists what it listed before.
+#[tokio::test]
+async fn a_listing_answers_as_a_read_after_a_dry_run_respelling() {
+    let temp = lore_base::test_util::TempDir::new("listing-after-a-dry-run-rename-");
+    write_files(
+        temp.path(),
+        &["Dir_Net/kept.txt", "Dir_Net/f.txt", "Dir_Net/g.txt"],
+    );
+    let coexist = spellings_coexist();
+    if coexist {
+        for alike in ["Dir_Net/h.txt", "Dir_Net/H.txt"] {
+            std::fs::write(temp.path().join(alike), b"alike").expect("write a file");
+        }
+    }
+    let dry_run = test_execution_with(LoreGlobalArgs {
+        dry_run: 1,
+        ..Default::default()
+    });
+    let operation = LORE_CONTEXT
+        .scope(dry_run, async { os_operation(temp.path()) })
+        .await;
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    assert_eq!(
+        spellings_in_dir_net(&operation, &record, "kept.txt").await,
+        ["kept.txt"]
+    );
+    let mut respelled = vec![("f.txt", "F.txt"), ("g.txt", "G.txt")];
+    if coexist {
+        respelled.push(("h.txt", "H.txt"));
+    }
+    for (from, to) in respelled.iter().copied() {
+        operation
+            .rename_to_spelling(
+                &relative(&format!("Dir_Net/{from}")),
+                &relative(&format!("Dir_Net/{to}")),
+            )
+            .await
+            .expect("the dry run of the rename");
+        let mut recorded = spellings_in_dir_net(&operation, &record, from).await;
+        recorded.sort();
+        let expected: &[&str] = if coexist { &[to, from] } else { &[from] };
+        assert_eq!(recorded, expected, "{from}");
+    }
+    assert_eq!(operation.directory_reads(), 1 + respelled.len());
+    for (from, _) in respelled {
+        let (recorded, read) =
+            recorded_and_read_spellings_in_dir_net(&operation, &record, from).await;
+        assert_eq!(recorded, read, "{from}");
+    }
+}
+
+/// A rename to another spelling over the OS file system has the listing a stage keeps of the
+/// directory read again, so that it answers as a read of it does: where the two spellings name one
+/// entry, as on a file system that folds case, where they are two files of the same content, the
+/// old one removed, and where they are two names of one file on a case-sensitive file system,
+/// which the rename leaves as they are.
+#[tokio::test]
+async fn a_listing_answers_as_a_read_after_a_respelling_between_names_of_one_file() {
+    let temp = lore_base::test_util::TempDir::new("listing-after-a-respelling-of-one-file-");
+    write_files(temp.path(), &["Dir_Net/kept.txt", "Dir_Net/f.txt"]);
+    let coexist = spellings_coexist();
+    let mut respelled = vec![("f.txt", "F.txt")];
+    if coexist {
+        let dir = temp.path().join("Dir_Net");
+        std::fs::hard_link(dir.join("f.txt"), dir.join("F.txt")).expect("link a second name");
+        for alike in ["h.txt", "H.txt"] {
+            std::fs::write(dir.join(alike), b"alike").expect("write a file");
+        }
+        respelled.push(("h.txt", "H.txt"));
+    }
+    let operation = os_operation(temp.path());
+    let record = lore_revision::util::fs::ResolvedPrefixes::default();
+    assert_eq!(
+        spellings_in_dir_net(&operation, &record, "kept.txt").await,
+        ["kept.txt"]
+    );
+    for (from, to) in respelled.iter().copied() {
+        operation
+            .rename_to_spelling(
+                &relative(&format!("Dir_Net/{from}")),
+                &relative(&format!("Dir_Net/{to}")),
+            )
+            .await
+            .expect("the rename");
+        spellings_in_dir_net(&operation, &record, from).await;
+    }
+    assert_eq!(operation.directory_reads(), 1 + respelled.len());
+    for (from, _) in respelled {
+        let (recorded, read) =
+            recorded_and_read_spellings_in_dir_net(&operation, &record, from).await;
+        assert_eq!(recorded, read, "{from}");
+    }
+}
+
+/// Under `Keep`, a tracked file given both by the tree's spelling and, below another spelling of
+/// its directory, by the spelling the working tree holds it in, is staged once, as modified, at
+/// the tree's spelling, whichever of the two walks respells it first: the walk that resolves it
+/// after the other respelled it finds the respelling, not the spelling the stage read first.
+#[tokio::test]
+#[allow(clippy::large_futures)]
+async fn stage_keep_case_of_a_file_given_in_two_spellings_below_another_spelling() {
+    if !spellings_coexist() {
+        return;
+    }
+    in_execution(async {
+        let stage = stage_layout(
+            &[("Dir_Net/A.txt", "a"), ("Dir_Net/f.txt", "f")],
+            &[("Dir_Net/A.txt", "a"), ("Dir_net/F.txt", "f changed")],
+            &["Dir_Net/A.txt", "Dir_net/F.txt", "Dir_Net/f.txt"],
+            stage::StageCaseChange::Keep,
+            false,
+            plain(),
+        )
+        .await;
+        assert!(stage.staged, "{stage:?}");
+        assert_eq!(
+            stage.tree,
+            layout_of(&[("Dir_Net/A.txt", "-"), ("Dir_Net/f.txt", "M")])
+        );
+        assert_eq!(
+            files_on_disk(&stage),
+            expected_on_disk(&[("Dir_Net/A.txt", "a"), ("Dir_Net/f.txt", "f changed")])
+        );
+    })
+    .await;
+}
+
 /// Under `Keep`, a directory given by another spelling than the tree's, where the working
 /// tree holds both, alone or together with a file below the tree's spelling that it covers,
 /// is merged into the tree's spelling and walked there.
@@ -6178,9 +7458,9 @@ async fn stage_keep_case_of_many_tracked_files_below_another_spelling() {
 /// A filesystem provider whose operations read and write in the working tree at `root`, carry
 /// out renames there, and read each directory a stage looks in for another spelling; each
 /// answer of file information, a content source, the spellings of a name, the listing of a
-/// directory, the create of a directory, the write of a node or the removal of a single entry
-/// awaits `path_hook` before it is handed back, where given, but for the spellings it was told to
-/// fail.
+/// directory, the create of a directory, the write of a node, the removal of a single entry or
+/// the rename of an entry awaits `path_hook` before it is handed back, where given, but for the
+/// spellings it was told to fail.
 struct ReadingThrough {
     root: std::path::PathBuf,
     path_hook: Option<lore_revision::fs::filesystem_provider::test_util::PathHook>,

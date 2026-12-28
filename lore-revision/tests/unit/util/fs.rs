@@ -506,16 +506,445 @@ async fn a_resolved_prefix_answers_exactly_as_the_walk_would() {
     }
 }
 
-/// A record whose root holds `Dir_Net` and `Dir_net` as the stage listed it, and the fold the
-/// two share.
-fn record_of_two_spellings() -> (ResolvedPrefixes, u64) {
+/// An operation over an empty directory that makes no rename to another spelling, and the
+/// directory: the record's lookups follow the renames of the operation they are given.
+fn idle_operation() -> (lore_base::test_util::TempDir, InstanceWriteOperationImpl) {
+    let root = lore_base::test_util::TempDir::new("idle-operation-");
+    let operation = InstanceWriteOperationImpl::new(
+        lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation::Os(
+            lore_revision::fs::os::OsFilesystem::new(root.path()).begin_operation(),
+        ),
+        false,
+    );
+    (root, operation)
+}
+
+/// The spellings of the directory name folding to `fold` that `record` lists in `parent`.
+fn directories_in(
+    record: &ResolvedPrefixes,
+    operation: &InstanceWriteOperationImpl,
+    parent: &str,
+    fold: u64,
+) -> Option<Vec<String>> {
+    record.recorded_group(operation, parent, fold, |group| {
+        group
+            .iter()
+            .filter(|(_, is_dir)| *is_dir)
+            .map(|(name, _)| name.clone())
+            .collect()
+    })
+}
+
+/// The spellings of the name folding to `fold`, files and directories alike, that `record` lists
+/// in `parent`, sorted.
+fn names_in(
+    record: &ResolvedPrefixes,
+    operation: &InstanceWriteOperationImpl,
+    parent: &str,
+    fold: u64,
+) -> Option<Vec<String>> {
+    record.recorded_group(operation, parent, fold, |group| {
+        let mut names: Vec<String> = group.iter().map(|(name, _)| name.clone()).collect();
+        names.sort();
+        names
+    })
+}
+
+/// A record whose root holds `Dir_Net` and `Dir_net` as the stage over `operation` listed it, and
+/// the fold the two share.
+fn record_of_two_spellings(operation: &InstanceWriteOperationImpl) -> (ResolvedPrefixes, u64) {
     let fold = lore_storage::hash::hash_string("Dir_Net");
     let record = ResolvedPrefixes::default();
     record.record_listing(
+        operation,
         "",
-        vec![(fold, "Dir_Net".to_owned()), (fold, "Dir_net".to_owned())],
+        0,
+        vec![
+            (fold, "Dir_Net".to_owned(), true),
+            (fold, "Dir_net".to_owned(), true),
+        ],
     );
     (record, fold)
+}
+
+/// The walks that read one directory into the record take turns until its listing is recorded, a
+/// read that failed included: a walk that comes while the read of a walk that waited for a failed
+/// one runs waits too. Once a listing is recorded, none waits.
+#[tokio::test]
+async fn reads_of_a_directory_take_turns_until_its_listing_is_recorded() {
+    let record = Arc::new(ResolvedPrefixes::default());
+    let failed = record.reading_listing("D").await.expect("the first read");
+    let (acquired, on_acquired) = tokio::sync::oneshot::channel();
+    let (release, on_release) = tokio::sync::oneshot::channel::<()>();
+    let waiting = tokio::spawn({
+        let record = record.clone();
+        async move {
+            let read = record.reading_listing("D").await.expect("the waiting read");
+            acquired.send(()).expect("report the read");
+            on_release.await.expect("the release");
+            drop(read);
+        }
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        on_acquired.is_empty(),
+        "a walk waits while another reads the directory"
+    );
+    drop(failed);
+    on_acquired.await.expect("the waiting walk reads");
+    assert!(
+        futures::FutureExt::now_or_never(record.reading_listing("D")).is_none(),
+        "a walk that comes meanwhile waits"
+    );
+    release.send(()).expect("release the read");
+    waiting.await.expect("joins");
+
+    record.record_listing(&idle_operation().1, "D", 0, Vec::new());
+    assert!(record.reading_listing("D").await.is_none());
+}
+
+/// Settling the spelling of a directory leaves the file of the same folded name its parent holds in
+/// the record, so the stage still finds the file beside the directory it settled.
+#[test]
+fn a_directory_settling_keeps_a_file_of_its_folded_name() {
+    let fold = lore_storage::hash::hash_string("Dir_Net");
+    let (_root, operation) = idle_operation();
+    let record = ResolvedPrefixes::default();
+    record.record_listing(
+        &operation,
+        "",
+        0,
+        vec![
+            (fold, "Dir_Net".to_owned(), true),
+            (fold, "Dir_net".to_owned(), true),
+            (fold, "DIR_NET".to_owned(), false),
+        ],
+    );
+    record.record_settled_directory(&operation, "Dir_Net", "Dir_Net", Some(0));
+    assert_eq!(
+        directories_in(&record, &operation, "", fold),
+        Some(vec!["Dir_Net".to_owned()])
+    );
+    assert_eq!(
+        names_in(&record, &operation, "", fold),
+        Some(vec!["DIR_NET".to_owned(), "Dir_Net".to_owned()])
+    );
+}
+
+/// A listing of a directory recorded after the stage settled the spelling of a directory name in
+/// it, as a read again after a dry run's merge records it, answers the settled spelling alone where
+/// it lists it, keeping the file of that name, and as read where it doesn't.
+#[test]
+fn a_listing_recorded_after_a_settling_keeps_the_settling() {
+    let fold = lore_storage::hash::hash_string("Dir_Net");
+    let (_root, operation) = idle_operation();
+    let record = ResolvedPrefixes::default();
+    record.record_settled(&operation, "", fold, "Dir_net", Some(0));
+    record.record_listing(
+        &operation,
+        "",
+        0,
+        vec![
+            (fold, "Dir_Net".to_owned(), true),
+            (fold, "Dir_net".to_owned(), true),
+            (fold, "DIR_NET".to_owned(), false),
+        ],
+    );
+    assert_eq!(
+        names_in(&record, &operation, "", fold),
+        Some(vec!["DIR_NET".to_owned(), "Dir_net".to_owned()])
+    );
+
+    let record = ResolvedPrefixes::default();
+    record.record_settled(&operation, "", fold, "Dir_net", Some(0));
+    record.record_listing(&operation, "", 0, vec![(fold, "Dir_Net".to_owned(), true)]);
+    assert_eq!(
+        directories_in(&record, &operation, "", fold),
+        Some(vec!["Dir_Net".to_owned()])
+    );
+}
+
+/// The directories of the name folding to `fold` that `record` lists in `parent`, sorted.
+fn sorted_directories_in(
+    record: &ResolvedPrefixes,
+    operation: &InstanceWriteOperationImpl,
+    parent: &str,
+    fold: u64,
+) -> Option<Vec<String>> {
+    let mut directories = directories_in(record, operation, parent, fold)?;
+    directories.sort();
+    Some(directories)
+}
+
+/// A descent's rename of one spelling of a directory into another, beside a third spelling,
+/// leaves the renamed spelling out of the listing recorded of the parent and keeps the third, with
+/// no note of a change of the parent, so the listing answers on with no read; the name is not
+/// recorded settled.
+#[test]
+fn a_descent_rename_beside_a_third_spelling_leaves_only_the_renamed_spelling_out() {
+    let fold = lore_storage::hash::hash_string("DIR");
+    let (_root, operation) = idle_operation();
+    let record = ResolvedPrefixes::default();
+    record.record_listing(
+        &operation,
+        "P",
+        0,
+        vec![
+            (fold, "DIR".to_owned(), true),
+            (fold, "dir".to_owned(), true),
+            (fold, "Dir".to_owned(), true),
+        ],
+    );
+    record.record_unified_directory(&operation, "P/dir", "P/DIR", Some(0));
+    assert_eq!(
+        operation.respellings(),
+        0,
+        "no change of the parent is noted"
+    );
+    assert_eq!(
+        sorted_directories_in(&record, &operation, "P", fold),
+        Some(vec!["DIR".to_owned(), "Dir".to_owned()])
+    );
+    assert_eq!(record.directory_spelling("P/DIR"), None);
+}
+
+/// A descent's rename between two spellings that name the one entry the listing holds under a
+/// third, its stored spelling, as on a file system that folds case, settles the name: the listing
+/// answers one directory.
+#[test]
+fn a_descent_rename_between_spellings_of_the_stored_entry_settles_the_name() {
+    let fold = lore_storage::hash::hash_string("DIR");
+    let (_root, operation) = idle_operation();
+    let record = ResolvedPrefixes::default();
+    record.record_listing(&operation, "P", 0, vec![(fold, "Dir".to_owned(), true)]);
+    record.record_unified_directory(&operation, "P/dir", "P/DIR", Some(0));
+    assert_eq!(
+        sorted_directories_in(&record, &operation, "P", fold),
+        Some(vec!["DIR".to_owned()])
+    );
+    assert_eq!(
+        record.directory_spelling("P/DIR"),
+        Some(DirectorySpelling::Settled("P/DIR".to_owned()))
+    );
+}
+
+/// A listing of the parent recorded after a descent's rename that found no listing, whose read
+/// began before the rename was recorded, has the renamed spelling leave it, and the spelling it was
+/// renamed to join it where the read began before that spelling was made, and keeps the others.
+#[test]
+fn a_listing_read_during_a_descent_rename_has_the_renamed_spelling_leave_it() {
+    let fold = lore_storage::hash::hash_string("DIR");
+    let (_root, operation) = idle_operation();
+    operation.note_listing_changed("elsewhere");
+    let record = ResolvedPrefixes::default();
+    record.record_unified_directory(&operation, "P/dir", "P/DIR", Some(1));
+    record.record_listing(
+        &operation,
+        "P",
+        0,
+        vec![
+            (fold, "dir".to_owned(), true),
+            (fold, "Dir".to_owned(), true),
+        ],
+    );
+    assert_eq!(
+        sorted_directories_in(&record, &operation, "P", fold),
+        Some(vec!["DIR".to_owned(), "Dir".to_owned()])
+    );
+}
+
+/// Two descents' renames of two spellings of a directory into a third, made with no listing of the
+/// parent recorded, have a listing whose read began before them read again rather than answer a
+/// spelling either of them renamed away.
+#[test]
+fn a_second_descent_rename_of_a_name_has_a_listing_read_before_it_read_again() {
+    let fold = lore_storage::hash::hash_string("DIR");
+    let (_root, operation) = idle_operation();
+    operation.note_listing_changed("elsewhere");
+    let record = ResolvedPrefixes::default();
+    record.record_unified_directory(&operation, "P/dir", "P/DIR", Some(1));
+    record.record_unified_directory(&operation, "P/Dir", "P/DIR", Some(1));
+    record.record_listing(
+        &operation,
+        "P",
+        0,
+        vec![
+            (fold, "DIR".to_owned(), true),
+            (fold, "dir".to_owned(), true),
+            (fold, "Dir".to_owned(), true),
+        ],
+    );
+    assert_eq!(sorted_directories_in(&record, &operation, "P", fold), None);
+}
+
+/// A descent's rename made with no listing of the parent recorded while the operation notes no
+/// renames has a listing whose read began before it read again.
+#[test]
+fn a_descent_rename_while_no_rename_is_noted_has_a_listing_read_before_it_read_again() {
+    let fold = lore_storage::hash::hash_string("DIR");
+    let (_root, operation) = idle_operation();
+    let record = ResolvedPrefixes::default();
+    record.record_unified_directory(&operation, "P/dir", "P/DIR", None);
+    record.record_listing(
+        &operation,
+        "P",
+        0,
+        vec![
+            (fold, "DIR".to_owned(), true),
+            (fold, "dir".to_owned(), true),
+            (fold, "Dir".to_owned(), true),
+        ],
+    );
+    assert_eq!(sorted_directories_in(&record, &operation, "P", fold), None);
+}
+
+/// A listing read again after a descent's rename, in a dry run, where it still lists the spelling
+/// renamed away beside the one it was renamed to, leaves the spelling renamed away out, so the stage
+/// doesn't rename it again; a listing without the spelling renamed to answers as read.
+#[test]
+fn a_listing_read_after_a_dry_run_descent_rename_leaves_the_renamed_spelling_out() {
+    let fold = lore_storage::hash::hash_string("DIR");
+    let (_root, operation) = idle_operation();
+    let record = ResolvedPrefixes::default();
+    record.record_unified_directory(&operation, "P/dir", "P/DIR", Some(0));
+    record.record_listing(
+        &operation,
+        "P",
+        0,
+        vec![
+            (fold, "DIR".to_owned(), true),
+            (fold, "dir".to_owned(), true),
+            (fold, "Dir".to_owned(), true),
+        ],
+    );
+    assert_eq!(
+        sorted_directories_in(&record, &operation, "P", fold),
+        Some(vec!["DIR".to_owned(), "Dir".to_owned()])
+    );
+
+    let record = ResolvedPrefixes::default();
+    record.record_unified_directory(&operation, "P/dir", "P/DIR", Some(0));
+    record.record_listing(
+        &operation,
+        "P",
+        0,
+        vec![
+            (fold, "dir".to_owned(), true),
+            (fold, "Dir".to_owned(), true),
+        ],
+    );
+    assert_eq!(
+        sorted_directories_in(&record, &operation, "P", fold),
+        Some(vec!["Dir".to_owned(), "dir".to_owned()])
+    );
+}
+
+/// The directories of the name folding to `fold` that `parent` holds on disk, sorted, and the
+/// listing of `parent` to record, each entry with its fold and whether it is a directory.
+fn read_directories(parent: &Path, fold: u64) -> (Vec<String>, Vec<(u64, String, bool)>) {
+    let mut listing = Vec::new();
+    let mut directories = Vec::new();
+    for entry in std::fs::read_dir(parent).expect("read the parent") {
+        let entry = entry.expect("an entry of the parent");
+        let name = entry.file_name().into_string().expect("a name in UTF-8");
+        let is_dir = entry.file_type().expect("the entry's type").is_dir();
+        let name_fold = lore_storage::hash::hash_string(&name);
+        if is_dir && name_fold == fold {
+            directories.push(name.clone());
+        }
+        listing.push((name_fold, name, is_dir));
+    }
+    directories.sort();
+    (directories, listing)
+}
+
+/// A descent's rename recorded only after a rename above the parent that began after it, which
+/// may have brought the spelling it renamed away back, leaves a listing of the parent read after
+/// that rename as read: the record answers what a read of the parent finds, or has it read again.
+#[tokio::test]
+async fn a_descent_rename_recorded_after_a_rename_above_its_parent_answers_as_a_read() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    for name in ["DIR", "Dir", "dir"] {
+        std::fs::create_dir_all(dir.path().join("p").join(name)).expect("create a spelling");
+    }
+    let operation = os_operation(dir.path()).await;
+    operation.note_respellings();
+    let descent_began = Some(operation.respellings());
+    operation
+        .rename_to_settled_spelling(&"p".parse().expect("path"), &"P".parse().expect("path"))
+        .await
+        .expect("the rename above the parent");
+
+    let fold = lore_storage::hash::hash_string("DIR");
+    let record = ResolvedPrefixes::default();
+    let (_, listing) = read_directories(&dir.path().join("P"), fold);
+    record.record_listing(&operation, "P", operation.respellings(), listing);
+    record.record_unified_directory(&operation, "P/dir", "P/DIR", descent_began);
+
+    let (on_disk, _) = read_directories(&dir.path().join("P"), fold);
+    let answered = sorted_directories_in(&record, &operation, "P", fold);
+    assert!(
+        answered
+            .as_ref()
+            .is_none_or(|answered| *answered == on_disk),
+        "the record answers {answered:?} where the parent holds {on_disk:?}"
+    );
+}
+
+/// A descent's rename that leaves a third spelling, made while the operation noted no renames,
+/// leaves the current listing of the parent as read and has it read again, and drops the settling
+/// of the name recorded before: a listing recorded after it answers as read.
+#[test]
+fn a_descent_rename_beside_a_third_spelling_while_no_rename_is_noted_has_the_parent_read_again() {
+    let fold = lore_storage::hash::hash_string("DIR");
+    let (_root, operation) = idle_operation();
+    let read = || {
+        ["DIR", "dir", "Dir", "dIr"]
+            .map(|name| (fold, name.to_owned(), true))
+            .to_vec()
+    };
+    let record = ResolvedPrefixes::default();
+    record.record_unified_directory(&operation, "P/Dir", "P/DIR", Some(0));
+    record.record_listing(&operation, "P", 0, read());
+    assert_eq!(
+        sorted_directories_in(&record, &operation, "P", fold),
+        Some(vec!["DIR".to_owned(), "dIr".to_owned(), "dir".to_owned()])
+    );
+    record.record_unified_directory(&operation, "P/dir", "P/DIR", None);
+    assert_eq!(sorted_directories_in(&record, &operation, "P", fold), None);
+
+    record.record_listing(&operation, "P", operation.respellings(), read());
+    assert_eq!(
+        sorted_directories_in(&record, &operation, "P", fold),
+        Some(["DIR", "Dir", "dIr", "dir"].map(str::to_owned).to_vec())
+    );
+}
+
+/// A settling made while the operation noted no renames, after which a merge above the directory
+/// may have gone unnoted, ends at the next listing of the directory read after it: that listing
+/// answers as read.
+#[test]
+fn a_settling_made_while_no_rename_is_noted_ends_at_the_next_listing() {
+    let fold = lore_storage::hash::hash_string("Dir_Net");
+    let (_root, operation) = idle_operation();
+    let record = ResolvedPrefixes::default();
+    record.record_settled(&operation, "", fold, "Dir_net", None);
+    record.record_listing(
+        &operation,
+        "",
+        operation.respellings(),
+        vec![
+            (fold, "Dir_Net".to_owned(), true),
+            (fold, "Dir_net".to_owned(), true),
+        ],
+    );
+    assert_eq!(
+        names_in(&record, &operation, "", fold),
+        Some(vec!["Dir_Net".to_owned(), "Dir_net".to_owned()])
+    );
 }
 
 /// A walk that reads the listing a settling left, one spelling, and finds the directory held
@@ -524,14 +953,15 @@ fn record_of_two_spellings() -> (ResolvedPrefixes, u64) {
 /// miss.
 #[test]
 fn a_directory_read_after_its_settling_keeps_the_settling() {
-    let (record, fold) = record_of_two_spellings();
+    let (_root, operation) = idle_operation();
+    let (record, fold) = record_of_two_spellings(&operation);
     let expected_root = DirectorySpelling::Settled("Dir_Net".to_owned());
     assert_eq!(
-        record.record_settled_directory("Dir_Net", "Dir_Net"),
+        record.record_settled_directory(&operation, "Dir_Net", "Dir_Net", Some(0)),
         expected_root
     );
     assert_eq!(
-        record.listed_spellings("", fold),
+        directories_in(&record, &operation, "", fold),
         Some(vec!["Dir_Net".to_owned()])
     );
     assert_eq!(
@@ -546,18 +976,24 @@ fn a_directory_read_after_its_settling_keeps_the_settling() {
 #[test]
 fn a_nested_directory_read_after_its_settling_keeps_the_settling() {
     let fold = lore_storage::hash::hash_string("Dir_Net");
+    let (_root, operation) = idle_operation();
     let record = ResolvedPrefixes::default();
     record.record_listing(
+        &operation,
         "sub",
-        vec![(fold, "Dir_Net".to_owned()), (fold, "Dir_net".to_owned())],
+        0,
+        vec![
+            (fold, "Dir_Net".to_owned(), true),
+            (fold, "Dir_net".to_owned(), true),
+        ],
     );
     let expected_nested = DirectorySpelling::Settled("sub/Dir_net".to_owned());
     assert_eq!(
-        record.record_settled_directory("Sub/Dir_Net", "sub/Dir_net"),
+        record.record_settled_directory(&operation, "Sub/Dir_Net", "sub/Dir_net", Some(0)),
         expected_nested
     );
     assert_eq!(
-        record.listed_spellings("sub", fold),
+        directories_in(&record, &operation, "sub", fold),
         Some(vec!["Dir_net".to_owned()])
     );
     assert_eq!(
@@ -578,10 +1014,12 @@ fn a_settled_directory_is_recorded_with_the_listing_it_leaves() {
     let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<Arc<ResolvedPrefixes>>(0);
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
+    let (_root, operation) = idle_operation();
+    let operation = &operation;
     std::thread::scope(|scope| {
         scope.spawn(move || {
             while let Ok(record) = work_rx.recv() {
-                record.record_settled_directory("Dir_Net", "Dir_Net");
+                record.record_settled_directory(operation, "Dir_Net", "Dir_Net", Some(0));
                 if done_tx.send(()).is_err() {
                     break;
                 }
@@ -589,13 +1027,12 @@ fn a_settled_directory_is_recorded_with_the_listing_it_leaves() {
         });
 
         for _ in 0..20_000 {
-            let (record, fold) = record_of_two_spellings();
+            let (record, fold) = record_of_two_spellings(operation);
             let record = Arc::new(record);
             work_tx.send(record.clone()).expect("the settling thread");
             let mut finished = false;
             loop {
-                let one_spelling = record
-                    .listed_spellings("", fold)
+                let one_spelling = directories_in(&record, operation, "", fold)
                     .is_some_and(|listed| listed.len() == 1);
                 let spelling = record.directory_spelling("Dir_Net");
                 assert!(

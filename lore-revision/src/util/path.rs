@@ -18,6 +18,14 @@ pub enum PathError {
     InvalidPath,
 }
 
+/// Each directory above `path` and `path` itself, outermost first, with whether it is `path`,
+/// `path` being a path of components separated by `/`.
+pub(crate) fn covering_paths(path: &str) -> impl Iterator<Item = (&str, bool)> {
+    path.match_indices('/')
+        .map(|(end, _)| (&path[..end], false))
+        .chain(std::iter::once((path, true)))
+}
+
 /// Whether `text` opens with a drive designator, a character and a colon, which Windows reads as
 /// a drive, absolute or relative to that drive's current directory.
 pub fn starts_with_drive(text: &str) -> bool {

@@ -361,3 +361,107 @@ async fn a_directory_still_holding_a_file_the_operation_wrote_is_listed_from_the
     }))
     .await;
 }
+
+/// The spellings of `name` at the root that a stage over `operation` takes, from `record` where
+/// given and read off the root otherwise, sorted.
+async fn root_spellings(
+    operation: &lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl,
+    record: Option<&lore_revision::util::fs::ResolvedPrefixes>,
+    name: &str,
+) -> Vec<String> {
+    let mut spellings =
+        lore_revision::stage::component_spellings(operation, record, &node(""), name)
+            .await
+            .expect("the spellings");
+    spellings.sort();
+    spellings
+}
+
+/// A rename to another spelling through the mount, the first write to the mount in its directory,
+/// has the directory listed from the mount from then on rather than from what SWFS froze, which
+/// lacks the renamed file and can differ in other names. The listing a stage keeps of the directory
+/// is dropped by the rename, so the stage's spellings of each name answer as a read of the
+/// directory does.
+#[tokio::test]
+async fn a_listing_answers_as_a_read_after_a_respelling_that_moves_a_directory_to_the_mount() {
+    in_context(Box::pin(async {
+        let fixture = operation().await;
+        let operation = lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl::new(
+            lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation::Swfs(
+                Box::new(fixture.operation),
+            ),
+            false,
+        );
+        let record = lore_revision::util::fs::ResolvedPrefixes::default();
+        assert_eq!(
+            root_spellings(&operation, Some(&record), "notes.txt~mine").await,
+            ["notes.txt~mine"]
+        );
+        assert!(
+            root_spellings(&operation, Some(&record), "stray.txt")
+                .await
+                .is_empty()
+        );
+        operation
+            .rename_to_spelling(&node("stray.txt"), &node("Stray.txt"))
+            .await
+            .expect("renaming an untracked file through the mount");
+        for name in ["stray.txt", "notes.txt~mine", "tracked.txt", "made"] {
+            assert_eq!(
+                root_spellings(&operation, Some(&record), name).await,
+                root_spellings(&operation, None, name).await,
+                "{name}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A settling's rename of a directory through the mount, the first write to the mount in its
+/// parent, has the parent listed from the mount from then on rather than from what SWFS froze,
+/// which differs from it in other names: the listing a stage keeps of the parent answers each name
+/// as a read of the parent does, not as the frozen listing settled in place.
+#[tokio::test]
+async fn a_listing_answers_as_a_read_after_a_settling_that_moves_its_directory_to_the_mount() {
+    in_context(Box::pin(async {
+        let frozen = FakeFrozen::default()
+            .with_directory("\\made")
+            .with_file("\\made\\inner.txt", b"inner")
+            .with_directory("\\src")
+            .with_file("\\src\\a.txt", b"a");
+        let fixture = operation_over(Arc::new(frozen)).await;
+        std::fs::create_dir_all(fixture.on_mount("src")).expect("making a directory");
+        std::fs::write(fixture.on_mount("src/a.txt"), b"a").expect("writing");
+        let operation = lore_revision::fs::filesystem_provider::InstanceWriteOperationImpl::new(
+            lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation::Swfs(
+                Box::new(fixture.operation),
+            ),
+            false,
+        );
+        let record = lore_revision::util::fs::ResolvedPrefixes::default();
+        assert_eq!(
+            root_spellings(&operation, Some(&record), "src").await,
+            ["src"]
+        );
+        let notes_before = operation.respellings();
+        operation
+            .rename_to_settled_spelling(&node("src"), &node("Src"))
+            .await
+            .expect("renaming an untracked directory through the mount");
+        record.record_settled(
+            &operation,
+            "",
+            lore_storage::hash::hash_string("src"),
+            "Src",
+            Some(notes_before),
+        );
+        for name in ["src", "stray.txt", "made", "tracked.txt"] {
+            assert_eq!(
+                root_spellings(&operation, Some(&record), name).await,
+                root_spellings(&operation, None, name).await,
+                "{name}"
+            );
+        }
+    }))
+    .await;
+}

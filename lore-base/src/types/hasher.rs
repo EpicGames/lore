@@ -26,3 +26,8 @@ impl Hasher for PassThroughHasher {
         self.0 = u64::from_ne_bytes(leading);
     }
 }
+
+/// A map whose keys are already uniformly distributed, each hashed by its leading eight bytes
+/// ([`PassThroughHasher`]).
+pub type PassThroughHashMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<PassThroughHasher>>;

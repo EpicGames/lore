@@ -12,6 +12,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
@@ -25,6 +26,7 @@ use lore_base::error::NotSupported;
 use lore_base::error::Oversized;
 use lore_base::error::WriteRequired;
 use lore_base::types::Fragment;
+use lore_base::types::PassThroughHashMap;
 use lore_error_set::ErrorSet;
 use lore_error_set::error_set;
 use lore_error_set::prelude::*;
@@ -67,6 +69,7 @@ use crate::state::RecordedModifiedTimes;
 use crate::state::SerializedBlocks;
 use crate::state::State;
 use crate::util::path::RelativePath;
+use crate::util::path::covering_paths;
 
 #[error_set]
 pub enum FsError {
@@ -909,10 +912,100 @@ pub struct InstanceReadOperationImpl {
     /// reads, which it does where the operation answers for the tree itself, rather than reading
     /// the file system.
     lists_through_operation: AtomicBool,
+    /// How many notes of renames to another spelling, and of changes of what a directory lists, the
+    /// operation made ([`Self::respellings`]).
+    respellings: AtomicU64,
+    /// The renames to another spelling the operation noted ([`RespellingLog`]).
+    respelling_log: parking_lot::Mutex<RespellingLog>,
+    /// Whether the operation notes its renames to another spelling ([`Self::note_respellings`]).
+    notes_respellings: AtomicBool,
     /// How many directories were listed through the operation, for their entries or for the
     /// spellings of a name.
     #[cfg(feature = "test-util")]
     directory_reads: std::sync::atomic::AtomicUsize,
+}
+
+/// The renames to another spelling an operation noted
+/// ([`InstanceReadOperationImpl::respelled_since`]). Each rename is noted as it starts and again as
+/// it ends or fails, and a change of what a directory lists, which renames noted as moves alone
+/// made, is noted once ([`Self::note_changed_in`]). Each note is numbered by how many notes were
+/// made up to it. What is kept
+/// is found by the hash of a path, so that the notes concerning one directory are found without
+/// reading the others.
+#[derive(Default)]
+struct RespellingLog {
+    /// How many notes were made.
+    notes: u64,
+    /// For each path a rename was from or to, by its hash, the number of the last note of such a
+    /// rename.
+    renamed: PassThroughHashMap<u64, u64>,
+    /// For each directory an entry of which was renamed, by the hash of its path, the number of
+    /// the last note of such a rename, but for a rename noted as a move alone
+    /// ([`Self::note_move`]), or of a change of what it lists ([`Self::note_changed_in`]).
+    renamed_in: PassThroughHashMap<u64, u64>,
+}
+
+impl RespellingLog {
+    /// Notes that the rename of `from` to `to`, another spelling of its name in the same
+    /// directory, starts or ends.
+    fn note(&mut self, from: &RelativePath, to: &RelativePath) {
+        self.note_move(from, to);
+        let directory = from
+            .as_str()
+            .rsplit_once('/')
+            .map_or("", |(above, _)| above);
+        self.renamed_in.insert(
+            lore_storage::hash::hash_string_bytes(directory.as_bytes()),
+            self.notes,
+        );
+    }
+
+    /// Notes a change of what `directory` lists, made by renames noted as moves alone
+    /// ([`Self::note_move`]).
+    fn note_changed_in(&mut self, directory: &str) {
+        self.notes += 1;
+        self.renamed_in.insert(
+            lore_storage::hash::hash_string_bytes(directory.as_bytes()),
+            self.notes,
+        );
+    }
+
+    /// Notes that the rename of `from` to `to` starts or ends, as a move of the two paths alone,
+    /// which leaves what their directory lists to the caller.
+    fn note_move(&mut self, from: &RelativePath, to: &RelativePath) {
+        self.notes += 1;
+        for path in [from, to] {
+            self.renamed.insert(
+                lore_storage::hash::hash_string_bytes(path.as_str().as_bytes()),
+                self.notes,
+            );
+        }
+    }
+
+    /// Whether a note after the first `since` is of a rename of an entry of `directory`, but for a
+    /// rename noted as a move alone ([`Self::note_move`]), or from or to `directory` or a directory
+    /// above it, or of a path of the same hash as one of these.
+    fn touched_since(&self, directory: &str, since: u64) -> bool {
+        last_note_of(&self.renamed_in, directory) > since || self.last_move_note(directory) > since
+    }
+
+    /// The last note of a rename from or to `directory` or a directory above it, or of a path of
+    /// the same hash as one of these; 0 where there is none.
+    fn last_move_note(&self, directory: &str) -> u64 {
+        covering_paths(directory)
+            .map(|(path, _)| last_note_of(&self.renamed, path))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// The last note `notes`, the last note of each path by its hash, holds of `path`; 0 where there is
+/// none.
+fn last_note_of(notes: &PassThroughHashMap<u64, u64>, path: &str) -> u64 {
+    notes
+        .get(&lore_storage::hash::hash_string_bytes(path.as_bytes()))
+        .copied()
+        .unwrap_or(0)
 }
 
 /// An operation that reads and writes the working tree. It dereferences to the
@@ -937,6 +1030,9 @@ impl InstanceReadOperationImpl {
         let lists_through_operation = matches!(dispatch, StaticDispatchInstanceOperation::Swfs(_));
         Self {
             lists_through_operation: AtomicBool::new(lists_through_operation),
+            respellings: AtomicU64::new(0),
+            respelling_log: parking_lot::Mutex::default(),
+            notes_respellings: AtomicBool::new(false),
             #[cfg(feature = "test-util")]
             directory_reads: std::sync::atomic::AtomicUsize::new(0),
             dispatch,
@@ -949,6 +1045,85 @@ impl InstanceReadOperationImpl {
             modified_times: Arc::default(),
             clock_floor: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// How many notes the operation has made: of renames to another spelling
+    /// ([`InstanceWriteOperationImpl::rename_to_spelling`],
+    /// [`InstanceWriteOperationImpl::rename_to_settled_spelling`]) since it was told to note them
+    /// ([`Self::note_respellings`]), two for each rename, one as it starts and one as it ends,
+    /// whether or not it succeeded, or only the latter for a rename under way when it was told; and
+    /// one for each change of what a directory lists ([`Self::note_listing_changed`]), told or not.
+    #[lore_macro::test_pub]
+    pub(crate) fn respellings(&self) -> u64 {
+        self.respellings.load(Ordering::Acquire)
+    }
+
+    /// Has the operation note its renames to another spelling from now on
+    /// ([`Self::respelled_since`]), for a reader that reads the working tree after this returns.
+    /// A rename under way is noted as it ends. Without it, no rename is noted, so that an
+    /// operation no record follows keeps nothing of its renames.
+    #[lore_macro::test_pub]
+    pub(crate) fn note_respellings(&self) {
+        self.notes_respellings.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a note made after the first `since` notes ([`Self::respellings`]) is of a rename to
+    /// another spelling of an entry of `directory`, but for one noted as a move of its two paths
+    /// alone ([`InstanceWriteOperationImpl::rename_to_settled_spelling`]), or from or to
+    /// `directory` or a directory above it, `directory` being a path from the instance root, or of
+    /// a change of what `directory` lists ([`Self::note_listing_changed`]), all of which may have
+    /// changed what the directory lists. Paths are told apart by their hashes,
+    /// so a rename of another path of the same hash answers true too. A caller may hold a lock of
+    /// its own, such as a stage's record, while it asks; the lock that holds the notes is taken
+    /// only to read the notes and while a note is made, and no other lock is taken under it.
+    pub(crate) fn respelled_since(&self, directory: &str, since: u64) -> bool {
+        self.respelling_log.lock().touched_since(directory, since)
+    }
+
+    /// The last note ([`Self::respellings`]) of a rename to another spelling from or to
+    /// `directory` or a directory above it, `directory` being a path from the instance root,
+    /// either of which may have brought entries into the directory, with paths told apart as
+    /// [`Self::respelled_since`] tells them apart; 0 where there is none. A rename of an entry of
+    /// `directory` is not counted.
+    pub(crate) fn last_move_note(&self, directory: &str) -> u64 {
+        self.respelling_log.lock().last_move_note(directory)
+    }
+
+    /// How many notes of renames to another spelling the operation has made
+    /// ([`Self::respellings`]), where it notes them ([`Self::note_respellings`]); `None` where it
+    /// doesn't, so that a rename made from then on may go unnoted.
+    pub(crate) fn noted_respellings(&self) -> Option<u64> {
+        self.notes_respellings
+            .load(Ordering::SeqCst)
+            .then(|| self.respellings())
+    }
+
+    /// Notes the start or the end of the rename of `from` to `to` ([`RespellingLog::note`]). The
+    /// count of notes is set under the lock that holds them, so that the notes
+    /// [`Self::respelled_since`] reads include those the count counts.
+    fn note_respelling(&self, from: &RelativePath, to: &RelativePath) {
+        let mut log = self.respelling_log.lock();
+        log.note(from, to);
+        self.respellings.store(log.notes, Ordering::Release);
+    }
+
+    /// Notes the start or the end of the rename of `from` to `to` as a move of the two paths alone
+    /// ([`RespellingLog::note_move`]), the count set as [`Self::note_respelling`] sets it.
+    fn note_move(&self, from: &RelativePath, to: &RelativePath) {
+        let mut log = self.respelling_log.lock();
+        log.note_move(from, to);
+        self.respellings.store(log.notes, Ordering::Release);
+    }
+
+    /// Notes that what `directory`, a path from the instance root, lists may have changed through
+    /// renames noted as moves alone ([`InstanceWriteOperationImpl::rename_to_settled_spelling`]),
+    /// as a rename of an entry of it is noted ([`Self::respelled_since`]), so that a listing of it
+    /// read before this is read again.
+    #[lore_macro::test_pub]
+    pub(crate) fn note_listing_changed(&self, directory: &str) {
+        let mut log = self.respelling_log.lock();
+        log.note_changed_in(directory);
+        self.respellings.store(log.notes, Ordering::Release);
     }
 
     /// Whether a walk of the tree takes its directories and name probes from this operation's
@@ -1426,7 +1601,7 @@ impl InstanceWriteOperationImpl {
         }
     }
 
-    /// Renames `from` to `to`, another spelling of its name, as
+    /// Renames `from` to `to`, another spelling of its name in the same directory, as
     /// [`InstanceWriteOperationImpl::rename`] does. Over the OS file system a merge of two
     /// directories fails before anything moves where a directory both hold holds a name that is not
     /// text ([`OsOperation::respell`](super::os::OsOperation::respell)). A dry run moves nothing:
@@ -1436,21 +1611,85 @@ impl InstanceWriteOperationImpl {
     /// fails where the rename fails and reads what the rename leaves. Another provider renames as
     /// for a rename, and its dry run checks nothing.
     ///
-    /// Both are boxed as the cold paths they are: only a stage meeting a spelling the tree does not
-    /// carry takes them.
+    /// The renames are boxed as the cold paths they are ([`Self::respell`]). Where the operation
+    /// notes its renames ([`InstanceReadOperationImpl::note_respellings`]), the rename is noted
+    /// before it is made and again once it ends, whether or not it succeeded, so that a listing
+    /// read before it ended is known to be read before it.
     pub async fn rename_to_spelling(
         &self,
         from: &RelativePath,
         to: &RelativePath,
     ) -> Result<(), FsError> {
-        let StaticDispatchInstanceOperation::Os(this) = &self.dispatch else {
-            return self.rename(from, to).await;
-        };
-        if self.dry_run {
-            return Box::pin(this.respell_unmoved(from, to)).await;
+        let noted = self.notes_respellings.load(Ordering::SeqCst);
+        if noted {
+            self.note_respelling(from, to);
         }
-        self.record_change();
-        Box::pin(this.respell(from, to)).await
+        let renamed = self.respell(from, to).await;
+        if noted || self.notes_respellings.load(Ordering::SeqCst) {
+            self.note_respelling(from, to);
+        }
+        renamed
+    }
+
+    /// Renames `from` to `to` as [`Self::rename_to_spelling`] does, for a caller that settles what
+    /// their directory lists itself, `to` in place of `from`, as a stage's record settles the
+    /// listing it keeps of it
+    /// ([`ResolvedPrefixes::record_settled`](crate::util::fs::ResolvedPrefixes::record_settled)):
+    /// where the two spellings name one entry, as on a file system that folds case, which may keep
+    /// the stored spelling, `to` names that entry too. Where the operation notes its renames, the
+    /// rename is noted as it starts and as it ends as a move of `from` and `to` alone, which drops
+    /// what is recorded of them and of the paths below them. A rename that fails, and one after
+    /// which their directory is listed from elsewhere than before, as from the SWFS mount after the
+    /// first write to it in the directory, are noted, as they end, as [`Self::rename_to_spelling`]
+    /// notes them, which drops the listing of their directory too.
+    pub async fn rename_to_settled_spelling(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<(), FsError> {
+        let noted = self.notes_respellings.load(Ordering::SeqCst);
+        if noted {
+            self.note_move(from, to);
+        }
+        let listed_from_mount = self.lists_directory_of_from_mount(from);
+        let renamed = self.respell(from, to).await;
+        if !noted && !self.notes_respellings.load(Ordering::SeqCst) {
+            return renamed;
+        }
+        if renamed.is_ok() && listed_from_mount == self.lists_directory_of_from_mount(from) {
+            self.note_move(from, to);
+        } else {
+            self.note_respelling(from, to);
+        }
+        renamed
+    }
+
+    /// The rename of [`Self::rename_to_spelling`], unnoted. Boxed as the cold path it is: only a
+    /// stage meeting a spelling the tree does not carry takes it.
+    fn respell<'a>(
+        &'a self,
+        from: &'a RelativePath,
+        to: &'a RelativePath,
+    ) -> crate::BoxFuture<'a, Result<(), FsError>> {
+        match &self.dispatch {
+            StaticDispatchInstanceOperation::Os(this) if self.dry_run => {
+                Box::pin(this.respell_unmoved(from, to))
+            }
+            StaticDispatchInstanceOperation::Os(this) => {
+                self.record_change();
+                Box::pin(this.respell(from, to))
+            }
+            _ => Box::pin(self.rename(from, to)),
+        }
+    }
+
+    /// Whether the directory of `path` is listed from the SWFS mount rather than from what SWFS
+    /// froze (`SwfsOperation::lists_directory_of_from_mount`); false over another provider.
+    fn lists_directory_of_from_mount(&self, path: &RelativePath) -> bool {
+        match &self.dispatch {
+            StaticDispatchInstanceOperation::Swfs(this) => this.lists_directory_of_from_mount(path),
+            _ => false,
+        }
     }
 
     /// Renames `from` to `to`, another spelling of its name, as
@@ -2408,6 +2647,8 @@ pub mod test_util {
         Write,
         /// The removal of the single entry at the path.
         Remove,
+        /// The rename of the entry at the path.
+        Rename,
     }
 
     /// What a [`TestOperation`] awaits once it has answered a call for a path and before it hands
@@ -2425,9 +2666,9 @@ pub mod test_util {
     pub struct TestOperation {
         pub file_info_count: Arc<AtomicUsize>,
         /// Awaited once each file information, content source, spellings of a name, listing of a
-        /// directory, directory create, node write and single removal is answered, where given. A
-        /// file information, content source or spellings of a name the provider was told to fail
-        /// returns at once.
+        /// directory, directory create, node write, single removal and rename is answered, where
+        /// given. A file information, content source or spellings of a name the provider was told
+        /// to fail returns at once.
         pub path_hook: Option<PathHook>,
         /// Whether `holds_name_exactly` and `names_folding_to` read the directory the provider
         /// reads from, where it reads from one, rather than answering as `holds_paths` says.
@@ -2807,16 +3048,21 @@ pub mod test_util {
         }
 
         /// Counts the rename, and refuses it, as a file system that cannot carry it does, or
-        /// carries it out as `refuses_rename` says.
+        /// carries it out as `refuses_rename` says. Awaits `path_hook` for `from` once the rename
+        /// has answered, where given.
         pub async fn rename(&self, from: &RelativePath, to: &RelativePath) -> Result<(), FsError> {
             let asked = self.rename_count.fetch_add(1, Ordering::AcqRel);
-            match (&self.reads, self.refuses_rename) {
+            let renamed = match (&self.reads, self.refuses_rename) {
                 (Some(reads), Some(refuses)) => match refuses(asked) {
                     Some(refused) => Err(refused),
                     None => reads.rename(from, to).await,
                 },
                 _ => Err(FsError::internal("Rename refused")),
+            };
+            if let Some(hook) = &self.path_hook {
+                hook(PathCall::Rename, from).await;
             }
+            renamed
         }
 
         /// Removes under the directory the provider reads from, and panics where it reads from

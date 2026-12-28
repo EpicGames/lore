@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwap;
 use lore_base::error::Cancelled;
-use lore_base::types::PassThroughHasher;
+use lore_base::types::PassThroughHashMap;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
 
@@ -52,8 +52,6 @@ const BUILD_CANCEL_CHECK_MASK: usize = 0xff;
 
 /// Initial capacity reserved for the listing `Vec` during an index build.
 const BUILD_LIST_INITIAL_CAP: usize = 64;
-
-type PassThroughHashMap<K, V> = HashMap<K, V, BuildHasherDefault<PassThroughHasher>>;
 
 /// Matches for one `name_hash` inside an indexed directory, in sibling order (head first).
 #[derive(Clone)]
