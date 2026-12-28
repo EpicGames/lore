@@ -1793,9 +1793,13 @@ async fn set_secret_in_store(
 }
 
 /// Writes `secret` to the fallback file at `path` whole or not at all: to a temporary file beside it,
-/// made readable by its owner alone before anything is written, flushed to disk and then renamed
-/// over `path`, and the directory flushed after it where the platform allows. A temporary file a
-/// failure leaves is removed. The caller holds the file's lock, and runs this on a blocking thread.
+/// made readable by its owner alone before anything is written, flushed so that it reaches the disk
+/// before the rename does ([`lore_io::sync_ordered`]) and then renamed over `path`, and the
+/// directory flushed past the drive's cache after it where the platform allows
+/// ([`lore_io::sync_dir`]), best-effort: a failed directory flush is logged and the write succeeds.
+/// A temporary file a failure leaves is removed. The caller holds the file's lock, and runs this on
+/// a blocking thread.
+#[lore_macro::test_pub]
 fn write_fallback_file(path: &Path, secret: &[u8]) -> Result<(), TokenStoreError> {
     let failed = |e: std::io::Error| {
         lore_warn!("Failed to write secret to fallback path: {e}");
@@ -1809,9 +1813,8 @@ fn write_fallback_file(path: &Path, secret: &[u8]) -> Result<(), TokenStoreError
         let _ = fs::remove_file(&temporary);
     }
     written?;
-    #[cfg(unix)]
     if let Some(directory) = path.parent()
-        && let Err(err) = fs::File::open(directory).and_then(|directory| directory.sync_all())
+        && let Err(err) = lore_io::sync_dir(directory)
     {
         lore_warn!("Failed to flush the fallback secret's directory: {err}");
     }
@@ -1830,7 +1833,7 @@ fn write_and_rename(
     let mut file = options.open(temporary).map_err(&failed)?;
     restrict_to_owner(&file, temporary)?;
     file.write_all(secret)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| lore_io::sync_ordered(&file))
         .map_err(&failed)?;
     drop(file);
     fs::rename(temporary, path).map_err(failed)

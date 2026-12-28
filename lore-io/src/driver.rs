@@ -18,8 +18,9 @@
 //!
 //! The operations every backend runs the same way go to the psync backend directly, outside the
 //! backend surface, and a backend cannot override them: `write_file_segments_atomic`,
-//! `write_file_segments`, `write_file_bytes_unbuffered`, `write_file_bytes_stamped`,
-//! `write_file_bytes_unbuffered_stamped`, `set_len`, `empty`, `next_data`, `is_at_raw`,
+//! `write_file_segments_atomic_ordered`, `write_file_segments`, `write_file_bytes_unbuffered`,
+//! `write_file_bytes_stamped`, `write_file_bytes_unbuffered_stamped`,
+//! `write_file_bytes_before_rename` on macOS, `set_len`, `empty`, `next_data`, `is_at_raw`,
 //! `remove_dir_all_keeping`, `names_one_entry`, `filesystem_of`, `symlink_stat_pair` and
 //! `compare_symlinks` run on the syscall pool, and `remove_dir_all_in_background` on a thread of
 //! its own.
@@ -370,6 +371,31 @@ impl IoDriver {
                 final_path.into(),
                 buffers,
                 durable,
+                completion,
+            )
+            .await
+    }
+
+    /// [`Self::write_file_segments_atomic`] with the file flushed so that its contents reach the
+    /// drive before the rename does, for a write that needs a crash to leave the previous file or
+    /// the new one and nothing more: [`crate::sync_ordered`], `F_BARRIERFSYNC` on macOS, which
+    /// doesn't empty the drive's cache, so there the write may still be lost to a power loss once
+    /// the call returns. Elsewhere it is [`Self::write_file_segments_atomic`] with `durable`. The
+    /// parent directory is synced, best-effort, either way.
+    pub async fn write_file_segments_atomic_ordered<B: StableBufList, C: Send + 'static>(
+        &self,
+        temporary_path: impl Into<PathBuf>,
+        final_path: impl Into<PathBuf>,
+        options: &OpenOptions,
+        buffers: B,
+        completion: C,
+    ) -> std::io::Result<()> {
+        PsyncDriver
+            .write_file_segments_atomic_ordered(
+                options.clone(),
+                temporary_path.into(),
+                final_path.into(),
+                buffers,
                 completion,
             )
             .await
@@ -884,6 +910,44 @@ impl IoDriver {
             #[cfg(target_family = "windows")]
             DriverInner::Iocp(driver) => driver.write_file_bytes(path, data, durable).await,
         }
+    }
+
+    /// Writes `data` as the entire contents of `path`, a temporary file the caller renames over its
+    /// target once this returns, and flushes it so that its contents reach the drive before that
+    /// rename does: a crash then leaves the target with its old contents or the new ones, never
+    /// part of them. On macOS the flush is [`crate::sync_ordered`]'s `F_BARRIERFSYNC`,
+    /// which orders the writes without emptying the drive's cache, so the contents survive a power
+    /// loss only once a later full flush, such as [`crate::sync_dir`]'s, returns. Elsewhere it is
+    /// [`Self::write_file_bytes`] with `durable`.
+    ///
+    /// Fails with `InvalidInput` for data larger than [`WHOLE_FILE_LIMIT`], as
+    /// [`Self::write_file_bytes`] does.
+    #[cfg(target_os = "macos")]
+    pub fn write_file_bytes_before_rename(
+        &self,
+        path: impl AsRef<Path>,
+        data: Bytes,
+    ) -> impl Future<Output = std::io::Result<std::fs::Metadata>> {
+        let path = path.as_ref().to_path_buf();
+        async move {
+            check_whole_file_len(data.len())?;
+            PsyncDriver::write_file_bytes(path, data, false, |path, data, _| {
+                crate::unbuffered::write_file_before_rename(path, data)
+            })
+            .await
+        }
+    }
+
+    /// Writes `data` as the entire contents of `path`, a temporary file the caller renames over its
+    /// target once this returns, as [`Self::write_file_bytes`] with `durable` does: the flush
+    /// reaches the drive here, so the contents reach it before that rename does.
+    #[cfg(not(target_os = "macos"))]
+    pub fn write_file_bytes_before_rename(
+        &self,
+        path: impl AsRef<Path>,
+        data: Bytes,
+    ) -> impl Future<Output = std::io::Result<std::fs::Metadata>> {
+        self.write_file_bytes(path, data, true)
     }
 
     /// Writes `data` as the entire contents of `path` as [`Self::write_file_bytes`] does, in one

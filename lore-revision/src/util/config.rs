@@ -138,8 +138,10 @@ pub async fn load_with_lock<ConfigType: Default + Serialize + for<'a> Deserializ
 
 /// Writes a TOML configuration so a reader sees either the previous contents or the new ones.
 ///
-/// The body lands in a temporary file that is flushed to disk before being renamed over the
-/// target, so an interrupted save cannot truncate the target. `std::fs::rename` replaces an
+/// The body lands in a temporary file that is flushed so it reaches the disk before it is renamed
+/// over the target ([`lore_io::IoDriver::write_file_bytes_before_rename`]), so neither an
+/// interrupted save nor a power loss can truncate the target. The save may be lost to a power
+/// loss once it returns: [`save_strict`] keeps it. `std::fs::rename` replaces an
 /// existing destination on every supported platform, Windows included, where it maps to
 /// `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING`.
 ///
@@ -156,7 +158,7 @@ pub async fn save<ConfigType: Serialize>(
     let temp_path = temp_path(path);
 
     lore_io::IoDriver::global()
-        .write_file_bytes(&temp_path, body, true)
+        .write_file_bytes_before_rename(&temp_path, body)
         .await
         .map_err(|err| write_error(&temp_path, path, &err))?;
 
@@ -176,8 +178,9 @@ pub async fn save<ConfigType: Serialize>(
 
 /// [`save`] for a config that must survive a power loss once the save returns: the flushed
 /// temporary file is renamed over the target with [`lore_io::rename::rename_durable`], whose
-/// failure to flush the directory fails the save. On macOS that flush is `F_FULLFSYNC`, which
-/// empties the drive's cache, so the temporary file's flushed data is on disk with the rename.
+/// failure to flush the directory fails the save. On macOS the temporary file is flushed with
+/// `F_BARRIERFSYNC`, which orders its data before the rename, and the directory with
+/// `F_FULLFSYNC`, which empties the drive's cache, so the data is on disk with the rename.
 pub async fn save_strict<ConfigType: Serialize>(
     config: &ConfigType,
     path: impl AsRef<Path>,
@@ -187,7 +190,7 @@ pub async fn save_strict<ConfigType: Serialize>(
     let temp_path = temp_path(path);
 
     lore_io::IoDriver::global()
-        .write_file_bytes(&temp_path, body, true)
+        .write_file_bytes_before_rename(&temp_path, body)
         .await
         .map_err(|err| write_error(&temp_path, path, &err))?;
 

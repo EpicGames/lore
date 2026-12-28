@@ -206,3 +206,62 @@ async fn a_file_opened_unbuffered_holds_aligned_writes_cut_to_its_length() {
 
     assert_eq!(std::fs::read(&path).expect("read back"), content);
 }
+
+/// A write before a rename replaces what the file held with exactly the new content and answers
+/// its metadata.
+#[tokio::test]
+async fn a_write_before_a_rename_holds_exactly_its_content() {
+    let dir = TempDir::new("lore-io-before-rename-");
+    let path = dir.child("config.toml.tmp");
+    std::fs::write(&path, vec![0xEE; 8192]).expect("write the earlier content");
+
+    let metadata = IoDriver::global()
+        .write_file_bytes_before_rename(&path, Bytes::from_static(b"key = 1\n"))
+        .await
+        .expect("write the file");
+
+    assert_eq!(metadata.len(), 8);
+    assert_eq!(std::fs::read(&path).expect("read back"), b"key = 1\n");
+}
+
+/// On macOS, a write before a rename flushes its file with one `F_BARRIERFSYNC` and, where the
+/// barrier succeeds, no `F_FULLFSYNC`.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_write_before_a_rename_flushes_with_one_barrier_on_macos() {
+    use lore_io::psync::test_util::BarrierAnswer;
+    use lore_io::psync::test_util::flushes_of;
+
+    let dir = TempDir::new("lore-io-before-rename-barrier-");
+
+    let flushes = flushes_of(BarrierAnswer::Succeeds, || {
+        lore_io::unbuffered::write_file_before_rename(&dir.child("file"), b"content")
+            .expect("write the file");
+    });
+
+    assert_eq!(flushes, (1, 0));
+}
+
+/// On macOS, the driver's write before a rename flushes its file with one `F_BARRIERFSYNC` and,
+/// where the barrier succeeds, no `F_FULLFSYNC`, run on a thread that runs its own file operations
+/// so the flushes are counted on it.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_drivers_write_before_a_rename_flushes_with_one_barrier_on_macos() {
+    use lore_io::psync::test_util::BarrierAnswer;
+    use lore_io::psync::test_util::flushes_of;
+
+    let dir = TempDir::new("lore-io-driver-before-rename-barrier-");
+
+    let flushes = flushes_of(BarrierAnswer::Succeeds, || {
+        lore_io::run_file_operations_on_this_thread(|| {
+            futures::executor::block_on(
+                IoDriver::global()
+                    .write_file_bytes_before_rename(dir.child("file"), Bytes::from_static(b"a")),
+            )
+        })
+        .expect("write the file");
+    });
+
+    assert_eq!(flushes, (1, 0));
+}

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use base64::prelude::BASE64_STANDARD;
 use base64::prelude::Engine as _;
+use lore_base::test_util::TempDir;
 use lore_credential::IdentityToken;
 use lore_credential::token_store::Refreshed;
 use lore_credential::token_store::RemoteIdentity;
@@ -29,6 +30,7 @@ use lore_credential::token_store::test_util::store_file;
 use lore_credential::token_store::test_util::stored_login;
 use lore_credential::token_store::tokens_only_for_recipient_domain;
 use lore_credential::token_store::vulnerable_all_tokens;
+use lore_credential::token_store::write_fallback_file;
 use ring::aead::AES_256_GCM;
 use ring::aead::NONCE_LEN;
 use ring::aead::NonceSequence;
@@ -1011,4 +1013,35 @@ fn logins_in_map_are_the_identity_tokens_the_domain_accepts() {
             ),
         ]
     );
+}
+
+/// A fallback write replaces the file with exactly the new secret and leaves no temporary file
+/// behind.
+#[test]
+fn a_fallback_write_replaces_the_file_whole() {
+    let dir = TempDir::new("lore-credential-fallback-write-");
+    let path = dir.join("store");
+    std::fs::write(&path, b"an older secret, longer than the new").expect("write the old file");
+
+    write_fallback_file(&path, b"new secret").expect("write the file");
+
+    assert_eq!(std::fs::read(&path).expect("read the file"), b"new secret");
+    assert!(!dir.join("store.new").exists());
+}
+
+/// On macOS, a fallback write flushes its temporary file with one `F_BARRIERFSYNC` and, where the
+/// barrier succeeds, its directory after the rename with one `F_FULLFSYNC`.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_fallback_write_makes_one_barrier_and_one_full_sync_on_macos() {
+    use lore_io::psync::test_util::BarrierAnswer;
+    use lore_io::psync::test_util::flushes_of;
+
+    let dir = TempDir::new("lore-credential-fallback-barrier-");
+
+    let flushes = flushes_of(BarrierAnswer::Succeeds, || {
+        write_fallback_file(&dir.join("store"), b"secret").expect("write the file");
+    });
+
+    assert_eq!(flushes, (1, 1));
 }

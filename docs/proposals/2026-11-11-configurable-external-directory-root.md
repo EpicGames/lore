@@ -5,7 +5,7 @@ authors:
   - Mattias Jansson
 status: Accepted
 created: 2026-11-11
-updated: 2026-11-17
+updated: 2026-12-28
 ---
 
 # Configurable external directory root
@@ -394,7 +394,7 @@ These keep the guarantees of [The final switch](#the-final-switch).
 
 These keep the *Durable* property of [The move](#the-move), for the marker, `external-root`, the record, a placed copy and the redirect.
 
-- On Linux and macOS, Lore flushes the file and the directory that holds it. On macOS, a flush is `fcntl` with `F_FULLFSYNC`, since `fsync` there doesn't ask the drive to write its cache to permanent storage ([fsync(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html)).
+- On Linux and macOS, Lore flushes the file and the directory that holds it. On macOS, the directory's flush is `fcntl` with `F_FULLFSYNC`, since `fsync` there doesn't ask the drive to write its cache to permanent storage ([fsync(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html)). A file written to a temporary file and renamed over its target, as the marker, `external-root` and the record are, is flushed before the rename with `F_BARRIERFSYNC`, which orders its data before the rename, and the directory's `F_FULLFSYNC` after the rename writes both to permanent storage.
 - On Windows, which has no call that flushes a directory (`sync_parent_directory` in [`instance.rs`](../../lore-revision/src/instance.rs)), Lore flushes the file and replaces it with a rename that returns only once the rename is on disk, the `MOVEFILE_WRITE_THROUGH` flag of [`MoveFileExW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw). That a rename within a volume is on disk when the call returns is an assumption (see [Risks and Assumptions](#risks-and-assumptions)).
 
 ### Recovery steps

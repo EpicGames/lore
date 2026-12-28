@@ -99,13 +99,14 @@ pub async fn read_info_file(path: &Path) -> std::io::Result<Option<ImmutableStor
     Ok(Some(header))
 }
 
-/// Replace the info file at `path`. The write is atomic and durable: a torn one would leave a
-/// file that cannot be read, and the store cannot be opened without it.
+/// Replace the info file at `path`. The write is atomic, and flushed so that a crash leaves the
+/// previous file or the new one: a torn one would leave a file that cannot be read, and the store
+/// cannot be opened without it.
 pub async fn write_info_file(info: &ImmutableStoreInfo, path: &Path) -> std::io::Result<()> {
     let mut segment = Box::new([0u8; size_of::<ImmutableStoreInfo>()]);
     segment.copy_from_slice(info.as_bytes());
     lore_io::IoDriver::global()
-        .write_file_segments_atomic(
+        .write_file_segments_atomic_ordered(
             path.with_extension("tmp"),
             path,
             &lore_io::OpenOptions::new()
@@ -113,7 +114,6 @@ pub async fn write_info_file(info: &ImmutableStoreInfo, path: &Path) -> std::io:
                 .create(true)
                 .truncate(true),
             ImmutableStoreInfoSegment(segment),
-            true,
             (),
         )
         .await?;

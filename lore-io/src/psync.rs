@@ -230,14 +230,13 @@ impl PsyncDriver {
     ) -> std::io::Result<()> {
         SyscallPool::global()
             .submit_write(move || {
-                let written = options
-                    .open_on_this_thread(&path)
-                    .and_then(|file| write_segments(file, buffers, durable));
-                if written.is_ok() && durable {
-                    // Best-effort, as after an atomic write: the directory entry matters only to a
-                    // file this write created.
-                    let _ = sync_parent_dir(&path);
-                }
+                let written = if durable {
+                    write_file_in_place_durable(&options, &path, buffers)
+                } else {
+                    options
+                        .open_on_this_thread(&path)
+                        .and_then(|file| write_segments(&file, buffers))
+                };
                 drop(completion);
                 written
             })
@@ -255,17 +254,35 @@ impl PsyncDriver {
     ) -> std::io::Result<()> {
         SyscallPool::global()
             .submit_write(move || {
-                let file = options.open_on_this_thread(&temporary_path)?;
-                let written = write_segments(file, buffers, durable)
-                    .and_then(|()| std::fs::rename(&temporary_path, &final_path));
-                if written.is_err() {
-                    let _ = std::fs::remove_file(&temporary_path);
-                } else if durable {
-                    // Directory sync is best-effort: the rename is already durable in content, and
-                    // a lost directory entry after a crash reproduces the pre-write state the
-                    // caller already handles.
-                    let _ = sync_parent_dir(&final_path);
-                }
+                let written = if durable {
+                    write_file_atomically_durable(&options, &temporary_path, &final_path, buffers)
+                } else {
+                    write_file_replacing(
+                        &options,
+                        &temporary_path,
+                        &final_path,
+                        buffers,
+                        |_| Ok(()),
+                    )
+                };
+                drop(completion);
+                written
+            })
+            .await
+    }
+
+    pub(crate) async fn write_file_segments_atomic_ordered<B: StableBufList, C: Send + 'static>(
+        &self,
+        options: crate::OpenOptions,
+        temporary_path: PathBuf,
+        final_path: PathBuf,
+        buffers: B,
+        completion: C,
+    ) -> std::io::Result<()> {
+        SyscallPool::global()
+            .submit_write(move || {
+                let written =
+                    write_file_atomically_ordered(&options, &temporary_path, &final_path, buffers);
                 drop(completion);
                 written
             })
@@ -1588,15 +1605,91 @@ pub(crate) fn write_all_at_impl(file: &File, data: &[u8], offset: u64) -> std::i
     Ok(())
 }
 
-/// Writes `buffers` to `file` from its start and, with `durable`, syncs it. The segments are
-/// released once the kernel has the bytes, before the sync, which touches the page cache rather
-/// than the caller's memory, and `file` is closed by the time it returns, so that the caller can
-/// rename or remove it then.
-fn write_segments<B: StableBufList>(file: File, buffers: B, durable: bool) -> std::io::Result<()> {
+/// The job of [`PsyncDriver::write_file_segments`] with `durable`, on the calling thread: opens
+/// `path` per `options`, writes `buffers` to it, flushes it past the drive's cache with
+/// [`sync_full`], closes it, and flushes its directory through `fsync` on Unix. The directory flush
+/// is best-effort, as after an atomic write: the directory entry matters only to a file this write
+/// created. Blocking.
+#[lore_macro::test_pub]
+pub(crate) fn write_file_in_place_durable<B: StableBufList>(
+    options: &crate::OpenOptions,
+    path: &std::path::Path,
+    buffers: B,
+) -> std::io::Result<()> {
+    let file = options.open_on_this_thread(path)?;
+    write_segments(&file, buffers)?;
+    sync_full(&file)?;
+    drop(file);
+    let _ = sync_parent_dir(path);
+    Ok(())
+}
+
+/// The job of [`PsyncDriver::write_file_segments_atomic`] with `durable`, on the calling thread:
+/// creates `temporary_path` per `options`, writes `buffers` to it, flushes it past the drive's
+/// cache with [`sync_full`], closes it, renames it over `final_path`, and flushes the directory
+/// through `fsync` on Unix. The directory flush is best-effort: a directory entry lost to a crash
+/// leaves the previous file, which the callers handle. Blocking.
+#[lore_macro::test_pub]
+pub(crate) fn write_file_atomically_durable<B: StableBufList>(
+    options: &crate::OpenOptions,
+    temporary_path: &std::path::Path,
+    final_path: &std::path::Path,
+    buffers: B,
+) -> std::io::Result<()> {
+    write_file_replacing(options, temporary_path, final_path, buffers, sync_full)?;
+    let _ = sync_parent_dir(final_path);
+    Ok(())
+}
+
+/// The job of [`PsyncDriver::write_file_segments_atomic_ordered`], on the calling thread: creates
+/// `temporary_path` per `options`, writes `buffers` to it, flushes it with [`sync_ordered`],
+/// closes it, renames it over `final_path`, and flushes the directory through `fsync` on Unix,
+/// best-effort, as [`write_file_atomically_durable`] does. A crash leaves `final_path` with its old
+/// contents or the new ones, never part of them. On macOS the write may still be lost to a power
+/// loss once it returns. Blocking.
+#[lore_macro::test_pub]
+pub(crate) fn write_file_atomically_ordered<B: StableBufList>(
+    options: &crate::OpenOptions,
+    temporary_path: &std::path::Path,
+    final_path: &std::path::Path,
+    buffers: B,
+) -> std::io::Result<()> {
+    write_file_replacing(options, temporary_path, final_path, buffers, sync_ordered)?;
+    let _ = sync_parent_dir(final_path);
+    Ok(())
+}
+
+/// Creates `temporary_path` per `options`, writes `buffers` to it, runs `flush` on it, closes it
+/// and renames it over `final_path`. A step that fails removes the temporary file, and its error
+/// is the one returned. Blocking.
+fn write_file_replacing<B: StableBufList>(
+    options: &crate::OpenOptions,
+    temporary_path: &std::path::Path,
+    final_path: &std::path::Path,
+    buffers: B,
+    flush: impl FnOnce(&File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let file = options.open_on_this_thread(temporary_path)?;
+    let written = write_segments(&file, buffers)
+        .and_then(|()| flush(&file))
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(temporary_path, final_path)
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(temporary_path);
+    }
+    written
+}
+
+/// Writes `buffers` to `file` from its start. The segments are released once the kernel has the
+/// bytes, before any sync the caller makes, which touches the page cache rather than the caller's
+/// memory.
+fn write_segments<B: StableBufList>(file: &File, buffers: B) -> std::io::Result<()> {
     let total: usize = buffers.byte_segments().map(|segment| segment.len()).sum();
     let mut done = 0;
     while done < total {
-        let written = write_vectored_impl(&file, &buffers, done, done as u64)?;
+        let written = write_vectored_impl(file, &buffers, done, done as u64)?;
         if written == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -1606,10 +1699,70 @@ fn write_segments<B: StableBufList>(file: File, buffers: B, durable: bool) -> st
         done += written;
     }
     drop(buffers);
-    if durable {
-        file.sync_all()?;
-    }
     Ok(())
+}
+
+/// Flushes `file` so its writes reach the drive before any write issued after the call does:
+/// through `fcntl(F_BARRIERFSYNC)` on macOS, which orders the writes without emptying the drive's
+/// cache, so a power loss after it returns may still lose them, but not while keeping a later
+/// write. A file system that refuses the barrier (`ENOTSUP`, `ENOTTY` or `EINVAL`) gets
+/// [`sync_full`] in its place, and another failure is returned. Blocking.
+#[cfg(target_os = "macos")]
+pub fn sync_ordered(file: &File) -> std::io::Result<()> {
+    match barrier(file) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL)
+            ) =>
+        {
+            sync_full(file)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Makes one `fcntl(F_BARRIERFSYNC)` on `file`, or, where a test armed it on this thread, answers
+/// as the test named in its place (`test_util::BarrierAnswer`).
+#[cfg(target_os = "macos")]
+fn barrier(file: &File) -> std::io::Result<()> {
+    #[cfg(feature = "test-util")]
+    match crate::thread_points::armed(|points| {
+        points.barrier_syncs.set(points.barrier_syncs.get() + 1);
+        points.barrier_answer.get()
+    }) {
+        Some(test_util::BarrierAnswer::Succeeds) => return Ok(()),
+        Some(test_util::BarrierAnswer::Fails(errno)) => {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+        Some(test_util::BarrierAnswer::Made) | None => {}
+    }
+    fcntl_flush(file, libc::F_BARRIERFSYNC)
+}
+
+/// Makes `fcntl(command)` on `file`, again where a signal interrupts it, as `File::sync_all` does.
+#[cfg(target_os = "macos")]
+fn fcntl_flush(file: &File, command: libc::c_int) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        // SAFETY: the descriptor is open for the duration of the call.
+        if unsafe { libc::fcntl(file.as_raw_fd(), command) } != -1 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Flushes `file`'s data and metadata with `File::sync_all`, which reaches the drive here, so the
+/// writes reach it before any write issued after the call does. Blocking.
+#[cfg(not(target_os = "macos"))]
+pub fn sync_ordered(file: &File) -> std::io::Result<()> {
+    file.sync_all()
 }
 
 /// Flushes `file`'s data and metadata past its drive's cache: through `fcntl(F_FULLFSYNC)` on
@@ -1617,20 +1770,14 @@ fn write_segments<B: StableBufList>(file: File, buffers: B, durable: bool) -> st
 /// `File::sync_all` makes the same call on macOS; this makes it itself, so a test can count it.
 #[cfg(target_os = "macos")]
 pub(crate) fn sync_full(file: &File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-
     #[cfg(feature = "test-util")]
     crate::thread_points::count(|points| points.full_syncs.set(points.full_syncs.get() + 1));
-    // SAFETY: the descriptor is open for the duration of the call.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    fcntl_flush(file, libc::F_FULLFSYNC)
 }
 
-/// Flushes `file`'s data and metadata past its drive's cache: through `fcntl(F_FULLFSYNC)` on
-/// macOS, where a flush otherwise stops at that cache, and through `fsync` on other Unix systems.
-#[cfg(all(target_family = "unix", not(target_os = "macos")))]
+/// Flushes `file`'s data and metadata past its drive's cache with `File::sync_all`, which makes
+/// `fsync` on Unix systems and `FlushFileBuffers` on Windows.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn sync_full(file: &File) -> std::io::Result<()> {
     file.sync_all()
 }
@@ -1900,13 +2047,52 @@ fn write_vectored_impl<B: StableBufList>(
     Ok(total)
 }
 
-/// The count of flushes [`sync_full`] makes through `F_FULLFSYNC`, per thread.
+/// The counts of flushes [`sync_full`] makes through `F_FULLFSYNC` and [`sync_ordered`] through
+/// `F_BARRIERFSYNC`, per thread, and the answer a thread's barriers give in place of being made.
 #[cfg(all(target_os = "macos", feature = "test-util"))]
 pub mod test_util {
-    /// How many `F_FULLFSYNC` flushes this thread has made since its first call of this. The first
-    /// call on a thread starts the count and returns zero, so a test calls it before the flushes it
-    /// counts.
+    /// What each `F_BARRIERFSYNC` a thread attempts does.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum BarrierAnswer {
+        /// The barrier is made.
+        #[default]
+        Made,
+        /// The barrier isn't made, and succeeds.
+        Succeeds,
+        /// The barrier isn't made, and fails with this OS error.
+        Fails(i32),
+    }
+
+    /// How many `F_FULLFSYNC` flushes this thread has made since a test first read this thread's
+    /// test points, which starts the counts at zero, as this does, so a test calls it before the
+    /// flushes it counts.
     pub fn full_syncs_on_this_thread() -> usize {
         crate::thread_points::read(|points| points.full_syncs.get())
+    }
+
+    /// How many `F_BARRIERFSYNC` flushes this thread has attempted, those answered in place of
+    /// being made included, since a test first read this thread's test points.
+    pub fn barrier_syncs_on_this_thread() -> usize {
+        crate::thread_points::read(|points| points.barrier_syncs.get())
+    }
+
+    /// Makes each `F_BARRIERFSYNC` this thread attempts from now on do what `answer` says.
+    pub fn answer_barriers_on_this_thread(answer: BarrierAnswer) {
+        crate::thread_points::read(|points| points.barrier_answer.set(answer));
+    }
+
+    /// Answers how many `F_BARRIERFSYNC` and `F_FULLFSYNC` flushes `write` makes on this thread,
+    /// in that order, with each barrier it attempts answered as `answer`. Each barrier is made
+    /// again once `write` returns.
+    pub fn flushes_of(answer: BarrierAnswer, write: impl FnOnce()) -> (usize, usize) {
+        let barriers = barrier_syncs_on_this_thread();
+        let full = full_syncs_on_this_thread();
+        answer_barriers_on_this_thread(answer);
+        write();
+        answer_barriers_on_this_thread(BarrierAnswer::Made);
+        (
+            barrier_syncs_on_this_thread() - barriers,
+            full_syncs_on_this_thread() - full,
+        )
     }
 }

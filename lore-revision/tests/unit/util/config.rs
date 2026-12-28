@@ -235,3 +235,32 @@ async fn an_ordinary_save_flushes_no_directory() {
         .expect("make the parent readable again");
     saved.expect("an ordinary save flushes no directory");
 }
+
+/// On macOS, a save flushes its temporary file with one `F_BARRIERFSYNC` and, where the barrier
+/// succeeds, no `F_FULLFSYNC`, and so does a strict save on the thread that writes the file, whose
+/// rename and directory flush run on a blocking thread. The save runs on a thread that runs its
+/// own file operations, so the flushes of its write are counted on it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_save_flushes_its_file_with_one_barrier_on_macos() {
+    use lore_io::psync::test_util::BarrierAnswer;
+    use lore_io::psync::test_util::flushes_of;
+
+    let dir = lore_base::test_util::TempDir::new("lore-config-barrier-");
+    let settings = Settings {
+        name: "saved".to_owned(),
+    };
+    let saved = |save: &dyn Fn() -> Result<(), SaveError>| {
+        flushes_of(BarrierAnswer::Succeeds, || {
+            lore_io::run_file_operations_on_this_thread(save).expect("the save succeeds");
+        })
+    };
+
+    let flushes =
+        saved(&|| futures::executor::block_on(save(&settings, dir.path().join("a.toml"))));
+    let strict_flushes =
+        saved(&|| futures::executor::block_on(save_strict(&settings, dir.path().join("b.toml"))));
+
+    assert_eq!(flushes, (1, 0));
+    assert_eq!(strict_flushes, (1, 0));
+}

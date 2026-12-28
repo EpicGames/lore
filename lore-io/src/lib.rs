@@ -129,6 +129,7 @@ pub use psync::create_dir_all_private;
 pub use psync::create_dir_in_existing_parent;
 pub use psync::stat_blocking;
 pub use psync::sync_dir;
+pub use psync::sync_ordered;
 pub use stat::Stat;
 pub use stat::StatKind;
 pub use stat::StatPair;

@@ -477,3 +477,197 @@ fn a_private_creation_flushes_with_a_full_sync_on_macos() {
 
     assert!(test_util::full_syncs_on_this_thread() >= before + 2);
 }
+
+/// An ordered atomic write replaces the target with exactly the new contents and leaves no
+/// temporary file behind.
+#[test]
+fn an_ordered_atomic_write_replaces_the_target_whole() {
+    let root = TempDir::new("lore-io-ordered-write-");
+    let target = root.join("target");
+    let temporary = root.join("target.tmp");
+    std::fs::write(&target, b"old contents, longer than the new").expect("write the old target");
+
+    write_file_atomically_ordered(
+        &write_options(),
+        &temporary,
+        &target,
+        vec![b"new ".to_vec(), b"contents".to_vec()],
+    )
+    .expect("write");
+
+    assert_eq!(std::fs::read(&target).expect("read"), b"new contents");
+    assert!(!temporary.exists());
+}
+
+/// The options of the write tests: create the file, or truncate the one there.
+fn write_options() -> lore_io::OpenOptions {
+    lore_io::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+}
+
+/// A durable write in place replaces what the file held with exactly the new contents.
+#[test]
+fn a_durable_write_in_place_holds_exactly_its_contents() {
+    let root = TempDir::new("lore-io-in-place-write-");
+    let target = root.join("target");
+    std::fs::write(&target, b"old contents, longer than the new").expect("write the old target");
+
+    write_file_in_place_durable(
+        &write_options(),
+        &target,
+        vec![b"new ".to_vec(), b"contents".to_vec()],
+    )
+    .expect("write");
+
+    assert_eq!(std::fs::read(&target).expect("read"), b"new contents");
+}
+
+/// On macOS, an ordered atomic write flushes its temporary file with one `F_BARRIERFSYNC` and,
+/// where the barrier succeeds, no `F_FULLFSYNC`.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_ordered_atomic_write_flushes_with_one_barrier_on_macos() {
+    let root = TempDir::new("lore-io-ordered-write-barrier-");
+
+    let flushes = test_util::flushes_of(test_util::BarrierAnswer::Succeeds, || {
+        write_file_atomically_ordered(
+            &write_options(),
+            &root.join("ordered.tmp"),
+            &root.join("ordered"),
+            vec![b"ordered".to_vec()],
+        )
+        .expect("write the ordered file");
+    });
+
+    assert_eq!(flushes, (1, 0));
+}
+
+/// On macOS, a durable atomic write flushes its temporary file with one `F_FULLFSYNC` and no
+/// barrier.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_durable_atomic_write_flushes_with_one_full_sync_on_macos() {
+    let root = TempDir::new("lore-io-durable-write-full-sync-");
+
+    let flushes = test_util::flushes_of(test_util::BarrierAnswer::Succeeds, || {
+        write_file_atomically_durable(
+            &write_options(),
+            &root.join("durable.tmp"),
+            &root.join("durable"),
+            vec![b"durable".to_vec()],
+        )
+        .expect("write the durable file");
+    });
+
+    assert_eq!(flushes, (0, 1));
+}
+
+/// On macOS, a durable write in place flushes its file with one `F_FULLFSYNC` and no barrier.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_durable_write_in_place_flushes_with_one_full_sync_on_macos() {
+    let root = TempDir::new("lore-io-in-place-write-full-sync-");
+
+    let flushes = test_util::flushes_of(test_util::BarrierAnswer::Succeeds, || {
+        write_file_in_place_durable(
+            &write_options(),
+            &root.join("in-place"),
+            vec![b"in place".to_vec()],
+        )
+        .expect("write the file");
+    });
+
+    assert_eq!(flushes, (0, 1));
+}
+
+/// On macOS, an ordered flush makes one real `F_BARRIERFSYNC`, and one `F_FULLFSYNC` after it only
+/// where the volume of the test's directory refuses the barrier.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_ordered_flush_falls_back_only_where_the_volume_refuses_the_barrier_on_macos() {
+    use std::os::fd::AsRawFd;
+
+    let root = TempDir::new("lore-io-barrier-real-");
+    let probe = std::fs::File::create(root.join("probe")).expect("create the probe");
+    // SAFETY: the descriptor is open for the duration of the call.
+    let probed = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_BARRIERFSYNC) };
+    let refused = probed == -1
+        && matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOTSUP | libc::ENOTTY | libc::EINVAL)
+        );
+    let file = std::fs::File::create(root.join("file")).expect("create the file");
+
+    let flushes = test_util::flushes_of(test_util::BarrierAnswer::Made, || {
+        lore_io::sync_ordered(&file).expect("flush the file");
+    });
+
+    assert_eq!(flushes, (1, usize::from(refused)));
+}
+
+/// On macOS, a file system that refuses the barrier as unsupported has the file flushed with
+/// `F_FULLFSYNC` in its place, and the flush succeeds.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_refused_barrier_falls_back_to_a_full_sync_on_macos() {
+    let root = TempDir::new("lore-io-barrier-refused-");
+    let file = std::fs::File::create(root.join("file")).expect("create the file");
+
+    for errno in [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL] {
+        let flushes = test_util::flushes_of(test_util::BarrierAnswer::Fails(errno), || {
+            lore_io::sync_ordered(&file).expect("flush the file");
+        });
+
+        assert_eq!(flushes, (1, 1), "errno {errno}");
+    }
+}
+
+/// On macOS, a barrier that fails for another reason fails the flush with that error, and makes
+/// no full flush.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_barrier_fails_the_flush_on_macos() {
+    let root = TempDir::new("lore-io-barrier-failed-");
+    let file = std::fs::File::create(root.join("file")).expect("create the file");
+    let mut flushed = Ok(());
+
+    let flushes = test_util::flushes_of(test_util::BarrierAnswer::Fails(libc::EIO), || {
+        flushed = lore_io::sync_ordered(&file);
+    });
+
+    assert_eq!(
+        flushed.map_err(|err| err.raw_os_error()),
+        Err(Some(libc::EIO))
+    );
+    assert_eq!(flushes, (1, 0));
+}
+
+/// On macOS, an ordered atomic write whose barrier fails returns the failure, removes its
+/// temporary file and leaves the target with its old contents.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_ordered_atomic_write_whose_flush_fails_keeps_the_old_target_on_macos() {
+    let root = TempDir::new("lore-io-ordered-write-failed-flush-");
+    let target = root.join("target");
+    let temporary = root.join("target.tmp");
+    std::fs::write(&target, b"old contents").expect("write the old target");
+    let mut written = Ok(());
+
+    test_util::flushes_of(test_util::BarrierAnswer::Fails(libc::EIO), || {
+        written = write_file_atomically_ordered(
+            &write_options(),
+            &temporary,
+            &target,
+            vec![b"new contents".to_vec()],
+        );
+    });
+
+    assert_eq!(
+        written.map_err(|err| err.raw_os_error()),
+        Err(Some(libc::EIO))
+    );
+    assert!(!temporary.exists());
+    assert_eq!(std::fs::read(&target).expect("read"), b"old contents");
+}

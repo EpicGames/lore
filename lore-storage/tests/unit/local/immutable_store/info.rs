@@ -95,6 +95,28 @@ mod read_info_file {
 mod write_info_file {
     use super::*;
 
+    /// On macOS, the info file is flushed with one `F_BARRIERFSYNC` and, where the barrier
+    /// succeeds, no `F_FULLFSYNC`. The write runs on a thread that runs its own file operations,
+    /// so its flushes are counted on it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn flushes_with_one_barrier_on_macos() {
+        use lore_io::psync::test_util::BarrierAnswer;
+        use lore_io::psync::test_util::flushes_of;
+
+        let dir = lore_base::test_util::TempDir::new("is_info_barrier_");
+        let path = info_path_for_store_root(dir.path());
+
+        let flushes = flushes_of(BarrierAnswer::Succeeds, || {
+            lore_io::run_file_operations_on_this_thread(|| {
+                futures::executor::block_on(write_info_file(&info_at(5), &path))
+            })
+            .expect("info file writes");
+        });
+
+        assert_eq!(flushes, (1, 0));
+    }
+
     #[tokio::test]
     async fn a_rewrite_leaves_no_trailing_bytes_of_the_previous_file() {
         let dir = lore_base::test_util::TempDir::new("is_info_rewrite_");
