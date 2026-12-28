@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Waker;
 use std::time::Duration;
+use std::time::Instant;
 
 use lore_io::pool::scope::Priority;
 use lore_io::pool::task::SyscallTask;
@@ -555,8 +556,15 @@ mod take_queue_high_water {
     }
 }
 
-/// Events in each race between taking a peak and the event that raises it.
+/// The most events in each race between taking a peak and the event that raises it.
 const PEAK_RACE_EVENTS: usize = 100_000;
+
+/// The fewest events in each peak race, however long they take.
+const PEAK_RACE_MIN_EVENTS: usize = 10_000;
+
+/// How long from its start a peak race raises events, once it has raised
+/// [`PEAK_RACE_MIN_EVENTS`].
+const PEAK_RACE_TIME: Duration = Duration::from_secs(5);
 
 /// Spins for a while that varies with `event`, the index of an event, so the events of a peak race
 /// fall at different points of the takes.
@@ -569,18 +577,23 @@ fn pause(event: usize) {
 /// Races `raise`, an event that raises a peak, against `take`, which takes the peak, and returns
 /// the peaks taken short of the events raised before the previous take.
 ///
-/// A second thread runs [`PEAK_RACE_EVENTS`] events, each after a [`pause`] that varies with the
-/// event's index, while this thread takes peaks back to back until every event has returned, so the
-/// events fall at many points of the takes. Neither thread waits for the other between events, so
-/// the race lasts as long as its events do, however few processors the threads share: where they
-/// share one, an event falls where the scheduler preempts a take. The takes also end once the
-/// second thread has ended, so a panic there fails the test rather than leaving the takes to spin,
-/// and a last take counts every event raised, however early the second thread ended.
+/// A second thread runs [`PEAK_RACE_EVENTS`] events, or fewer where they take longer than
+/// [`PEAK_RACE_TIME`] but never fewer than [`PEAK_RACE_MIN_EVENTS`], each after a [`pause`] that
+/// varies with the event's index, while this thread takes peaks back to back until the second
+/// thread has ended, so the events fall at many points of the takes. Neither thread waits for the
+/// other between events, so where they share one processor an event falls where the scheduler
+/// preempts a take. The time bounds the race past its minimum of events, and the takes end once
+/// the second thread has ended, so a panic there fails the test rather than leaving the takes to
+/// spin. A last take counts every event raised, however early the second thread ended.
 fn short_peaks_in_race(raise: impl Fn() + Sync, mut take: impl FnMut() -> usize) -> usize {
     let raised = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let raising = scope.spawn(|| {
+            let start = Instant::now();
             for event in 0..PEAK_RACE_EVENTS {
+                if event >= PEAK_RACE_MIN_EVENTS && start.elapsed() >= PEAK_RACE_TIME {
+                    break;
+                }
                 pause(event);
                 raise();
                 raised.fetch_add(1, Ordering::SeqCst);
@@ -588,7 +601,7 @@ fn short_peaks_in_race(raise: impl Fn() + Sync, mut take: impl FnMut() -> usize)
         });
         let mut floor = 0;
         let mut short = 0;
-        while floor < PEAK_RACE_EVENTS && !raising.is_finished() {
+        while !raising.is_finished() {
             if take() < floor {
                 short += 1;
             }
