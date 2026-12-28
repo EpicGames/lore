@@ -19,6 +19,7 @@ use lore_io::pool::task::new_task;
 use lore_io::pool::*;
 use parking_lot::Mutex;
 
+use super::held_within;
 use super::occupy_the_only_thread;
 use super::push;
 use super::queued_job_at;
@@ -37,33 +38,6 @@ fn submit_at<T: Send + 'static>(
         Priority::High => polled_once(high_priority(async { pool.submit_write(work) })),
         Priority::Top => polled_once(top_priority(async { pool.submit_write(work) })),
     }
-}
-
-/// How long [`held_within`] spins before it parks: long enough that a wait another processor
-/// answers promptly ends within it, keeping the timing of a plain spin there, and short enough that
-/// a wait on a thread queued behind the waiter for its processor costs little.
-const SPIN_BEFORE_PARK: Duration = Duration::from_micros(50);
-
-/// Waits on the calling thread until `done` holds, for at most `limit`, and says whether it held.
-/// Spins for [`SPIN_BEFORE_PARK`], then parks between checks, so a wait on a thread that has no
-/// processor gives its processor up rather than holding it, as a spin or a yield would where a
-/// woken thread doesn't preempt a running one. The thread that makes `done` hold unparks the
-/// waiting thread after it does. One `spin_loop` per check, so a wait answered promptly is
-/// noticed as soon as it is answered.
-fn held_within(limit: Duration, done: impl Fn() -> bool) -> bool {
-    let start = std::time::Instant::now();
-    while !done() {
-        let waited = start.elapsed();
-        if waited >= limit {
-            return false;
-        }
-        if waited < SPIN_BEFORE_PARK {
-            std::hint::spin_loop();
-        } else {
-            std::thread::park_timeout(limit - waited);
-        }
-    }
-    true
 }
 
 /// The output of `future`, which is ready at its first poll.

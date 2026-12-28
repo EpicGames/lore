@@ -604,6 +604,39 @@ fn bump(counter: &AtomicU64, by: u64) {
     counter.store(counter.load(Ordering::Relaxed) + by, Ordering::Relaxed);
 }
 
+/// Raises `peak` to `value` where `value` is higher, and writes nothing where the peak read holds
+/// `value` or more. A raise orders nothing, whether or not it writes: a caller that needs its
+/// raise ordered issues a fence.
+///
+/// Built with LSE, `fetch_max` is one instruction that always completes.
+#[cfg(all(target_arch = "aarch64", target_feature = "lse"))]
+#[lore_macro::test_pub]
+fn raise_peak(peak: &AtomicUsize, value: usize) {
+    if value > peak.load(Ordering::Relaxed) {
+        peak.fetch_max(value, Ordering::Relaxed);
+    }
+}
+
+/// Raises `peak` to `value` where `value` is higher, and writes nothing where it isn't. A raise
+/// orders nothing, whether or not it writes: a caller that needs its raise ordered issues a fence.
+///
+/// A compare-and-swap loop rather than `fetch_max`: on aarch64 without LSE as a target feature,
+/// `fetch_max` is a load-exclusive and store-exclusive loop, which another processor's atomics on
+/// the same cache line can keep failing for milliseconds, while outline atomics run a
+/// compare-and-swap as one LSE instruction on a processor that has it. On x86-64 `fetch_max` is
+/// also a compare-and-swap loop, one that always writes.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "lse")))]
+#[lore_macro::test_pub]
+fn raise_peak(peak: &AtomicUsize, value: usize) {
+    let mut current = peak.load(Ordering::Relaxed);
+    while value > current {
+        match peak.compare_exchange_weak(current, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(now) => current = now,
+        }
+    }
+}
+
 impl Slot {
     /// Counts a job its thread took after `waited` nanoseconds queued.
     fn count_start(&self, waited: u64) {
@@ -794,13 +827,8 @@ impl Shared {
     /// that wakes one finds the queues about as short as an idle thread left them, and reads no
     /// depth, so the peaks are those of the pushes that queued behind busy threads.
     fn note_depth(&self, depth: usize) {
-        if depth > self.queue_high_water.load(Ordering::Relaxed) {
-            self.queue_high_water.fetch_max(depth, Ordering::Relaxed);
-        }
-        if depth > self.window_queue_high_water.load(Ordering::Relaxed) {
-            self.window_queue_high_water
-                .fetch_max(depth, Ordering::Relaxed);
-        }
+        raise_peak(&self.queue_high_water, depth);
+        raise_peak(&self.window_queue_high_water, depth);
     }
 
     /// Reserves a thread under the cap less what is lent.
@@ -1028,13 +1056,16 @@ impl Shared {
         self.held[slot / 64].fetch_and(!(1 << (slot % 64)), Ordering::Release);
     }
 
-    /// Counts a thread once it is running, and raises the thread peaks to match.
+    /// Counts a thread once it is running, and raises the thread peaks to match. The fence orders
+    /// the count before the window's peak is read, against the take of
+    /// [`SyscallPool::take_threads_high_water`]: a take that resets the peak after that read reads
+    /// the count.
     #[lore_macro::test_pub]
     fn thread_started(&self) {
         let alive = self.alive.fetch_add(1, Ordering::Relaxed) + 1;
-        self.threads_high_water.fetch_max(alive, Ordering::Relaxed);
-        self.window_threads_high_water
-            .fetch_max(alive, Ordering::Release);
+        raise_peak(&self.threads_high_water, alive);
+        fence(Ordering::SeqCst);
+        raise_peak(&self.window_threads_high_water, alive);
     }
 
     /// Recovers from the operating system refusing a thread whose reservation the caller holds.
@@ -1427,23 +1458,23 @@ impl SyscallPool {
     pub(crate) fn take_queue_high_water(&self) -> usize {
         let shared = &self.shared;
         let peak = shared.window_queue_high_water.swap(0, Ordering::SeqCst);
-        shared
-            .window_queue_high_water
-            .fetch_max(shared.queued(), Ordering::Relaxed);
+        raise_peak(&shared.window_queue_high_water, shared.queued());
         peak
     }
 
     /// The most threads alive at once since the previous call, or since the pool was created.
     /// The next peak starts from the threads alive now. The peak is reset before the threads
     /// alive are read, so a thread that starts as it is taken counts in the next peak: through
-    /// that read, or through the start's own raise, which [`Shared::thread_started`] releases.
+    /// that read, or through the start's own raise, which the fence of [`Shared::thread_started`]
+    /// orders after the start's count.
     #[lore_macro::test_pub]
     pub(crate) fn take_threads_high_water(&self) -> usize {
         let shared = &self.shared;
         let peak = shared.window_threads_high_water.swap(0, Ordering::SeqCst);
-        shared
-            .window_threads_high_water
-            .fetch_max(shared.alive.load(Ordering::Relaxed), Ordering::Relaxed);
+        raise_peak(
+            &shared.window_threads_high_water,
+            shared.alive.load(Ordering::SeqCst),
+        );
         peak
     }
 
