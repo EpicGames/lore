@@ -35,8 +35,12 @@ pub enum PackfileError {}
 /// finds nothing there, see [`PackStore::absent_directory`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PackDirectory {
-    /// Nothing, at the directory or above it, that a symbolic link may stand for.
+    /// Nothing, at the directory or above it, that a symbolic link may stand for, below a group
+    /// directory that is there.
     Nothing,
+    /// Nothing at the group directory above the directory, and no symbolic link above it that may
+    /// stand for one.
+    NoGroupDirectory,
     /// A symbolic link at the directory or above it, up to the directory that holds the store's
     /// group directories, or something there that is not a directory, which the directory is
     /// created through: the creation fails where the link's target is away.
@@ -146,17 +150,41 @@ impl MemorySegments {
     }
 }
 
+/// What the packfile list of a packstore holds, see [`PackStore::resume`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Holding {
+    /// Packfiles, or none yet where the list is not loaded.
+    #[default]
+    Packfiles,
+    /// Nothing: the last load found nothing at the packstore's directory, see
+    /// [`PackDirectory::Nothing`], and no packfile was opened since.
+    Nothing,
+    /// Nothing: the last load found no group directory above the packstore's directory, see
+    /// [`PackDirectory::NoGroupDirectory`], and no packfile was opened since.
+    NothingWithoutGroupDirectory,
+}
+
 /// The packfiles of a packstore, and the anchor of the store directory's lock they keep alive
 /// while any I/O holds them, see [`crate::local::store_lock::FilesInUse`].
 #[derive(Default)]
 struct Packfiles {
     files: Vec<PackFile>,
-    /// Whether the last load found nothing at the packstore's directory, and no packfile was
-    /// opened since: the list is loaded and holds none, and no directory is created until a store,
-    /// a read of a packfile, an obliterate or a bucket load that finds an entry pointing into a
-    /// packfile, see [`PackStore::resume`].
-    holds_nothing: bool,
+    holding: Holding,
     anchor: Option<LockAnchor>,
+}
+
+impl Packfiles {
+    /// Whether the list is loaded and holds no packfile, see [`Holding::Nothing`] and
+    /// [`Holding::NothingWithoutGroupDirectory`]: no directory is created until a store, a read of
+    /// a packfile, an obliterate or a bucket load that finds an entry pointing into a packfile.
+    fn holds_nothing(&self) -> bool {
+        self.holding != Holding::Packfiles
+    }
+
+    /// Marks the list as one that may hold packfiles, see [`Holding::Packfiles`].
+    fn may_hold_packfiles(&mut self) {
+        self.holding = Holding::Packfiles;
+    }
 }
 
 impl Deref for Packfiles {
@@ -359,7 +387,7 @@ impl PackStore {
         let mut packfile = self.packfile.write().await;
         let mut writeable = self.writeable.write().await;
         packfile.clear();
-        packfile.holds_nothing = false;
+        packfile.may_hold_packfiles();
         writeable.clear();
         self.accounted.store(0, Ordering::Relaxed);
         self.released.lock().clear();
@@ -384,7 +412,7 @@ impl PackStore {
         else {
             return false;
         };
-        packfile.holds_nothing = false;
+        packfile.may_hold_packfiles();
         if packfile.is_empty() {
             return true;
         }
@@ -421,7 +449,7 @@ impl PackStore {
     /// Load the packfiles from disk unless they are loaded, and open packfiles to writes up to
     /// the minimum count. A load that fails leaves no packfile loaded, so that a later call loads
     /// them all again. A load that finds nothing at the packstore's directory, see
-    /// [`PackDirectory::Nothing`], creates nothing and opens no packfile: the packstore holds
+    /// [`PackDirectory::Nothing`] and [`PackDirectory::NoGroupDirectory`], creates nothing and opens no packfile: the packstore holds
     /// nothing until a store opens its first packfile, see [`Self::refill`], or a read of a
     /// packfile, an obliterate or a bucket load resumes it as one that holds packfiles, see
     /// [`Self::resume_holding`].
@@ -430,7 +458,7 @@ impl PackStore {
         let mut writeable = self.writeable.write().await;
 
         if packfile.is_empty()
-            && !packfile.holds_nothing
+            && !packfile.holds_nothing()
             && let Some(path) = self.path.as_ref()
         {
             match Self::load_packfiles(path).await? {
@@ -457,14 +485,13 @@ impl PackStore {
         let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
-        match self.absent_directory(path).await? {
-            PackDirectory::Nothing => {
-                packfile.holds_nothing = true;
-                self.released.lock().clear();
-                Ok(())
-            }
-            PackDirectory::Linked => self.create_and_load(path, packfile, writeable).await,
-        }
+        packfile.holding = match self.absent_directory(path).await? {
+            PackDirectory::Nothing => Holding::Nothing,
+            PackDirectory::NoGroupDirectory => Holding::NothingWithoutGroupDirectory,
+            PackDirectory::Linked => return self.create_and_load(path, packfile, writeable).await,
+        };
+        self.released.lock().clear();
+        Ok(())
     }
 
     /// Resume the packstore as [`Self::resume`] resumes one whose directory holds packfiles, where
@@ -479,7 +506,9 @@ impl PackStore {
         if packfile.is_empty()
             && let Some(path) = self.path.as_ref()
         {
-            if std::mem::take(&mut packfile.holds_nothing) {
+            let held_nothing = packfile.holds_nothing();
+            packfile.may_hold_packfiles();
+            if held_nothing {
                 self.create_and_load(path, &mut packfile, &mut writeable)
                     .await?;
             } else {
@@ -503,7 +532,20 @@ impl PackStore {
     pub(crate) fn may_hold_nothing(&self) -> bool {
         self.packfile
             .try_read()
-            .is_ok_and(|packfile| packfile.holds_nothing)
+            .is_ok_and(|packfile| packfile.holds_nothing())
+    }
+
+    /// Whether the packstore holds nothing because the last load found no group directory above
+    /// its directory, see [`Holding::NothingWithoutGroupDirectory`], read without waiting as
+    /// [`Self::may_hold_nothing`] reads. No bucket of the group that is not loaded has a file
+    /// then: another process writes the store only once this one holds no lock, and a reload or
+    /// a release of the store's files clears the answer, see [`Self::forget`] and
+    /// [`Self::release_files`], and this process writes the bucket files only of buckets it has
+    /// loaded.
+    pub(crate) fn group_directory_absent(&self) -> bool {
+        self.packfile
+            .try_read()
+            .is_ok_and(|packfile| packfile.holding == Holding::NothingWithoutGroupDirectory)
     }
 
     /// Resume the packstore as [`Self::resume_holding`] does where it holds nothing, see
@@ -511,7 +553,7 @@ impl PackStore {
     /// into a packfile once the packstore is loaded. Otherwise does nothing. A cold path, boxed by
     /// its caller, which asks only where [`Self::may_hold_nothing`].
     pub(crate) async fn resume_pointed_into(&self) -> Result<(), PackfileError> {
-        if !self.packfile.read().await.holds_nothing {
+        if !self.packfile.read().await.holds_nothing() {
             return Ok(());
         }
         self.resume_holding().await
@@ -522,22 +564,22 @@ impl PackStore {
     /// `path` itself only where the group directory is a directory that is not a symbolic link,
     /// which takes one call more. A group directory not found is taken for
     /// [`PackDirectory::Linked`] where the directory above it may be a symbolic link, see
-    /// [`Self::set_index_linked`].
+    /// [`Self::set_index_linked`]. A stat that fails other than as not found is returned, so that
+    /// a group directory that cannot be read is never taken for an absent one.
     async fn absent_directory(&self, path: &Path) -> Result<PackDirectory, PackfileError> {
         let Some(group) = path.parent() else {
             return Ok(PackDirectory::Linked);
         };
-        let driver = IoDriver::global();
-        match driver.symlink_stat(group.to_path_buf()).await {
+        match Self::group_directory_stat(group).await {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 Ok(if self.index_linked.load(Ordering::Relaxed) {
                     PackDirectory::Linked
                 } else {
-                    PackDirectory::Nothing
+                    PackDirectory::NoGroupDirectory
                 })
             }
             Ok(stat) if crate::fs_util::is_plain_directory(&stat) => {
-                match driver.symlink_stat(path.to_path_buf()).await {
+                match IoDriver::global().symlink_stat(path.to_path_buf()).await {
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         Ok(PackDirectory::Nothing)
                     }
@@ -666,6 +708,17 @@ impl PackStore {
             packfiles.push(file);
         }
         Ok(Some((packfiles, writeable, loaded_size)))
+    }
+
+    /// What a stat that doesn't follow symbolic links finds at the group directory `group`.
+    async fn group_directory_stat(group: &Path) -> std::io::Result<lore_io::Stat> {
+        #[cfg(feature = "test-util")]
+        if crate::test_util::take_group_directory_stat_failure() {
+            return Err(std::io::Error::other(
+                "group directory stat failed as asked",
+            ));
+        }
+        IoDriver::global().symlink_stat(group.to_path_buf()).await
     }
 
     /// The metadata of the packfile at `path`.
@@ -797,7 +850,7 @@ impl PackStore {
         mut packfile: RwLockWriteGuard<'a, Packfiles>,
         mut writeable: RwLockWriteGuard<'a, Vec<u32>>,
     ) -> Result<(), PackfileError> {
-        if packfile.holds_nothing {
+        if packfile.holds_nothing() {
             return Ok(());
         }
         while writeable.len() < self.min_count {
@@ -820,7 +873,7 @@ impl PackStore {
     /// The packfile list, loaded from disk first if it is not yet.
     async fn loaded_packfiles(&self) -> Result<RwLockReadGuard<'_, Packfiles>, PackfileError> {
         let packfiles = self.packfile.read().await;
-        if !packfiles.is_empty() || packfiles.holds_nothing {
+        if !packfiles.is_empty() || packfiles.holds_nothing() {
             return Ok(packfiles);
         }
         drop(packfiles);
@@ -833,7 +886,7 @@ impl PackStore {
         &self,
     ) -> Result<OwnedRwLockReadGuard<Packfiles>, PackfileError> {
         let packfiles = self.packfile.clone().read_owned().await;
-        if !packfiles.is_empty() || packfiles.holds_nothing {
+        if !packfiles.is_empty() || packfiles.holds_nothing() {
             return Ok(packfiles);
         }
         drop(packfiles);
@@ -847,12 +900,12 @@ impl PackStore {
     /// whose directory holds packfiles has them.
     async fn named_packfiles(&self) -> Result<RwLockReadGuard<'_, Packfiles>, PackfileError> {
         let mut packfiles = self.packfile.read().await;
-        if packfiles.is_empty() && !packfiles.holds_nothing {
+        if packfiles.is_empty() && !packfiles.holds_nothing() {
             drop(packfiles);
             self.resume().await?;
             packfiles = self.packfile.read().await;
         }
-        if packfiles.holds_nothing {
+        if packfiles.holds_nothing() {
             drop(packfiles);
             Box::pin(self.resume_holding()).await?;
             packfiles = self.packfile.read().await;
@@ -865,12 +918,12 @@ impl PackStore {
         &self,
     ) -> Result<OwnedRwLockReadGuard<Packfiles>, PackfileError> {
         let mut packfiles = self.packfile.clone().read_owned().await;
-        if packfiles.is_empty() && !packfiles.holds_nothing {
+        if packfiles.is_empty() && !packfiles.holds_nothing() {
             drop(packfiles);
             self.resume().await?;
             packfiles = self.packfile.clone().read_owned().await;
         }
-        if packfiles.holds_nothing {
+        if packfiles.holds_nothing() {
             drop(packfiles);
             Box::pin(self.resume_holding()).await?;
             packfiles = self.packfile.clone().read_owned().await;
@@ -1324,11 +1377,11 @@ impl PackStore {
     async fn refill(&self) -> Result<(), PackfileError> {
         let mut packfile = self.packfile.write().await;
         let writeable = self.writeable.write().await;
-        if packfile.holds_nothing
+        if packfile.holds_nothing()
             && let Some(path) = self.path.as_ref()
         {
             Self::create_directory(path).await?;
-            packfile.holds_nothing = false;
+            packfile.may_hold_packfiles();
         }
         self.fill_writeable(packfile, writeable).await
     }

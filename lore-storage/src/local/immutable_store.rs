@@ -1198,6 +1198,8 @@ impl<'a> Drop for SerializeFailureGuard<'a> {
 impl ImmutableStoreBucket {
     #[lore_macro::test_pub]
     async fn deserialize_files(path: PathBuf) -> Result<BucketFile, LocalImmutableStoreError> {
+        #[cfg(feature = "test-util")]
+        crate::test_util::bucket_open_point(&path);
         let (file, metadata, head) = match lore_io::IoDriver::global()
             .open_read_head(
                 &path,
@@ -1564,6 +1566,17 @@ impl ImmutableStoreBucket {
         atomic::fence(atomic::Ordering::Release);
 
         Ok(())
+    }
+
+    /// Marks the bucket loaded, once, holding nothing, as [`Self::deserialize`] loads one whose
+    /// file is not found, without looking for the file. A bucket not loaded holds nothing, see
+    /// [`Self::reset_content`].
+    fn deserialize_absent(&mut self) {
+        if self.deserialized {
+            return;
+        }
+        self.deserialized = true;
+        atomic::fence(atomic::Ordering::Release);
     }
 
     /// Claim the bucket's dirty mark and write it, see [`Self::serialize_files`]. A bucket whose
@@ -1944,7 +1957,9 @@ impl ImmutableStoreGroup {
 }
 
 /// Loads each bucket not yet loaded of each of `groups`, given with its index, in turn. A failure
-/// leaves the other buckets loading, and the first failure is returned.
+/// leaves the other buckets loading, and the first failure is returned. The buckets not loaded of
+/// a group whose packstore found no group directory have no file, see
+/// [`crate::packstore::PackStore::group_directory_absent`], and load as empty without opening one.
 async fn deserialize_groups(
     groups: Vec<(usize, Arc<ImmutableStoreGroup>)>,
     path: Arc<PathBuf>,
@@ -1952,15 +1967,19 @@ async fn deserialize_groups(
 ) -> Result<(), LocalImmutableStoreError> {
     let mut result = Ok(());
     for (group_index, group) in &groups {
+        let absent = group.packstore.group_directory_absent();
         let active_buckets = group.bucket_count.load(atomic::Ordering::Relaxed);
         for bucket_index in 0..active_buckets {
             let bucket = group.bucket(bucket_index);
             if bucket.read().await.deserialized {
                 continue;
             }
+            let mut bucket = bucket.write().await;
+            if absent {
+                bucket.deserialize_absent();
+                continue;
+            }
             let loaded = bucket
-                .write()
-                .await
                 .deserialize(
                     group,
                     path.as_path(),

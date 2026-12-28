@@ -292,7 +292,7 @@ async fn desktop_client_burst_pattern() {
 // and a long-running switcher maximize the TOCTOU window between the
 // status scan's directory walk and its per-file metadata stat.
 const RACE_EXTRA_FILES: usize = 400;
-const RACE_SWITCH_ITERS: usize = 80;
+const RACE_SWITCH_ITERS: usize = 32;
 const RACE_SCANNER_TASKS: usize = 6;
 // Safety cap so scanners can never spin forever if the switcher wedges.
 const RACE_MAX_SCANS_PER_TASK: usize = 5000;

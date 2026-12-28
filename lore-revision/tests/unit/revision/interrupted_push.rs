@@ -17,6 +17,7 @@ use super::instance::create_branch;
 use super::instance::current;
 use super::instance::merge_branch;
 use super::instance::revision_state;
+use super::instance::run;
 use super::instance::run_on_disk;
 use super::instance::stage_and_commit;
 use super::instance::switch_to;
@@ -349,7 +350,7 @@ async fn a_local_latest_at_the_pushed_revision_is_kept_where_only_behind_is_acce
 
 #[tokio::test]
 async fn a_local_latest_past_the_search_limit_is_kept() {
-    run_on_disk(
+    run(
         "interrupted-push-past-limit",
         &TREE,
         |instance| async move {

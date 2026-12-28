@@ -4,7 +4,7 @@
 //! `test-util`, so a test can count the decodes, hashes and fetches a read costs, answer a remote
 //! fetch without a remote, order what concurrent reads, stores and compactions do, fail packfile
 //! opens for good or transiently and act before such an open is tried again, fail packfile
-//! writes, syncs and metadata reads and store directory stats or keep writes in flight,
+//! writes, syncs and metadata reads, store directory stats and group directory stats or keep writes in flight,
 //! interrupt a payload gate hold, hold a read's memory past the read, refuse the lock a file read
 //! takes on its temporary file, see it wait for that lock or find the file moved, hold the rename
 //! that finishes the file, and count the tasks the store runs of its own accord. A mutable store wrapper shows a test each call it
@@ -75,6 +75,7 @@ struct ThreadPoints {
     transiently_failed_opens: Cell<usize>,
     transient_open_failure_hook: RefCell<Option<Box<dyn FnOnce()>>>,
     failed_directory_stats: Cell<usize>,
+    failed_group_directory_stats: Cell<usize>,
     packfile_in_flight: RefCell<Option<Arc<InFlight>>>,
     store_write_in_flight: RefCell<Option<Arc<InFlight>>>,
     hold_interrupt: RefCell<Option<Box<dyn FnOnce()>>>,
@@ -380,6 +381,17 @@ pub(crate) fn take_directory_stat_failure() -> bool {
     take_failure(|points| &points.failed_directory_stats)
 }
 
+/// Makes the next `count` stats on this thread of a group directory, made where nothing is at the
+/// packstore's directory below it, fail, as when a stat meets a transient I/O error.
+pub fn fail_group_directory_stats(count: usize) {
+    points(|points| points.failed_group_directory_stats.set(count));
+}
+
+/// Whether this stat of a group directory fails, as [`fail_group_directory_stats`] asked.
+pub(crate) fn take_group_directory_stat_failure() -> bool {
+    take_failure(|points| &points.failed_group_directory_stats)
+}
+
 /// Whether this operation fails, taking one of the failures `failures` counts.
 fn take_failure(failures: impl FnOnce(&ThreadPoints) -> &Cell<usize>) -> bool {
     armed(|points| {
@@ -597,6 +609,58 @@ pub(crate) async fn rename_point(temporary: &Path) {
     if let Some(pause) = pause {
         pause.reached.notify_one();
         pause.resume.notified().await;
+    }
+}
+
+/// The directories [`count_bucket_opens_in`] counts the bucket file opens below, each with its
+/// count. The process's rather than a thread's or a task's, since a store loads its buckets in
+/// tasks of its own.
+static BUCKET_OPEN_COUNTS: parking_lot::Mutex<Vec<(PathBuf, Arc<AtomicUsize>)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// How many directories [`BUCKET_OPEN_COUNTS`] counts below, read without its lock.
+static BUCKET_OPEN_COUNT_DIRS: AtomicUsize = AtomicUsize::new(0);
+
+/// The bucket file opens [`count_bucket_opens_in`] counts below a directory, until dropped.
+pub struct BucketOpens {
+    count: Arc<AtomicUsize>,
+}
+
+impl BucketOpens {
+    /// The bucket files opened, or tried, below the directory so far.
+    pub fn opened(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for BucketOpens {
+    fn drop(&mut self) {
+        let mut counts = BUCKET_OPEN_COUNTS.lock();
+        counts.retain(|(_, count)| !Arc::ptr_eq(count, &self.count));
+        BUCKET_OPEN_COUNT_DIRS.store(counts.len(), Ordering::Release);
+    }
+}
+
+/// Counts each immutable-store bucket file a bucket load opens, or tries to, below `dir`, which
+/// must be a directory of the test's own, until the returned count drops.
+pub fn count_bucket_opens_in(dir: PathBuf) -> BucketOpens {
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut counts = BUCKET_OPEN_COUNTS.lock();
+    counts.push((dir, count.clone()));
+    BUCKET_OPEN_COUNT_DIRS.store(counts.len(), Ordering::Release);
+    BucketOpens { count }
+}
+
+/// Counts an open of the bucket file `path` in each count of [`count_bucket_opens_in`] whose
+/// directory holds it; returns at once where none counts.
+pub(crate) fn bucket_open_point(path: &Path) {
+    if BUCKET_OPEN_COUNT_DIRS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    for (dir, count) in BUCKET_OPEN_COUNTS.lock().iter() {
+        if path.starts_with(dir) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
