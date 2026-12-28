@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-18
+amended: 2026-12-28
 ---
 
 # ADR-00065: Tests that need their own process share one binary per crate
@@ -36,6 +37,12 @@ Chosen option: "One `tests/standalone/` binary per crate, with `own_process!()`"
 libtest as the harness (`--list`, filters, `--exact`, `--ignored` and the harness's own output
 formats all unchanged; a test's output also carries the lines of its child's harness),
 gives each test a process of its own under `cargo test`, and adds no dependency.
+
+**Amended 2026-12-28:** `lore-integration-tests` keeps such tests in its one test target,
+`integration`, each starting with `own_process!()`, rather than in a `tests/standalone/` binary: a
+second binary would compile the suite's shared fixtures again and link the workspace a second time
+in the suite's CI job. A module of `integration` that holds such a test says so in its
+documentation, with the process-wide state the test needs the process for.
 
 ### Consequences
 

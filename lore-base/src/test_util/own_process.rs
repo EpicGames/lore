@@ -4,12 +4,13 @@
 //!
 //! A test that changes process-wide state other tests would observe, or exercises process-level
 //! behaviour such as shutdown, needs a process of its own. A crate keeps its tests of that kind
-//! in one `tests/standalone/` binary, each in a module named for what it tests, and each such
-//! test starts with [`own_process!`](crate::own_process). Run by the harness, the test starts
-//! this binary again as a child that runs that one test, with [`OWN_PROCESS_VAR`] naming it, and
-//! passes or fails as the child does. The child's output reaches the harness as the child writes
-//! it. The harness is the standard one, so `--list`, name filters, `--exact`, `--ignored` and the
-//! output formats behave as in any test binary, and tests run side by side, each in its own child.
+//! in one `tests/standalone/` binary (`lore-integration-tests` in its one test target), each in a
+//! module named for what it tests, and each such test starts with
+//! [`own_process!`](crate::own_process). Run by the harness, the test starts this binary again as a
+//! child that runs that one test, with [`OWN_PROCESS_VAR`] naming it, and passes or fails as the
+//! child does. The child's output reaches the harness as the child writes it. The harness is the
+//! standard one, so `--list`, name filters, `--exact`, `--ignored` and the output formats behave as
+//! in any test binary, and tests run side by side, each in its own child.
 
 use std::io::BufRead;
 use std::io::BufReader;

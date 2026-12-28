@@ -3,6 +3,10 @@
 //! Commits and pushes against an in-process `lore://` server whose immutable store drops the
 //! writes of chosen fragments, refuses the first write of one, or returns `SlowDown` for every
 //! copy. The client runs through the `lore` entry points the CLI calls.
+//!
+//! The two tests of a copy the server keeps throttling run in a process of their own
+//! (`lore_base::own_process!`), which lowers the process-wide store back-off ladder to one wait, so
+//! they reach the end of the client's ladder in seconds; the other tests keep the default ladder.
 
 #[cfg(all(test, feature = "integration_tests"))]
 mod server_store_faults_tests {
@@ -49,6 +53,7 @@ mod server_store_faults_tests {
     use lore_storage::immutable_store::query_one;
     use lore_storage::test_util::HookedImmutableStore;
     use lore_storage::test_util::ImmutableCall;
+    use lore_storage::test_util::retry_store_calls_once;
     use rand::Rng;
 
     use crate::common::net_common::InterceptStore;
@@ -635,6 +640,8 @@ mod server_store_faults_tests {
     /// throttled fragments are counted as not taken, and the payload stays in the local store.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_commit_keeps_a_throttled_copy_local() {
+        lore_base::own_process!();
+        retry_store_calls_once();
         let server = start_server(slowing_down_copies).await;
         let dir = TempDir::new("store-faults-throttled-commit-");
         held_under_two_files(&server, dir.path()).await;
@@ -672,6 +679,8 @@ mod server_store_faults_tests {
     /// doesn't upload the payload instead.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_push_fails_when_its_copy_stays_throttled() {
+        lore_base::own_process!();
+        retry_store_calls_once();
         let server = start_server(slowing_down_copies).await;
         let dir = TempDir::new("store-faults-throttled-push-");
         held_under_two_files(&server, dir.path()).await;

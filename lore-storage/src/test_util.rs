@@ -232,6 +232,15 @@ pub(crate) fn evictor_floor(default: usize) -> usize {
     }
 }
 
+/// Lowers this process's store back-off ladder ([`crate::STORE_RETRY_ATTEMPTS`]) to one wait.
+/// Panics where anything in the process has read or set the ladder already, so a test calls it first, in a
+/// process of its own (`lore_base::own_process!`).
+pub fn retry_store_calls_once() {
+    crate::STORE_RETRY_ATTEMPTS.set(1).expect(
+        "call retry_store_calls_once first in the test's own process, before any store call",
+    );
+}
+
 /// Counts each [`StoreTask`] running in `counters`, one per task in the order of
 /// [`StoreTask::ALL`], from now on in this process.
 pub fn count_store_tasks(counters: &'static [AtomicUsize]) {

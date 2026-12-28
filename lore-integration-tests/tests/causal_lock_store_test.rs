@@ -1,5 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+//! The `DynamoDB` causal lock store against `DynamoDB` Local: the shared causal lock store suite
+//! and the store's own cases.
+//!
+//! `an_unreachable_table_is_unavailable` runs in a process of its own (`lore_base::own_process!`),
+//! which lowers the process-wide store back-off ladder to one wait, so the test reaches the end of
+//! the ladder in seconds; the other tests keep the default ladder.
 #[cfg(all(test, feature = "integration_tests"))]
 mod causal_lock_store_tests {
     use std::error::Error;
@@ -34,6 +40,7 @@ mod causal_lock_store_tests {
     use lore_revision::lore::RepositoryId;
     use lore_server::plugins::LockStorePluginFactory;
     use lore_server::plugins::aws::AwsLockStorePluginFactory;
+    use lore_storage::test_util::retry_store_calls_once;
 
     use crate::common::aws_common::CAUSAL_LOCKS_TABLE_NAME;
     use crate::common::aws_common::DYNAMODB_ENDPOINT;
@@ -421,6 +428,8 @@ mod causal_lock_store_tests {
     /// ladder runs out: nothing listens on the endpoint, so every connection is refused.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unreachable_table_is_unavailable() -> Result<(), Box<dyn Error>> {
+        lore_base::own_process!(Ok(()));
+        retry_store_calls_once();
         let unreachable = dynamodb_client("http://127.0.0.1:1".to_string(), Vec::new()).await?;
         let store = DynamoDbCausalLockStore::new(
             unreachable,

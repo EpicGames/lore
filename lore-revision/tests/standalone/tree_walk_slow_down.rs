@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Reads of a revision's tree that the store refuses as `SlowDown`. Its own process, as it lowers
-//! the process-wide store retry bound to one try, so the refusal reaches the reader at once.
+//! the process-wide store retry bound to one wait, so the refusal reaches the reader at once.
 
 use std::sync::Arc;
 
@@ -110,9 +110,9 @@ impl lore_transport::Storage for RefusingRemote {
     }
 }
 
-/// Runs `test` on an empty repository, with the store retry bound lowered to one try.
+/// Runs `test` on an empty repository, with the store retry bound lowered to one wait.
 async fn with_repository(test: impl AsyncFnOnce(Arc<RepositoryContext>)) {
-    let _ = lore_storage::STORE_RETRY_ATTEMPTS.set(1);
+    lore_storage::test_util::retry_store_calls_once();
     let (immutable, mutable, execution) = helper::test_store_create()
         .await
         .expect("creating the stores");
