@@ -4,6 +4,9 @@
 
 use std::cmp::Ordering;
 
+use crate::libtest::RunTimes;
+use crate::libtest::TAIL_SLACK;
+
 /// The fewest threads a binary's `LORE_MAX_THREADS` gives it, unless the run's own limit is lower.
 /// Lore's own floor is four pools of two threads, 8, but at 8 a test that blocks a pool thread while
 /// a child process waits on it hangs: `lore-revision`'s
@@ -11,8 +14,15 @@ use std::cmp::Ordering;
 /// from 10 on. Twice Lore's floor leaves it room.
 pub const LORE_MIN_THREADS: usize = 16;
 
+/// The margin below a whole number of threads that a share is rounded down from, so that a share
+/// of exactly a whole number of threads, computed in floating point, is not rounded past it.
+const ROUNDING: f64 = 1e-9;
+
+/// The runs a cap holds for once set ([`Cap`]), after which the binary may get more threads again.
+pub const CAP_RUNS: usize = 5;
+
 /// The state of the run a start decision reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Slots {
     /// The thread budget of the whole run.
     pub budget: usize,
@@ -20,53 +30,221 @@ pub struct Slots {
     pub free: usize,
     /// The number of binaries running.
     pub running: usize,
-    /// The work of every binary that has not finished, running or waiting ([`Want::work`]).
-    pub unfinished_work: usize,
+    /// The work of the binaries that have not finished, running or waiting, per thread of the
+    /// budget their shares take ([`work_per_thread`]).
+    pub work_per_thread: f64,
     /// The thread count the user gave every binary with `--test-threads`.
     pub fixed_threads: Option<usize>,
+}
+
+/// What a binary's last run of every test measured, which shares out the next run's budget.
+///
+/// Libtest starts a test as soon as one of its threads is free, so its last test started at the
+/// result line `threads + 1` from the end, and from then on the threads end one by one as the tests
+/// still running end. The thread-seconds its tests ran are then the sum of the times of its last
+/// `threads` result lines (`busy`), and its longest test ran at least from the start of the last
+/// test to start to the end of the last to end (`tail`). A binary whose wall is set by one long
+/// test has a long tail and few busy thread-seconds, however many threads it held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunProfile {
+    /// The test threads it ran with.
+    pub threads: usize,
+    /// Its wall time in seconds.
+    pub wall: f64,
+    /// The times of its result lines.
+    pub times: RunTimes,
+    /// Its listed tests.
+    pub tests: usize,
+    /// The threads past which it got no faster, while it runs the same tests.
+    pub cap: Option<Cap>,
+}
+
+/// The threads a binary gets at most, for the runs left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cap {
+    /// The threads it gets at most.
+    pub threads: usize,
+    /// The runs it holds for, the next one included: at least one.
+    pub runs: usize,
+}
+
+impl RunProfile {
+    /// The profile of a run of `tests` listed tests with `threads` threads, `wall` seconds long,
+    /// whose result lines had the times `times`, after the run `previous`. It holds a cap at the
+    /// previous run's threads for [`CAP_RUNS`] runs where this one ran with more and took as long
+    /// or longer, and otherwise keeps the previous cap as [`RunProfile::aged`] does; a change of
+    /// the tests drops the cap.
+    pub fn after(
+        previous: Option<&RunProfile>,
+        threads: usize,
+        wall: f64,
+        times: RunTimes,
+        tests: usize,
+    ) -> RunProfile {
+        let cap = match previous {
+            Some(previous) if previous.tests == tests => {
+                if threads > previous.threads && wall >= previous.wall {
+                    Some(Cap {
+                        threads: previous.threads,
+                        runs: CAP_RUNS,
+                    })
+                } else {
+                    previous.aged(threads).cap
+                }
+            }
+            _ => None,
+        };
+        RunProfile {
+            threads,
+            wall,
+            times,
+            tests,
+            cap,
+        }
+    }
+
+    /// The run profile to keep after a run of every test with `threads` threads, `wall` seconds
+    /// long, of `tests` listed tests where its listing worked, whose result lines up to its final
+    /// one had the times `times` where the launcher read them, or `None` to keep `previous` as it
+    /// is. A run with times gives its own profile ([`RunProfile::after`]); one without ages
+    /// `previous` where it listed the profile's number of tests ([`RunProfile::aged`]) and keeps it
+    /// otherwise; one whose listing failed keeps it, since its tests are unknown.
+    pub fn next(
+        previous: Option<&RunProfile>,
+        tests: Option<usize>,
+        threads: usize,
+        wall: f64,
+        times: Option<RunTimes>,
+    ) -> Option<RunProfile> {
+        let tests = tests?;
+        match times {
+            Some(times) => Some(RunProfile::after(previous, threads, wall, times, tests)),
+            None => previous
+                .filter(|previous| previous.tests == tests)
+                .map(|previous| previous.aged(threads)),
+        }
+    }
+
+    /// This profile after a run of its tests with `threads` threads that measured no times: the
+    /// same times, and its cap for one run fewer where the run ran within it, else none.
+    pub fn aged(&self, threads: usize) -> RunProfile {
+        let cap = self
+            .cap
+            .filter(|cap| threads <= cap.threads && cap.runs > 1)
+            .map(|cap| Cap {
+                runs: cap.runs - 1,
+                ..cap
+            });
+        RunProfile { cap, ..*self }
+    }
+
+    /// The threads of its long tests ([`RunTimes::long`]), and those that run the rest of its
+    /// work ([`RunTimes::spread`]) in [`TAIL_SLACK`] of its tail, so that the rest lengthens its
+    /// wall past the tail by at most that part even where its long tests start after it; every
+    /// thread where it has no tail.
+    pub fn useful_threads(&self) -> usize {
+        let times = &self.times;
+        if times.tail > 0.0 {
+            let spread = (times.spread.max(0.0) / (TAIL_SLACK * times.tail) - ROUNDING).ceil();
+            if spread.is_finite() {
+                return (spread.min(usize::MAX as f64) as usize)
+                    .saturating_add(times.long)
+                    .max(1);
+            }
+        }
+        usize::MAX
+    }
 }
 
 /// What a waiting binary asks of the budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Want {
-    /// Its work, in tenths of a thread-second: its wall time times its threads in the previous
-    /// run, or, without one, one per listed test.
+    /// Its work, in tenths of a thread-second: the busy thread-seconds of its previous run
+    /// ([`RunTimes::busy`]), in proportion to its listed tests where their number changed, or,
+    /// without one, one per listed test.
     pub work: usize,
-    /// Its listed tests: it never gets more threads than that.
-    pub tests: usize,
+    /// The most threads its share gives it: its listed tests, and its useful threads
+    /// ([`RunProfile::useful_threads`]) and its cap ([`RunProfile::cap`]) while its tests are those
+    /// of the profile, whichever is fewest. `--test-threads` may give it more.
+    pub limit: usize,
 }
 
 impl Want {
-    /// The want of a binary with `tests` listed tests that ran `previous` thread-seconds in the
-    /// previous run, if it ran.
-    pub fn new(tests: usize, previous: Option<f64>) -> Want {
-        let work = previous.map_or(tests, |seconds| (seconds * 10.0).ceil() as usize);
+    /// The want of a binary with `tests` listed tests and the profile `previous` of its previous
+    /// run of every test, if it ran; a caller whose run selects tests passes none, since the
+    /// profile describes other tests. A profile of another number of tests, as after tests were
+    /// added or removed, gives its busy thread-seconds in proportion to the listed tests and none
+    /// of its limits, which its long tests and threads set.
+    pub fn new(tests: usize, previous: Option<&RunProfile>) -> Want {
+        let tests = tests.max(1);
+        let Some(previous) = previous else {
+            return Want {
+                work: tests,
+                limit: tests,
+            };
+        };
+        let busy = previous.times.busy * 10.0;
+        if previous.tests != tests {
+            let scaled = (busy * tests as f64 / previous.tests.max(1) as f64).ceil() as usize;
+            return Want {
+                work: scaled.max(1),
+                limit: tests,
+            };
+        }
+        let cap = previous.cap.map_or(usize::MAX, |cap| cap.threads);
         Want {
-            work: work.max(1),
-            tests: tests.max(1),
+            work: (busy.ceil() as usize).max(1),
+            limit: tests.min(previous.useful_threads()).min(cap),
         }
     }
 }
 
-/// The threads a binary gets: its part of the budget in proportion to its share of the unfinished
-/// work, at least one, and at most one per test and the whole budget.
-pub fn share(budget: usize, want: Want, unfinished_work: usize) -> usize {
+/// The work per thread at which the binaries that have not finished, `unfinished`, would end
+/// together within `budget`: each takes its work divided by it in threads, up to its limit, and
+/// those its limit holds back leave their part of the budget to the others. Sorts `unfinished`
+/// in place, so that a caller's buffer serves every scheduling pass.
+pub fn work_per_thread(budget: usize, unfinished: &mut [Want]) -> f64 {
     let budget = budget.max(1);
-    let work = want.work.max(1);
-    let unfinished_work = unfinished_work.max(work);
-    let proportional = (2 * budget * work + unfinished_work) / (2 * unfinished_work);
-    proportional.clamp(1, want.tests.max(1).min(budget))
+    let limited = |want: &Want| want.limit.clamp(1, budget);
+    let ratio = |want: &Want| want.work.max(1) as f64 / limited(want) as f64;
+    unfinished.sort_by(|a, b| ratio(b).total_cmp(&ratio(a)));
+    let wants = &*unfinished;
+    let mut rest_work: f64 = wants.iter().map(|want| want.work.max(1) as f64).sum();
+    let mut rest_budget = budget;
+    for want in wants {
+        let rate = rest_work / rest_budget as f64;
+        if ratio(want) < rate {
+            return rate;
+        }
+        rest_work -= want.work.max(1) as f64;
+        match rest_budget.checked_sub(limited(want)) {
+            Some(rest) if rest > 0 => rest_budget = rest,
+            _ => return ratio(want),
+        }
+    }
+    wants.last().map_or(1.0, ratio)
+}
+
+/// The threads a binary gets: its work divided by the work per thread of the run
+/// ([`work_per_thread`]), rounded up so that it is not set to end after the others, at least one,
+/// and at most its limit and the whole budget.
+pub fn share(budget: usize, want: Want, work_per_thread: f64) -> usize {
+    let budget = budget.max(1);
+    let proportional = (want.work.max(1) as f64 / work_per_thread - ROUNDING).ceil();
+    (proportional.min(budget as f64) as usize).clamp(1, want.limit.clamp(1, budget))
 }
 
 /// The binary to start next, as its index in `waiting`, and its threads, or `None` when none
 /// starts now. `waiting` holds what the waiting binaries want, in start order.
 ///
 /// The first binary whose share fits the free threads starts, so a large one that doesn't fit
-/// leaves the threads to smaller ones behind it. When none fits and none runs, the first starts
-/// with every free thread, where any is free: none is only while the doc tests' reserve holds the
-/// whole budget. Where the user gave every binary its threads with `--test-threads`, it starts
-/// with those once no reserve holds a part of the budget, all of the budget free, even with more
-/// threads than the budget.
+/// leaves the threads to smaller ones behind it. When none fits, the first whose share the free
+/// threads are at least half of starts with all of them, so that threads rounded-up shares leave
+/// over don't stay idle; as with a share that fits, a binary behind one that doesn't may take
+/// them. Where none runs, the first starts with any free thread: none is free only while the doc
+/// tests' reserve holds the whole budget. Where the user gave every binary its threads with
+/// `--test-threads`, it starts with those once no reserve holds a part of the budget, all of the
+/// budget free, even with more threads than the budget.
 pub fn next_start(waiting: &[Want], slots: &Slots) -> Option<(usize, usize)> {
     if waiting.is_empty() {
         return None;
@@ -74,7 +252,7 @@ pub fn next_start(waiting: &[Want], slots: &Slots) -> Option<(usize, usize)> {
     let share_of = |want: Want| {
         slots
             .fixed_threads
-            .unwrap_or_else(|| share(slots.budget, want, slots.unfinished_work))
+            .unwrap_or_else(|| share(slots.budget, want, slots.work_per_thread))
     };
     let fitting = waiting
         .iter()
@@ -83,8 +261,12 @@ pub fn next_start(waiting: &[Want], slots: &Slots) -> Option<(usize, usize)> {
         .find(|&(_, threads)| threads <= slots.free);
     match (fitting, slots.fixed_threads) {
         (Some(start), _) => Some(start),
-        (None, _) if slots.running > 0 => None,
+        (None, None) if slots.running > 0 => waiting
+            .iter()
+            .position(|&want| slots.free > 0 && 2 * slots.free >= share_of(want))
+            .map(|index| (index, slots.free)),
         (None, None) => (slots.free > 0).then_some((0, slots.free)),
+        (None, Some(_)) if slots.running > 0 => None,
         (None, Some(fixed)) => (slots.free >= slots.budget).then_some((0, fixed)),
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The files a run leaves behind: the wall time of each binary, which orders the next run, and
-//! the report of the run.
+//! The files a run leaves behind: the wall time of each binary, which orders the next run, its
+//! run profile, which shares out the next run's threads, and the report of the run.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,6 +9,9 @@ use std::io;
 use std::path::Path;
 
 use crate::libtest::Counts;
+use crate::libtest::RunTimes;
+use crate::schedule::Cap;
+use crate::schedule::RunProfile;
 
 /// The wall time in seconds of each binary, by key, as `durations.tsv` holds them: one line per
 /// binary, `<key>\t<seconds>`. Lines that don't parse are skipped.
@@ -21,14 +24,14 @@ pub fn parse_durations(text: &str) -> BTreeMap<String, f64> {
         .collect()
 }
 
-/// The durations of `previous` with those measured in this run in place of theirs, so a run of
-/// some binaries keeps the times of the others.
-pub fn merge_durations(
-    mut previous: BTreeMap<String, f64>,
-    measured: &[(String, f64)],
-) -> BTreeMap<String, f64> {
-    for (key, seconds) in measured {
-        previous.insert(key.clone(), *seconds);
+/// The values of `previous` with those measured in this run in place of theirs, so a run of
+/// some binaries keeps the values of the others.
+pub fn merge_measured<V: Copy>(
+    mut previous: BTreeMap<String, V>,
+    measured: &[(String, V)],
+) -> BTreeMap<String, V> {
+    for (key, value) in measured {
+        previous.insert(key.clone(), *value);
     }
     previous
 }
@@ -43,7 +46,81 @@ pub fn format_durations(durations: &BTreeMap<String, f64>) -> String {
 
 /// The durations in the file at `path`, or none when it doesn't exist or can't be read.
 pub fn read_durations(path: &Path) -> BTreeMap<String, f64> {
-    fs::read_to_string(path).map_or_else(|_| BTreeMap::new(), |text| parse_durations(&text))
+    read_parsed(path, parse_durations)
+}
+
+/// The run profile of each binary, by key, as `profile.tsv` holds them: one line per binary,
+/// `<key>\t<threads>\t<wall>\t<busy>\t<tail>\t<long>\t<spread>\t<tests>\t<cap threads>\t`
+/// `<cap runs>`, with 0 runs for no cap ([`RunProfile`]). Lines that don't parse are skipped.
+pub fn parse_profiles(text: &str) -> BTreeMap<String, RunProfile> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let key = fields.next()?;
+            let threads = fields.next()?.parse().ok()?;
+            let wall = fields.next()?.parse().ok()?;
+            let busy = fields.next()?.parse().ok()?;
+            let tail = fields.next()?.parse().ok()?;
+            let long = fields.next()?.parse().ok()?;
+            let spread = fields.next()?.parse().ok()?;
+            let tests = fields.next()?.parse().ok()?;
+            let cap_threads = fields.next()?.parse().ok()?;
+            let cap_runs: usize = fields.next()?.trim().parse().ok()?;
+            Some((
+                key.to_owned(),
+                RunProfile {
+                    threads,
+                    wall,
+                    times: RunTimes {
+                        busy,
+                        tail,
+                        long,
+                        spread,
+                    },
+                    tests,
+                    cap: (cap_runs > 0).then_some(Cap {
+                        threads: cap_threads,
+                        runs: cap_runs,
+                    }),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The text of `profile.tsv` for `profiles`.
+pub fn format_profiles(profiles: &BTreeMap<String, RunProfile>) -> String {
+    profiles
+        .iter()
+        .map(|(key, profile)| {
+            format!(
+                "{key}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{:.3}\t{}\t{}\t{}\n",
+                profile.threads,
+                profile.wall,
+                profile.times.busy,
+                profile.times.tail,
+                profile.times.long,
+                profile.times.spread,
+                profile.tests,
+                profile.cap.map_or(0, |cap| cap.threads),
+                profile.cap.map_or(0, |cap| cap.runs),
+            )
+        })
+        .collect()
+}
+
+/// The run profiles in the file at `path`, or none when it doesn't exist or can't be read.
+pub fn read_profiles(path: &Path) -> BTreeMap<String, RunProfile> {
+    read_parsed(path, parse_profiles)
+}
+
+/// The values `parse` takes from the text of the file at `path`, or none when it doesn't exist or
+/// can't be read.
+fn read_parsed<V>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> BTreeMap<String, V>,
+) -> BTreeMap<String, V> {
+    fs::read_to_string(path).map_or_else(|_| BTreeMap::new(), |text| parse(&text))
 }
 
 /// Writes `contents` to `path` through a temporary file beside it, so a reader sees the old

@@ -155,27 +155,41 @@ pub struct Record {
 }
 
 impl Record {
-    /// The value of the environment variable `name` in the record, when it is set and UTF-8.
+    /// The value of the environment variable `name` in the record, when it is set and UTF-8. Names
+    /// match as the operating system compares them: regardless of ASCII case on Windows.
     pub fn env_var(&self, name: &str) -> Option<&str> {
         self.env
             .iter()
-            .find(|(key, _)| key == name)
+            .find(|(key, _)| env_names_match(key, name))
             .and_then(|(_, value)| value.to_str())
     }
 
     /// The environment to run the recorded binary in: the one cargo gave it, without
     /// [`SPOOL_VAR`], and with `rust_test_threads` as `RUST_TEST_THREADS` in place of the value
-    /// cargo ran it with, or without the variable where that is `None`.
+    /// cargo ran it with, or without the variable where that is `None`. Names match as in
+    /// [`Record::env_var`].
     pub fn child_env(&self, rust_test_threads: Option<&OsStr>) -> Vec<(OsString, OsString)> {
         self.env
             .iter()
-            .filter(|(name, _)| name != SPOOL_VAR && name != "RUST_TEST_THREADS")
+            .filter(|(name, _)| {
+                !env_names_match(name, SPOOL_VAR) && !env_names_match(name, "RUST_TEST_THREADS")
+            })
             .cloned()
             .chain(
                 rust_test_threads
                     .map(|value| (OsString::from("RUST_TEST_THREADS"), value.to_owned())),
             )
             .collect()
+    }
+}
+
+/// Whether the environment variable names `key` and `name` name the same variable, as the
+/// operating system compares them: regardless of ASCII case on Windows, exactly elsewhere.
+fn env_names_match(key: &OsStr, name: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case(name)
+    } else {
+        key == name
     }
 }
 

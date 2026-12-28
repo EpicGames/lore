@@ -15,6 +15,7 @@ use lore_test_launcher::args::profile_dir_name;
 use lore_test_launcher::args::rerun_options;
 use lore_test_launcher::args::runner_config;
 use lore_test_launcher::args::runs_every_test;
+use lore_test_launcher::args::shows_test_output;
 use lore_test_launcher::args::split_at_separator;
 use lore_test_launcher::args::targets;
 use lore_test_launcher::args::test_threads;
@@ -313,6 +314,9 @@ fn only_a_run_without_selecting_options_runs_every_test() {
         &["--exact"],
         &["--ignored"],
         &["--include-ignored"],
+        &["--exclude-should-panic"],
+        &["--bench"],
+        &["-Z", "unstable-options", "--fail-fast"],
         &["--test-threads", "4", "name"],
     ] {
         assert!(!runs_every_test(&os(some)), "{some:?}");
@@ -416,4 +420,16 @@ fn libtest_options_go_before_its_delimiter_and_what_follows_it_filters() {
         None
     );
     assert!(!passes_through(&[], &os(&["--", "--list"])));
+}
+
+#[test]
+fn nocapture_no_capture_and_show_output_before_libtests_delimiter_show_the_tests_output() {
+    assert!(shows_test_output(&os(&["--nocapture"])));
+    assert!(shows_test_output(&os(&["--no-capture"])));
+    assert!(shows_test_output(&os(&[
+        "--test-threads=4",
+        "--show-output"
+    ])));
+    assert!(!shows_test_output(&os(&["--test-threads=4"])));
+    assert!(!shows_test_output(&os(&["--", "--nocapture"])));
 }

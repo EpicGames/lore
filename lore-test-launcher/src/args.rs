@@ -157,13 +157,32 @@ const LIBTEST_OPTIONS_WITH_VALUE: &[&str] = &[
     "-Z",
 ];
 
-/// Libtest's options that select which tests run.
-const LIBTEST_SELECTING_OPTIONS: &[&str] = &["--skip", "--exact", "--ignored", "--include-ignored"];
+/// Libtest's options that select which tests run, `--bench`, which runs the benchmarks in place
+/// of the tests, and `--fail-fast`, which stops the run at the first failure, before the tests
+/// after it.
+const LIBTEST_SELECTING_OPTIONS: &[&str] = &[
+    "--skip",
+    "--exact",
+    "--ignored",
+    "--include-ignored",
+    "--exclude-should-panic",
+    "--bench",
+    "--fail-fast",
+];
+
+/// Whether a test binary run with `libtest_args` prints its tests' output as they run, with
+/// `--nocapture` or `--no-capture`, or after them, with `--show-output`, where a test's own lines
+/// may read as result lines.
+pub fn shows_test_output(libtest_args: &[OsString]) -> bool {
+    libtest_options(libtest_args)
+        .iter()
+        .any(|arg| arg == "--nocapture" || arg == "--no-capture" || arg == "--show-output")
+}
 
 /// Whether a test binary run with `libtest_args` runs all of its tests that a run without
 /// arguments runs, and only those: no name filter, before libtest's `--` or after it, and none of
-/// `--skip`, `--exact`, `--ignored` and `--include-ignored`. Only such a run's times describe the
-/// binary for the next run.
+/// `--skip`, `--exact`, `--ignored`, `--include-ignored`, `--exclude-should-panic`, `--bench` and
+/// `--fail-fast`. Only such a run's times describe the binary for the next run.
 pub fn runs_every_test(libtest_args: &[OsString]) -> bool {
     let options = libtest_options(libtest_args);
     if options.len() + 1 < libtest_args.len() {

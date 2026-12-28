@@ -151,6 +151,28 @@ fn child_env_leaves_out_the_spool_and_takes_the_given_test_threads() {
     assert_eq!(record.child_env(None), sample(5).env);
 }
 
+/// A recorded variable named in another case is the variable on Windows, which compares names
+/// regardless of case, and another variable elsewhere.
+#[test]
+fn recorded_variable_names_compare_as_the_operating_system_compares_them() {
+    let mut record = sample(5);
+    record
+        .env
+        .push((OsString::from("rust_test_nocapture"), OsString::from("1")));
+    record
+        .env
+        .push((OsString::from("rust_test_threads"), OsString::from("2")));
+    let lowercase_threads = (OsString::from("rust_test_threads"), OsString::from("2"));
+    if cfg!(windows) {
+        assert_eq!(record.env_var("RUST_TEST_NOCAPTURE"), Some("1"));
+        assert!(!record.child_env(None).contains(&lowercase_threads));
+    } else {
+        assert_eq!(record.env_var("RUST_TEST_NOCAPTURE"), None);
+        assert!(record.child_env(None).contains(&lowercase_threads));
+    }
+    assert_eq!(record.env_var("rust_test_nocapture"), Some("1"));
+}
+
 /// A reader of the list of test binaries waits while the launcher holds its lock, and reads the
 /// list the launcher wrote before it released the lock.
 #[test]

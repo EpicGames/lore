@@ -99,7 +99,7 @@ jobs:
           status=0
           cargo unit --profile dev --workspace --verbose || status=$?
           if [ -f "$launcher_files/report.tsv" ]; then
-            for times in durations.tsv work.tsv; do
+            for times in durations.tsv profile.tsv; do
               if [ "$launcher_files/$times" -nt "$started" ]; then
                 cp "$launcher_files/$times" .unit-test-times/
               fi

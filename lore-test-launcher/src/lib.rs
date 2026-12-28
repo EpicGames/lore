@@ -7,8 +7,9 @@
 //! to `cargo test` unchanged, so the tests build on the `dev` profile unless they name another,
 //! such as `cargo unit --release`. It reads only `--target`, `--no-fail-fast`, `--release`,
 //! `--profile`, the options that decide which workspace and target directory cargo uses, the
-//! `--test-threads` of libtest's options, the options that select which tests run, and the options
-//! it leaves to plain `cargo test`.
+//! `--test-threads` of libtest's options, the options that select which tests run, those that show
+//! the tests' output (`--nocapture`, `--no-capture` and `--show-output`, and the test binaries'
+//! `RUST_TEST_NOCAPTURE`), and the options it leaves to plain `cargo test`.
 //!
 //! Cargo's `--locked`, `--frozen` and `--offline` after `unit` reach the `cargo test` the launcher
 //! runs, but not the `cargo run` with which `cargo unit` first builds the launcher, and that build
@@ -33,19 +34,35 @@
 //! 2. Each recorded binary lists its tests with its recorded arguments, so filters apply. One
 //!    that lists no test or benchmark doesn't run. The launcher reads a binary's output, its list
 //!    included, a line at a time as it comes, and keeps of it only the counts and the names of the
-//!    failed tests it reports ([`libtest::OutputReader`]).
+//!    failed tests it reports ([`libtest::OutputReader`]), and the times of at most its last
+//!    `threads + 1` result lines ([`libtest::TimedOutput`]).
 //! 3. The binaries run in parallel: those without a time in the previous run first, most tests
-//!    first, then the rest, longest first. Each gets a share of the thread budget in proportion
-//!    to its share of the work left (its wall time times its threads in the previous run,
-//!    `work.tsv`; without one, its listed tests), as `--test-threads`, and, where
-//!    `LORE_MAX_THREADS` is above zero, a matching share of it of at least 16. The environment
+//!    first, then the rest, longest first. Each gets a share of the thread budget in proportion to
+//!    its share of the work left, rounded up, as `--test-threads`, and, where `LORE_MAX_THREADS` is
+//!    above zero, a matching share of it of at least 16. Where no waiting binary's share fits the
+//!    free threads, the first whose share they are at least half of starts with them
+//!    ([`schedule::next_start`]). A binary's work is the thread-seconds its tests ran in its run
+//!    profile, the record of its last run of every test, from the times of its result lines
+//!    ([`libtest::RunTimes`]), in proportion to its listed tests where their number changed;
+//!    without one, or where the run selects tests, its listed tests. Its share is at most its
+//!    listed tests, and, while their number is the run profile's, at most the threads of its long
+//!    tests and those that run the rest of its work within a tenth of its tail, the time from the
+//!    start of the last test to start to the end of the last to end, which its longest test took at
+//!    least: more threads would leave its wall to its long tests
+//!    ([`schedule::RunProfile::useful_threads`]). Where it ran with more threads than the run
+//!    before and took as long or longer, its share is at most the run before's threads for the next
+//!    five runs, while it runs within them and its tests stay the same; a run of every test that
+//!    measures no times counts as one of them. The threads these limits hold back go to the other
+//!    binaries ([`schedule::work_per_thread`]). The launcher reads the result lines from a binary's
+//!    output file while it runs, each time it wakes, every 50 ms or sooner unless printing a
+//!    binary's output holds it up, and times them from the binary's start. The environment
 //!    otherwise stays as cargo set it, so a test that starts its binary again gives the copy what
-//!    it would get under `cargo test`. While cargo runs, the doc tests get, and the launcher
-//!    holds back from the budget, the threads `--test-threads` gives every test, else a quarter
-//!    of the budget, one to eight ([`schedule::doc_test_threads`]). A binary's standard output
-//!    and standard error go to one file, which is printed when it ends; when only one binary
-//!    waits to run as the runs begin, it prints to the launcher's own output as it comes. Every
-//!    binary runs, whether or not another failed, as under `cargo test --no-fail-fast`.
+//!    it would get under `cargo test`. While cargo runs, the doc tests get, and the launcher holds
+//!    back from the budget, the threads `--test-threads` gives every test, else a quarter of the
+//!    budget, one to eight ([`schedule::doc_test_threads`]). A binary's standard output and
+//!    standard error go to one file, which is printed when it ends; when only one binary waits to
+//!    run as the runs begin, it prints to the launcher's own output as it comes. Every binary runs,
+//!    whether or not another failed, as under `cargo test --no-fail-fast`.
 //! 4. The launcher prints a summary with each failed test, up to 1,000 of a binary, and the
 //!    command that runs it again, with the run's options but for its test name filter and its
 //!    selection of packages and targets, and exits with 0 when every test passed, doc tests
@@ -88,17 +105,27 @@
 //!
 //! In `<target dir>/<profile>/test-launcher/`, with the target directory `cargo metadata` reports,
 //! `<triple>/` before the profile where `--target` or `CARGO_BUILD_TARGET` names one, and the
-//! profile's directory, such as `debug` for `dev` and `release` for `--release`: `out/`, the
-//! output the launcher captured of each binary of the last run as `<package>__<target>.out`;
-//! `durations.tsv`, the wall time of each binary, which orders the next run; `work.tsv`, its wall
-//! time times its threads, which shares out the next run's budget; `report.tsv`, each binary's
-//! threads, wall time, exit status and counts; `lock`, which a run holds from its first record
-//! until it has written these files, so a second run in the same target directory waits for it.
-//! A binary run with a name filter, `--skip`, `--exact`, `--ignored` or `--include-ignored` keeps
-//! the times of its last run without them in `durations.tsv` and `work.tsv`.
-//! The records of a run, the list of the test binaries cargo built and the standard error of each
-//! binary's listing go to a directory of its own in the system's temporary directory, which the
-//! launcher removes at the end.
+//! profile's directory, such as `debug` for `dev` and `release` for `--release`: `out/`, the output
+//! the launcher captured of each binary of the last run as `<package>__<target>.out`;
+//! `durations.tsv`, the wall time of each binary, which orders the next run; `profile.tsv`, its run
+//! profile: its threads, wall time, the times of its result lines, listed tests and cap, which
+//! share out the next run's budget ([`schedule::RunProfile`]); `report.tsv`, each binary's threads,
+//! wall time, exit status and counts; `lock`, which a run holds from its first record until it has
+//! written these files, so a second run in the same target directory waits for it. A binary run
+//! with a name filter, `--skip`, `--exact`, `--ignored`, `--include-ignored`,
+//! `--exclude-should-panic`, `--bench`, which runs the benchmarks in place of the tests, or
+//! `--fail-fast`, which stops at the first failure, keeps the times of
+//! its last run without them in `durations.tsv` and `profile.tsv`. One whose output the launcher
+//! did not read, as when it printed to the launcher's own output or a read of its output failed,
+//! that printed no test's result line, as with `--quiet`, or no final summary line, as when it
+//! crashed, whose summary line counts a different number of tests that passed or failed from the
+//! number of tests' result lines the launcher read, as where one was longer than 4,096 bytes or
+//! output that did not go through libtest's capture split one, or that ran with `--nocapture`,
+//! `--no-capture`, `--show-output` or `RUST_TEST_NOCAPTURE` other than `0`, whose tests' own lines
+//! may read as result lines, keeps its last run profile, its cap aged by the run where it listed
+//! the profile's number of tests. The records of a run, the list of the test binaries cargo built
+//! and the standard error of each binary's listing go to a directory of its own in the system's
+//! temporary directory, which the launcher removes at the end.
 //!
 //! # Platforms
 //!

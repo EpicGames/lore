@@ -4,7 +4,12 @@
 
 use std::cmp::Ordering;
 
+use lore_test_launcher::libtest::ResultTimes;
+use lore_test_launcher::libtest::RunTimes;
+use lore_test_launcher::schedule::CAP_RUNS;
+use lore_test_launcher::schedule::Cap;
 use lore_test_launcher::schedule::Priority;
+use lore_test_launcher::schedule::RunProfile;
 use lore_test_launcher::schedule::Slots;
 use lore_test_launcher::schedule::Want;
 use lore_test_launcher::schedule::doc_test_threads;
@@ -12,15 +17,24 @@ use lore_test_launcher::schedule::lore_max_threads;
 use lore_test_launcher::schedule::next_start;
 use lore_test_launcher::schedule::share;
 use lore_test_launcher::schedule::start_order;
+use lore_test_launcher::schedule::work_per_thread;
 
+/// The slots of a run whose unfinished binaries have `unfinished_work` of work and no limit below
+/// their proportional share.
 fn slots(budget: usize, free: usize, running: usize, unfinished_work: usize) -> Slots {
     Slots {
         budget,
         free,
         running,
-        unfinished_work,
+        work_per_thread: unfinished_work as f64 / budget as f64,
         fixed_threads: None,
     }
+}
+
+/// The share of `want` among unfinished binaries with `unfinished_work` of work and no limit below
+/// their proportional share.
+fn proportional(budget: usize, want: Want, unfinished_work: usize) -> usize {
+    share(budget, want, unfinished_work as f64 / budget as f64)
 }
 
 /// A binary with as many tests as tenths of a thread-second of work: no previous run.
@@ -30,35 +44,365 @@ fn w(tests: usize) -> Want {
 
 #[test]
 fn share_is_proportional_to_the_tests_left() {
-    assert_eq!(share(16, w(100), 400), 4);
-    assert_eq!(share(16, w(300), 400), 12);
-    assert_eq!(share(10, w(50), 200), 3);
+    assert_eq!(proportional(16, w(100), 400), 4);
+    assert_eq!(proportional(16, w(300), 400), 12);
+    assert_eq!(proportional(10, w(50), 200), 3);
 }
 
 #[test]
 fn share_is_at_least_one() {
-    assert_eq!(share(16, w(1), 10_000), 1);
+    assert_eq!(proportional(16, w(1), 10_000), 1);
 }
 
 #[test]
 fn share_is_at_most_the_tests_and_the_budget() {
-    assert_eq!(share(16, w(3), 3), 3);
-    assert_eq!(share(16, w(1000), 1000), 16);
-    assert_eq!(share(1, w(1000), 1000), 1);
+    assert_eq!(proportional(16, w(3), 3), 3);
+    assert_eq!(proportional(16, w(1000), 1000), 16);
+    assert_eq!(proportional(1, w(1000), 1000), 1);
+}
+
+/// The times of a run whose tests ran `busy` thread-seconds with a tail of `tail` seconds, set by
+/// one long test.
+fn run(busy: f64, tail: f64) -> RunTimes {
+    RunTimes {
+        busy,
+        tail,
+        long: usize::from(tail > 0.0),
+        spread: busy - tail,
+    }
+}
+
+/// The profile of a run with `threads` threads, `wall` seconds long, with the times `times`, of
+/// 1,000 tests and no cap.
+fn profile_of(threads: usize, wall: f64, times: RunTimes) -> RunProfile {
+    RunProfile {
+        threads,
+        wall,
+        times,
+        tests: 1000,
+        cap: None,
+    }
+}
+
+/// The profile of a run with `threads` threads, `wall` seconds long, whose tests ran `busy`
+/// thread-seconds with a tail of `tail` seconds set by one long test, of 1,000 tests and no cap.
+fn profile(threads: usize, wall: f64, busy: f64, tail: f64) -> RunProfile {
+    profile_of(threads, wall, run(busy, tail))
 }
 
 #[test]
-fn work_of_the_previous_run_sets_the_share_and_the_tests_cap_it() {
-    // 30 thread-seconds of 40 left: three quarters of the budget, as tests could not say.
-    let heavy = Want::new(10, Some(30.0));
-    assert_eq!(heavy.work, 300);
-    assert_eq!(share(16, heavy, 400), 10);
-    assert_eq!(share(16, Want::new(100, Some(30.0)), 400), 12);
+fn busy_thread_seconds_of_the_previous_run_set_the_work_whatever_its_threads() {
+    let many = Want::new(1000, Some(&profile(45, 100.0, 30.0, 1.0)));
+    let one = Want::new(1000, Some(&profile(1, 30.0, 30.0, 1.0)));
+    assert_eq!(many.work, 300);
+    assert_eq!(many, one);
+    assert_eq!(proportional(16, many, 400), 12);
+}
+
+/// The threads of the long tests and those that run the rest of the work in a tenth of the tail.
+#[test]
+fn useful_threads_run_the_rest_of_the_work_in_a_tenth_of_the_tail() {
+    assert_eq!(profile(45, 110.0, 150.0, 100.0).useful_threads(), 6);
+    assert_eq!(profile(1, 99.0, 99.0, 0.5).useful_threads(), 1971);
+    assert_eq!(profile(4, 10.0, 0.1, 9.0).useful_threads(), 1);
+    assert_eq!(profile(4, 10.0, 40.0, 0.0).useful_threads(), usize::MAX);
+    let ten_equal = RunTimes {
+        busy: 100.0,
+        tail: 10.0,
+        long: 10,
+        spread: 0.0,
+    };
+    assert_eq!(profile_of(10, 10.0, ten_equal).useful_threads(), 10);
+}
+
+/// `lore-io`'s two long tests, of 365 s, sort after its 998 short ones, 270 thread-seconds: at 3
+/// threads they start after the short ones, at 90 s, and end at 455 s. Two threads for the long
+/// tests and 8 that run the short ones in 36.5 s keep the wall within a tenth of the tail.
+#[test]
+fn a_binary_whose_long_tests_start_late_gets_the_threads_to_run_its_other_tests_first() {
+    let mut times = ResultTimes::new(3);
+    for test in 1..=998 {
+        times.read(b"test short ... ok\n", 90.0 * f64::from(test) / 998.0);
+    }
+    times.read(b"test long_a ... ok\ntest long_b ... ok\n", 455.0);
+    let late = profile_of(3, 455.0, times.run_times(455.0).unwrap());
+    assert_eq!(late.useful_threads(), 10);
+    assert_eq!(Want::new(1000, Some(&late)).limit, 10);
+}
+
+#[test]
+fn the_fewest_of_the_tests_the_useful_threads_and_the_cap_limit_a_binary() {
+    let bound = profile(45, 110.0, 150.0, 100.0);
+    assert_eq!(Want::new(1000, Some(&bound)).limit, 6);
+    assert_eq!(Want::new(3, Some(&bound)).limit, 3);
+    let capped = RunProfile {
+        cap: Some(Cap {
+            threads: 2,
+            runs: 1,
+        }),
+        ..bound
+    };
+    assert_eq!(Want::new(1000, Some(&capped)).limit, 2);
+    assert_eq!(
+        Want::new(999, Some(&capped)),
+        Want {
+            work: 1499,
+            limit: 999
+        }
+    );
+    assert_eq!(proportional(48, Want::new(1000, Some(&bound)), 1500), 6);
+}
+
+/// The aarch64 unit job: `lore-io`'s two long tests held its wall at 372 s with 45 threads, while
+/// `lore standalone`, wait-bound, ran 99 s at 1 thread. `lore-io`'s busy thread-seconds and tail
+/// are modelled, not measured: two tests of 365 s and 270 thread-seconds of short ones. Shared by
+/// busy thread-seconds and limited to its useful threads, `lore-io` leaves most of the budget to
+/// the binaries that would use it.
+#[test]
+fn a_binary_whose_long_test_bounds_its_wall_leaves_the_threads_to_the_others() {
+    let budget = 48;
+    let lore_io_times = RunTimes {
+        busy: 1000.0,
+        tail: 365.0,
+        long: 2,
+        spread: 270.0,
+    };
+    let lore_io = Want::new(1000, Some(&profile_of(45, 371.9, lore_io_times)));
+    let standalone = Want::new(300, Some(&profile(1, 99.4, 99.4, 1.0)));
+    let others = [72.4, 67.6, 47.7].map(|wall| Want::new(300, Some(&profile(1, wall, wall, 1.0))));
+    let mut unfinished: Vec<Want> = [lore_io, standalone].into_iter().chain(others).collect();
+    let rate = work_per_thread(budget, &mut unfinished);
+    let lore_io_threads = share(budget, lore_io, rate);
+    let standalone_threads = share(budget, standalone, rate);
+    assert!(lore_io_threads <= 10, "{lore_io_threads}");
+    assert!(standalone_threads >= 8, "{standalone_threads}");
+    let total: usize = unfinished
+        .iter()
+        .map(|&want| share(budget, want, rate))
+        .sum();
+    assert!(total <= budget + unfinished.len(), "{total}");
+}
+
+#[test]
+fn the_threads_a_limit_holds_back_go_to_the_other_binaries() {
+    let limited = Want {
+        work: 1000,
+        limit: 2,
+    };
+    let open = Want {
+        work: 1000,
+        limit: 1000,
+    };
+    let rate = work_per_thread(16, &mut [limited, open]);
+    assert_eq!(share(16, limited, rate), 2);
+    assert_eq!(share(16, open, rate), 14);
+}
+
+#[test]
+fn every_binary_gets_its_limit_when_the_limits_fit_the_budget() {
+    let wants = [
+        Want {
+            work: 1000,
+            limit: 2,
+        },
+        Want { work: 10, limit: 3 },
+    ];
+    let rate = work_per_thread(16, &mut wants.clone());
+    assert_eq!(share(16, wants[0], rate), 2);
+    assert_eq!(share(16, wants[1], rate), 3);
+}
+
+#[test]
+fn more_threads_that_made_a_binary_no_faster_cap_it_at_the_fewer() {
+    let before = profile(8, 100.0, 300.0, 10.0);
+    let slower = RunProfile::after(Some(&before), 32, 110.0, run(900.0, 10.0), 1000);
+    assert_eq!(
+        slower.cap,
+        Some(Cap {
+            threads: 8,
+            runs: CAP_RUNS
+        })
+    );
+    assert_eq!(Want::new(1000, Some(&slower)).limit, 8);
+    let faster = RunProfile::after(Some(&before), 32, 60.0, run(900.0, 10.0), 1000);
+    assert_eq!(faster.cap, None);
+}
+
+#[test]
+fn a_cap_holds_for_its_runs_within_it_and_drops_with_more_threads_or_other_tests() {
+    let capped = RunProfile {
+        cap: Some(Cap {
+            threads: 8,
+            runs: CAP_RUNS,
+        }),
+        ..profile(32, 110.0, 900.0, 10.0)
+    };
+    let within = RunProfile::after(Some(&capped), 8, 100.0, run(300.0, 10.0), 1000);
+    assert_eq!(
+        within.cap,
+        Some(Cap {
+            threads: 8,
+            runs: CAP_RUNS - 1
+        })
+    );
+    let mut last = capped;
+    for _ in 1..CAP_RUNS {
+        last = RunProfile::after(Some(&last), 8, 100.0, run(300.0, 10.0), 1000);
+        assert_eq!(Want::new(1000, Some(&last)).limit, 8);
+    }
+    let expired = RunProfile::after(Some(&last), 8, 100.0, run(300.0, 10.0), 1000);
+    assert_eq!(expired.cap, None);
+    let past = RunProfile::after(Some(&within), 12, 90.0, run(300.0, 10.0), 1000);
+    assert_eq!(past.cap, None);
+    let other_tests = RunProfile::after(Some(&within), 4, 120.0, run(300.0, 10.0), 1001);
+    assert_eq!(other_tests.cap, None);
+    assert_eq!(
+        RunProfile::after(None, 4, 120.0, run(300.0, 10.0), 1000).cap,
+        None
+    );
+}
+
+/// A binary of one 300 s test and sixteen of 1 s has two useful threads. Run with a test fewer, it
+/// wants the busy thread-seconds in proportion to its sixteen tests, and none of those limits.
+#[test]
+fn a_profile_of_another_number_of_tests_scales_the_work_and_sets_no_limit() {
+    let full = RunProfile {
+        tests: 17,
+        ..profile_of(
+            4,
+            300.0,
+            RunTimes {
+                busy: 316.0,
+                tail: 300.0,
+                long: 1,
+                spread: 16.0,
+            },
+        )
+    };
+    assert_eq!(Want::new(17, Some(&full)).limit, 2);
+    assert_eq!(
+        Want::new(16, Some(&full)),
+        Want {
+            work: 2975,
+            limit: 16
+        }
+    );
+}
+
+/// A run of the same tests that measured no times, such as one that printed to the launcher's own
+/// output, holds a cap one run fewer and keeps the times; one past the cap drops it.
+#[test]
+fn a_run_that_measured_no_times_ages_the_cap_and_keeps_the_times() {
+    let capped = RunProfile {
+        cap: Some(Cap {
+            threads: 8,
+            runs: 2,
+        }),
+        ..profile(32, 110.0, 900.0, 10.0)
+    };
+    let aged = capped.aged(8);
+    assert_eq!(
+        aged,
+        RunProfile {
+            cap: Some(Cap {
+                threads: 8,
+                runs: 1
+            }),
+            ..capped
+        }
+    );
+    assert_eq!(
+        aged.aged(8),
+        RunProfile {
+            cap: None,
+            ..capped
+        }
+    );
+    assert_eq!(capped.aged(9).cap, None);
+}
+
+/// A run with times gives its own run profile; one without ages the previous where it listed the
+/// same tests and keeps it as it is where it listed others or its listing failed.
+#[test]
+fn the_run_profile_kept_after_a_run_depends_on_its_times_and_listing() {
+    let capped = RunProfile {
+        cap: Some(Cap {
+            threads: 8,
+            runs: 2,
+        }),
+        ..profile(32, 110.0, 900.0, 10.0)
+    };
+    let times = run(300.0, 10.0);
+    assert_eq!(
+        RunProfile::next(Some(&capped), Some(1000), 8, 100.0, Some(times)),
+        Some(RunProfile::after(Some(&capped), 8, 100.0, times, 1000))
+    );
+    assert_eq!(
+        RunProfile::next(Some(&capped), Some(1000), 8, 100.0, None),
+        Some(capped.aged(8))
+    );
+    assert_eq!(
+        RunProfile::next(Some(&capped), Some(1001), 8, 100.0, None),
+        None
+    );
+    assert_eq!(RunProfile::next(Some(&capped), None, 8, 100.0, None), None);
+    assert_eq!(
+        RunProfile::next(Some(&capped), None, 8, 100.0, Some(times)),
+        None
+    );
+    assert_eq!(RunProfile::next(None, Some(1000), 8, 100.0, None), None);
+}
+
+/// Three equal binaries left in a budget of 16 get six threads each: two start, and the third
+/// starts with the four left, at least half its share, rather than leave them idle.
+#[test]
+fn a_binary_starts_with_the_free_threads_where_they_are_at_least_half_its_share() {
+    assert_eq!(proportional(16, w(100), 300), 6);
+    assert_eq!(next_start(&[w(100)], &slots(16, 4, 2, 300)), Some((0, 4)));
+    assert_eq!(next_start(&[w(100)], &slots(16, 2, 2, 300)), None);
+}
+
+/// With shares of 10 and 6 waiting and 4 threads free, the second starts with the four, at least
+/// half its share, though they are less than half the first's.
+#[test]
+fn the_first_binary_whose_share_the_free_threads_are_half_of_starts_with_them() {
+    assert_eq!(proportional(16, w(250), 400), 10);
+    assert_eq!(proportional(16, w(150), 400), 6);
+    assert_eq!(
+        next_start(&[w(250), w(150)], &slots(16, 4, 1, 400)),
+        Some((1, 4))
+    );
+}
+
+/// A binary with 248 of 2,700 tenths of a thread-second left in a budget of 12 would end after the
+/// others at 1.1 threads rounded down to one; a share of a whole number of threads stays whole.
+#[test]
+fn share_rounds_up_but_not_past_a_whole_number_of_threads() {
+    assert_eq!(proportional(12, w(248), 2700), 2);
+    let rate = work_per_thread(14, &mut [w(1000)]);
+    assert_eq!(share(14, w(1000), rate), 14);
+}
+
+#[test]
+fn binaries_whose_limits_take_the_whole_budget_get_their_limits() {
+    let wants = [
+        Want {
+            work: 100,
+            limit: 2,
+        },
+        Want {
+            work: 100,
+            limit: 2,
+        },
+    ];
+    let rate = work_per_thread(4, &mut wants.clone());
+    assert_eq!(share(4, wants[0], rate), 2);
+    assert_eq!(share(4, wants[1], rate), 2);
 }
 
 #[test]
 fn share_grows_as_other_binaries_finish() {
-    assert!(share(16, w(100), 200) > share(16, w(100), 800));
+    assert!(proportional(16, w(100), 200) > proportional(16, w(100), 800));
 }
 
 #[test]
@@ -79,7 +423,7 @@ fn large_binary_that_does_not_fit_leaves_threads_to_a_smaller_one() {
 }
 
 #[test]
-fn nothing_starts_when_nothing_fits_and_something_runs() {
+fn nothing_starts_when_nothing_fits_and_fewer_than_half_of_any_share_is_free() {
     assert_eq!(next_start(&[w(300), w(100)], &slots(16, 1, 1, 400)), None);
     assert_eq!(next_start(&[w(5)], &slots(16, 0, 3, 50)), None);
 }
@@ -150,21 +494,27 @@ fn simulated_run_stays_within_the_budget_and_runs_every_binary() {
     let budget = 8;
     let mut waiting: Vec<Want> = [500, 400, 40, 30, 20, 10, 5, 1, 1, 1].map(w).to_vec();
     let total = waiting.len();
-    let mut running: Vec<(usize, usize)> = Vec::new();
+    let mut running: Vec<(Want, usize)> = Vec::new();
     let mut started = 0;
     while !waiting.is_empty() || !running.is_empty() {
         let used: usize = running.iter().map(|&(_, threads)| threads).sum();
-        let unfinished = waiting.iter().map(|want| want.work).sum::<usize>()
-            + running.iter().map(|&(tests, _)| tests).sum::<usize>();
-        let slots = slots(budget, budget - used, running.len(), unfinished);
+        let mut unfinished: Vec<Want> = waiting
+            .iter()
+            .copied()
+            .chain(running.iter().map(|&(want, _)| want))
+            .collect();
+        let slots = Slots {
+            work_per_thread: work_per_thread(budget, &mut unfinished),
+            ..slots(budget, budget - used, running.len(), 0)
+        };
         let Some((index, threads)) = next_start(&waiting, &slots) else {
             assert!(!running.is_empty(), "nothing starts while nothing runs");
             running.remove(0);
             continue;
         };
-        let tests = waiting.remove(index).tests;
-        assert!(threads >= 1 && threads <= tests.min(budget));
-        running.push((tests, threads));
+        let want = waiting.remove(index);
+        assert!(threads >= 1 && threads <= want.limit.min(budget));
+        running.push((want, threads));
         started += 1;
         assert!(running.iter().map(|&(_, threads)| threads).sum::<usize>() <= budget);
     }

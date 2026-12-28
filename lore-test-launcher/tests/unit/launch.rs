@@ -9,6 +9,8 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
+use std::time::Instant;
 
 use lore_base::test_util::TempDir;
 
@@ -59,6 +61,37 @@ fn fails() {
 
 #[test]
 fn passes_too() {}
+"#;
+
+/// A test binary whose first test takes 300 ms where `LAUNCHED_SLOW` is set, and whose second
+/// ends the binary after 200 ms where `LAUNCHED_CRASH` is set, after the first test's result line
+/// and before the final one.
+const CRASHING: &str = r#"
+#[test]
+fn a_passes() {
+    if std::env::var_os("LAUNCHED_SLOW").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn b_crashes_where_asked() {
+    if std::env::var_os("LAUNCHED_CRASH").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::process::exit(3);
+    }
+}
+"#;
+
+/// A library whose doc test takes a second, so that cargo runs past the launcher's quiet period.
+const LIBRARY_SLOW_DOC_TEST: &str = r#"//! A library with a slow doc test.
+
+/// ```
+/// std::thread::sleep(std::time::Duration::from_secs(1));
+/// ```
+pub fn two() -> u32 {
+    2
+}
 "#;
 
 /// A library whose doc test fails.
@@ -151,6 +184,7 @@ fn command(program: &OsStr, args: &[&str], package: &TempDir, target: &Path) -> 
         }
     }
     command
+        .env_remove("RUST_TEST_NOCAPTURE")
         .args(args)
         .current_dir(package.path())
         .env("CARGO_TARGET_DIR", target)
@@ -167,9 +201,14 @@ struct Ran {
     output: String,
 }
 
+/// How long a run in the scratch package may take before the test fails: a launcher that misses
+/// the event that would start a waiting binary waits forever.
+const RUN_DEADLINE: Duration = Duration::from_secs(300);
+
 /// Runs `program` with `args` in the scratch package, building into `target`, with the variables
 /// `env` and with its doc tests recording their processes in a new directory `processes` of the
-/// package.
+/// package, and kills it and fails after [`RUN_DEADLINE`]. Its output goes to files beside that
+/// directory, so that a full pipe doesn't hold it up while the test waits for it.
 fn run_with(
     program: &OsStr,
     args: &[&str],
@@ -178,24 +217,43 @@ fn run_with(
     target: &Path,
     processes: &str,
 ) -> Ran {
+    let stdout_path = package.child(&format!("{processes}.stdout"));
+    let stderr_path = package.child(&format!("{processes}.stderr"));
     let processes = package.child(processes);
     std::fs::create_dir_all(&processes).unwrap();
-    let output = command(program, args, package, target)
+    let mut child = command(program, args, package, target)
         .envs(env.iter().copied())
         .env("LAUNCHED_PROCESSES", &processes)
-        .output()
+        .stdout(std::fs::File::create(&stdout_path).unwrap())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
+        .spawn()
         .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > RUN_DEADLINE {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "{} {args:?} ran past {RUN_DEADLINE:?}; its standard output:\n{}",
+                program.to_string_lossy(),
+                std::fs::read_to_string(&stdout_path).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = String::from_utf8_lossy(&std::fs::read(&stdout_path).unwrap()).into_owned();
+    let stderr = String::from_utf8_lossy(&std::fs::read(&stderr_path).unwrap()).into_owned();
     Ran {
-        code: output.status.code(),
+        code: status.code(),
         processes: std::fs::read_dir(&processes).unwrap().count(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         output: format!(
-            "{} {args:?} ended with {}; its standard output:\n{}\nits standard error:\n{}",
+            "{} {args:?} ended with {status}; its standard output:\n{stdout}\nits standard error:\n{stderr}",
             program.to_string_lossy(),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
         ),
+        stdout,
     }
 }
 
@@ -251,13 +309,213 @@ fn report(target: &Path) -> BTreeMap<String, String> {
     report_column(target, 4)
 }
 
-/// The durations and the work the next run reads.
+/// The durations and the profiles the next run reads.
 fn times(target: &Path) -> (String, String) {
     let dir = files_dir(target);
     (
         std::fs::read_to_string(dir.join("durations.tsv")).unwrap(),
-        std::fs::read_to_string(dir.join("work.tsv")).unwrap(),
+        std::fs::read_to_string(dir.join("profile.tsv")).unwrap(),
     )
+}
+
+/// The line of the binary `key` in the profiles the next run reads.
+fn profile_line(target: &Path, key: &str) -> String {
+    times(target)
+        .1
+        .lines()
+        .find(|line| line.split('\t').next() == Some(key))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Writes `profile` as the run profiles the next run in `target` reads.
+fn write_profiles(target: &Path, profile: &str) {
+    let dir = files_dir(target);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("profile.tsv"), profile).unwrap();
+}
+
+/// The run profile of `launched/crashing`'s two tests from a run with one thread, whose one long
+/// test leaves it one useful thread, with a cap of one thread for `cap_runs` runs, none for 0.
+fn crashing_profile(cap_runs: usize) -> String {
+    let cap_threads = usize::from(cap_runs > 0);
+    format!("launched/crashing\t1\t0.500\t0.300\t0.300\t1\t0.000\t2\t{cap_threads}\t{cap_runs}\n")
+}
+
+/// A run with `--include-ignored` lists as many tests as a run of every test but runs others, so
+/// it shares by its listed tests, not by the run profile's one useful thread.
+#[test]
+fn a_run_that_selects_tests_shares_by_its_listed_tests() {
+    let (package, target) = package_of(LIBRARY, &[("tests/crashing.rs", CRASHING)]);
+    write_profiles(&target, &crashing_profile(0));
+    let launcher = OsStr::new(env!("CARGO_BIN_EXE_lore-test-launcher"));
+    let selected = run_with(
+        launcher,
+        &["--test", "crashing", "--", "--include-ignored"],
+        &[("LORE_TEST_LAUNCHER_THREADS", "4")],
+        &package,
+        &target,
+        "selected",
+    );
+    assert_eq!(selected.code, Some(0), "{}", selected.output);
+    assert_eq!(report_column(&target, 2)["launched/crashing"], "2");
+    assert_eq!(times(&target).1, crashing_profile(0));
+}
+
+/// With a budget of one thread, which the doc tests' reserve holds while cargo runs its slow doc
+/// test, the first binary starts only once cargo has ended, and the second only once the first has
+/// exited.
+#[test]
+fn binaries_that_wait_for_threads_start_as_cargo_ends_and_binaries_exit() {
+    let (package, target) = package_of(
+        LIBRARY_SLOW_DOC_TEST,
+        &[
+            ("tests/crashing.rs", CRASHING),
+            ("tests/passing.rs", PASSING),
+        ],
+    );
+    let launcher = OsStr::new(env!("CARGO_BIN_EXE_lore-test-launcher"));
+    let ran = run_with(
+        launcher,
+        &[],
+        &[("LORE_TEST_LAUNCHER_THREADS", "1")],
+        &package,
+        &target,
+        "one-thread",
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.output);
+    let statuses = report(&target);
+    assert_eq!(statuses["launched/crashing"], "ok");
+    assert_eq!(statuses["launched/passing"], "ok");
+}
+
+/// A run with `--fail-fast` lists every test but stops at its first failure, so it keeps the run
+/// profile of the last run of every test. `RUSTC_BOOTSTRAP` lets a stable libtest take the
+/// unstable option.
+#[test]
+fn a_run_that_stops_at_its_first_failure_keeps_the_profile() {
+    let (package, target) = package();
+    let profile = "launched/failing\t2\t0.500\t0.400\t0.300\t1\t0.100\t2\t0\t0\n";
+    write_profiles(&target, profile);
+    let launcher = OsStr::new(env!("CARGO_BIN_EXE_lore-test-launcher"));
+    let stopped = run_with(
+        launcher,
+        &[
+            "--",
+            "-Z",
+            "unstable-options",
+            "--fail-fast",
+            "--test-threads=1",
+        ],
+        &[("RUSTC_BOOTSTRAP", "1")],
+        &package,
+        &target,
+        "stopped",
+    );
+    assert_eq!(stopped.code, Some(101), "{}", stopped.output);
+    assert_eq!(report_column(&target, 5)["launched/failing"], "0");
+    assert_eq!(report_column(&target, 6)["launched/failing"], "1");
+    assert_eq!(times(&target).1, profile);
+}
+
+/// A run of every test that prints to the launcher's own output measures no times: it keeps the
+/// run profile, its cap held for one run fewer, and the next such run drops the cap.
+#[test]
+fn a_run_that_measures_no_times_ages_the_cap() {
+    let (package, target) = package_of(LIBRARY, &[("tests/crashing.rs", CRASHING)]);
+    write_profiles(&target, &crashing_profile(2));
+    let first = launch(&["--test", "crashing"], &package, &target, "first");
+    assert_eq!(first.code, Some(0), "{}", first.output);
+    assert_eq!(report_column(&target, 2)["launched/crashing"], "1");
+    assert_eq!(times(&target).1, crashing_profile(1));
+
+    let second = launch(&["--test", "crashing"], &package, &target, "second");
+    assert_eq!(second.code, Some(0), "{}", second.output);
+    assert_eq!(times(&target).1, crashing_profile(0));
+}
+
+/// A binary that ends before its final result line, and one run with `--nocapture`,
+/// `--no-capture` or `RUST_TEST_NOCAPTURE`, whose tests' own lines may read as result lines, keep
+/// their run profile, as does `rust_test_nocapture` on Windows, which libtest reads as
+/// `RUST_TEST_NOCAPTURE` there; elsewhere `rust_test_nocapture` is another variable, and a run
+/// with it measures a new profile, as does a run with `RUST_TEST_NOCAPTURE=0`.
+#[test]
+fn a_crashed_run_and_a_run_that_shows_test_output_keep_the_profile() {
+    let (package, target) = package_of(
+        LIBRARY,
+        &[
+            ("tests/crashing.rs", CRASHING),
+            ("tests/passing.rs", PASSING),
+        ],
+    );
+    let launcher = OsStr::new(env!("CARGO_BIN_EXE_lore-test-launcher"));
+    let full = run_with(
+        launcher,
+        &["--", "--test-threads=2"],
+        &[("LAUNCHED_SLOW", "1")],
+        &package,
+        &target,
+        "full",
+    );
+    assert_eq!(full.code, Some(0), "{}", full.output);
+    let profile = profile_line(&target, "launched/crashing");
+    assert!(!profile.is_empty(), "{}", times(&target).1);
+
+    let crashed = run_with(
+        launcher,
+        &["--", "--test-threads=2"],
+        &[("LAUNCHED_CRASH", "1")],
+        &package,
+        &target,
+        "crashed",
+    );
+    assert_eq!(crashed.code, Some(101), "{}", crashed.output);
+    assert_eq!(profile_line(&target, "launched/crashing"), profile);
+
+    let nocapture = launch(&["--", "--nocapture"], &package, &target, "nocapture");
+    assert_eq!(nocapture.code, Some(0), "{}", nocapture.output);
+    assert_eq!(profile_line(&target, "launched/crashing"), profile);
+
+    let no_capture = launch(&["--", "--no-capture"], &package, &target, "no-capture");
+    assert_eq!(no_capture.code, Some(0), "{}", no_capture.output);
+    assert_eq!(profile_line(&target, "launched/crashing"), profile);
+
+    let variable = run_with(
+        launcher,
+        &[],
+        &[("RUST_TEST_NOCAPTURE", "1")],
+        &package,
+        &target,
+        "variable",
+    );
+    assert_eq!(variable.code, Some(0), "{}", variable.output);
+    assert_eq!(profile_line(&target, "launched/crashing"), profile);
+
+    let lowercase = run_with(
+        launcher,
+        &[],
+        &[("rust_test_nocapture", "1")],
+        &package,
+        &target,
+        "lowercase",
+    );
+    assert_eq!(lowercase.code, Some(0), "{}", lowercase.output);
+    if cfg!(windows) {
+        assert_eq!(profile_line(&target, "launched/crashing"), profile);
+    } else {
+        assert_ne!(profile_line(&target, "launched/crashing"), profile);
+    }
+
+    let variable_off = run_with(
+        launcher,
+        &[],
+        &[("RUST_TEST_NOCAPTURE", "0")],
+        &package,
+        &target,
+        "variable-off",
+    );
+    assert_eq!(variable_off.code, Some(0), "{}", variable_off.output);
+    assert_ne!(profile_line(&target, "launched/crashing"), profile);
 }
 
 /// A run with a failing test fails as `cargo test` does, runs every binary and the doc tests in as
@@ -279,6 +537,7 @@ fn a_run_fails_with_a_failing_test_and_a_filtered_run_keeps_the_times() {
     assert_eq!(statuses["launched/launched"], "skipped");
     let full_run = times(&target);
     assert_eq!(full_run.0.lines().count(), 2);
+    assert_eq!(full_run.1.lines().count(), 2, "{}", full_run.1);
 
     let filtered = launch(&["passes"], &package, &target, "filtered");
     assert_eq!(filtered.code, Some(0), "{}", filtered.output);

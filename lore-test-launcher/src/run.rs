@@ -35,11 +35,15 @@ use crate::files;
 use crate::files::ReportRow;
 use crate::libtest;
 use crate::libtest::Counts;
+use crate::libtest::OUTPUT_READ_PER_WAKE;
 use crate::libtest::Outcome;
+use crate::libtest::RunTimes;
+use crate::libtest::TimedOutput;
 use crate::record;
 use crate::record::Record;
 use crate::schedule;
 use crate::schedule::Priority;
+use crate::schedule::RunProfile;
 use crate::schedule::Slots;
 use crate::schedule::Want;
 use crate::target;
@@ -392,17 +396,37 @@ struct Build {
 enum State {
     Listing,
     Waiting,
-    Running {
-        threads: usize,
-    },
+    Running(Running),
     Finished(Finished),
     /// Listed no test, so it did not run.
     Skipped,
 }
 
+/// A binary that runs.
+struct Running {
+    threads: usize,
+    started: Instant,
+    /// Its output, read as it comes for the times of its result lines, where the launcher
+    /// captures its output and keeps its times ([`keeps_times`]).
+    output: Option<TimedOutput<File>>,
+}
+
+impl Running {
+    /// Reads up to `limit` bytes of its output, at `at` seconds from its start
+    /// ([`TimedOutput::read`]).
+    fn read_output(&mut self, at: f64, limit: usize) {
+        if let Some(output) = &mut self.output {
+            output.read(at, limit);
+        }
+    }
+}
+
 struct Finished {
     threads: usize,
     seconds: f64,
+    /// The times of its tests' result lines ([`TimedOutput::run_times`]), where the launcher read
+    /// them and its summary line counts them.
+    times: Option<RunTimes>,
     /// How the process ended, or why it could not start.
     status: Result<ExitStatus, String>,
     outcome: Outcome,
@@ -422,17 +446,30 @@ struct Binary {
     key: String,
     /// The listed test count, or `None` when the listing failed and the binary runs anyway.
     tests: Option<usize>,
+    /// Whether its run runs every test ([`args::runs_every_test`]).
+    runs_every_test: bool,
     state: State,
 }
 
 impl Binary {
-    /// What the binary asks of the budget, from its thread-seconds in the previous run
-    /// (`previous_work`) or, without one, its listed tests.
-    fn want(&self, previous_work: &BTreeMap<String, f64>) -> Want {
+    /// What the binary asks of the budget, from its run profile (`previous_run_profiles`) where it
+    /// runs every test ([`args::runs_every_test`]), or from its listed tests.
+    fn want(&self, previous_run_profiles: &BTreeMap<String, RunProfile>) -> Want {
         Want::new(
             self.tests.unwrap_or(1),
-            previous_work.get(&self.key).copied(),
+            self.previous_run_profile(previous_run_profiles),
         )
+    }
+
+    /// Its run profile in `previous_run_profiles`, where it runs every test, so that the run uses
+    /// it.
+    fn previous_run_profile<'a>(
+        &self,
+        previous_run_profiles: &'a BTreeMap<String, RunProfile>,
+    ) -> Option<&'a RunProfile> {
+        previous_run_profiles
+            .get(&self.key)
+            .filter(|_| self.runs_every_test)
     }
 }
 
@@ -450,9 +487,11 @@ struct Launcher {
     listings: usize,
     running: usize,
     running_threads: usize,
-    running_weight: usize,
     /// Whether the waiting binaries may start: the records cargo makes in one burst are in.
     scheduling: bool,
+    /// Whether what waits, what runs or the doc tests' reserve changed since the last scheduling
+    /// pass ([`Launcher::start_what_fits`]), which only such a change can make start a binary.
+    schedule_changed: bool,
     /// The binary running with the launcher's own output, when one does.
     inherited: Option<usize>,
     /// Whether cargo's standard output has ended.
@@ -465,8 +504,13 @@ struct Launcher {
     /// written ([`lock_files_dir`]).
     files_lock: Option<File>,
     previous_durations: BTreeMap<String, f64>,
-    /// Each binary's wall time times its threads in the previous run.
-    previous_work: BTreeMap<String, f64>,
+    /// Each binary's run profile: the times of its last run of every test that measured them,
+    /// with its cap as the runs since aged it.
+    previous_run_profiles: BTreeMap<String, RunProfile>,
+    /// What the waiting binaries want, in start order, and what every binary that has not
+    /// finished wants, refilled by each scheduling pass ([`Launcher::collect_wants`]).
+    waiting_wants: Vec<Want>,
+    unfinished: Vec<Want>,
     events: (mpsc::Sender<Event>, mpsc::Receiver<Event>),
 }
 
@@ -484,15 +528,17 @@ impl Launcher {
             listings: 0,
             running: 0,
             running_threads: 0,
-            running_weight: 0,
             scheduling: false,
+            schedule_changed: false,
             inherited: None,
             cargo_output_ended: false,
             build: None,
             files_dir,
             files_lock: None,
             previous_durations: BTreeMap::new(),
-            previous_work: BTreeMap::new(),
+            previous_run_profiles: BTreeMap::new(),
+            waiting_wants: Vec::new(),
+            unfinished: Vec::new(),
             events: mpsc::channel(),
         }
     }
@@ -534,6 +580,7 @@ impl Launcher {
         });
         let mut cargo_status = None;
         let mut cargo_output_printed = false;
+        let mut cargo_was_running = true;
         loop {
             if cargo_status.is_none() {
                 cargo_status = cargo
@@ -544,6 +591,8 @@ impl Launcher {
             // Read the spool after checking cargo, so the records it made before exiting are in.
             self.collect_records()?;
             let cargo_running = cargo_status.is_none() || !self.cargo_output_ended;
+            self.schedule_changed |= cargo_running != cargo_was_running;
+            cargo_was_running = cargo_running;
             if !cargo_running && !cargo_output_printed && self.inherited.is_none() {
                 print_file(&cargo_stdout_path);
                 cargo_output_printed = true;
@@ -567,13 +616,15 @@ impl Launcher {
             {
                 self.begin_scheduling();
             }
-            if self.scheduling {
+            if self.scheduling && self.schedule_changed {
+                self.schedule_changed = false;
                 self.start_what_fits(cargo_running);
             }
             if !cargo_running && self.listings == 0 && self.waiting.is_empty() && self.running == 0
             {
                 break;
             }
+            self.read_running_output();
             match self.events.1.recv_timeout(POLL_INTERVAL) {
                 Ok(event) => self.handle(event)?,
                 Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
@@ -628,6 +679,7 @@ impl Launcher {
         let index = self.binaries.len();
         self.spawn_listing(index, &record);
         self.binaries.push(Binary {
+            runs_every_test: args::runs_every_test(&record.args),
             record,
             package,
             target,
@@ -639,7 +691,7 @@ impl Launcher {
     }
 
     /// Locks the launcher's directory for the run, empties its output directory and reads the
-    /// previous run's durations.
+    /// previous run's durations and the run profiles.
     fn prepare_files_dir(&mut self) -> Result<(), String> {
         let files_dir = &self.files_dir;
         let files_lock = lock_files_dir(files_dir)?;
@@ -653,7 +705,7 @@ impl Launcher {
         fs::create_dir_all(&out_dir)
             .map_err(|err| format!("cannot create {}: {err}", out_dir.display()))?;
         self.previous_durations = files::read_durations(&files_dir.join("durations.tsv"));
-        self.previous_work = files::read_durations(&files_dir.join("work.tsv"));
+        self.previous_run_profiles = files::read_profiles(&files_dir.join("profile.tsv"));
         self.files_lock = Some(files_lock);
         Ok(())
     }
@@ -685,6 +737,7 @@ impl Launcher {
 
     fn begin_scheduling(&mut self) {
         self.scheduling = true;
+        self.schedule_changed = true;
         self.sort_waiting();
         if let [only] = self.waiting[..]
             && self.running == 0
@@ -707,19 +760,17 @@ impl Launcher {
     }
 
     /// Starts waiting binaries while their shares fit the free threads. While cargo runs, the
-    /// doc tests it runs hold [`schedule::doc_test_threads`] threads of the budget.
+    /// doc tests it runs hold [`schedule::doc_test_threads`] threads of the budget. A start moves a
+    /// binary from waiting to running, which leaves the work per thread as it was, so the pass
+    /// computes it again only after a start that fails.
     fn start_what_fits(&mut self, cargo_running: bool) {
+        let reserve = if cargo_running {
+            schedule::doc_test_threads(self.config.budget, self.config.fixed_threads)
+        } else {
+            0
+        };
+        let mut work_per_thread = self.collect_wants();
         loop {
-            let reserve = if cargo_running {
-                schedule::doc_test_threads(self.config.budget, self.config.fixed_threads)
-            } else {
-                0
-            };
-            let weights: Vec<Want> = self
-                .waiting
-                .iter()
-                .map(|&index| self.binaries[index].want(&self.previous_work))
-                .collect();
             let slots = Slots {
                 budget: self.config.budget,
                 free: self
@@ -727,16 +778,42 @@ impl Launcher {
                     .budget
                     .saturating_sub(self.running_threads + reserve),
                 running: self.running,
-                unfinished_work: weights.iter().map(|want| want.work).sum::<usize>()
-                    + self.running_weight,
+                work_per_thread,
                 fixed_threads: self.config.fixed_threads,
             };
-            let Some((position, threads)) = schedule::next_start(&weights, &slots) else {
+            let Some((position, threads)) = schedule::next_start(&self.waiting_wants, &slots)
+            else {
                 return;
             };
             let index = self.waiting.remove(position);
+            self.waiting_wants.remove(position);
             self.start(index, threads);
+            if !matches!(self.binaries[index].state, State::Running(_)) {
+                work_per_thread = self.collect_wants();
+            }
         }
+    }
+
+    /// Fills `waiting_wants` with what the waiting binaries want, in start order, and returns the
+    /// work per thread of every binary that has not finished ([`schedule::work_per_thread`]).
+    fn collect_wants(&mut self) -> f64 {
+        self.waiting_wants.clear();
+        self.waiting_wants.extend(
+            self.waiting
+                .iter()
+                .map(|&index| self.binaries[index].want(&self.previous_run_profiles)),
+        );
+        self.unfinished.clear();
+        self.unfinished.extend_from_slice(&self.waiting_wants);
+        self.unfinished.extend(
+            self.binaries
+                .iter()
+                .filter_map(|binary| match &binary.state {
+                    State::Running(_) => Some(binary.want(&self.previous_run_profiles)),
+                    _ => None,
+                }),
+        );
+        schedule::work_per_thread(self.config.budget, &mut self.unfinished)
     }
 
     fn start(&mut self, index: usize, threads: usize) {
@@ -773,6 +850,10 @@ impl Launcher {
                 Err(message) => return self.finish_unstarted(index, threads, message),
             }
         }
+        let output = (!inherited && keeps_times(binary))
+            .then(|| File::open(&output_path).ok())
+            .flatten()
+            .map(|output| TimedOutput::new(output, threads));
         let started = Instant::now();
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -792,14 +873,30 @@ impl Launcher {
         });
         self.running += 1;
         self.running_threads += threads;
-        self.running_weight += self.binaries[index].want(&self.previous_work).work;
-        self.binaries[index].state = State::Running { threads };
+        self.binaries[index].state = State::Running(Running {
+            threads,
+            started,
+            output,
+        });
+    }
+
+    /// Reads the output each running binary has written since the last read, for the times of its
+    /// result lines.
+    fn read_running_output(&mut self) {
+        let now = Instant::now();
+        for binary in &mut self.binaries {
+            if let State::Running(running) = &mut binary.state {
+                let at = now.duration_since(running.started).as_secs_f64();
+                running.read_output(at, OUTPUT_READ_PER_WAKE);
+            }
+        }
     }
 
     fn finish_unstarted(&mut self, index: usize, threads: usize, message: String) {
         let mut finished = Finished {
             threads,
             seconds: 0.0,
+            times: None,
             status: Err(message),
             outcome: Outcome::default(),
         };
@@ -810,6 +907,7 @@ impl Launcher {
     fn handle(&mut self, event: Event) -> Result<(), String> {
         match event {
             Event::Listed { index, tests } => {
+                self.schedule_changed = true;
                 self.listings -= 1;
                 let binary = &mut self.binaries[index];
                 match tests {
@@ -838,12 +936,16 @@ impl Launcher {
                 status,
                 seconds,
             } => {
-                let State::Running { threads } = self.binaries[index].state else {
+                self.read_running_output();
+                let State::Running(running) = &mut self.binaries[index].state else {
                     return Ok(());
                 };
+                self.schedule_changed = true;
+                running.read_output(seconds, usize::MAX);
+                let threads = running.threads;
+                let output = running.output.take();
                 self.running -= 1;
                 self.running_threads -= threads;
-                self.running_weight -= self.binaries[index].want(&self.previous_work).work;
                 let inherited = self.inherited == Some(index);
                 if inherited {
                     self.inherited = None;
@@ -852,10 +954,14 @@ impl Launcher {
                 let mut finished = Finished {
                     threads,
                     seconds,
+                    times: None,
                     status: status.map_err(|err| format!("cannot wait for it: {err}")),
                     outcome: Outcome::default(),
                 };
-                self.print_result(index, &mut finished, output_path.as_deref());
+                let counts = self.print_result(index, &mut finished, output_path.as_deref());
+                finished.times = output
+                    .zip(counts)
+                    .and_then(|(output, counts)| output.run_times(seconds, counts));
                 self.binaries[index].state = State::Finished(finished);
             }
             Event::CargoOutputEnded(build) => {
@@ -868,17 +974,25 @@ impl Launcher {
 
     /// Prints a binary's result: a header like cargo's and the output the launcher captured of
     /// its run, where it did, in the file `output`, and a line with how it ended. Takes the
-    /// `finished` binary's outcome from that output as it prints it ([`print_output`]).
-    fn print_result(&self, index: usize, finished: &mut Finished, output: Option<&Path>) {
+    /// `finished` binary's outcome from that output as it prints it ([`print_output`]), and returns
+    /// the counts of its summary line where every read of the output worked, since after a read
+    /// that failed they may not be the run's.
+    fn print_result(
+        &self,
+        index: usize,
+        finished: &mut Finished,
+        output: Option<&Path>,
+    ) -> Option<Counts> {
         let binary = &self.binaries[index];
         let mut stdout = io::stdout().lock();
+        let mut counts = None;
         if let Some(output) = output {
             let _ = writeln!(
                 stdout,
                 "{}",
                 header(binary, finished.threads, Some(finished.seconds))
             );
-            finished.outcome = print_output(output, &mut stdout);
+            (finished.outcome, counts) = print_output(output, &mut stdout);
         }
         let _ = writeln!(
             stdout,
@@ -894,6 +1008,7 @@ impl Launcher {
             finished.seconds,
         );
         let _ = stdout.flush();
+        counts
     }
 
     /// Prints the summary of the run and returns whether every binary passed and every test
@@ -917,7 +1032,7 @@ impl Launcher {
                     }
                 }
                 State::Skipped => skipped += 1,
-                State::Listing | State::Waiting | State::Running { .. } => {}
+                State::Listing | State::Waiting | State::Running(_) => {}
             }
         }
         let mut stdout = io::stdout().lock();
@@ -1005,26 +1120,32 @@ impl Launcher {
             .collect()
     }
 
-    /// Writes the durations, the work and the report of the run. A file that cannot be written is
-    /// reported and does not fail the run.
+    /// Writes the durations, the run profiles and the report of the run. A file that cannot be
+    /// written is reported and does not fail the run.
     fn write_files(&self) {
         if self.files_lock.is_none() {
             return;
         }
         let files_dir = &self.files_dir;
         let mut measured = Vec::new();
-        let mut work = Vec::new();
+        let mut profiles = Vec::new();
         let mut rows = Vec::new();
         for binary in &self.binaries {
             let exe = binary.record.exe.display().to_string();
             let row = match &binary.state {
                 State::Finished(finished) => {
-                    if finished.status.is_ok() && args::runs_every_test(&binary.record.args) {
+                    if finished.status.is_ok() && binary.runs_every_test {
                         measured.push((binary.key.clone(), finished.seconds));
-                        work.push((
-                            binary.key.clone(),
-                            finished.seconds * finished.threads as f64,
-                        ));
+                        let profile = RunProfile::next(
+                            self.previous_run_profiles.get(&binary.key),
+                            binary.tests,
+                            finished.threads,
+                            finished.seconds,
+                            finished.times,
+                        );
+                        if let Some(profile) = profile {
+                            profiles.push((binary.key.clone(), profile));
+                        }
                     }
                     ReportRow {
                         key: binary.key.clone(),
@@ -1043,7 +1164,7 @@ impl Launcher {
                     status: "skipped".to_owned(),
                     counts: None,
                 },
-                State::Listing | State::Waiting | State::Running { .. } => ReportRow {
+                State::Listing | State::Waiting | State::Running(_) => ReportRow {
                     key: binary.key.clone(),
                     exe,
                     threads: 0,
@@ -1054,14 +1175,17 @@ impl Launcher {
             };
             rows.push(row);
         }
-        let durations = files::merge_durations(self.previous_durations.clone(), &measured);
-        let work = files::merge_durations(self.previous_work.clone(), &work);
+        let durations = files::merge_measured(self.previous_durations.clone(), &measured);
+        let profiles = files::merge_measured(self.previous_run_profiles.clone(), &profiles);
         let writes = [
             (
                 files_dir.join("durations.tsv"),
                 files::format_durations(&durations),
             ),
-            (files_dir.join("work.tsv"), files::format_durations(&work)),
+            (
+                files_dir.join("profile.tsv"),
+                files::format_profiles(&profiles),
+            ),
             (files_dir.join("report.tsv"), files::format_report(&rows)),
         ];
         for (path, contents) in writes {
@@ -1123,6 +1247,23 @@ fn relay_cargo_output(
     Ok(build)
 }
 
+/// Whether the binary of `record` prints its tests' output where its result lines go: with
+/// `--nocapture`, `--no-capture` or `--show-output` ([`args::shows_test_output`]), or
+/// `RUST_TEST_NOCAPTURE` set to UTF-8 other than `0`, as libtest reads it.
+fn record_shows_test_output(record: &Record) -> bool {
+    args::shows_test_output(&record.args)
+        || record
+            .env_var("RUST_TEST_NOCAPTURE")
+            .is_some_and(|value| value != "0")
+}
+
+/// Whether the times of the result lines of `binary` describe it for the next run: it runs every
+/// test ([`args::runs_every_test`]) and doesn't show its tests' output
+/// ([`record_shows_test_output`]).
+fn keeps_times(binary: &Binary) -> bool {
+    binary.runs_every_test && !record_shows_test_output(&binary.record)
+}
+
 /// The environment cargo gave a test binary, with the launcher's own `RUST_TEST_THREADS` in
 /// place of the doc tests' share cargo ran with, so a test that starts its binary again gives the
 /// copy what `cargo test` would.
@@ -1179,13 +1320,17 @@ fn print_file(path: &Path) {
 }
 
 /// Prints to `stdout` the output a binary's run left in the file `path`, and takes the run's
-/// outcome from it as it goes, through buffers of fixed size ([`libtest::OutputReader::copy`]).
-fn print_output(path: &Path, stdout: &mut impl Write) -> Outcome {
-    let mut reader = libtest::OutputReader::default();
-    if let Err(err) = File::open(path).and_then(|file| reader.copy(file, &mut *stdout)) {
+/// outcome from it as it goes, through buffers of fixed size, with the counts of its summary line
+/// where every read of it worked ([`libtest::copy_output`]). Reports a read that failed.
+fn print_output(path: &Path, stdout: &mut impl Write) -> (Outcome, Option<Counts>) {
+    let (outcome, counts, read) = match File::open(path) {
+        Ok(file) => libtest::copy_output(file, &mut *stdout),
+        Err(err) => (Outcome::default(), None, Err(err)),
+    };
+    if let Err(err) = &read {
         eprintln!("lore-test-launcher: cannot read {}: {err}", path.display());
     }
-    reader.finish()
+    (outcome, counts)
 }
 
 /// The number of tests a binary's listing, `command`, lists, read from its standard output as it
