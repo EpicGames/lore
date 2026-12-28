@@ -425,7 +425,7 @@ impl Listing {
         let mut first = windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW::default();
         Ok(match crate::find::open(path.to_path_buf(), &mut first)? {
             crate::find::Opened::Search(mut search) => {
-                let mut chunk = Vec::new();
+                let mut chunk: Vec<io::Result<crate::DirEntry>> = Vec::new();
                 let more = search.fill(Some(&first), &mut chunk, SEARCH_CHUNK);
                 Self::Search {
                     search,
@@ -452,7 +452,7 @@ impl Listing {
                 if !*more {
                     return None;
                 }
-                let mut next = Vec::new();
+                let mut next: Vec<io::Result<crate::DirEntry>> = Vec::new();
                 *more = search.fill(None, &mut next, SEARCH_CHUNK);
                 *chunk = next.into_iter();
             },
@@ -460,7 +460,7 @@ impl Listing {
                 let metadata = entry.metadata()?;
                 Ok(Listed {
                     name: entry.file_name(),
-                    kind: kind_of(metadata.file_type()),
+                    kind: crate::dir::kind_of(metadata.file_type()),
                     len: Some(metadata.len()),
                 })
             })),
@@ -488,19 +488,6 @@ fn found_entry(entry: crate::DirEntry) -> Listed {
         name: entry.file_name,
         kind,
         len: entry.metadata.map(|stat| stat.len),
-    }
-}
-
-#[cfg(target_family = "windows")]
-fn kind_of(file_type: std::fs::FileType) -> Kind {
-    if file_type.is_symlink() {
-        Kind::Symlink
-    } else if file_type.is_dir() {
-        Kind::Directory
-    } else if file_type.is_file() {
-        Kind::File
-    } else {
-        Kind::Other
     }
 }
 

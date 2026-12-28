@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use lore_io::clone::Kind;
 use tokio::sync::OwnedMutexGuard;
 use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::sync::RwLock;
@@ -261,8 +262,10 @@ pub fn group_dir_path(index_path: &Path, group_index: usize) -> PathBuf {
 }
 
 /// Which of the `group_count` groups have a directory under `index_path`, found with one
-/// listing rather than a probe per group: a store open asks this of every group, and a small
-/// store has written only a few of them.
+/// name-only listing rather than a probe per group: a store open asks this of every group, and a
+/// small store has written only a few of them. The listing gives each name's kind without a stat,
+/// except where the file system leaves it unknown, and only a name like a group's that is a
+/// symbolic link is stat'd, to tell whether it leads to a directory.
 ///
 /// # Returns
 /// * One flag per group, all `false` when `index_path` does not exist.
@@ -270,27 +273,41 @@ pub fn group_dir_path(index_path: &Path, group_index: usize) -> PathBuf {
 ///   resolved to what it is, so the caller can probe each group as it would without this.
 pub async fn existing_group_dirs(index_path: &Path, group_count: usize) -> Option<Vec<bool>> {
     let mut existing = vec![false; group_count];
-    let mut entries = match lore_io::IoDriver::global().read_dir(index_path).await {
+    let mut entries = match lore_io::IoDriver::global().read_dir_names(index_path).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(existing),
         Err(_) => return None,
     };
-    while let Some(entry) = entries.next().await {
+    loop {
+        let Some(entry) = entries.next().await else {
+            break;
+        };
         let entry = entry.ok()?;
         let Some(group_index) = entry.file_name.to_str().and_then(parse_hex_byte) else {
             continue;
         };
-        // A name that could be a group but whose metadata did not resolve may be a group that
-        // is there, so it is not an absent one: the caller probes.
-        let metadata = entry.metadata.as_ref()?;
-        if metadata.kind != lore_io::StatKind::Directory {
-            continue;
-        }
-        if let Some(flag) = existing.get_mut(group_index) {
+        let is_directory = match entry.kind {
+            Kind::Directory => true,
+            Kind::Symlink => Box::pin(link_leads_to_directory(&index_path.join(&entry.file_name)))
+                .await
+                .ok()?,
+            Kind::File | Kind::Other => false,
+        };
+        if is_directory && let Some(flag) = existing.get_mut(group_index) {
             *flag = true;
         }
     }
     Some(existing)
+}
+
+/// Whether the symbolic link at `path` leads to a directory. A link whose target is gone fails,
+/// since a group may be there once the target is back.
+///
+/// Boxed where [`existing_group_dirs`] awaits it, a cold path: a group directory is rarely a link,
+/// and inline its stat would make every store open's future larger.
+async fn link_leads_to_directory(path: &Path) -> std::io::Result<bool> {
+    let stat = lore_io::IoDriver::global().stat(path).await?;
+    Ok(stat.kind == lore_io::StatKind::Directory)
 }
 
 /// Whether `index_path` may be a symbolic link or junction, below which a group directory may be

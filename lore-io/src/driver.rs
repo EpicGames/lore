@@ -6,11 +6,11 @@
 //! `read_at`, `read_exact_at`, `read_vectored_at`, `write_at`, `write_all_at`,
 //! `write_vectored_at`, `open_read_head`, `read_file_bytes`, `write_file_bytes`, `sync`,
 //! `metadata`, `stat`, `symlink_stat`, `file_metadata`, `holds_name_exactly`, `rename`, `copy`,
-//! `remove_file`, `read_dir`, `create_dir_all`, `set_permissions`, `make_owner_writable`,
-//! `remove_dir` and `remove_dir_all`. A backend implements all twenty-five as inherent methods on
-//! its own type.
+//! `remove_file`, `read_dir`, `read_dir_names`, `create_dir_all`, `set_permissions`,
+//! `make_owner_writable`, `remove_dir` and `remove_dir_all`. A backend implements all twenty-six
+//! as inherent methods on its own type.
 //!
-//! Those twenty-five dispatch, including the metadata ones a completion backend will keep on the
+//! Those twenty-six dispatch, including the metadata ones a completion backend will keep on the
 //! syscall pool anyway — a ring-submitted `statx` is punted to a kernel worker making the same
 //! blocking call, so it buys no parallelism. Routing them anyway is what makes a backend able to
 //! override any of them and a driver instance self-contained, rather than partly bypassed. It
@@ -638,6 +638,25 @@ impl IoDriver {
             DriverInner::Uring(driver) => driver.read_dir(path).await,
             #[cfg(target_family = "windows")]
             DriverInner::Iocp(driver) => driver.read_dir(path).await,
+        }
+    }
+
+    /// Lists the names in `path` and what each is, a symbolic link not followed, a chunk of names
+    /// per dispatch.
+    ///
+    /// The listing [`Self::read_dir`] makes without its stat per child: on Unix each kind is the
+    /// `d_type` the directory read returns, and only a name whose file system leaves it unknown is
+    /// stat'd. On Windows it reads the same search as [`Self::read_dir`], whose records give each
+    /// kind, and stats nothing. The open is awaited, so a directory that cannot be read fails
+    /// here.
+    pub async fn read_dir_names(&self, path: impl AsRef<Path>) -> std::io::Result<crate::DirNames> {
+        let path = path.as_ref().to_path_buf();
+        match &*self.inner {
+            DriverInner::Psync(driver) => driver.read_dir_names(path).await,
+            #[cfg(target_os = "linux")]
+            DriverInner::Uring(driver) => driver.read_dir_names(path).await,
+            #[cfg(target_family = "windows")]
+            DriverInner::Iocp(driver) => driver.read_dir_names(path).await,
         }
     }
 

@@ -541,6 +541,12 @@ impl PsyncDriver {
             .await
     }
 
+    pub(crate) async fn read_dir_names(&self, path: PathBuf) -> std::io::Result<crate::DirNames> {
+        SyscallPool::global()
+            .submit_read(move || crate::dir::open(path))
+            .await
+    }
+
     pub(crate) async fn create_dir_all(&self, path: PathBuf) -> std::io::Result<()> {
         SyscallPool::global()
             .submit_write(move || forgive_existing_dir(std::fs::create_dir_all(&path), &path))

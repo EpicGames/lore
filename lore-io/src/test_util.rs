@@ -64,6 +64,15 @@ pub fn verified_scratch_base(fallback: &Path) -> PathBuf {
     );
 }
 
+/// Makes a link at `link` to the directory `target`: a symbolic link on Unix, and on Windows a
+/// junction, which needs no privilege. Panics where it can't, as a test's setup does.
+pub fn link_directory(target: &Path, link: &Path) {
+    #[cfg(target_family = "unix")]
+    std::os::unix::fs::symlink(target, link).expect("make the link");
+    #[cfg(target_family = "windows")]
+    crate::junction::create_junction(target, link).expect("make the junction");
+}
+
 /// Trusts every path at or below `path` from now on, in this process: it reads as local whatever
 /// its file system ([`crate::clone::locality_of`]), and as the user's own, whatever its owner and
 /// access, to the checks that ask [`is_trusted_scratch`]. `path` is taken both as given and as

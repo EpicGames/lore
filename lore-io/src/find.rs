@@ -16,6 +16,7 @@ use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FIND_FIRST_EX_LARGE_FETCH;
 use windows_sys::Win32::Storage::FileSystem::FindClose;
@@ -26,6 +27,9 @@ use windows_sys::Win32::Storage::FileSystem::FindNextFileW;
 use windows_sys::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 
 use crate::DirEntry;
+use crate::DirName;
+use crate::clone::Kind;
+use crate::dir::DirChild;
 
 /// The tag bit `IsReparseTagNameSurrogate` tests: a reparse point whose tag carries it stands for
 /// another name, as a symbolic link and a junction do. windows-sys has no constant for it.
@@ -124,13 +128,13 @@ impl Search {
     /// `first` where the search has just opened. Answers whether the search has more to list.
     ///
     /// A record the search cannot read is appended as its OS error, and ends the search.
-    pub(crate) fn fill(
+    pub(crate) fn fill<T: DirChild>(
         &mut self,
         first: Option<&WIN32_FIND_DATAW>,
-        chunk: &mut Vec<std::io::Result<DirEntry>>,
+        chunk: &mut Vec<std::io::Result<T>>,
         limit: usize,
     ) -> bool {
-        if let Some(entry) = first.and_then(|first| entry(&self.root, first)) {
+        if let Some(entry) = first.and_then(|first| T::from_record(&self.root, first)) {
             chunk.push(Ok(entry));
         }
         let mut record = WIN32_FIND_DATAW::default();
@@ -144,7 +148,7 @@ impl Search {
                 }
                 return false;
             }
-            if let Some(entry) = entry(&self.root, &record) {
+            if let Some(entry) = T::from_record(&self.root, &record) {
                 chunk.push(Ok(entry));
             }
         }
@@ -190,6 +194,26 @@ pub(crate) fn entry(root: &Path, record: &WIN32_FIND_DATAW) -> Option<DirEntry> 
         file_name,
         metadata,
         is_symlink,
+    })
+}
+
+/// The name `record` lists and its kind, as `std`'s `DirEntry::file_type` reads it from the
+/// record, or `None` for `.` and `..`. Nothing is stat'd.
+pub(crate) fn name(record: &WIN32_FIND_DATAW) -> Option<DirName> {
+    let name = record_name(record);
+    if name == [DOT] || name == [DOT, DOT] {
+        return None;
+    }
+    let kind = if is_symbolic_link(record) {
+        Kind::Symlink
+    } else if record.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        Kind::Directory
+    } else {
+        Kind::File
+    };
+    Some(DirName {
+        file_name: OsString::from_wide(name),
+        kind,
     })
 }
 

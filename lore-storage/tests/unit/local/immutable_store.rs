@@ -1252,10 +1252,13 @@ async fn an_eviction_records_no_level_while_a_commit_is_pending() {
     );
 }
 
-/// A group directory that cannot be stat'ed at open, as on a transient I/O error, fails the open
-/// rather than being taken for a group never written. Taken for one, the group was laid out at the
-/// initial level, where lookups missed its bucket files, and a write then committed that level
-/// over them. The next open reads the group at the level it was written at.
+/// The groups the listing of `index/` finds are not stat'd again at open: a directory stat armed
+/// to fail is not reached. Where the listing gives no answer, here for a link named like a group
+/// whose target is gone, every group is stat'd, and a group directory that cannot be stat'ed, as
+/// on a transient I/O error, fails the open rather than being taken for a group never written.
+/// Taken for one, the group was laid out at the initial level, where lookups missed its bucket
+/// files, and a write then committed that level over them. The next open reads the group at the
+/// level it was written at.
 #[tokio::test]
 async fn a_group_directory_that_cannot_be_read_fails_the_open() {
     let dir = lore_base::test_util::TempDir::new("is_group_stat_");
@@ -1285,6 +1288,19 @@ async fn a_group_directory_that_cannot_be_read_fails_the_open() {
             .load(atomic::Ordering::Relaxed)
     };
     assert!(level > 1, "the group fanned out");
+
+    lore_storage::test_util::fail_directory_stats(1);
+    drop(
+        LocalImmutableStore::new(Some(dir.path().to_path_buf()), settings())
+            .await
+            .expect("a listed group is not stat'd again"),
+    );
+    lore_storage::test_util::fail_directory_stats(0);
+    let index_path = dir.path().join("immutable").join("index");
+    super::link_to_removed_directory(
+        &dir.path().join("gone"),
+        &lore_storage::local::fan_out::group_dir_path(&index_path, (group_index + 1) % 256),
+    );
 
     lore_storage::test_util::fail_directory_stats(1);
     assert!(

@@ -769,6 +769,10 @@ impl IocpDriver {
         PsyncDriver.read_dir(path).await
     }
 
+    pub(crate) async fn read_dir_names(&self, path: PathBuf) -> std::io::Result<crate::DirNames> {
+        PsyncDriver.read_dir_names(path).await
+    }
+
     pub(crate) async fn set_permissions(
         &self,
         path: PathBuf,

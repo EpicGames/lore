@@ -800,21 +800,69 @@ async fn existing_group_dirs_finds_the_written_groups() {
     assert_eq!(found, vec![0x07, 0xde]);
 }
 
-/// An entry named like a group whose metadata does not resolve, here a link to nothing, may be a
-/// group that is there, so the listing gives no answer and the caller probes rather than
-/// treating it as absent. A link that does not look like a group does not matter.
-#[cfg(unix)]
+/// An entry named like a group that cannot be resolved, here a link to nothing, may be a group
+/// that is there, so the listing gives no answer and the caller probes rather than treating it as
+/// absent. A link that does not look like a group does not matter.
 #[tokio::test]
 async fn existing_group_dirs_with_an_unresolved_group_entry_is_no_answer() {
     let dir = temp_group_dir();
     let index_path = dir.path().join("index");
     std::fs::create_dir_all(&index_path).unwrap();
-    std::os::unix::fs::symlink(dir.path().join("gone"), index_path.join("not-a-group")).unwrap();
+    super::link_to_removed_directory(&dir.path().join("gone"), &index_path.join("not-a-group"));
     assert!(existing_group_dirs(&index_path, 256).await.is_some());
 
-    std::os::unix::fs::symlink(dir.path().join("gone"), group_dir_path(&index_path, 0x31)).unwrap();
+    super::link_to_removed_directory(&dir.path().join("gone"), &group_dir_path(&index_path, 0x31));
 
     assert!(existing_group_dirs(&index_path, 256).await.is_none());
+}
+
+/// A link named like a group that leads to a directory is a group, as the directory it leads to
+/// would be; on Unix, a link to a file is not.
+#[tokio::test]
+async fn existing_group_dirs_follows_a_link_named_like_a_group() {
+    let dir = temp_group_dir();
+    let index_path = dir.path().join("index");
+    std::fs::create_dir_all(&index_path).unwrap();
+    std::fs::create_dir_all(dir.path().join("elsewhere")).unwrap();
+    lore_io::test_util::link_directory(
+        &dir.path().join("elsewhere"),
+        &group_dir_path(&index_path, 0x12),
+    );
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.path().join("file"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("file"), group_dir_path(&index_path, 0x13))
+            .unwrap();
+    }
+
+    let existing = existing_group_dirs(&index_path, 256)
+        .await
+        .expect("the index directory lists");
+
+    let found: Vec<usize> = (0..256).filter(|&group| existing[group]).collect();
+    assert_eq!(found, vec![0x12]);
+}
+
+/// A group directory that isn't there reads as a group never written, with no pending transition
+/// to roll forward. A survey reads a group its listing found without a stat first, so a group
+/// directory gone by the time it is read reads this way.
+#[tokio::test]
+async fn an_absent_group_directory_reads_as_unwritten() {
+    let dir = temp_group_dir();
+    let group_path = group_dir_path(&dir.path().join("index"), 0x05);
+
+    assert_eq!(
+        recover_level_transition(&group_path, false, None)
+            .await
+            .expect("recovery of a gone group"),
+        None
+    );
+    assert!(matches!(
+        read_group_level(&group_path)
+            .await
+            .expect("level of a gone group"),
+        GroupLevel::Unwritten
+    ));
 }
 
 /// A store that has written no index yet has no groups, rather than a failure that would send

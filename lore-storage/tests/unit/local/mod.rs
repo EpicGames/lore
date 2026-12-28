@@ -6,6 +6,14 @@ mod immutable_store;
 pub(crate) mod mutable_store;
 mod store_lock;
 
+/// Makes a link at `link` to the directory `target`, as [`lore_io::test_util::link_directory`]
+/// does, and then removes `target`, so that the link leads nowhere.
+fn link_to_removed_directory(target: &std::path::Path, link: &std::path::Path) {
+    std::fs::create_dir_all(target).expect("make the link's target");
+    lore_io::test_util::link_directory(target, link);
+    std::fs::remove_dir(target).expect("remove the link's target");
+}
+
 /// Run the flush `flush` starts, whose fan-out commit renames a `.new` file over the bucket file at
 /// `blocked`, with a non-empty directory there, so that the commit fails at that rename once its
 /// `level.pending` is on disk, and then remove the directory.

@@ -2251,6 +2251,11 @@ impl LocalImmutableStore {
     /// part of a refresh, which is what lets that do all its I/O before it touches a
     /// group.
     ///
+    /// One name-only listing of `index/` says which groups have a directory, and only those are
+    /// read; a group it found is read without a stat, and one removed since reads as having no
+    /// marker and no bucket files, unwritten. Where the listing gives no answer, every group is
+    /// stat'd first.
+    ///
     /// Not read-only despite the name: it rolls forward a pending level transition it
     /// finds, which is a rename on disk. That is safe to do while another process
     /// holds a stale view, because whoever left the transition pending had already
@@ -2281,6 +2286,7 @@ impl LocalImmutableStore {
             // unwritten. Without one, every group is probed.
             let existing =
                 crate::local::fan_out::existing_group_dirs(&index_path, GROUP_COUNT).await;
+            let listed = existing.is_some();
             let mut tasks = JoinSet::new();
             for group_index in 0..GROUP_COUNT {
                 if existing
@@ -2294,17 +2300,19 @@ impl LocalImmutableStore {
                     // A group directory that cannot be read fails the open: taken for one never
                     // written, the group would be laid out at the initial level, where lookups
                     // miss its bucket files, and a write would commit that level over them.
-                    match crate::fs_util::exists(&group_path).await {
-                        Ok(true) => {}
-                        Ok(false) => return (group_index, Ok(GroupLevel::Unwritten)),
-                        Err(err) => {
-                            return (
-                                group_index,
-                                Err(LocalImmutableStoreError::internal_with_context(
-                                    err,
-                                    "Failed to read group directory",
-                                )),
-                            );
+                    if !listed {
+                        match crate::fs_util::exists(&group_path).await {
+                            Ok(true) => {}
+                            Ok(false) => return (group_index, Ok(GroupLevel::Unwritten)),
+                            Err(err) => {
+                                return (
+                                    group_index,
+                                    Err(LocalImmutableStoreError::internal_with_context(
+                                        err,
+                                        "Failed to read group directory",
+                                    )),
+                                );
+                            }
                         }
                     }
                     // Roll forward any pending fan-out commit before reading the marker. After this returns the marker reflects the post-recovery state.
