@@ -58,7 +58,9 @@ Build and run tests on the `dev` profile, the one `cargo build` and `cargo test`
 | `python3 dev.py unit [cargo args]` | `python3 scripts/lore-crate-flags/cargo.py unit [cargo args]` |
 | `python3 dev.py smoke [pytest args]` | `python3 scripts/build-both.py --smoke -- [pytest args]` |
 | `python3 dev.py test [pytest args]` | `python3 scripts/build-both.py --unit --smoke -- [pytest args]` |
-| `python3 dev.py check` | `cargo +nightly fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings --no-deps` and `python3 scripts/workspace-hack/generate.py --check`, each whether or not one before it failed; it fails where one fails |
+| `python3 dev.py clippy [cargo args]` | `python3 scripts/lore-crate-flags/cargo.py clippy [cargo args]` |
+| `python3 dev.py cargo-check [cargo args]` | `python3 scripts/lore-crate-flags/cargo.py check [cargo args]` |
+| `python3 dev.py check` | `cargo +nightly fmt --all -- --check`, `python3 scripts/lore-crate-flags/cargo.py clippy --all-targets --config 'build.warnings="deny"' -- -D warnings --no-deps` (the lint the pre-commit hook `.pre-commit-clippy.py` runs) and `python3 scripts/workspace-hack/generate.py --check`, each whether or not one before it failed; it fails where one fails |
 | `python3 dev.py fmt [cargo fmt args]` | `cargo +nightly fmt --all [cargo fmt args]` |
 
 `smoke` and `test` drop a leading `--` from the arguments, so `python3 dev.py test -- -n 16` and `python3 dev.py test -n 16` pass the same options to pytest. `scripts/build-both.py`'s own options, such as `--jobs`, `--timings` and `-v`, need `python3 scripts/build-both.py` run directly. On Windows, run `python dev.py`. Another cargo command, such as `cargo test` by test binary, runs through `python3 scripts/lore-crate-flags/cargo.py` itself.
@@ -128,7 +130,19 @@ A full run of the unit suite takes longer through the wrapper, whose builds run 
 
 Keep the profile's settings. With 8 code generation units for `lore-revision` and `lore`, cold builds through the wrapper took 122 s and 188 s, and builds after an edit 1.7 to 2.2 times as long (46 s and 52 s after the edit in `lore-revision`). With `CARGO_INCREMENTAL=0`, a cold `cargo build` took 122 s but the unit suite's build no less (189 s), and every build after it is cold.
 
-The script compiles the wrapper with `rustc` the first time and after each change to its source. It runs cargo in the repository's root, so a command without `-p` builds the whole workspace wherever it starts, with the wrapper named as both `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`, and hands each compile on to the compiler wrapper cargo would otherwise use, such as sccache, which `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` names, in a configuration file or a `--config` option of the command. A command that already has a workspace wrapper, which `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` or `build.rustc-workspace-wrapper` names, ends with an error that names it, since the script's wrapper would replace it. The dependencies compile as in a plain build, and the two share them. Cargo keeps the workspace's crates built through the wrapper apart from those of a plain cargo command, so switching between the two rebuilds neither. A change to the wrapper's source builds them again, and so does a change between an inner wrapper that is sccache and one that isn't, which names the wrapper `sccache` so that the `cc` crate's compiles reach sccache through it. A plain `cargo build` and `cargo unit` build without the wrapper.
+The script compiles the wrapper with `rustc` the first time and after each change to its source. It runs cargo in the repository's root, so a command without `-p` builds the whole workspace wherever it starts, with the wrapper named as both `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`, and hands each compile on to the compiler wrapper cargo would otherwise use, such as sccache, which `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` names, in a configuration file or a `--config` option of the command. A command that already has a workspace wrapper, which `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` or `build.rustc-workspace-wrapper` names, ends with an error that names it, since the script's wrapper would replace it, but for `cargo clippy`, whose driver replaces it either way. The dependencies compile as in a plain build, and the two share them. Cargo keeps the workspace's crates built through the wrapper apart from those of a plain cargo command, so switching between the two rebuilds neither. A change to the wrapper's source builds them again, and so does a change between an inner wrapper that is sccache and one that isn't, which names the wrapper `sccache` so that the `cc` crate's compiles reach sccache through it. A plain `cargo build` and `cargo unit` build without the wrapper.
+
+The lint and the type check run through the script too: `python3 dev.py clippy [cargo args]` and `python3 dev.py cargo-check [cargo args]`. `python3 dev.py check` and the pre-commit hook run one lint, `LINT` in `dev.py`, so that a run of either leaves the other nothing to lint; `--config build.warnings="deny"` changes no unit, so it shares its units with a lint without it. `cargo clippy` names its driver as the workspace wrapper in place of the script's wrapper, which, as `RUSTC_WRAPPER`, hands each member's compile to the driver with its options. Cargo hashes no `RUSTC_WRAPPER` into a unit, so a lint through the script and a plain one share every unit: after one, the other compiles nothing. A lint and a type check compile each crate's metadata alone, in units of their own, beside a build's: they reuse a `dev` build's units built for the host alone, its build scripts and procedural macros, and no build reuses theirs. A lint reuses the dependencies' host units, and compiles the members' again under its driver. A type check through the script also reuses the members' host units, which a plain `cargo check` compiles again. A lint and a type check share the dependencies' metadata. A lint of another feature or test target, as below, compiles again the crates whose features it changes, and the crates above them. The State's scenarios below build plainly: built through the wrapper, `lore-revision`'s ran 406 to 420 s rather than 87 s, while the wrapper saved 66 to 72 s of their build after an edit (73 to 79 s rather than 145 s). The State stress suite, `scripts/state-stress/stress.py`, builds plainly too: built through the wrapper, its harness completed 28 to 33% fewer runs in a one-minute chaos campaign. The store stress suite, `scripts/store-stress/stress.py`, whose run wasn't measured through the wrapper, builds plainly as well.
+
+Measured on the machine above, single runs, each arm in one target directory in this order: `python3 dev.py build`, `python3 dev.py unit`, `python3 dev.py check`, the hook's lint, the builds (`--no-run`) and lints of the sections below, `cargo check` and the stress builds, which the rows leave out. The rows after an edit, one line changed in a function body of `lore-revision`, repeat the sequence from `python3 dev.py check`. Units are the compiles cargo ran:
+
+| Command | Plain | Through the script |
+| --- | --- | --- |
+| `python3 dev.py check` | 159 s, 426 units | 118 s, 426 units |
+| The lint of `lore-revision` with `state-stress`, below | 119 s, 14 units | 77 s, 14 units |
+| `cargo check` | 93 s, 66 units | 50 s, 57 units |
+| `python3 dev.py check` after an edit | 61 s, 47 units | 64 s, 47 units |
+| `cargo check` after an edit | 23 s, 12 units | 24 s, 12 units |
 
 A build through the wrapper runs CPU-bound code slower than a plain build: the wrapper's doc comment says why. Measure run time, allocations or memory copies, such as for [async-futures.md §10](async-futures.md#10-measurement-and-tests) and [Instruction counts](#6-instruction-counts), on binaries a plain build built: run those scripts outside the script, with neither `RUSTC_WRAPPER` nor `RUSTC_WORKSPACE_WRAPPER` naming the wrapper, and time binaries that a plain build built into a target directory of its own, as `cargo build --target-dir target/plain`. Both builds write `target/debug`, and a cdylib such as `liblore`, or an executable on Windows, has the same file in `deps` in both, which the build that ran last wrote.
 
@@ -142,10 +156,10 @@ When a change touches the State's implementation, `lore-revision/src/state.rs` a
 
 ```bash
 # The State node operations' deterministic scenarios, and their lint
-python3 scripts/lore-crate-flags/cargo.py test -p lore-revision --features state-stress --test state_scenarios
-python3 scripts/lore-crate-flags/cargo.py test -p lore --features state-stress --test state_scenarios
-cargo clippy -p lore-revision --features state-stress --all-targets -- -D warnings --no-deps
-cargo clippy -p lore --features state-stress --all-targets -- -D warnings --no-deps
+cargo test -p lore-revision --features state-stress --test state_scenarios
+cargo test -p lore --features state-stress --test state_scenarios
+python3 dev.py clippy -p lore-revision --features state-stress --all-targets -- -D warnings --no-deps
+python3 dev.py clippy -p lore --features state-stress --all-targets -- -D warnings --no-deps
 ```
 
 Their scenarios explore every interleaving they can, or every one within a preemption bound, so the run takes several minutes. An exploration stops at a wall budget only to guard against a hang: an hour by default, set in seconds by `LORE_STATE_TESTS_BUDGET_SECONDS`. One that stops there fails, since its coverage is incomplete.
@@ -165,7 +179,7 @@ python3 scripts/state-stress/stress.py chaos --minutes 30
 ```bash
 # The check sweeps of the C API's calls, and their lint
 python3 scripts/lore-crate-flags/cargo.py unit -p lore --test unit_check_sweep
-cargo clippy -p lore --test unit_check_sweep -- -D warnings --no-deps
+python3 dev.py clippy -p lore --test unit_check_sweep -- -D warnings --no-deps
 ```
 
 ### Branch and scope race tests
@@ -176,7 +190,7 @@ When changing branch or scope record writes (`lore-revision/src/branch.rs`, `lor
 
 ```bash
 python3 scripts/lore-crate-flags/cargo.py test -p lore-revision --features race-orders --test race_orders
-cargo clippy -p lore-revision --features race-orders --all-targets -- -D warnings --no-deps
+python3 dev.py clippy -p lore-revision --features race-orders --all-targets -- -D warnings --no-deps
 ```
 
 ---

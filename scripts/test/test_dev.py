@@ -77,12 +77,31 @@ sys.exit(dev.main())
 
 CHECKS = [
     ["cargo", "+nightly", "fmt", "--all", "--", "--check"],
-    ["cargo", "clippy", "--all-targets", "--", "-D", "warnings", "--no-deps"],
+    [
+        "python",
+        "scripts/lore-crate-flags/cargo.py",
+        "clippy",
+        "--all-targets",
+        "--config",
+        'build.warnings="deny"',
+        "--",
+        "-D",
+        "warnings",
+        "--no-deps",
+    ],
     ["python", "scripts/workspace-hack/generate.py", "--check"],
 ]
 posix_only = pytest.mark.skipif(
     os.name != "posix", reason="sends and checks POSIX signals"
 )
+
+
+def dev_module():
+    """`dev.py`, loaded as a module."""
+    spec = importlib.util.spec_from_file_location("lore_dev", ROOT / "dev.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def end_group(proc: subprocess.Popen) -> None:
@@ -228,6 +247,25 @@ def dev(scratch_dir):
             ["python", "scripts/build-both.py", "--unit", "--smoke", "--", "-n", "16"],
         ),
         (["test"], ["python", "scripts/build-both.py", "--unit", "--smoke", "--"]),
+        (
+            ["clippy", "-p", "lore", "--test", "unit_check_sweep", "--", "-D", "warnings"],
+            [
+                "python",
+                "scripts/lore-crate-flags/cargo.py",
+                "clippy",
+                "-p",
+                "lore",
+                "--test",
+                "unit_check_sweep",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        (
+            ["cargo-check", "-p", "lore-io"],
+            ["python", "scripts/lore-crate-flags/cargo.py", "check", "-p", "lore-io"],
+        ),
         (["fmt"], ["cargo", "+nightly", "fmt", "--all"]),
         (
             ["fmt", "--", "--check"],
@@ -243,7 +281,9 @@ def test_a_subcommand_runs_its_command_with_the_arguments_passed_on(
 
 # A subcommand returns the exit status of the command it ran.
 @pytest.mark.smoke
-@pytest.mark.parametrize("subcommand", ["build", "unit", "smoke", "test", "fmt"])
+@pytest.mark.parametrize(
+    "subcommand", ["build", "unit", "smoke", "test", "clippy", "cargo-check", "fmt"]
+)
 def test_a_subcommand_returns_the_exit_status_of_its_command(dev, subcommand):
     code, commands = dev.run([subcommand], [3])
     assert code == 3
@@ -253,7 +293,9 @@ def test_a_subcommand_returns_the_exit_status_of_its_command(dev, subcommand):
 # A subcommand whose command a signal ended ends as that signal ends it.
 @pytest.mark.smoke
 @posix_only
-@pytest.mark.parametrize("subcommand", ["build", "unit", "smoke", "test", "fmt"])
+@pytest.mark.parametrize(
+    "subcommand", ["build", "unit", "smoke", "test", "clippy", "cargo-check", "fmt"]
+)
 def test_a_subcommand_whose_command_a_signal_ended_ends_by_that_signal(dev, subcommand):
     code, commands = dev.run([subcommand], ["sigterm"])
     assert code == -signal.SIGTERM
@@ -306,9 +348,7 @@ def test_ctrl_c_stops_check_after_the_running_check(dev):
 # command's exit status shows: `check` then starts no other check and returns 130.
 @pytest.mark.smoke
 def test_check_stops_after_a_check_a_console_ctrl_c_ended(monkeypatch):
-    spec = importlib.util.spec_from_file_location("lore_dev", ROOT / "dev.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = dev_module()
     started = []
 
     class Ended:
@@ -376,7 +416,7 @@ def test_sigterm_sent_to_the_script_ends_its_command(dev, subcommand):
         ),
     ],
 )
-@pytest.mark.parametrize("subcommand, ran", [("check", CHECKS[2:]), ("fmt", [])])
+@pytest.mark.parametrize("subcommand, ran", [("check", CHECKS[1:]), ("fmt", [])])
 def test_a_command_that_cannot_start_fails(dev, unstartable, expected, subcommand, ran):
     cargo = dev.directory / unstartable
     if unstartable == "not_executable":
@@ -394,3 +434,25 @@ def test_a_command_that_cannot_start_fails(dev, unstartable, expected, subcomman
 )
 def test_the_script_runs_nothing_without_a_known_subcommand(dev, args, expected):
     assert dev.run(args) == (expected, [])
+
+
+# The pre-commit hook runs the lint that `check` runs, through the compiler wrapper's script, with
+# the Python that runs the hook, in the repository's root, and exits with its status.
+@pytest.mark.smoke
+def test_the_pre_commit_hook_runs_the_lint_that_check_runs(monkeypatch):
+    module = dev_module()
+    ran = []
+
+    def record(command, **kwargs):
+        ran.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 5)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    monkeypatch.setitem(sys.modules, "dev", module)
+    # On Windows the hook rewrites `PATH`, which the test restores.
+    monkeypatch.setenv("PATH", os.environ["PATH"])
+    with pytest.raises(SystemExit) as exited:
+        exec(compile((ROOT / ".pre-commit-clippy.py").read_text(), "hook", "exec"), {})
+    assert exited.value.code == 5
+    assert ran == [([sys.executable, *module.LINT], {"cwd": ROOT})]
+    assert module.PYTHON + module.LINT in module.check([])

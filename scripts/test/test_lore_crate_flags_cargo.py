@@ -477,6 +477,37 @@ def test_a_workspace_wrapper_the_command_already_has_ends_the_script(
 
 
 @pytest.mark.smoke
+def test_a_workspace_wrapper_the_command_already_has_leaves_clippy_to_run(
+    monkeypatch, no_configured_wrapper
+):
+    """`cargo clippy` names its driver as the workspace wrapper in place of any other, so a
+    workspace wrapper a `clippy` command already has doesn't end the script, after options before
+    the subcommand as well."""
+    monkeypatch.setenv("PATH", str(no_configured_wrapper))
+    script = _script()
+    wrappers = no_configured_wrapper / "wrappers"
+    path = script.wrapper_path(wrappers, None)
+    path.parent.mkdir(parents=True)
+    path.write_text("")
+    for environment, arguments in [
+        ({"RUSTC_WORKSPACE_WRAPPER": "other"}, ["clippy", "--all-targets"]),
+        ({}, ["--config", 'build.rustc-workspace-wrapper="other"', "clippy"]),
+        ({"RUSTC_WORKSPACE_WRAPPER": "other"}, ["+nightly", "-C", "lore", "clippy"]),
+    ]:
+        wrapped = script.wrapped_environment(
+            environment, wrappers, arguments, _compile_nothing
+        )
+        assert wrapped["RUSTC_WRAPPER"] == str(path)
+    with pytest.raises(SystemExit):
+        script.wrapped_environment(
+            {"RUSTC_WORKSPACE_WRAPPER": "other"},
+            wrappers,
+            ["check", "-p", "clippy"],
+            _compile_nothing,
+        )
+
+
+@pytest.mark.smoke
 def test_an_environment_the_script_set_up_keeps_its_workspace_wrapper(
     monkeypatch, no_configured_wrapper, scratch_dir
 ):

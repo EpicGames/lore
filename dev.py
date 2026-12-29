@@ -38,6 +38,22 @@ CARGO = ["cargo"]
 CRATE_FLAGS = "scripts/lore-crate-flags/cargo.py"
 BUILD_BOTH = "scripts/build-both.py"
 WORKSPACE_HACK = "scripts/workspace-hack/generate.py"
+# The workspace's lint, which `check` and the pre-commit hook `.pre-commit-clippy.py` run, so that
+# a run of either leaves the other nothing to lint again. `-D warnings` denies rustc's and clippy's
+# warnings in the workspace's members. `build.warnings` denies every lint warning, cargo's own lints
+# such as `unused_dependencies` among them, of every package built from a path: the members and the
+# crates under `vendor/`.
+LINT = [
+    CRATE_FLAGS,
+    "clippy",
+    "--all-targets",
+    "--config",
+    'build.warnings="deny"',
+    "--",
+    "-D",
+    "warnings",
+    "--no-deps",
+]
 INTERRUPTS = tuple(
     getattr(signal, name) for name in ("SIGINT", "SIGBREAK") if hasattr(signal, name)
 )
@@ -68,10 +84,18 @@ def test(args: list[str]) -> list[list[str]]:
     return [PYTHON + [BUILD_BOTH, "--unit", "--smoke", "--", *pytest_args(args)]]
 
 
+def clippy(args: list[str]) -> list[list[str]]:
+    return [PYTHON + [CRATE_FLAGS, "clippy", *args]]
+
+
+def cargo_check(args: list[str]) -> list[list[str]]:
+    return [PYTHON + [CRATE_FLAGS, "check", *args]]
+
+
 def check(_args: list[str]) -> list[list[str]]:
     return [
         CARGO + ["+nightly", "fmt", "--all", "--", "--check"],
-        CARGO + ["clippy", "--all-targets", "--", "-D", "warnings", "--no-deps"],
+        PYTHON + LINT,
         PYTHON + [WORKSPACE_HACK, "--check"],
     ]
 
@@ -87,6 +111,8 @@ SUBCOMMANDS: dict[str, tuple[Callable[[list[str]], list[list[str]]], str, str]] 
     "unit": (unit, "[cargo args]", f"the unit suite: {CRATE_FLAGS} unit"),
     "smoke": (smoke, "[pytest args]", f"the smoke suite: {BUILD_BOTH} --smoke --"),
     "test": (test, "[pytest args]", f"both suites: {BUILD_BOTH} --unit --smoke --"),
+    "clippy": (clippy, "[cargo args]", f"a lint: {CRATE_FLAGS} clippy"),
+    "cargo-check": (cargo_check, "[cargo args]", f"a type check: {CRATE_FLAGS} check"),
     "check": (check, "", "the format, lint and feature-section checks"),
     "fmt": (fmt, "[cargo fmt args]", "the formatting: cargo +nightly fmt --all"),
 }
@@ -101,7 +127,7 @@ def pytest_args(args: list[str]) -> list[str]:
 def usage() -> str:
     lines = ["usage: python3 dev.py <subcommand> [arguments]", "", "subcommands:"]
     lines += [
-        f"  {f'{name} {takes}':22} {does}"
+        f"  {f'{name} {takes}':26} {does}"
         for name, (_, takes, does) in SUBCOMMANDS.items()
     ]
     return "\n".join(lines)

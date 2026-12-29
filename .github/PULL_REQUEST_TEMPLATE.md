@@ -20,7 +20,7 @@ Closes #
 - [ ] Commit messages use the imperative mood ("Add sparse sync", not "Added sparse sync"), keep the subject under 72 characters, explain the reason in a body when the subject doesn't, and reference the issue (`Fixes #123`)
 - [ ] Every commit carries a `Signed-off-by:` line (DCO -- see [CONTRIBUTING.md](https://github.com/EpicGames/lore/blob/main/CONTRIBUTING.md#dco-sign-off))
 - [ ] `cargo +nightly fmt --all` produces no changes
-- [ ] `cargo clippy --all-targets -- -D warnings --no-deps` passes
+- [ ] `python3 .pre-commit-clippy.py`, the lint `python3 dev.py check` runs, passes
 - [ ] A change to a dependency or a feature regenerates the feature sections, and `python3 scripts/workspace-hack/generate.py --check` passes ([testing.md](https://github.com/EpicGames/lore/blob/main/docs/developing/code-standards/testing.md#one-feature-set-for-every-command))
 - [ ] `cargo unit` passes (or `cargo test`, which runs the same tests one binary after another)
 - [ ] `python3 scripts/build-both.py --smoke` passes: it builds the binaries in `debug` in the target directory and runs the smoke suite on them (`--unit --smoke` runs both suites)

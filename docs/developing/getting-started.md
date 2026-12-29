@@ -90,7 +90,8 @@ CI runs these checks, and they must pass before a pull request merges. `python3 
 ```sh
 python3 dev.py fmt     # cargo +nightly fmt --all
 python3 dev.py check   # cargo +nightly fmt --all -- --check
-                       # cargo clippy --all-targets -- -D warnings --no-deps
+                       # python3 scripts/lore-crate-flags/cargo.py clippy --all-targets \
+                       #   --config 'build.warnings="deny"' -- -D warnings --no-deps
                        # python3 scripts/workspace-hack/generate.py --check
 ```
 

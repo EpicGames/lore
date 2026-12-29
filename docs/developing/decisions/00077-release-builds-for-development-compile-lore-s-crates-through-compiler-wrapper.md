@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-25
-amended: 2026-12-27
+amended: 2026-12-29
 ---
 
 # ADR-00077: Dev builds for development compile Lore's crates through a compiler wrapper
@@ -29,7 +29,8 @@ those options?
 - The shipped profile, `release-lto`, and CI's builds don't change. **Amended 2026-12-27:** the
   shipped profile is `release`, which `release-lto` inherits unchanged, and a plain
   `cargo build --release` builds it. **Amended 2026-12-27:** `release-lto` was removed, and
-  `release` is the shipped build.
+  `release` is the shipped build. **Amended 2026-12-29:** CI's lint job lints through the script,
+  as below.
 
 ## Considered Options
 
@@ -42,7 +43,8 @@ those options?
 Chosen option: "A script that runs any cargo command through the wrapper", because it is the only
 option that gives every `release` build and test run the options on Linux, macOS and Windows while
 the plain commands, `release-lto` and CI stay as they are. **Amended 2026-12-27:** `release-lto`
-was removed, and `release` is the shipped build.
+was removed, and `release` is the shipped build. **Amended 2026-12-29:** CI's lint job lints
+through the script, as the consequences below describe.
 
 The script compiles the wrapper with plain `rustc` once per content of its source into the target
 directory, and runs cargo with it as both `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER`. Cargo
@@ -84,6 +86,20 @@ change with it.
   shipped ones. The wrapper reads no profile and changes no profile
   setting, and a plain cargo command never runs it: only the script names it as `RUSTC_WRAPPER`
   and `RUSTC_WORKSPACE_WRAPPER`.
+- Amended 2026-12-29: the lint and `cargo check` run through the script too.
+  `python3 dev.py check` and the pre-commit hook `.pre-commit-clippy.py` run one clippy command
+  through it, and `python3 dev.py clippy` and `python3 dev.py cargo-check` run any other. CI's lint
+  job runs the hook, so it lints through the script too: its lint step took 116 s, against 164 to
+  194 s in the jobs of three other changes on the same day that linted plainly, one run each. The
+  State's scenarios and its stress suite build plainly: the wrapper adds more to
+  their run than it saves in their build, as the scenarios ran 406 to 420 s rather than 87 s, and
+  the stress harness completed 28 to 33% fewer runs in a chaos campaign's time. The store stress
+  suite, whose run wasn't measured, stays plain too. So do the scripts that measure future sizes,
+  run time, allocations or instructions, `scripts/type-sizes.py`,
+  `scripts/instruction-gate/gate.py` and `scripts/allocations/`, and
+  `scripts/unit-test-roots/sweep.py`, whose measurements of the unit test binaries' builds so far
+  were plain. [testing](../code-standards/testing.md#the-fastest-dev-builds) gives what each
+  command reuses.
 
 ## Pros and Cons of the Options
 

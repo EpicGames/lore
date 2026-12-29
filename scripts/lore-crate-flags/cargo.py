@@ -20,6 +20,11 @@ builds, but for the files in `deps` of a cdylib, and of an executable on Windows
 name, and a change to the wrapper's source builds them again. The dependencies are shared with
 the plain builds.
 
+`cargo clippy` names its driver as the workspace wrapper in place of the wrapper, which as
+`RUSTC_WRAPPER` then runs the driver for each member's compile with the wrapper's options for the
+member. Cargo hashes no `RUSTC_WRAPPER` into a unit, so a `clippy` through the script and a plain
+one share every unit, the members' included.
+
 The compiler wrapper cargo would otherwise use, `RUSTC_WRAPPER`, else `build.rustc-wrapper` in a
 `--config` option of the command that cargo keeps, else `CARGO_BUILD_RUSTC_WRAPPER`, else
 `build.rustc-wrapper` in a cargo configuration file or a file it includes, becomes the wrapper's
@@ -28,7 +33,7 @@ Where that is sccache, the wrapper takes the file name `sccache`, so that the `c
 its C and assembly compiles through it, which the wrapper hands on to sccache. A workspace wrapper
 the command already has, which `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` or
 `build.rustc-workspace-wrapper` names, ends the script with an error that names it, since the
-wrapper would replace it.
+wrapper would replace it, but for `clippy`, whose driver replaces it either way.
 """
 
 from __future__ import annotations
@@ -288,6 +293,20 @@ def option_value(arguments: list[str], option: str) -> str | None:
     return found
 
 
+def subcommand(arguments: list[str]) -> str | None:
+    """The cargo subcommand among the cargo `arguments`: the first before `--` that is neither an
+    option nor the value of one, or None where they name none."""
+    options = iter(arguments)
+    for argument in options:
+        if argument == "--":
+            return None
+        if argument in VALUE_OPTIONS:
+            next(options, None)
+        elif not argument.startswith(("-", "+")):
+            return argument
+    return None
+
+
 def target_dir(arguments: list[str]) -> Path:
     """The target directory cargo uses for the cargo `arguments`, as `cargo metadata` reports it
     run in the repository's root with their toolchain (`toolchain`), the `--config` options cargo
@@ -391,11 +410,17 @@ def wrapped_environment(
     cargo `arguments`. The wrapper runs as the workspace wrapper, so a workspace wrapper the
     command already has (`configured_program` of `RUSTC_WORKSPACE_WRAPPER` and
     `build.rustc-workspace-wrapper`), other than the script's own, ends the script with an error
-    that names it rather than being dropped."""
+    that names it rather than being dropped. `cargo clippy` names its driver as the workspace
+    wrapper in place of any other, so for `clippy` the one the command has is dropped as without
+    the script."""
     workspace = configured_program(
         environment, arguments, "RUSTC_WORKSPACE_WRAPPER", "rustc-workspace-wrapper"
     )
-    if workspace is not None and not _in_wrappers(*workspace, wrappers):
+    if (
+        workspace is not None
+        and not _in_wrappers(*workspace, wrappers)
+        and subcommand(arguments) != "clippy"
+    ):
         raise SystemExit(
             f"{Path(sys.argv[0]).name}: the command already has the workspace wrapper "
             f"{workspace[0]}, which this script's wrapper would replace"
